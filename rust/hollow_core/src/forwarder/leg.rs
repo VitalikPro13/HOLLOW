@@ -25,7 +25,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::hollow_log;
 
-use super::simulcast::{LayerSelect, Verdict, RID_FULL, RID_LOW};
+use super::simulcast::{LayerPolicy, LayerSelect, Verdict, RID_FULL, RID_LOW};
 use super::stream::{StreamCounters, StreamWiring};
 
 /// Commands into a leg's pump.
@@ -250,15 +250,7 @@ async fn pump(
     // layer never flows, and the leg returns home once the ideal flows steadily.
     let ideal = Rid::from(if want_low { RID_LOW } else { RID_FULL });
     let mut select = LayerSelect::new(Some(ideal));
-    let mut layer_last_seen: HashMap<Rid, Instant> = HashMap::new();
-    let mut ideal_flowing_since: Option<Instant> = None;
-    // Anti-flap: how long the ideal layer must hold before we climb back to it,
-    // growing each time a climb-back fails to stick (see UpgradeGate).
-    let mut upgrade_gate = super::simulcast::UpgradeGate::new();
-    let mut first_fanout: Option<Instant> = None;
-    let mut last_forwarded: Option<Instant> = None;
-    let mut last_switch_kf: Option<Instant> = None;
-    let mut last_redesire_check = Instant::now();
+    let mut policy = LayerPolicy::new(ideal, Instant::now());
     let mut logged_layer: Option<Rid> = None;
     // CRITICAL: inbound packets must carry the ADVERTISED candidate address as their
     // destination. str0m matches `Receive.destination` against local candidates and the
@@ -271,7 +263,7 @@ async fn pump(
         let mut drained = 0u32;
         let deadline = loop {
             if drained >= 256 {
-                break Instant::now() + std::time::Duration::from_millis(1);
+                break Instant::now() + Duration::from_millis(1);
             }
             drained += 1;
             match rtc.poll_output().map_err(|e| e.to_string())? {
@@ -352,7 +344,7 @@ async fn pump(
                     }
                     Event::KeyframeRequest(_) if !is_ingest => {
                         hollow_log!("[HOLLOW-FWD] egress leg asked for a keyframe");
-                        let _ = wiring.kf_tx.send(select.current().or(select.desired()));
+                        let _ = wiring.kf_tx.send(LayerPolicy::keyframe_target(&select));
                     }
                     _ => {}
                 },
@@ -361,7 +353,7 @@ async fn pump(
 
         let timeout = deadline
             .checked_duration_since(Instant::now())
-            .unwrap_or(std::time::Duration::from_millis(1));
+            .unwrap_or(Duration::from_millis(1));
 
         tokio::select! {
             r = socket.recv_from(&mut buf) => {
@@ -487,78 +479,11 @@ async fn pump(
             }, if !is_ingest => {
                 if let (Some((pkt, rid)), Some(mid)) = (pkt, egress_mid) {
                     let now = Instant::now();
-                    if first_fanout.is_none() {
-                        first_fanout = Some(now);
-                    }
-                    if let Some(r) = rid {
-                        // The ideal layer's continuous-flow window for the upgrade rule; a
-                        // gap over 1 s restarts it.
-                        if r == ideal {
-                            let gap = layer_last_seen
-                                .get(&r)
-                                .is_none_or(|t| now.duration_since(*t) > Duration::from_secs(1));
-                            if gap || ideal_flowing_since.is_none() {
-                                ideal_flowing_since = Some(now);
-                            }
-                        }
-                        layer_last_seen.insert(r, now);
-                    }
-                    // Layer policy (throttled). Runs on EVERY fanned packet, dropped ones
-                    // included, so a dry current layer is seen as long as ANY layer flows.
-                    if now.duration_since(last_redesire_check) >= Duration::from_millis(500) {
-                        last_redesire_check = now;
-                        const DRY: Duration = Duration::from_millis(2500);
-                        let starving = match (last_forwarded, first_fanout) {
-                            (Some(t), _) => now.duration_since(t) > DRY,
-                            (None, Some(t)) => now.duration_since(t) > DRY,
-                            (None, None) => false,
-                        };
-                        let desired = select.desired();
-                        if starving {
-                            // The layer we want is dry, so ride whatever flows: libwebrtc disables
-                            // layers under pressure and a foreign sharer may ignore the f/q rids.
-                            let flowing = layer_last_seen.iter().find(|(r, t)| {
-                                Some(**r) != desired
-                                    && now.duration_since(**t) < Duration::from_secs(1)
-                            });
-                            if let Some((r, _)) = flowing {
-                                hollow_log!(
-                                    "[HOLLOW-FWD] egress layer '{}' dry — falling back to '{r}'",
-                                    desired.map(|d| d.to_string()).unwrap_or_default()
-                                );
-                                if desired == Some(ideal) {
-                                    // Falling OFF the ideal layer: if the climb-back we just
-                                    // made failed to stick, make the next one wait longer.
-                                    upgrade_gate.on_fallback(now);
-                                }
-                                select.set_desired(Some(*r));
-                                let _ = wiring.kf_tx.send(Some(*r));
-                            }
-                        } else if desired != Some(ideal)
-                            // The ideal layer must be flowing RIGHT NOW: `ideal_flowing_since` only
-                            // resets on an ideal packet after a gap, so a dry layer leaves it stale.
-                            && layer_last_seen
-                                .get(&ideal)
-                                .is_some_and(|t| now.duration_since(*t) < Duration::from_secs(1))
-                            && ideal_flowing_since
-                                .is_some_and(|t| now.duration_since(t) > upgrade_gate.required())
-                        {
-                            hollow_log!(
-                                "[HOLLOW-FWD] egress returning to layer '{ideal}' (after {:?} stable)",
-                                upgrade_gate.required()
-                            );
-                            upgrade_gate.on_upgrade(now);
-                            select.set_desired(Some(ideal));
-                            let _ = wiring.kf_tx.send(Some(ideal));
-                        }
-                        if select.switch_pending()
-                            && last_switch_kf
-                                .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(1))
-                        {
-                            last_switch_kf = Some(now);
-                            let _ = wiring.kf_tx.send(select.desired());
-                        }
-                    }
+                    // Layer policy. Runs on EVERY fanned packet, dropped ones included, so
+                    // a dry current layer is seen as long as ANY layer flows.
+                    policy.on_packet(now, rid, &mut select, |r| {
+                        let _ = wiring.kf_tx.send(r);
+                    });
                     // Translate the ingest PT to this leg's PT for the same codec
                     // CONFIGURATION (see map_pt on why the format params must match).
                     let ingest_pt = pkt.header.payload_type;
@@ -592,7 +517,8 @@ async fn pump(
                     // Simulcast layer selection + rewrite. A rid-less source passes through
                     // with ts, payload and the seq's low 16 bits untouched; the seq loses the
                     // ingest's rollovers (see simulcast.rs).
-                    let verdict = select.on_packet(
+                    let verdict = select.on_packet_at(
+                        now,
                         rid,
                         *pkt.header.ssrc,
                         *pkt.seq_no,
@@ -600,6 +526,8 @@ async fn pump(
                         &pkt.payload,
                         is_vp8,
                     );
+                    let forwarded = matches!(verdict, Verdict::Forward { .. });
+                    policy.on_verdict(now, rid, pkt.header.marker, forwarded, &mut select);
                     let Verdict::Forward { seq, ts, patch } = verdict else { continue };
                     if logged_layer != select.current() {
                         logged_layer = select.current();
@@ -607,7 +535,6 @@ async fn pump(
                             hollow_log!("[HOLLOW-FWD] egress leg serving layer '{r}'");
                         }
                     }
-                    last_forwarded = Some(now);
                     let mut api = rtc.direct_api();
                     if let Some(tx) = api.stream_tx_by_mid(mid, None) {
                         // Payload is SFrame ciphertext end to end (a patched VP8 descriptor
@@ -776,6 +703,10 @@ mod tests {
         addr: SocketAddr,
         connected: bool,
         rtp_in: usize,
+        /// The last payload byte of the newest packet: tests tag each layer with it.
+        last_tag: Option<u8>,
+        /// The media the peer took, from its MediaAdded event.
+        mid: Option<Mid>,
     }
 
     impl LoopPeer {
@@ -784,7 +715,7 @@ mod tests {
             let addr = sock.local_addr().unwrap();
             let mut rtc = Rtc::builder().set_rtp_mode(true).build(Instant::now());
             rtc.add_local_candidate(Candidate::host(addr, "udp").unwrap());
-            Self { rtc, sock, addr, connected: false, rtp_in: 0 }
+            Self { rtc, sock, addr, connected: false, rtp_in: 0, last_tag: None, mid: None }
         }
 
         async fn step(&mut self) {
@@ -795,7 +726,11 @@ mod tests {
                     }
                     Output::Timeout(_) => break,
                     Output::Event(Event::Connected) => self.connected = true,
-                    Output::Event(Event::RtpPacket(_)) => self.rtp_in += 1,
+                    Output::Event(Event::MediaAdded(m)) => self.mid = Some(m.mid),
+                    Output::Event(Event::RtpPacket(p)) => {
+                        self.rtp_in += 1;
+                        self.last_tag = p.payload.last().copied();
+                    }
                     Output::Event(_) => {}
                 }
             }
@@ -919,5 +854,384 @@ mod tests {
             viewer.step().await;
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
+    }
+
+    /// m1-fps: libwebrtc pauses the full simulcast layer outright when its bandwidth
+    /// estimate dips, while the low layer keeps encoding the same frames. A viewer on
+    /// the full layer must reach the low layer within a fraction of a second: the leg
+    /// waited 2.5 s before even asking, a ~2.8 s freeze at every dip.
+    #[tokio::test]
+    async fn a_paused_full_layer_moves_its_viewer_to_the_low_layer_at_once() {
+        const F_TAG: u8 = 0xF1;
+        const Q_TAG: u8 = 0x51;
+        let (fanout_tx, _) = tokio::sync::broadcast::channel::<super::super::stream::FanPkt>(512);
+        let (kf_tx, mut kf_rx) = mpsc::unbounded_channel();
+        let wiring = Arc::new(StreamWiring {
+            fanout_tx,
+            kf_tx,
+            ingest_params: std::sync::Mutex::new(Vec::new()),
+        });
+        let counters = Arc::new(StreamCounters::default());
+        let key = (String::new(), String::new(), String::new());
+        let (ended_tx, _ended_rx) = mpsc::unbounded_channel();
+
+        let (in_sock, in_adv) = leg_socket().await;
+        let (in_cmd, in_rx) = mpsc::unbounded_channel();
+        tokio::spawn(run_ingest_leg(
+            in_sock, in_adv, in_rx, wiring.clone(), counters.clone(),
+            Arc::new(AtomicBool::new(false)),
+            LegEnded { stream: key.clone(), viewer: None }, ended_tx.clone(),
+        ));
+        let mut sharer = LoopPeer::new().await;
+        let mut sim = str0m::media::Simulcast::new();
+        sim.add_send_layer(str0m::media::SimulcastLayer::new(RID_LOW));
+        sim.add_send_layer(str0m::media::SimulcastLayer::new(RID_FULL));
+        let mut api = sharer.rtc.sdp_api();
+        let mid = api.add_media(MediaKind::Video, Direction::SendOnly, None, None, Some(sim));
+        let (offer, pending) = api.apply().unwrap();
+        let (tx, rx) = oneshot::channel();
+        in_cmd.send(LegCmd::AcceptOffer(offer.to_sdp_string(), tx)).unwrap();
+        let answer = SdpAnswer::from_sdp_string(&rx.await.unwrap().unwrap()).unwrap();
+        sharer.rtc.sdp_api().accept_answer(pending, answer).unwrap();
+        let pt = sharer
+            .rtc
+            .codec_config()
+            .params()
+            .iter()
+            .find(|p| p.spec().codec == Codec::Vp8)
+            .map(|p| p.pt())
+            .unwrap();
+
+        // One single-packet frame per layer per 60 fps tick. A frame is a keyframe when
+        // it is a layer's first or the forwarder asked for one KEY_DELAY ago (the PLI's
+        // round trip and the encoder), long enough that a leg wavering while it waits
+        // shows.
+        struct Layer {
+            rid: Rid,
+            tag: u8,
+            seq: u64,
+            pid: u16,
+            key_due: bool,
+        }
+        let mut f = Layer { rid: Rid::from(RID_FULL), tag: F_TAG, seq: 1, pid: 1, key_due: true };
+        let mut q = Layer { rid: Rid::from(RID_LOW), tag: Q_TAG, seq: 1, pid: 1, key_due: true };
+        let mut tick: u32 = 0;
+        const KEY_DELAY: Duration = Duration::from_millis(400);
+        let mut asked: Vec<(Instant, Option<Rid>)> = Vec::new();
+        let send = |sharer: &mut LoopPeer, l: &mut Layer, tick: u32| {
+            let mut api = sharer.rtc.direct_api();
+            let tx = api.stream_tx_by_mid(mid, Some(l.rid)).expect("layer StreamTx");
+            let p = if l.key_due { 0x00 } else { 0x01 };
+            let payload: Arc<[u8]> = Arc::from(
+                vec![0x90u8, 0x80, 0x80 | (l.pid >> 8) as u8, l.pid as u8, p, 0xAA, l.tag].as_slice(),
+            );
+            tx.write_rtp(
+                RtpWrite::new(pt, l.seq.into(), tick * 1500, Instant::now(), payload)
+                    .marker(true)
+                    .nackable(true),
+            );
+            l.seq += 1;
+            l.pid = (l.pid + 1) & 0x7FFF;
+            l.key_due = false;
+        };
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !sharer.connected {
+            assert!(Instant::now() < deadline, "the ingest leg never connected");
+            sharer.step().await;
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+
+        let (out_sock, out_adv) = leg_socket().await;
+        let (out_cmd, out_rx) = mpsc::unbounded_channel();
+        let (offer_tx, offer_rx) = oneshot::channel();
+        tokio::spawn(run_egress_leg(
+            out_sock, out_adv, out_rx, wiring.clone(), counters.clone(),
+            Arc::new(AtomicBool::new(false)), false, offer_tx,
+            LegEnded { stream: key, viewer: Some("viewer".into()) }, ended_tx,
+        ));
+        let mut viewer = LoopPeer::new().await;
+        let offer = SdpOffer::from_sdp_string(&offer_rx.await.unwrap().unwrap()).unwrap();
+        let answer = viewer.rtc.sdp_api().accept_offer(offer).unwrap();
+        out_cmd.send(LegCmd::AcceptAnswer(answer.to_sdp_string())).unwrap();
+
+        // Both layers run until the viewer has watched the full layer for a while.
+        let mut f_running = true;
+        let mut stopped_at: Option<Instant> = None;
+        let mut viewer_asked = false;
+        let mut next_tick = Instant::now();
+        loop {
+            assert!(Instant::now() < deadline, "the viewer never settled (tag {:?})", viewer.last_tag);
+            if Instant::now() >= next_tick {
+                next_tick += Duration::from_micros(16_667);
+                tick += 1;
+                while let Ok(r) = kf_rx.try_recv() {
+                    if stopped_at.is_some() && r == Some(f.rid) {
+                        panic!("the leg went back to the paused layer while its new one was coming");
+                    }
+                    asked.push((Instant::now(), r));
+                }
+                let due: Vec<Option<Rid>> = asked
+                    .iter()
+                    .filter(|(t, _)| t.elapsed() >= KEY_DELAY)
+                    .map(|(_, r)| *r)
+                    .collect();
+                asked.retain(|(t, _)| t.elapsed() < KEY_DELAY);
+                for r in due {
+                    match r {
+                        Some(r) if r == f.rid => f.key_due = true,
+                        Some(r) if r == q.rid => q.key_due = true,
+                        _ => {
+                            f.key_due = true;
+                            q.key_due = true;
+                        }
+                    }
+                }
+                send(&mut sharer, &mut q, tick);
+                if f_running {
+                    send(&mut sharer, &mut f, tick);
+                }
+            }
+            sharer.step().await;
+            viewer.step().await;
+            // Past the climb-back gate (5 s): a leg that just fell off a long-flowing
+            // full layer must not climb straight back onto it.
+            if f_running && viewer.rtp_in >= 400 && viewer.last_tag == Some(F_TAG) {
+                // libwebrtc pauses the full layer: nothing more of it.
+                f_running = false;
+                stopped_at = Some(Instant::now());
+            }
+            // The viewer's own PLI mid-switch (its picture stalled): it must hurry the
+            // layer the leg is moving to, never the paused one.
+            if let Some(t) = stopped_at
+                && !viewer_asked
+                && t.elapsed() >= Duration::from_millis(550)
+                && viewer.last_tag == Some(F_TAG)
+            {
+                viewer_asked = true;
+                let mid = viewer.mid.expect("the viewer took the media");
+                let mut api = viewer.rtc.direct_api();
+                if let Some(rx) = api.stream_rx_by_mid(mid, None) {
+                    rx.request_keyframe(str0m::media::KeyframeRequestKind::Pli);
+                }
+            }
+            if let Some(t) = stopped_at
+                && viewer.last_tag == Some(Q_TAG)
+            {
+                let took = t.elapsed();
+                assert!(
+                    took < Duration::from_millis(1100),
+                    "the viewer saw nothing for {took:?} after the full layer paused"
+                );
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    // A two-layer sharer and one viewer, shared by the tests below.
+    struct RLayer {
+        rid: Rid,
+        tag: u8,
+        seq: u64,
+        pid: u16,
+        key_due: bool,
+        on: bool,
+    }
+
+    struct Rig {
+        sharer: LoopPeer,
+        viewer: LoopPeer,
+        mid: Mid,
+        pt: Pt,
+        f: RLayer,
+        q: RLayer,
+        kf_rx: mpsc::UnboundedReceiver<Option<Rid>>,
+        asked: Vec<(Instant, Option<Rid>)>,
+        tick: u32,
+        next_tick: Instant,
+        _keep: (
+            mpsc::UnboundedSender<LegCmd>,
+            mpsc::UnboundedSender<LegCmd>,
+            mpsc::UnboundedReceiver<LegEnded>,
+        ),
+    }
+
+    const RF_TAG: u8 = 0xF1;
+    const RQ_TAG: u8 = 0x51;
+
+    impl Rig {
+        async fn new() -> Self {
+            let (fanout_tx, _) = tokio::sync::broadcast::channel::<super::super::stream::FanPkt>(512);
+            let (kf_tx, kf_rx) = mpsc::unbounded_channel();
+            let wiring = Arc::new(StreamWiring { fanout_tx, kf_tx, ingest_params: std::sync::Mutex::new(Vec::new()) });
+            let counters = Arc::new(StreamCounters::default());
+            let key = (String::new(), String::new(), String::new());
+            let (ended_tx, ended_rx) = mpsc::unbounded_channel();
+            let (in_sock, in_adv) = leg_socket().await;
+            let (in_cmd, in_rx) = mpsc::unbounded_channel();
+            tokio::spawn(run_ingest_leg(
+                in_sock, in_adv, in_rx, wiring.clone(), counters.clone(),
+                Arc::new(AtomicBool::new(false)),
+                LegEnded { stream: key.clone(), viewer: None }, ended_tx.clone(),
+            ));
+            let mut sharer = LoopPeer::new().await;
+            let mut sim = str0m::media::Simulcast::new();
+            sim.add_send_layer(str0m::media::SimulcastLayer::new(RID_LOW));
+            sim.add_send_layer(str0m::media::SimulcastLayer::new(RID_FULL));
+            let mut api = sharer.rtc.sdp_api();
+            let mid = api.add_media(MediaKind::Video, Direction::SendOnly, None, None, Some(sim));
+            let (offer, pending) = api.apply().unwrap();
+            let (tx, rx) = oneshot::channel();
+            in_cmd.send(LegCmd::AcceptOffer(offer.to_sdp_string(), tx)).unwrap();
+            let answer = SdpAnswer::from_sdp_string(&rx.await.unwrap().unwrap()).unwrap();
+            sharer.rtc.sdp_api().accept_answer(pending, answer).unwrap();
+            let pt = sharer.rtc.codec_config().params().iter()
+                .find(|p| p.spec().codec == Codec::Vp8).map(|p| p.pt()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !sharer.connected {
+                assert!(Instant::now() < deadline, "the ingest leg never connected");
+                sharer.step().await;
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            let (out_sock, out_adv) = leg_socket().await;
+            let (out_cmd, out_rx) = mpsc::unbounded_channel();
+            let (offer_tx, offer_rx) = oneshot::channel();
+            tokio::spawn(run_egress_leg(
+                out_sock, out_adv, out_rx, wiring.clone(), counters.clone(),
+                Arc::new(AtomicBool::new(false)), false, offer_tx,
+                LegEnded { stream: key, viewer: Some("viewer".into()) }, ended_tx,
+            ));
+            let mut viewer = LoopPeer::new().await;
+            let offer = SdpOffer::from_sdp_string(&offer_rx.await.unwrap().unwrap()).unwrap();
+            let answer = viewer.rtc.sdp_api().accept_offer(offer).unwrap();
+            out_cmd.send(LegCmd::AcceptAnswer(answer.to_sdp_string())).unwrap();
+            Self {
+                sharer, viewer, mid, pt,
+                f: RLayer { rid: Rid::from(RID_FULL), tag: RF_TAG, seq: 1, pid: 1, key_due: true, on: true },
+                q: RLayer { rid: Rid::from(RID_LOW), tag: RQ_TAG, seq: 1, pid: 1, key_due: true, on: true },
+                kf_rx, asked: Vec::new(), tick: 0, next_tick: Instant::now(),
+                _keep: (in_cmd, out_cmd, ended_rx),
+            }
+        }
+
+        fn send(sharer: &mut LoopPeer, mid: Mid, pt: Pt, l: &mut RLayer, tick: u32) {
+            let mut api = sharer.rtc.direct_api();
+            let tx = api.stream_tx_by_mid(mid, Some(l.rid)).expect("layer StreamTx");
+            let p = if l.key_due { 0x00 } else { 0x01 };
+            let payload: Arc<[u8]> = Arc::from(
+                vec![0x90u8, 0x80, 0x80 | (l.pid >> 8) as u8, l.pid as u8, p, 0xAA, l.tag].as_slice(),
+            );
+            tx.write_rtp(RtpWrite::new(pt, l.seq.into(), tick * 1500, Instant::now(), payload).marker(true).nackable(true));
+            l.seq += 1;
+            l.pid = (l.pid + 1) & 0x7FFF;
+            l.key_due = false;
+        }
+
+        /// One pass: on a 60 fps tick each running layer sends one frame, q FIRST; a
+        /// keyframe ask is answered 150 ms later, and only by a layer that is running
+        /// (libwebrtc ignores a keyframe ask for a paused layer). Returns the asks seen.
+        async fn pass(&mut self) -> Vec<Option<Rid>> {
+            let mut seen = Vec::new();
+            if Instant::now() >= self.next_tick {
+                self.next_tick += Duration::from_micros(16_667);
+                self.tick += 1;
+                while let Ok(r) = self.kf_rx.try_recv() {
+                    seen.push(r);
+                    self.asked.push((Instant::now(), r));
+                }
+                let due: Vec<Option<Rid>> = self.asked.iter()
+                    .filter(|(t, _)| t.elapsed() >= Duration::from_millis(150)).map(|(_, r)| *r).collect();
+                self.asked.retain(|(t, _)| t.elapsed() < Duration::from_millis(150));
+                for r in due {
+                    let (fr, qr) = (self.f.rid, self.q.rid);
+                    if (r.is_none() || r == Some(fr)) && self.f.on { self.f.key_due = true; }
+                    if (r.is_none() || r == Some(qr)) && self.q.on { self.q.key_due = true; }
+                }
+                let tick = self.tick;
+                if self.q.on { Self::send(&mut self.sharer, self.mid, self.pt, &mut self.q, tick); }
+                if self.f.on { Self::send(&mut self.sharer, self.mid, self.pt, &mut self.f, tick); }
+            }
+            self.sharer.step().await;
+            self.viewer.step().await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            seen
+        }
+
+        async fn until(&mut self, what: &str, limit: Duration, mut done: impl FnMut(&Rig, &[Option<Rid>]) -> bool) {
+            let end = Instant::now() + limit;
+            loop {
+                assert!(Instant::now() < end, "{what}: never (viewer tag {:?})", self.viewer.last_tag);
+                let seen = self.pass().await;
+                if done(self, &seen) {
+                    return;
+                }
+            }
+        }
+
+        async fn run_for(&mut self, d: Duration) -> Vec<Option<Rid>> {
+            let end = Instant::now() + d;
+            let mut all = Vec::new();
+            while Instant::now() < end {
+                all.extend(self.pass().await);
+            }
+            all
+        }
+    }
+
+    /// A phone sends NOTHING while its screen is still. Both layers quiet
+    /// for 3 s, then the screen changes and the low layer's frame lands first: the
+    /// full layer never paused, so a viewer on it must stay there.
+    #[tokio::test]
+    async fn a_still_screen_on_both_layers_keeps_the_viewer_on_the_full_layer() {
+        let mut r = Rig::new().await;
+        r.until("viewer on the full layer", Duration::from_secs(30), |r, _| {
+            r.viewer.rtp_in >= 120 && r.viewer.last_tag == Some(RF_TAG)
+        }).await;
+        r.f.on = false;
+        r.q.on = false;
+        r.run_for(Duration::from_secs(3)).await;
+        // The low layer's encoder finishes first (Android's SimulcastEncoderAdapter
+        // runs one encoder per layer): its frame lands a frame time before f's.
+        r.q.on = true;
+        let mut asks = r.run_for(Duration::from_millis(20)).await;
+        r.f.on = true;
+        asks.extend(r.run_for(Duration::from_millis(1500)).await);
+        let low = Some(Rid::from(RID_LOW));
+        assert!(!asks.contains(&low), "the leg left the full layer after a still screen: asks {asks:?}");
+        assert_eq!(r.viewer.last_tag, Some(RF_TAG), "the viewer was moved to the low layer");
+    }
+
+    /// The leg is climbing back to f and f pauses again before its keyframe.
+    /// The leg keeps forwarding q (current); the viewer's PLI must reach a layer that
+    /// can answer it (q or every layer), not only the paused f.
+    #[tokio::test]
+    async fn a_viewer_pli_while_the_climb_back_target_paused_reaches_a_running_layer() {
+        let mut r = Rig::new().await;
+        let full = Some(Rid::from(RID_FULL));
+        let low = Some(Rid::from(RID_LOW));
+        r.until("viewer on the full layer", Duration::from_secs(30), |r, _| {
+            r.viewer.rtp_in >= 120 && r.viewer.last_tag == Some(RF_TAG)
+        }).await;
+        r.f.on = false;
+        r.until("fallback to q", Duration::from_secs(5), |r, _| r.viewer.last_tag == Some(RQ_TAG)).await;
+        r.f.on = true;
+        // Climb-back: the leg asks f for a keyframe; f pauses again before answering.
+        r.until("climb-back ask", Duration::from_secs(20), |_, seen| seen.contains(&full)).await;
+        r.f.on = false;
+        r.asked.clear();
+        r.run_for(Duration::from_millis(300)).await;
+        assert_eq!(r.viewer.last_tag, Some(RQ_TAG), "the leg still serves q");
+        let mid = r.viewer.mid.expect("the viewer took the media");
+        {
+            let mut api = r.viewer.rtc.direct_api();
+            api.stream_rx_by_mid(mid, None).expect("viewer StreamRx")
+                .request_keyframe(str0m::media::KeyframeRequestKind::Pli);
+        }
+        let asks = r.run_for(Duration::from_millis(2500)).await;
+        assert!(
+            asks.iter().any(|a| *a == low || a.is_none()),
+            "the viewer's PLI never reached the layer it is watching: asks {asks:?}"
+        );
     }
 }

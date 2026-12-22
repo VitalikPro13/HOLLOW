@@ -18,6 +18,7 @@
 //!   leg attached after the ingest wrapped, or fed by a replaced ingest, would fail
 //!   SRTP authentication at the viewer on every packet, forever.
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use str0m::media::Rid;
@@ -30,6 +31,9 @@ pub(crate) const RID_LOW: &str = "q";
 /// Nominal 90 kHz timestamp step across a layer switch; only playout pacing at the
 /// switch instant depends on it.
 const TS_STEP: u32 = 3000;
+
+/// The longest gap a switch carries into ts (10 s at 90 kHz).
+const MAX_SWITCH_GAP: u32 = 900_000;
 
 /// An output step at least this far either way is a new source, never loss or
 /// reordering: past it a receiver's SRTP index guess picks the wrong rollover.
@@ -81,6 +85,13 @@ pub(crate) struct LayerSelect {
     floor: Option<(u32, u64)>,
     /// The mode has ever switched — from then on VP8 descriptors are patched.
     switched: bool,
+    /// Arrival clock of the packet being decided (`on_packet_at`), and of the last
+    /// forwarded one: a switch advances ts by the time that passed, never less than
+    /// one frame, so the viewer schedules the new layer at the right moment.
+    now: Option<Instant>,
+    last_out_at: Option<Instant>,
+    /// The forwarded stream's frame interval in ts ticks (one frame at its rate).
+    frame_step: Option<u32>,
 }
 
 impl LayerSelect {
@@ -101,7 +112,37 @@ impl LayerSelect {
             last_src: None,
             floor: None,
             switched: false,
+            now: None,
+            last_out_at: None,
+            frame_step: None,
         }
+    }
+
+    /// `on_packet` with the packet's arrival time, which sizes a switch's ts step.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn on_packet_at(
+        &mut self,
+        now: Instant,
+        rid: Option<Rid>,
+        src: u32,
+        seq: u64,
+        ts: u32,
+        payload: &[u8],
+        is_vp8: bool,
+    ) -> Verdict {
+        self.now = Some(now);
+        self.on_packet(rid, src, seq, ts, payload, is_vp8)
+    }
+
+    /// The ts step across a switch: the time since the last forwarded packet, at
+    /// least one frame. Without a clock, the nominal 30 fps step.
+    fn switch_step(&self) -> u32 {
+        let (Some(now), Some(last)) = (self.now, self.last_out_at) else {
+            return TS_STEP;
+        };
+        let ticks = now.saturating_duration_since(last).as_micros().saturating_mul(9) / 100;
+        let frame = self.frame_step.unwrap_or(TS_STEP);
+        (ticks.min(MAX_SWITCH_GAP as u128) as u32).max(frame)
     }
 
     /// The layer this leg is trying to forward (pump-owned policy).
@@ -187,7 +228,7 @@ impl LayerSelect {
                 // Compute continuity offsets from the last forwarded output.
                 if let Some(last) = self.last_out_seq {
                     self.seq_off = (last as i64).wrapping_add(1).wrapping_sub(seq as i64);
-                    self.ts_off = self.last_out_ts.wrapping_add(TS_STEP).wrapping_sub(ts);
+                    self.ts_off = self.last_out_ts.wrapping_add(self.switch_step()).wrapping_sub(ts);
                 } else {
                     self.seq_off = 0;
                     self.ts_off = 0;
@@ -242,6 +283,13 @@ impl LayerSelect {
         let out_seq = out as u64;
         self.last_src = Some(src);
         let out_ts = ts.wrapping_add(self.ts_off);
+        if let Some(now) = self.now {
+            let step = out_ts.wrapping_sub(self.last_out_ts);
+            if self.last_out_at.is_some() && step > 0 && step < 90_000 {
+                self.frame_step = Some(step);
+            }
+            self.last_out_at = Some(now);
+        }
         // The highest, so a late packet never makes a later stitch reuse a number.
         self.last_out_seq = Some(self.last_out_seq.map_or(out_seq, |l| l.max(out_seq)));
         self.last_out_ts = out_ts;
@@ -280,6 +328,248 @@ impl LayerSelect {
     }
 }
 
+/// When an egress leg's layer has gone dry and the leg should ride another.
+///
+/// libwebrtc pauses a simulcast layer outright when its estimate dips while the
+/// lower layer keeps encoding the SAME captured frames, so frames of another layer
+/// arriving while ours do not are the pause itself, seen within a few frames. The
+/// absolute rule stays for sources whose layers do not move together.
+#[derive(Debug, Default)]
+pub(crate) struct PauseWatch {
+    last_forwarded: Option<Instant>,
+    first_seen: Option<Instant>,
+    /// Frames of other layers since the last forwarded packet (or the first seen).
+    other_frames: u32,
+}
+
+impl PauseWatch {
+    /// Quiet this long while other layers flow = paused.
+    pub(crate) const PAUSED_AFTER: Duration = Duration::from_millis(300);
+    /// Frames another layer must deliver meanwhile: a slow share, or a frame or two
+    /// the encoder dropped on one layer, never reads as a pause.
+    pub(crate) const OTHER_FRAMES: u32 = 8;
+    /// Nothing forwarded yet: the wanted layer may start a moment after the others.
+    pub(crate) const START_AFTER: Duration = Duration::from_secs(1);
+    /// Dry after this long, even when another layer delivered only a few frames.
+    pub(crate) const DRY_AFTER: Duration = Duration::from_millis(2500);
+    /// Frames another layer must deliver for the long rule: a phone sends nothing on
+    /// ANY layer while its screen is still, and the first frame after belongs to
+    /// whichever encoder finishes first, so our layer being quiet then is no pause.
+    pub(crate) const DRY_OTHER_FRAMES: u32 = 3;
+
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn on_seen(&mut self, now: Instant) {
+        self.first_seen.get_or_insert(now);
+    }
+
+    pub(crate) fn on_forwarded(&mut self, now: Instant) {
+        self.last_forwarded = Some(now);
+        self.other_frames = 0;
+    }
+
+    /// A frame ended on a layer this leg neither forwards nor waits for.
+    pub(crate) fn on_other_frame(&mut self) {
+        self.other_frames = self.other_frames.saturating_add(1);
+    }
+
+    /// The leg chose another layer: its quiet time starts over.
+    pub(crate) fn on_switch(&mut self, now: Instant) {
+        self.on_forwarded(now);
+    }
+
+    pub(crate) fn starving(&self, now: Instant) -> bool {
+        let (since, paused_after) = match (self.last_forwarded, self.first_seen) {
+            (Some(t), _) => (t, Self::PAUSED_AFTER),
+            (None, Some(t)) => (t, Self::START_AFTER),
+            (None, None) => return false,
+        };
+        let quiet = now.saturating_duration_since(since);
+        (quiet > Self::DRY_AFTER && self.other_frames >= Self::DRY_OTHER_FRAMES)
+            || (quiet >= paused_after && self.other_frames >= Self::OTHER_FRAMES)
+    }
+}
+
+/// One egress leg's layer policy: when to leave a dry layer, when to climb back to
+/// the ideal one, and which layer a keyframe ask names. Pure (the caller passes the
+/// clock), so its timing is testable; the pump feeds it every fanned packet.
+pub(crate) struct LayerPolicy {
+    ideal: Rid,
+    last_seen: HashMap<Rid, Instant>,
+    /// Since when the ideal layer has flowed without a gap over a second.
+    ideal_since: Option<Instant>,
+    gate: UpgradeGate,
+    watch: PauseWatch,
+    last_check: Instant,
+    last_switch_kf: Option<Instant>,
+    /// A fallback still waiting for its new layer's keyframe.
+    leaving: Option<Leaving>,
+}
+
+struct Leaving {
+    /// The layer the fallback left.
+    from: Rid,
+    /// The climb-back gate as it stood before the fallback.
+    gate: UpgradeGate,
+    /// Frames of `from` forwarded since.
+    frames: u32,
+}
+
+impl LayerPolicy {
+    /// How often the policy runs (on a packet's arrival): a pause is seen within
+    /// `PauseWatch::PAUSED_AFTER` plus this.
+    pub(crate) const EVERY: Duration = Duration::from_millis(100);
+    /// The ideal layer must have delivered within this to climb back to it: a pause
+    /// is judged in about this time, so an older frame may belong to a paused layer.
+    pub(crate) const IDEAL_FRESH: Duration = Duration::from_millis(300);
+    /// Frames of the left layer that cancel a fallback still waiting for its
+    /// keyframe: two, so one late packet from before the gap never does.
+    pub(crate) const RESUMED_FRAMES: u32 = 2;
+
+    pub(crate) fn new(ideal: Rid, now: Instant) -> Self {
+        Self {
+            ideal,
+            last_seen: HashMap::new(),
+            ideal_since: None,
+            gate: UpgradeGate::new(),
+            watch: PauseWatch::new(),
+            last_check: now,
+            last_switch_kf: None,
+            leaving: None,
+        }
+    }
+
+    /// A fanned packet arrived, forwarded or not. Runs the policy at most every
+    /// `EVERY`; `ask` takes each keyframe request (None = every layer).
+    pub(crate) fn on_packet(
+        &mut self,
+        now: Instant,
+        rid: Option<Rid>,
+        select: &mut LayerSelect,
+        mut ask: impl FnMut(Option<Rid>),
+    ) {
+        self.watch.on_seen(now);
+        if let Some(r) = rid {
+            if r == self.ideal {
+                let gap = self
+                    .last_seen
+                    .get(&r)
+                    .is_none_or(|t| now.saturating_duration_since(*t) > Duration::from_secs(1));
+                if gap || self.ideal_since.is_none() {
+                    self.ideal_since = Some(now);
+                }
+            }
+            self.last_seen.insert(r, now);
+        }
+        if now.saturating_duration_since(self.last_check) < Self::EVERY {
+            return;
+        }
+        self.last_check = now;
+        let desired = select.desired();
+        if self.watch.starving(now) {
+            // Ride whatever flows: libwebrtc pauses layers under pressure and a
+            // foreign sharer may ignore the f/q rids.
+            let flowing = self.last_seen.iter().find(|(r, t)| {
+                Some(**r) != desired && now.saturating_duration_since(**t) < Duration::from_secs(1)
+            });
+            if let Some((r, _)) = flowing {
+                let r = *r;
+                hollow_log!(
+                    "[HOLLOW-FWD] egress layer '{}' dry — falling back to '{r}'",
+                    desired.map(|d| d.to_string()).unwrap_or_default()
+                );
+                let before = self.gate.clone();
+                if desired == Some(self.ideal) {
+                    // If the climb-back we just made failed to stick, the next waits longer.
+                    self.gate.on_fallback(now);
+                    // The layer that just paused was "flowing for 5 s" a moment ago.
+                    self.ideal_since = None;
+                }
+                self.leaving = select.current().filter(|c| Some(*c) == desired).map(|from| Leaving {
+                    from,
+                    gate: before,
+                    frames: 0,
+                });
+                select.set_desired(Some(r));
+                self.watch.on_switch(now);
+                ask(Some(r));
+            }
+        } else if desired != Some(self.ideal)
+            && self
+                .last_seen
+                .get(&self.ideal)
+                .is_some_and(|t| now.saturating_duration_since(*t) < Self::IDEAL_FRESH)
+            && self
+                .ideal_since
+                .is_some_and(|t| now.saturating_duration_since(t) > self.gate.required())
+        {
+            hollow_log!(
+                "[HOLLOW-FWD] egress returning to layer '{}' (after {:?} stable)",
+                self.ideal,
+                self.gate.required()
+            );
+            self.gate.on_upgrade(now);
+            self.leaving = None;
+            select.set_desired(Some(self.ideal));
+            ask(Some(self.ideal));
+        }
+        if select.switch_pending()
+            && self
+                .last_switch_kf
+                .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(1))
+        {
+            self.last_switch_kf = Some(now);
+            ask(select.desired());
+        }
+    }
+
+    /// What the selector did with a packet: `forwarded`, or dropped. `frame_end` is
+    /// its RTP marker.
+    pub(crate) fn on_verdict(
+        &mut self,
+        now: Instant,
+        rid: Option<Rid>,
+        frame_end: bool,
+        forwarded: bool,
+        select: &mut LayerSelect,
+    ) {
+        if !forwarded {
+            if frame_end && rid.is_some() && rid != select.desired() {
+                self.watch.on_other_frame();
+            }
+            return;
+        }
+        self.watch.on_forwarded(now);
+        let Some(l) = self.leaving.as_mut() else { return };
+        if !select.switch_pending() {
+            // The new layer's keyframe landed: the fallback happened.
+            self.leaving = None;
+        } else if frame_end && rid == Some(l.from) {
+            l.frames += 1;
+            if l.frames >= Self::RESUMED_FRAMES {
+                // The layer we left came back before the new one's keyframe: stay,
+                // as if the hiccup never happened.
+                hollow_log!("[HOLLOW-FWD] egress layer '{}' resumed — staying on it", l.from);
+                select.set_desired(Some(l.from));
+                self.gate = l.gate.clone();
+                self.leaving = None;
+            }
+        }
+    }
+
+    /// The layer a viewer's keyframe ask goes to. Mid-switch every layer: the one we
+    /// leave may be paused, and the one we wait for may be paused again.
+    pub(crate) fn keyframe_target(select: &LayerSelect) -> Option<Rid> {
+        if select.switch_pending() {
+            None
+        } else {
+            select.current().or(select.desired())
+        }
+    }
+}
+
 /// Adaptive hysteresis for returning to the ideal (high) layer.
 ///
 /// A FIXED climb-back delay is an oscillator on any link that cannot sustain the
@@ -288,7 +578,7 @@ impl LayerSelect {
 /// every few seconds is worse to watch than simply staying low. So each upgrade
 /// that fails to STICK makes the next one wait longer, while a recovered link
 /// still climbs back promptly and resets the penalty. Pure, so it is testable.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct UpgradeGate {
     required: Duration,
     /// When we last climbed back to the ideal layer.
@@ -628,5 +918,353 @@ mod tests {
             "it would have been 102, the old layer's last number"
         );
         assert_eq!(fwd(s.on_packet(Some(rid(RID_LOW)), 2, 902, 515_000, &vp8_delta(9, 2, 1), true)).0, 104);
+    }
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    #[test]
+    fn a_layer_paused_while_another_flows_is_seen_within_a_third_of_a_second() {
+        let t0 = Instant::now();
+        let mut w = PauseWatch::new();
+        w.on_seen(t0);
+        w.on_forwarded(t0);
+        for _ in 0..12 {
+            w.on_other_frame();
+        }
+        assert!(!w.starving(t0 + ms(200)), "a short gap is not a pause");
+        assert!(w.starving(t0 + ms(320)));
+    }
+
+    #[test]
+    fn a_still_share_or_a_few_dropped_frames_never_read_as_a_pause() {
+        let t0 = Instant::now();
+        let mut w = PauseWatch::new();
+        w.on_seen(t0);
+        w.on_forwarded(t0);
+        for _ in 0..PauseWatch::OTHER_FRAMES - 1 {
+            w.on_other_frame();
+        }
+        assert!(!w.starving(t0 + ms(2000)), "the other layer barely moved");
+        assert!(w.starving(t0 + ms(2600)), "it kept moving and ours did not: dry");
+    }
+
+    #[test]
+    fn our_layer_flowing_resets_the_count() {
+        let t0 = Instant::now();
+        let mut w = PauseWatch::new();
+        w.on_seen(t0);
+        for i in 0..100u64 {
+            w.on_other_frame();
+            w.on_forwarded(t0 + ms(i * 16));
+        }
+        assert!(!w.starving(t0 + ms(1700)));
+    }
+
+    #[test]
+    fn a_layer_that_never_started_waits_a_second() {
+        let t0 = Instant::now();
+        let mut w = PauseWatch::new();
+        assert!(!w.starving(t0 + ms(5000)), "nothing seen, nothing to judge");
+        w.on_seen(t0);
+        for _ in 0..30 {
+            w.on_other_frame();
+        }
+        assert!(!w.starving(t0 + ms(900)));
+        assert!(w.starving(t0 + ms(1000)));
+    }
+
+    #[test]
+    fn a_switch_starts_the_quiet_time_over() {
+        let t0 = Instant::now();
+        let mut w = PauseWatch::new();
+        w.on_seen(t0);
+        w.on_forwarded(t0);
+        for _ in 0..20 {
+            w.on_other_frame();
+        }
+        assert!(w.starving(t0 + ms(400)));
+        w.on_switch(t0 + ms(400));
+        assert!(!w.starving(t0 + ms(800)), "the new layer's keyframe is on its way");
+    }
+
+    /// At 60 fps a climb-back stitches the new layer one 60 fps frame on, not two.
+    #[test]
+    fn an_up_switch_steps_one_frame_of_the_streams_own_rate() {
+        let t0 = Instant::now();
+        let mut s = LayerSelect::new(Some(rid(RID_LOW)));
+        fwd(s.on_packet_at(t0, Some(rid(RID_LOW)), 2, 10, 1500, &vp8_key(1, 1, 0), true));
+        fwd(s.on_packet_at(t0 + ms(16), Some(rid(RID_LOW)), 2, 11, 3000, &vp8_delta(2, 1, 0), true));
+        s.set_desired(Some(rid(RID_FULL)));
+        let (_, ts, _) =
+            fwd(s.on_packet_at(t0 + ms(18), Some(rid(RID_FULL)), 1, 500, 777_000, &vp8_key(9, 3, 1), true));
+        assert_eq!(ts, 3000 + 1500);
+    }
+
+    /// After a pause the new layer lands as late as it really is, so the viewer
+    /// schedules it now instead of in the past (`Frame scheduled out of order`).
+    #[test]
+    fn a_switch_after_a_pause_advances_ts_by_the_time_that_passed() {
+        let t0 = Instant::now();
+        let mut s = LayerSelect::new(Some(rid(RID_FULL)));
+        fwd(s.on_packet_at(t0, Some(rid(RID_FULL)), 1, 10, 1500, &vp8_key(1, 1, 0), true));
+        fwd(s.on_packet_at(t0 + ms(16), Some(rid(RID_FULL)), 1, 11, 3000, &vp8_delta(2, 1, 0), true));
+        s.set_desired(Some(rid(RID_LOW)));
+        let (_, ts, _) =
+            fwd(s.on_packet_at(t0 + ms(316), Some(rid(RID_LOW)), 2, 900, 55_000, &vp8_key(7, 2, 1), true));
+        assert_eq!(ts, 3000 + 27_000);
+    }
+
+    /// A phone's still screen sends nothing on EITHER layer: ours being quiet while
+    /// no other layer delivered a frame is no pause and no dry layer.
+    #[test]
+    fn quiet_while_every_other_layer_is_quiet_is_not_dry() {
+        let t0 = Instant::now();
+        let mut w = PauseWatch::new();
+        w.on_seen(t0);
+        w.on_forwarded(t0);
+        assert!(!w.starving(t0 + ms(3000)), "no other layer delivered a single frame meanwhile");
+    }
+
+    /// Drives one leg's policy and selector on a fixed clock: `frame` sends one
+    /// single-packet frame of a layer at `t` ms (a keyframe when `key`).
+    struct Bench {
+        t0: Instant,
+        policy: LayerPolicy,
+        select: LayerSelect,
+        asks: Vec<(u64, Option<Rid>)>,
+        seq: [u64; 2],
+        pid: [u16; 2],
+    }
+
+    impl Bench {
+        fn new(ideal: &str, desired: &str) -> Self {
+            let t0 = Instant::now();
+            Self {
+                t0,
+                policy: LayerPolicy::new(rid(ideal), t0),
+                select: LayerSelect::new(Some(rid(desired))),
+                asks: Vec::new(),
+                seq: [100, 5000],
+                pid: [10, 900],
+            }
+        }
+
+        fn frame(&mut self, t_us: u64, layer: &str, key: bool) {
+            let now = self.t0 + Duration::from_micros(t_us);
+            let i = usize::from(layer == RID_LOW);
+            let r = Some(rid(layer));
+            let asks = &mut self.asks;
+            self.policy.on_packet(now, r, &mut self.select, |a| asks.push((t_us / 1000, a)));
+            let p = if key { vp8_key(self.pid[i], 1, 0) } else { vp8_delta(self.pid[i], 1, 0) };
+            let ts = (t_us * 9 / 100) as u32;
+            let v = self.select.on_packet_at(now, r, i as u32 + 1, self.seq[i], ts, &p, true);
+            let forwarded = matches!(v, Verdict::Forward { .. });
+            self.policy.on_verdict(now, r, true, forwarded, &mut self.select);
+            self.seq[i] += 1;
+            self.pid[i] = (self.pid[i] + 1) & 0x7FFF;
+        }
+
+        fn first_ask(&self, layer: &str) -> Option<u64> {
+            self.asks.iter().find(|(_, a)| *a == Some(rid(layer))).map(|(t, _)| *t)
+        }
+    }
+
+    /// 60 fps, in microseconds.
+    const FRAME_US: u64 = 16_667;
+
+    /// The policy runs often enough that a paused layer is left within ~400 ms of
+    /// its last frame (a 500 ms cadence takes up to 800 ms).
+    #[test]
+    fn a_paused_layer_is_left_within_a_tenth_of_a_second_of_the_pause_rule() {
+        let mut b = Bench::new(RID_FULL, RID_FULL);
+        let mut last_f = 0;
+        for k in 0..240u64 {
+            let t = k * FRAME_US;
+            b.frame(t, RID_LOW, k == 0);
+            if t < 1_000_000 {
+                b.frame(t + 1, RID_FULL, k == 0);
+                last_f = t / 1000;
+            }
+        }
+        assert_eq!(b.select.current(), Some(rid(RID_FULL)));
+        let asked = b.first_ask(RID_LOW).expect("the leg never left the paused layer");
+        // 300 ms rule + 100 ms cadence + one frame, as numbers: a limit built from the
+        // constants would follow whatever they are changed to.
+        let limit = last_f + 417;
+        assert!(asked <= limit, "left at {asked} ms, the full layer's last frame was at {last_f} ms");
+        assert!(asked >= last_f + PauseWatch::PAUSED_AFTER.as_millis() as u64, "left before the pause rule");
+    }
+
+    /// A hiccup on the full layer shorter than the low layer's keyframe round trip:
+    /// the full layer coming back keeps the viewer on it.
+    #[test]
+    fn the_left_layer_resuming_before_the_new_keyframe_cancels_the_fallback() {
+        let mut b = Bench::new(RID_FULL, RID_FULL);
+        let mut t = 0;
+        for k in 0..60u64 {
+            t = k * FRAME_US;
+            b.frame(t, RID_LOW, k == 0);
+            b.frame(t + 1, RID_FULL, k == 0);
+        }
+        // The full layer pauses; the low one sends deltas only (its keyframe is late).
+        while b.first_ask(RID_LOW).is_none() {
+            assert!(t < 10_000_000, "the leg never left the paused layer");
+            t += FRAME_US;
+            b.frame(t, RID_LOW, false);
+        }
+        assert_eq!(b.select.desired(), Some(rid(RID_LOW)));
+        t += FRAME_US;
+        b.frame(t, RID_LOW, false);
+        b.frame(t + 1, RID_FULL, false);
+        assert!(b.select.switch_pending(), "one frame of the left layer may be a straggler");
+        t += FRAME_US;
+        b.frame(t, RID_LOW, false);
+        b.frame(t + 1, RID_FULL, false);
+        assert_eq!(b.select.desired(), Some(rid(RID_FULL)), "the full layer came back");
+        assert!(!b.select.switch_pending());
+        // The low layer's keyframe lands late: the leg stays on the full layer.
+        t += FRAME_US;
+        b.frame(t, RID_LOW, true);
+        b.frame(t + 1, RID_FULL, false);
+        assert_eq!(b.select.current(), Some(rid(RID_FULL)));
+    }
+
+    /// A cancelled fallback leaves the climb-back gate as it was: a hiccup right
+    /// after a climb-back must not make the next one wait three times as long.
+    #[test]
+    fn a_cancelled_fallback_leaves_the_climb_back_gate_as_it_was() {
+        let mut b = Bench::new(RID_FULL, RID_FULL);
+        b.policy.gate.on_upgrade(b.t0);
+        let mut t = 0;
+        for k in 0..30u64 {
+            t = k * FRAME_US;
+            b.frame(t, RID_LOW, k == 0);
+            b.frame(t + 1, RID_FULL, k == 0);
+        }
+        while b.first_ask(RID_LOW).is_none() {
+            assert!(t < 10_000_000, "the leg never left the paused layer");
+            t += FRAME_US;
+            b.frame(t, RID_LOW, false);
+        }
+        assert_eq!(b.policy.gate.required(), UpgradeGate::BASE * 3, "the fallback counted as a failed climb-back");
+        for _ in 0..2 {
+            t += FRAME_US;
+            b.frame(t, RID_LOW, false);
+            b.frame(t + 1, RID_FULL, false);
+        }
+        assert_eq!(b.select.desired(), Some(rid(RID_FULL)));
+        assert_eq!(b.policy.gate.required(), UpgradeGate::BASE);
+    }
+
+    /// Once the new layer's keyframe landed, the old layer coming back is a normal
+    /// climb-back case for the gate, never a cancel.
+    #[test]
+    fn a_completed_fallback_is_never_cancelled() {
+        let mut b = Bench::new(RID_FULL, RID_FULL);
+        let mut t = 0;
+        for k in 0..30u64 {
+            t = k * FRAME_US;
+            b.frame(t, RID_LOW, k == 0);
+            b.frame(t + 1, RID_FULL, k == 0);
+        }
+        while b.first_ask(RID_LOW).is_none() {
+            assert!(t < 10_000_000, "the leg never left the paused layer");
+            t += FRAME_US;
+            b.frame(t, RID_LOW, false);
+        }
+        t += FRAME_US;
+        b.frame(t, RID_LOW, true);
+        assert_eq!(b.select.current(), Some(rid(RID_LOW)));
+        for _ in 0..5 {
+            t += FRAME_US;
+            b.frame(t, RID_LOW, false);
+            b.frame(t + 1, RID_FULL, false);
+        }
+        assert_eq!(b.select.desired(), Some(rid(RID_LOW)), "the climb-back waits for its gate");
+    }
+
+    /// A pause under a second leaves no gap in the full layer's flow mark by itself,
+    /// so the fallback must restart it: else the leg climbs straight back.
+    #[test]
+    fn a_short_pause_after_a_long_flow_still_waits_for_the_gate() {
+        let mut b = Bench::new(RID_FULL, RID_FULL);
+        let mut t = 0;
+        for k in 0..360u64 {
+            t = k * FRAME_US;
+            b.frame(t, RID_LOW, k == 0);
+            b.frame(t + 1, RID_FULL, k == 0);
+        }
+        let last_f = t;
+        while b.first_ask(RID_LOW).is_none() {
+            assert!(t < last_f + 1_000_000, "the leg never left the paused layer");
+            t += FRAME_US;
+            b.frame(t, RID_LOW, false);
+        }
+        while t < last_f + 700_000 {
+            t += FRAME_US;
+            b.frame(t, RID_LOW, b.select.switch_pending());
+        }
+        assert_eq!(b.select.current(), Some(rid(RID_LOW)));
+        let resumed = t;
+        while t < resumed + 4_500_000 {
+            t += FRAME_US;
+            b.frame(t, RID_LOW, false);
+            b.frame(t + 1, RID_FULL, false);
+        }
+        assert_eq!(b.select.desired(), Some(rid(RID_LOW)), "climbed back before the 5 s gate");
+        while t < resumed + 5_500_000 {
+            t += FRAME_US;
+            b.frame(t, RID_LOW, false);
+            b.frame(t + 1, RID_FULL, false);
+        }
+        assert_eq!(b.select.desired(), Some(rid(RID_FULL)), "never climbed back");
+    }
+
+    /// The climb-back asks only for a layer that delivered a moment ago: one quiet
+    /// for a third of a second may be paused, and the leg would wait on it.
+    #[test]
+    fn the_climb_back_needs_the_full_layer_fresh() {
+        let mut b = Bench::new(RID_FULL, RID_LOW);
+        let stop_f = 4_600_000;
+        let mut k = 0u64;
+        loop {
+            let t = k * FRAME_US;
+            if t > 5_500_000 {
+                break;
+            }
+            b.frame(t, RID_LOW, k == 0);
+            if t < stop_f {
+                b.frame(t + 1, RID_FULL, k == 0);
+            }
+            k += 1;
+        }
+        assert_eq!(b.first_ask(RID_FULL), None, "asked a layer quiet for {} ms", 5_500 - stop_f / 1000);
+    }
+
+    /// The climb-back itself still happens once the full layer held its gate.
+    #[test]
+    fn the_climb_back_happens_after_the_gate() {
+        let mut b = Bench::new(RID_FULL, RID_LOW);
+        for k in 0..400u64 {
+            let t = k * FRAME_US;
+            b.frame(t, RID_LOW, k == 0);
+            b.frame(t + 1, RID_FULL, k == 0);
+        }
+        let asked = b.first_ask(RID_FULL).expect("never climbed back");
+        assert!(asked >= UpgradeGate::BASE.as_millis() as u64, "climbed back at {asked} ms");
+    }
+
+    /// A viewer's keyframe ask mid-switch goes to every layer.
+    #[test]
+    fn a_viewer_keyframe_ask_mid_switch_names_no_single_layer() {
+        let mut s = LayerSelect::new(Some(rid(RID_FULL)));
+        fwd(s.on_packet(Some(rid(RID_FULL)), 1, 10, 1500, &vp8_key(1, 1, 0), true));
+        assert_eq!(LayerPolicy::keyframe_target(&s), Some(rid(RID_FULL)));
+        s.set_desired(Some(rid(RID_LOW)));
+        assert_eq!(LayerPolicy::keyframe_target(&s), None);
+        let idle = LayerSelect::new(Some(rid(RID_LOW)));
+        assert_eq!(LayerPolicy::keyframe_target(&idle), Some(rid(RID_LOW)));
     }
 }

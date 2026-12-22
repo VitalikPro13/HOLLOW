@@ -518,11 +518,31 @@ SSRC, is a new source); a packet from shortly before its source began on the leg
 viewer; 0 of 24,720 packets authenticated on the old code). Layered sources forward exactly one
 layer, switching ONLY on the target layer's VP8 keyframe-start with seq/ts/PictureID/
 TL0PICIDX/KEYIDX continuity via str0m's `Vp8Patch` (make-before-break: the old layer flows
-until the keyframe lands). Per-layer PLI end to end. Pump policy: dry-layer fallback (wanted
-layer silent >2.5 s while another flows — e.g. the allocator disabled `f` under BWE pressure
-— ride what flows; field-fired 2026-08-14 with the picture continuing) + upgrade-home
-hysteresis (ideal layer flowing ≥5 s AND fresh <1 s — the freshness gate is load-bearing: a
-fully dry layer never resets its "flowing since" mark).
+until the keyframe lands). Per-layer PLI end to end. Pump policy = `LayerPolicy` (simulcast.rs, pure, the
+caller passes the clock; runs on every fanned packet at most every 100 ms):
+`PauseWatch` fallback, PLI at once: the wanted layer silent >=300 ms while another layer ended
+>=8 frames meanwhile (libwebrtc pauses `f` outright on a BWE dip and q keeps encoding the same
+frames, so that IS the pause; m1-fps, Dec 20: the old 2.5 s rule plus a keyframe froze viewers
+~2.8 s per dip, field-measured), 1 s before anything was forwarded, 2.5 s only when another
+layer delivered >=3 frames meanwhile (a phone's still screen sends nothing on ANY layer and the
+first frame after belongs to whichever encoder finishes first: the old bare 2.5 s rule moved
+full viewers to 540p after every still moment). Frames of the layer we wait for never count; a
+fallback restarts the quiet time AND the ideal layer's flow mark (else the just-paused layer is
+picked straight back). A fallback still waiting for its keyframe is CANCELLED when the left
+layer delivers 2 frames (one could be a late packet from before the gap), and the climb-back
+gate goes back to what it was: a 300 ms hiccup no longer costs 5 s at 540p and a tripled gate.
+A viewer's PLI asks the layer being forwarded, or EVERY layer while a switch is pending (the
+one we leave and the one we wait for may each be paused; libwebrtc ignores a keyframe ask for
+a paused layer, and asking only one froze a viewer in either direction). A switch advances ts
+by the wall time since the last forwarded packet, at least one frame of the stream's own rate
+(`on_packet_at`; the old fixed 30 fps step scheduled a 60 fps switch in the past). Upgrade-home
+hysteresis: the ideal layer flowing >=5 s (gate grows x3 per climb-back that does not stick,
+max 60 s) AND seen within 300 ms (`IDEAL_FRESH`: a pause is judged in that time; the freshness
+gate is load-bearing, a fully dry layer never resets its "flowing since" mark). Proof: unit
+tests on a fixed clock in simulcast.rs (`Bench`: cadence, cancel, gate, freshness) and engine
+tests on real str0m pumps in leg.rs (`a_paused_full_layer_moves_its_viewer_to_the_low_layer_at_once`,
+`a_still_screen_on_both_layers_keeps_the_viewer_on_the_full_layer`,
+`a_viewer_pli_while_the_climb_back_target_paused_reaches_a_running_layer`).
 
 **Upload spreading (voice_channel_provider):** a step-3-capable DIRECT viewer past
 `maxDirectShareCopies` (=1, SOFT) is served through a branch — `_pickSpreadTargetFor`: peer

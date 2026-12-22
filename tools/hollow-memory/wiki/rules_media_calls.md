@@ -927,8 +927,12 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   and builds its payload after the last await: the forwarder takes a register's allowlist
   whole, so a list read before the q await re-allows a viewer a `fwd_stream_auth` removed
   meanwhile. A viewer leaving the branch by ANY path (unwatch, refusal, rebalancer) leaves
-  `lowRiders`.
-  Wiki `services_voice_webrtc` capping (m1-fps).
+  `lowRiders`. The forwarder sees a paused layer in ~300 ms (`PauseWatch`: quiet while another
+  layer ends 8+ frames); quiet on EVERY layer (a phone's still screen sends nothing) is never
+  dry, whatever its length; a fallback restarts the quiet time and the ideal layer's flow mark,
+  the left layer coming back (2 frames) before the new keyframe cancels it and its gate
+  penalty, and a viewer's PLI mid-switch asks every layer (m1-fps).
+  Wiki `rust_voice_handler` engine layer selection, `services_voice_webrtc` capping.
 - A watched share leg that is connected and fed but shows nothing is BLIND (`ShareBlindLeg`,
   `share_blind_leg.dart`): bytes on the pairs beyond its audio while the video receiver counts no
   packet, or frames that arrive and never decode, as a RATE within one 8 s window (a window short of
