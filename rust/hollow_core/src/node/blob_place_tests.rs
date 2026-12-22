@@ -139,7 +139,7 @@ impl PlaceTransport for Fake {
                 if let Some((_, f)) = take {
                     f();
                     // The next piece's pace, as the real body asks it.
-                    obs.pace(0).await;
+                    obs.pace(blob_pace::THROTTLED_PIECE).await;
                     if self.sent_after_hook.load(Ordering::SeqCst) {
                         obs.sent(at);
                     }
@@ -1579,4 +1579,33 @@ async fn s9_a_body_a_call_slowed_teaches_no_speed() {
         note_call(&f.dev(), true);
         assert_eq!(current_cap(&f.dev()), Some(2_000_000.0 / 8.0 / 4.0), "from the start {starts_in_the_call}: still the guess");
     }
+}
+
+/// The pieces of a running upload are what the throttle learns a slower line from.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s9_an_upload_tells_the_throttle_what_it_sent() {
+    let mut f = Fix::new(MIB / 4);
+    let big = "c".repeat(64);
+    f.w.store.set_dm_message_hidden(MID, 9).unwrap();
+    f.data = bytes(8 * MIB, 5);
+    f.sealed = blob_send::seal_for_send(&f.data, true).1.unwrap();
+    f.post(&big, "cccccccccccccccccccccccccccccccc", "large", None);
+    *f.fake.parts.lock().unwrap() = Some(1);
+    let sample = |loss| CallLoad { out_bps: 0, avail_out_bps: Some(1_000_000_000), loss_out: Some(loss), rtt_ms: Some(10) };
+    let (dev, fake, heard) = (f.dev(), f.fake.clone(), Arc::new(Mutex::new(None)));
+    let h = heard.clone();
+    *f.fake.mid_put.lock().unwrap() = Some((MIB, Box::new(move || {
+        note_call(&dev, true);
+        note_call_load(sample(0.0));
+        *fake.mid_put.lock().unwrap() = Some((2 * MIB, Box::new(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            note_call_load(sample(0.5));
+            *h.lock().unwrap() = current_cap(&dev);
+            note_call(&dev, false);
+        })));
+    })));
+    f.start();
+    f.until("placed", |f| f.row(&big).is_some_and(|r| r.state == PLACED)).await;
+    let cap = heard.lock().unwrap().expect("a cap in the call");
+    assert!(cap < MIB as f64, "{cap:.0} B/s after one piece in a tenth of a second and half the packets lost");
 }

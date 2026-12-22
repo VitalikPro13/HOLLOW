@@ -24,6 +24,9 @@ const SAMPLE_FRESH: Duration = Duration::from_secs(10);
 const UNKNOWN_CAPACITY: f64 = 2_000_000.0 / 8.0;
 const HEADROOM_MIN: f64 = 256_000.0 / 8.0;
 const F_MIN: f64 = 1.0 / 16.0;
+/// What a clean sample gives back of a line found slower than thought: a fifth in a minute
+/// and a half, so a thin line is overrun a few times in a call, not every few seconds.
+const REGAIN: f64 = 1.005;
 /// Only bodies this long teach the throughput estimate.
 pub(crate) const MEASURE_MIN_BYTES: u64 = 4 * 1024 * 1024;
 const EWMA_ALPHA: f64 = 0.3;
@@ -46,9 +49,15 @@ pub(crate) struct Throttle {
     c_call: Option<f64>,
     /// The best the call's own estimate has shown; it stands in when nothing was measured.
     c_guess: Option<f64>,
+    /// What the line carried when this call last ran into trouble: neither a speed measured
+    /// on another network nor the guess outlives it.
+    found: Option<f64>,
+    /// Upload bytes handed out since the last sample, and since when.
+    sent: (u64, Option<Instant>),
     start_avail: Option<u64>,
     start_rtt: Option<u32>,
     f: f64,
+    troubled: bool,
     last: Option<(CallLoad, Instant)>,
     /// Our unthrottled upload throughput (bytes/s), EWMA.
     measured: Option<f64>,
@@ -56,7 +65,7 @@ pub(crate) struct Throttle {
 
 impl Default for Throttle {
     fn default() -> Self {
-        Throttle { in_call: false, c_call: None, c_guess: None, start_avail: None, start_rtt: None, f: 1.0, last: None, measured: None }
+        Throttle { in_call: false, c_call: None, c_guess: None, found: None, sent: (0, None), start_avail: None, start_rtt: None, f: 1.0, troubled: false, last: None, measured: None }
     }
 }
 
@@ -66,6 +75,9 @@ impl Throttle {
         if active && !self.in_call {
             self.c_call = self.measured;
             self.c_guess = None;
+            self.found = None;
+            self.sent = (0, None);
+            self.troubled = false;
             self.start_avail = None;
             self.start_rtt = None;
             self.f = 1.0;
@@ -94,7 +106,20 @@ impl Throttle {
         let lossy = load.loss_out.is_some_and(|l| l > 0.02);
         let squeezed = matches!((load.avail_out_bps, self.start_avail), (Some(a), Some(s)) if (a as f64) < 0.75 * s as f64);
         let slow = matches!((load.rtt_ms, self.start_rtt), (Some(r), Some(s)) if f64::from(r) > 2.0 * f64::from(s) + 50.0);
-        self.f = if lossy || squeezed || slow { (self.f / 2.0).max(F_MIN) } else { (self.f * 1.25).min(1.0) };
+        let up = self.take_sent(now);
+        if lossy || squeezed || slow {
+            // Only as the trouble begins: later samples show what we already slowed to.
+            if !self.troubled && up > 0.0 {
+                let carried = (up + load.out_bps as f64 / 8.0) * (1.0 - load.loss_out.unwrap_or(0.0).clamp(0.0, 1.0));
+                self.found = Some(self.found.map_or(carried, |c| c.min(carried)));
+            }
+            self.f = (self.f / 2.0).max(F_MIN);
+            self.troubled = true;
+        } else {
+            self.found = self.found.map(|c| c * REGAIN);
+            self.f = (self.f * 1.25).min(1.0);
+            self.troubled = false;
+        }
         self.last = Some((load, now));
     }
 
@@ -108,8 +133,23 @@ impl Throttle {
         self.measured = Some(self.measured.map_or(rate, |m| m + EWMA_ALPHA * (rate - m)));
     }
 
+    /// `bytes` of an upload go out now.
+    pub(crate) fn note_sent(&mut self, bytes: u64, now: Instant) {
+        if self.in_call {
+            self.sent = (self.sent.0.saturating_add(bytes), self.sent.1.or(Some(now)));
+        }
+    }
+
+    /// Our upload's bytes per second since the last sample.
+    fn take_sent(&mut self, now: Instant) -> f64 {
+        let (bytes, since) = std::mem::replace(&mut self.sent, (0, Some(now)));
+        let took = since.map_or(Duration::ZERO, |at| now.saturating_duration_since(at));
+        if took.is_zero() { 0.0 } else { bytes as f64 / took.as_secs_f64() }
+    }
+
     fn capacity(&self) -> f64 {
-        self.c_call.or(self.c_guess).unwrap_or(UNKNOWN_CAPACITY)
+        let c = self.c_call.or(self.c_guess).unwrap_or(UNKNOWN_CAPACITY);
+        self.found.map_or(c, |found| found.min(c))
     }
 
     /// The upload cap in bytes per second, `None` outside a call.

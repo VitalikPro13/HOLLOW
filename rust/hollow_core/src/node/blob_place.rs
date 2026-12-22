@@ -1172,6 +1172,7 @@ impl UploadObserver for JobObserver {
         if rate.is_some() {
             self.slowed();
         }
+        with(&self.ctx.device_id, |d| d.throttle.note_sent(n, Instant::now()));
         let wait = self.bucket.charge(n, rate, Instant::now());
         Box::pin(async move {
             if !wait.is_zero() {
