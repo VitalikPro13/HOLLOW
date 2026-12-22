@@ -13,27 +13,32 @@ import 'sdp_sections.dart';
 /// that is what is judged, before it is applied. Never by volume: a receiver's
 /// volume covers only the SSRC its peer's SDP names, and sound under another
 /// one plays at full level.
+///
+/// Whoever offers a leg is the one that sends on it, so our own offer takes
+/// nothing back on either kind.
 enum SilentLeg {
-  /// Picture yes, sound no.
-  share({'audio'}, {'OfferToReceiveAudio': false}),
+  /// Answered with the sharer's picture, never its sound.
+  share({'audio'}),
 
-  /// Neither.
-  data({'audio', 'video'},
-      {'OfferToReceiveAudio': false, 'OfferToReceiveVideo': false});
+  /// Answered with neither.
+  data(_media);
 
-  const SilentLeg(this.refused, this._mandatory);
+  const SilentLeg(this.refused);
 
-  /// The media kinds this leg never receives.
+  static const _media = {'audio', 'video'};
+
+  /// The media kinds our answer on this leg never receives.
   final Set<String> refused;
-  final Map<String, dynamic> _mandatory;
 
   /// False also takes the receiving half off a track of ours.
-  Map<String, dynamic> get offerConstraints =>
-      {'mandatory': _mandatory, 'optional': const []};
+  static const offerConstraints = <String, dynamic>{
+    'mandatory': {'OfferToReceiveAudio': false, 'OfferToReceiveVideo': false},
+    'optional': <Object>[],
+  };
 
   Future<RTCSessionDescription> createOffer(RTCPeerConnection pc) async {
     final offer = await pc.createOffer(offerConstraints);
-    _judge(offer);
+    _judge(offer, _media);
     return offer;
   }
 
@@ -48,12 +53,12 @@ enum SilentLeg {
       }
     }
     final answer = await pc.createAnswer();
-    _judge(answer);
+    _judge(answer, refused);
     return answer;
   }
 
-  void _judge(RTCSessionDescription ours) {
-    if (sdpReceives(ours.sdp!, refused)) throw LegHearsPeer(this);
+  void _judge(RTCSessionDescription ours, Set<String> kinds) {
+    if (sdpReceives(ours.sdp!, kinds)) throw LegHearsPeer(this);
   }
 }
 

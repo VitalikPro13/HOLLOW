@@ -40,6 +40,8 @@ void main() {
     RustLib.initMock(api: api);
     SoundService.enabled = false;
   });
+  setUp(() => FakeJsepPc.modelOfferToReceive = true);
+  tearDown(() => FakeJsepPc.modelOfferToReceive = false);
 
   group('a leg built from a shared capture', () {
     late List<_Pc> pcs;
