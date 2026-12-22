@@ -37,53 +37,22 @@ static bool refused_unnamed(Peer& p) {
     return !p.ok && p.answer == want && refused_as_old(p);
 }
 
-// A DestroyIdentity of `m`'s whole identity, signed by the master and the recovery key `r`,
-// as node/crypto_handler.rs builds it, base64 of its JSON.
-static std::string floor_kill_blob(const Ident& m, const Ident& r, int64_t at) {
-    kill_order::Order o;
-    o.master_peer_id = m.peer;
-    o.issued_at_ms = at;
-    const std::string p = kill_order::payload(o);
-    const json j = {{"master_pubkey_b64", m.pub_b64}, {"master_peer_id", m.peer}, {"issued_at_ms", at},
-                    {"targets", json::array()}, {"notify_friends", false}, {"sig_b64", m.sign(p)},
-                    {"r_pub", b64(r.pk, 32)}, {"sig_r", r.sign(p)}};
-    const std::string text = j.dump();
-    return b64(reinterpret_cast<const unsigned char*>(text.data()), text.size());
-}
-
 // A refused login never hears its kill signals, so a device a phrase-signed destroy order
 // waits for is let in below the floor; a junk deposit buys nothing.
 static void floor_kill_order_reaches_a_refused_device() {
-    Ident m, r, a_id, b_id;
+    Ident a_id, b_id;
     auto a = login_app(a_id, "0.16");
-    const int64_t at = wall_ms();
-    roster::Roster held = roster::Roster::named(m.peer);
-    held.r_pub = b64(r.pk, 32);
-    roster::Recovery rec;
-    rec.at_ms = at - 5000;
-    rec.keep = {a_id.peer, b_id.peer};
-    std::sort(rec.keep.begin(), rec.keep.end());
-    const std::string rp = roster::recovery_payload(m.peer, held.r_pub, rec.at_ms, rec.keep, false);
-    rec.sig_r = r.sign(rp);
-    rec.sig_m = m.sign(rp);
-    held.recoveries.push_back(rec);
-    for (const Ident* d : {&a_id, &b_id}) held.consents.push_back({d->peer, d->sign(roster::consent_payload(m.peer, d->peer))});
-    join(*a, "inbox:" + m.peer, {{"pv", 2}, {"inbox_roster", json::parse(roster::to_json(held).dump())}});
-    const std::string blob = floor_kill_blob(m, r, at);
-    a->send({{"type", "kill_deposit"}, {"blob", blob}, {"issued_at_ms", at}, {"targets", json::array({b_id.peer})}});
-    auto stored = next_json(*a, typed("kill_deposited"));
-    check("(the phrase-signed order is parked)", stored && stored->value("stored", 0) == 1);
+    const std::string blob = park_own_order(*a, a_id, b_id);
     auto b = login3(b_id, "new", 0);
     check("floor_kill_order: the device it waits for logs in below the floor", b->ok);
-    auto kill = next_json(*b, json_where([&](const json& j) {
-        return j.value("type", "") == "kill_signal" && j.value("blob", "") == blob;
-    }));
-    check("floor_kill_order_delivered: and is handed the order", kill.has_value());
+    check("floor_kill_order_delivered: and is handed the order", handed_order(*b, blob));
     auto bf = login_app(b_id, json(), "fetch", "none");
     check("floor_kill_order_fetch: so is its fetch socket", bf->ok);
+    auto bv = login_v2_any(b_id);
+    check("floor_kill_order_v2: and its login without a session, as 0.12.0 logs in", bv->ok && handed_order(*bv, blob));
 
     Ident c_id;
-    a->send({{"type", "kill_deposit"}, {"blob", "AAAA"}, {"issued_at_ms", at}, {"targets", json::array({c_id.peer})}});
+    a->send({{"type", "kill_deposit"}, {"blob", "AAAA"}, {"issued_at_ms", wall_ms()}, {"targets", json::array({c_id.peer})}});
     next_json(*a, typed("kill_deposited"));
     auto c = login3(c_id, "new", 0);
     check("floor_kill_junk: an opaque deposit buys no login", refused_unnamed(*c));
