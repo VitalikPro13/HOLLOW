@@ -144,6 +144,16 @@ fn run_job<T: Send + 'static>(
     }
 }
 
+/// The bytes of a stored picture, `None` for a file over what the check takes. That one is
+/// never read: a storage node carries files of gigabytes, a picture's name is its sender's
+/// word, and a chat opens its pictures with no tap.
+pub(crate) fn file_bytes(path: &std::path::Path) -> Result<Option<Vec<u8>>, String> {
+    if super::at_rest::plaintext_len(path)? > Budget::PEER.max_bytes as u64 {
+        return Ok(None);
+    }
+    super::at_rest::read_all(path).map(Some)
+}
+
 /// What a surface may do with an image now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Verdict {

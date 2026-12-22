@@ -30,13 +30,9 @@ class MediaPlaybackSession extends ChangeNotifier {
   bool _released = false;
 
   /// Keeps the media budget off a file that is open here, even while paused.
-  Timer? _holdTimer;
+  void Function()? _letGo;
 
-  void _holdFile() {
-    AtRest.hold(diskPath, true);
-    _holdTimer = Timer.periodic(
-        const Duration(minutes: 1), (_) => AtRest.hold(diskPath, true));
-  }
+  void _holdFile() => _letGo = AtRest.keep(diskPath);
 
   /// Opens a controller on an at-rest file. Throws when the source cannot be
   /// opened, leaving no controller behind.
@@ -103,8 +99,7 @@ class MediaPlaybackSession extends ChangeNotifier {
     if (!_holders.remove(holder)) return;
     if (_holders.isNotEmpty || _released) return;
     _released = true;
-    _holdTimer?.cancel();
-    if (_holdTimer != null) AtRest.hold(diskPath, false);
+    _letGo?.call();
     await _controller.pause();
     await _controller.dispose();
   }

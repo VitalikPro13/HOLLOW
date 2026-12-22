@@ -73,7 +73,7 @@ pub(crate) const IMAGE_NOT_YET: &str = "Hollow is still checking this image";
 #[frb]
 pub fn read_at_rest_image(path: String) -> Result<Vec<u8>, String> {
     let p = std::path::Path::new(&path);
-    let bytes = at_rest::read_all(p)?;
+    let bytes = crate::node::image_gate::file_bytes(p)?.ok_or(IMAGE_REFUSED)?;
     crate::node::media_budget::note_view(p);
     image_shown(bytes)
 }
@@ -149,7 +149,7 @@ pub fn export_at_rest_converted(
     target_format: String,
 ) -> Result<u64, String> {
     let src = std::path::Path::new(&src_path);
-    let data = at_rest::read_all(src)?;
+    let data = crate::node::image_gate::file_bytes(src)?.ok_or(crate::node::image_gate::SAVE_UNSAFE)?;
     crate::node::media_budget::note_view(src);
     let converted = crate::node::image_gate::save_as(&data, &target_format)?;
     drop(data);
@@ -314,6 +314,40 @@ mod tests {
     }
 
     use super::*;
+
+    /// A picture past the gate's size is refused by its length: a chat opens pictures with
+    /// no tap, and a storage node carries files of gigabytes under any name.
+    #[test]
+    fn a_picture_over_the_gates_size_is_never_read() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let path = tmp.path().join("big.png");
+        let max = crate::node::image_check::Budget::PEER.max_bytes as u64;
+        let f = std::fs::File::create(&path).unwrap();
+        f.set_len(max + 1).unwrap();
+        assert_eq!(crate::node::image_gate::file_bytes(&path).unwrap(), None);
+        f.set_len(max).unwrap();
+        assert_eq!(crate::node::image_gate::file_bytes(&path).unwrap().map(|b| b.len() as u64), Some(max));
+        f.set_len(max + 1).unwrap();
+        let name = path.to_string_lossy().to_string();
+        assert_eq!(read_at_rest_image(name.clone()).unwrap_err(), IMAGE_REFUSED);
+        let unsafe_err = crate::node::image_gate::SAVE_UNSAFE;
+        let out = tmp.path().join("out.png");
+        assert_eq!(
+            export_at_rest_converted(name.clone(), out.to_string_lossy().to_string(), "png".into()).unwrap_err(),
+            unsafe_err
+        );
+        assert!(!out.exists());
+        assert_eq!(crate::api::network::convert_image_format(name, "png".into()).unwrap_err(), unsafe_err);
+        // Each of the three answers the same after a full read, so the door is pinned too.
+        for (file, func) in [("at_rest.rs", "read_at_rest_image"), ("at_rest.rs", "export_at_rest_converted"), ("network.rs", "convert_image_format")] {
+            let src = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/api").join(file))
+                .expect("read source")
+                .replace("\r\n", "\n");
+            let start = src.find(&format!("pub fn {func}(")).expect("the function");
+            let body = &src[start..start + src[start..].find("\n}").expect("its end")];
+            assert!(body.contains("image_gate::file_bytes(") && !body.contains("read_all("), "{func} reads a picture of any size");
+        }
+    }
 
     /// A phone's Photos save takes only our own re-encode, written by Rust into the
     /// stage; bytes the image gate refuses leave no file at all.

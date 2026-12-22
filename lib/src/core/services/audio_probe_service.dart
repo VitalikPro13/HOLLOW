@@ -7,8 +7,11 @@ import '../../rust/api/network.dart' as network_api;
 import 'at_rest.dart';
 import 'video_thumbnail_service.dart';
 
+/// Logs to hollow_debug.log; never fails the caller, in a widget test included.
 void _log(String msg) {
-  network_api.logFromDart(message: msg);
+  try {
+    network_api.logFromDart(message: msg).catchError((Object _) {});
+  } catch (_) {}
 }
 
 /// Test seam for the ffmpeg invocation. Signature matches [Process.run].
@@ -100,7 +103,8 @@ class AudioProbeService {
   }
 
   /// Duration in milliseconds for the audio file at [audioPath], or null when
-  /// probing fails (missing ffmpeg, corrupt file, timeout). Cached by path.
+  /// probing fails (missing ffmpeg, corrupt file, timeout) or the file is over
+  /// the send limit; the player then says how long it is. Cached by path.
   ///
   /// This runs a decoder over bytes a stranger sent, so it runs only once the
   /// user has pressed play ([AudioMessageBubble]).
