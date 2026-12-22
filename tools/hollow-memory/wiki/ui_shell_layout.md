@@ -17,7 +17,7 @@ The file defines the following widget classes:
 - **`_SplitDivider`** — `StatefulWidget`. Draggable vertical divider between split panes. 6px wide hit area, accent-colored when hovered or dragged, transparent otherwise. Uses `SystemMouseCursors.resizeColumn`.
 
 Top-level function:
-- **`_serverSettingsPlace()`** — The server settings place when `serverSettingsOpenProvider` is set: replaces the channel sidebar + chat pane (Classic keeps the server strip), covers split view too, and wraps a non-selected target in `ForeignServerSettingsScope`. See `ui_server_settings.md`.
+- **`_serverSettingsPlace()`** — The server settings place when `serverSettingsOpenProvider` is set: replaces the channel sidebar + chat pane (Classic keeps the server strip), covers split view too, and wraps a non-selected target in `ForeignServerSettingsScope`. See `ui_server_settings.md`. The scope holds its own copy of the channel list and layout, which the event provider never touches, so it reloads both whenever the server's entry in `serverListProvider` changes: a channel made on a phone's Channels page is listed at once (`mobile_channels_page_live_test`).
 
 ## Bootstrap Sequence
 
