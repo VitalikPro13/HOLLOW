@@ -1,0 +1,1003 @@
+{
+  "_": [
+    "Issue #216: Stop watching on the call bar. b and c share Screen 1 in a voice room, a watches.",
+    "One share: one press. Two: the menu, one stopped, then all, in the pane and in full screen. The",
+    "sharers' watcher line drops a each time. The open menu follows shares that end.",
+    "Windows peers only (a macOS peer cannot share a screen). The captures film the PC's desktop: delete after judging.",
+    "run: FLEET_BACKEND=macos pwsh -NoProfile -File scripts/fleet.ps1 -Scenario issue216_stop_watching -Peers a=windows:<x>,b=windows:<y>,c=windows:<z> -AllowProduction"
+  ],
+  "peers": [
+    "a",
+    "b",
+    "c"
+  ],
+  "steps": [
+    {
+      "peer": "all",
+      "op": "wait_for",
+      "provider": "connection",
+      "equals": "connected",
+      "timeout_ms": 120000
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:Create a server"
+    },
+    {
+      "peer": "a",
+      "op": "enter_text",
+      "target": "hint:My Awesome Server",
+      "value": "sw216-${RUN}"
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "text:Create",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "server:sw216-${RUN}",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "a",
+      "op": "open_server",
+      "name": "sw216-${RUN}"
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "channel:general",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:Create channel",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "dialog > text:Create channel",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "dialog > text:Voice",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "enter_text",
+      "target": "dialog > type:TextField",
+      "value": "stage-${RUN}"
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "dialog > text:Create",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "channel:stage-${RUN}",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "a",
+      "op": "right_click",
+      "target": "server:sw216-${RUN}"
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "menu > text:Invite people"
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "type:HollowCopyField",
+      "timeout_ms": 20000
+    },
+    {
+      "peer": "a",
+      "op": "capture",
+      "target": "type:HollowCopyField",
+      "as": "INVITE"
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "dialog > semantics:Close",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "gone": "dialog",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "semantics:Create a server"
+    },
+    {
+      "peer": "c",
+      "op": "tap",
+      "target": "semantics:Create a server"
+    },
+    {
+      "peer": "b",
+      "op": "enter_text",
+      "target": "hint:Invite link",
+      "value": "${INVITE}"
+    },
+    {
+      "peer": "c",
+      "op": "enter_text",
+      "target": "hint:Invite link",
+      "value": "${INVITE}"
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "text:Join",
+      "index": 0
+    },
+    {
+      "peer": "c",
+      "op": "tap",
+      "target": "text:Join",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "server:sw216-${RUN}",
+      "timeout_ms": 90000
+    },
+    {
+      "peer": "c",
+      "op": "wait_for",
+      "target": "server:sw216-${RUN}",
+      "timeout_ms": 90000
+    },
+    {
+      "peer": "b",
+      "op": "open_server",
+      "name": "sw216-${RUN}"
+    },
+    {
+      "peer": "c",
+      "op": "open_server",
+      "name": "sw216-${RUN}"
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "channel:stage-${RUN}",
+      "timeout_ms": 60000
+    },
+    {
+      "peer": "c",
+      "op": "wait_for",
+      "target": "channel:stage-${RUN}",
+      "timeout_ms": 60000
+    },
+    {
+      "peer": "a",
+      "op": "open_channel",
+      "name": "stage-${RUN}"
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "semantics:Leave the room",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:Mute",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "semantics:Unmute",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "a",
+      "op": "open_channel",
+      "name": "stage-${RUN}"
+    },
+    {
+      "peer": "b",
+      "op": "open_channel",
+      "name": "stage-${RUN}"
+    },
+    {
+      "peer": "c",
+      "op": "open_channel",
+      "name": "stage-${RUN}"
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "semantics:Leave the room",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "c",
+      "op": "wait_for",
+      "target": "semantics:Leave the room",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "semantics:Mute",
+      "index": 0
+    },
+    {
+      "peer": "c",
+      "op": "tap",
+      "target": "semantics:Mute",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "semantics:Unmute",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "c",
+      "op": "wait_for",
+      "target": "semantics:Unmute",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "b",
+      "op": "open_channel",
+      "name": "stage-${RUN}"
+    },
+    {
+      "peer": "c",
+      "op": "open_channel",
+      "name": "stage-${RUN}"
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "type:_VoiceParticipantRow",
+      "count": 3,
+      "timeout_ms": 60000
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "type:_VoiceParticipantRow",
+      "timeout_ms": 60000,
+      "count": 3
+    },
+    {
+      "peer": "all",
+      "op": "wait",
+      "ms": 8000,
+      "why": "Legs connect."
+    },
+    {
+      "peer": "a",
+      "op": "log",
+      "message": "1: b shares, a watches it, one press on the bar stops it"
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "semantics:Share your screen",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "type:ScreenShareDialog > text:Screen 1",
+      "timeout_ms": 15000
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "type:ScreenShareDialog > text:Screen 1",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "type:ScreenShareDialog > text:Share",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "gone": "type:ScreenShareDialog",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "semantics:Stop sharing",
+      "timeout_ms": 20000
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "semantics:Watch probe-b's screen",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "a",
+      "op": "expect_count",
+      "target": "type:CallStageBar > semantics:Stop watching",
+      "value": 0,
+      "why": "An offer has no Stop watching."
+    },
+    {
+      "peer": "a",
+      "op": "hover_at",
+      "x": 5,
+      "y": 400
+    },
+    {
+      "peer": "a",
+      "op": "shot",
+      "name": "sw216-01-offer-only"
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "semantics:Watch probe-b's screen",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:Watch probe-b's screen",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "text:probe-a is watching",
+      "timeout_ms": 30000,
+      "why": "The sharer's watcher line counts a in."
+    },
+    {
+      "peer": "a",
+      "op": "wait",
+      "ms": 5000,
+      "why": "The watch legs settle."
+    },
+    {
+      "peer": "a",
+      "op": "share_frames",
+      "advancing_ms": 4000,
+      "why": "The watched share plays."
+    },
+    {
+      "peer": "a",
+      "op": "hover_at",
+      "x": 5,
+      "y": 400
+    },
+    {
+      "peer": "a",
+      "op": "shot",
+      "name": "sw216-02-watching-one"
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "type:CallStageBar > semantics:Stop watching",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "expect_count",
+      "target": "menu > text:Stop watching all",
+      "value": 0,
+      "why": "One share needs no menu."
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "gone": "text:probe-a is watching",
+      "timeout_ms": 20000,
+      "why": "The sharer's watcher line drops a."
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "semantics:Watch probe-b's screen",
+      "timeout_ms": 15000
+    },
+    {
+      "peer": "a",
+      "op": "expect_count",
+      "target": "type:CallStageBar > semantics:Stop watching",
+      "value": 0
+    },
+    {
+      "peer": "a",
+      "op": "hover_at",
+      "x": 5,
+      "y": 400
+    },
+    {
+      "peer": "a",
+      "op": "shot",
+      "name": "sw216-03-stopped-one"
+    },
+    {
+      "peer": "b",
+      "op": "hover_at",
+      "x": 5,
+      "y": 400
+    },
+    {
+      "peer": "b",
+      "op": "shot",
+      "name": "sw216-03b-sharer-side"
+    },
+    {
+      "peer": "a",
+      "op": "log",
+      "message": "2: two sharers, the menu, one stopped"
+    },
+    {
+      "peer": "c",
+      "op": "tap",
+      "target": "semantics:Share your screen",
+      "index": 0
+    },
+    {
+      "peer": "c",
+      "op": "wait_for",
+      "target": "type:ScreenShareDialog > text:Screen 1",
+      "timeout_ms": 15000
+    },
+    {
+      "peer": "c",
+      "op": "tap",
+      "target": "type:ScreenShareDialog > text:Screen 1",
+      "index": 0
+    },
+    {
+      "peer": "c",
+      "op": "tap",
+      "target": "type:ScreenShareDialog > text:Share",
+      "index": 0
+    },
+    {
+      "peer": "c",
+      "op": "wait_for",
+      "gone": "type:ScreenShareDialog",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "c",
+      "op": "wait_for",
+      "target": "semantics:Stop sharing",
+      "timeout_ms": 20000
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "semantics:Watch probe-b's screen",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:Watch probe-b's screen",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "text:probe-a is watching",
+      "timeout_ms": 30000,
+      "why": "The sharer's watcher line counts a in."
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "semantics:Watch probe-c's screen",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:Watch probe-c's screen",
+      "index": 0
+    },
+    {
+      "peer": "c",
+      "op": "wait_for",
+      "target": "text:probe-a is watching",
+      "timeout_ms": 30000,
+      "why": "The sharer's watcher line counts a in."
+    },
+    {
+      "peer": "a",
+      "op": "wait",
+      "ms": 5000,
+      "why": "The watch legs settle."
+    },
+    {
+      "peer": "a",
+      "op": "share_frames",
+      "advancing_ms": 4000,
+      "why": "The watched share plays."
+    },
+    {
+      "peer": "a",
+      "op": "hover_at",
+      "x": 5,
+      "y": 400
+    },
+    {
+      "peer": "a",
+      "op": "shot",
+      "name": "sw216-04-watching-two"
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "type:CallStageBar > semantics:Stop watching",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "menu > text:Stop watching all",
+      "timeout_ms": 5000
+    },
+    {
+      "peer": "a",
+      "op": "shot",
+      "name": "sw216-05-menu-two"
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "text:probe-a is watching",
+      "timeout_ms": 3000,
+      "why": "Opening the menu stops nothing."
+    },
+    {
+      "peer": "c",
+      "op": "wait_for",
+      "target": "text:probe-a is watching",
+      "timeout_ms": 3000
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "menu > text:probe-c's screen",
+      "index": 0
+    },
+    {
+      "peer": "c",
+      "op": "wait_for",
+      "gone": "text:probe-a is watching",
+      "timeout_ms": 20000
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "text:probe-a is watching",
+      "timeout_ms": 3000,
+      "why": "b's share is still watched."
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "type:CallStageBar > semantics:Stop watching",
+      "timeout_ms": 3000
+    },
+    {
+      "peer": "a",
+      "op": "wait",
+      "ms": 5000,
+      "why": "The watch legs settle."
+    },
+    {
+      "peer": "a",
+      "op": "share_frames",
+      "advancing_ms": 4000,
+      "why": "The watched share plays."
+    },
+    {
+      "peer": "a",
+      "op": "hover_at",
+      "x": 5,
+      "y": 400
+    },
+    {
+      "peer": "a",
+      "op": "shot",
+      "name": "sw216-06-one-left"
+    },
+    {
+      "peer": "a",
+      "op": "log",
+      "message": "3: watch both again, stop all"
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "semantics:Watch probe-c's screen",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:Watch probe-c's screen",
+      "index": 0
+    },
+    {
+      "peer": "c",
+      "op": "wait_for",
+      "target": "text:probe-a is watching",
+      "timeout_ms": 30000,
+      "why": "The sharer's watcher line counts a in."
+    },
+    {
+      "peer": "a",
+      "op": "wait",
+      "ms": 5000,
+      "why": "The watch legs settle."
+    },
+    {
+      "peer": "a",
+      "op": "share_frames",
+      "advancing_ms": 4000,
+      "why": "The watched share plays."
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "type:CallStageBar > semantics:Stop watching",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "menu > text:Stop watching all",
+      "timeout_ms": 5000
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "menu > text:Stop watching all",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "gone": "text:probe-a is watching",
+      "timeout_ms": 20000
+    },
+    {
+      "peer": "c",
+      "op": "wait_for",
+      "gone": "text:probe-a is watching",
+      "timeout_ms": 20000
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "gone": "type:CallStageBar > semantics:Stop watching",
+      "timeout_ms": 5000
+    },
+    {
+      "peer": "a",
+      "op": "hover_at",
+      "x": 5,
+      "y": 400
+    },
+    {
+      "peer": "a",
+      "op": "shot",
+      "name": "sw216-07-stopped-all"
+    },
+    {
+      "peer": "a",
+      "op": "log",
+      "message": "4: the same from the full screen"
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "semantics:Watch probe-b's screen",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:Watch probe-b's screen",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "text:probe-a is watching",
+      "timeout_ms": 30000,
+      "why": "The sharer's watcher line counts a in."
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "semantics:Watch probe-c's screen",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:Watch probe-c's screen",
+      "index": 0
+    },
+    {
+      "peer": "c",
+      "op": "wait_for",
+      "target": "text:probe-a is watching",
+      "timeout_ms": 30000,
+      "why": "The sharer's watcher line counts a in."
+    },
+    {
+      "peer": "a",
+      "op": "wait",
+      "ms": 5000,
+      "why": "The watch legs settle."
+    },
+    {
+      "peer": "a",
+      "op": "share_frames",
+      "advancing_ms": 4000,
+      "why": "The watched share plays."
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "type:CallStageBar > semantics:Full screen",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "type:CallFullscreenRoute",
+      "timeout_ms": 15000
+    },
+    {
+      "peer": "a",
+      "op": "hover",
+      "target": "type:CallFullscreenRoute > type:CallStageBar",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "type:CallFullscreenRoute > type:CallStageBar > semantics:Stop watching",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "menu > text:Stop watching all",
+      "timeout_ms": 5000
+    },
+    {
+      "peer": "a",
+      "op": "shot",
+      "name": "sw216-08-fullscreen-menu"
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "menu > text:Stop watching all",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "gone": "text:probe-a is watching",
+      "timeout_ms": 20000
+    },
+    {
+      "peer": "c",
+      "op": "wait_for",
+      "gone": "text:probe-a is watching",
+      "timeout_ms": 20000
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "type:CallFullscreenRoute",
+      "timeout_ms": 3000,
+      "why": "As the button over the picture: the full screen stays, showing everyone."
+    },
+    {
+      "peer": "a",
+      "op": "shot",
+      "name": "sw216-09-fullscreen-after"
+    },
+    {
+      "peer": "a",
+      "op": "key",
+      "value": "escape"
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "gone": "type:CallFullscreenRoute",
+      "timeout_ms": 15000
+    },
+    {
+      "peer": "a",
+      "op": "log",
+      "message": "5: the open menu follows shares that end"
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "semantics:Watch probe-b's screen",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:Watch probe-b's screen",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "text:probe-a is watching",
+      "timeout_ms": 30000,
+      "why": "The sharer's watcher line counts a in."
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "semantics:Watch probe-c's screen",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:Watch probe-c's screen",
+      "index": 0
+    },
+    {
+      "peer": "c",
+      "op": "wait_for",
+      "target": "text:probe-a is watching",
+      "timeout_ms": 30000,
+      "why": "The sharer's watcher line counts a in."
+    },
+    {
+      "peer": "a",
+      "op": "wait",
+      "ms": 5000,
+      "why": "The watch legs settle."
+    },
+    {
+      "peer": "a",
+      "op": "share_frames",
+      "advancing_ms": 4000,
+      "why": "The watched share plays."
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "type:CallStageBar > semantics:Stop watching",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "menu > text:Stop watching all",
+      "timeout_ms": 5000
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "semantics:Stop sharing",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "gone": "menu > text:probe-b's screen",
+      "timeout_ms": 20000
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "menu > text:probe-c's screen",
+      "timeout_ms": 3000
+    },
+    {
+      "peer": "a",
+      "op": "expect_count",
+      "target": "menu > text:Stop watching all",
+      "value": 0
+    },
+    {
+      "peer": "a",
+      "op": "shot",
+      "name": "sw216-10-menu-one-ended"
+    },
+    {
+      "peer": "c",
+      "op": "tap",
+      "target": "semantics:Stop sharing",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "gone": "menu > text:Stop watching",
+      "timeout_ms": 20000,
+      "why": "The menu leaves with its last share."
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "gone": "type:CallStageBar > semantics:Stop watching",
+      "timeout_ms": 5000
+    },
+    {
+      "peer": "a",
+      "op": "hover_at",
+      "x": 5,
+      "y": 400
+    },
+    {
+      "peer": "a",
+      "op": "shot",
+      "name": "sw216-11-all-ended"
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:Leave the room",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "semantics:Leave the room",
+      "index": 0
+    },
+    {
+      "peer": "c",
+      "op": "tap",
+      "target": "semantics:Leave the room",
+      "index": 0
+    },
+    {
+      "peer": "all",
+      "op": "wait",
+      "ms": 1500
+    }
+  ]
+}

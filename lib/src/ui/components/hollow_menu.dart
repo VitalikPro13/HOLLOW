@@ -40,6 +40,10 @@ class HollowMenuItem extends HollowMenuEntry {
   final IconData? icon;
   final String label;
 
+  /// What a screen reader says instead of [label], where the row reads short
+  /// only because of a caption above it.
+  final String? semanticLabel;
+
   /// Right-aligned hint, e.g. a shortcut or the current value of a setting.
   final String? trailing;
 
@@ -58,6 +62,7 @@ class HollowMenuItem extends HollowMenuEntry {
 
   const HollowMenuItem({
     required this.label,
+    this.semanticLabel,
     this.icon,
     this.trailing,
     this.onTap,
@@ -259,6 +264,10 @@ typedef HollowMenuBuilder = List<HollowMenuEntry> Function(
 /// [alignEnd] makes [anchor] the menu's top-RIGHT corner, for a trigger that
 /// sits at the trailing edge of its panel and would otherwise open over the
 /// panel beside it.
+///
+/// [above] ends the menu at [anchor] even where it would fit below, for a
+/// trigger in a bar at the foot of its pane: a short menu, or one that shrinks
+/// while open, would otherwise drop over the bar.
 Future<void> showHollowMenu({
   required BuildContext context,
   required Offset anchor,
@@ -266,6 +275,7 @@ Future<void> showHollowMenu({
   double minWidth = _kMenuMinWidth,
   double maxWidth = _kMenuMaxWidth,
   bool alignEnd = false,
+  bool above = false,
   double? aboveY,
   String barrierLabel = 'Dismiss menu',
 }) {
@@ -281,6 +291,7 @@ Future<void> showHollowMenu({
       anchor: anchor,
       aboveY: aboveY,
       alignEnd: alignEnd,
+      above: above,
       entriesBuilder: builder,
       minWidth: minWidth,
       maxWidth: maxWidth,
@@ -325,6 +336,7 @@ class _HollowMenuHost extends StatefulWidget {
   final Offset anchor;
   final double? aboveY;
   final bool alignEnd;
+  final bool above;
   final HollowMenuBuilder entriesBuilder;
   final double minWidth;
   final double maxWidth;
@@ -333,6 +345,7 @@ class _HollowMenuHost extends StatefulWidget {
     required this.anchor,
     this.aboveY,
     required this.alignEnd,
+    required this.above,
     required this.entriesBuilder,
     required this.minWidth,
     required this.maxWidth,
@@ -407,7 +420,9 @@ class _HollowMenuHostState extends State<_HollowMenuHost> {
       dismiss: _dismiss,
       child: CustomSingleChildLayout(
         delegate: _MenuLayoutDelegate(widget.anchor,
-            alignEnd: widget.alignEnd, aboveY: widget.aboveY),
+            alignEnd: widget.alignEnd,
+            above: widget.above,
+            aboveY: widget.aboveY),
         child: ConstrainedBox(
           constraints: BoxConstraints(
             minWidth: widget.minWidth,
@@ -613,6 +628,7 @@ class _MenuRow extends StatelessWidget {
           Expanded(
             child: Text(
               item.label,
+              semanticsLabel: item.semanticLabel,
               style: HollowTypography.label.copyWith(color: tint),
               overflow: TextOverflow.ellipsis,
             ),
@@ -649,13 +665,15 @@ class _MenuRow extends StatelessWidget {
 class _MenuLayoutDelegate extends SingleChildLayoutDelegate {
   final Offset anchor;
   final bool alignEnd;
+  final bool above;
 
   /// Where a menu flipped upward ends, when that is not [anchor] (a popover
   /// under a row flips to above the row, never over it).
   final double? aboveY;
   static const double _margin = 8;
 
-  const _MenuLayoutDelegate(this.anchor, {this.alignEnd = false, this.aboveY});
+  const _MenuLayoutDelegate(this.anchor,
+      {this.alignEnd = false, this.above = false, this.aboveY});
 
   @override
   BoxConstraints getConstraintsForChild(BoxConstraints constraints) {
@@ -674,7 +692,7 @@ class _MenuLayoutDelegate extends SingleChildLayoutDelegate {
       x = anchor.dx - childSize.width;
     }
     var y = anchor.dy;
-    if (y + childSize.height > size.height - _margin) {
+    if (above || y + childSize.height > size.height - _margin) {
       y = (aboveY ?? anchor.dy) - childSize.height;
     }
     return Offset(
@@ -687,5 +705,6 @@ class _MenuLayoutDelegate extends SingleChildLayoutDelegate {
   bool shouldRelayout(_MenuLayoutDelegate oldDelegate) =>
       oldDelegate.anchor != anchor ||
       oldDelegate.alignEnd != alignEnd ||
+      oldDelegate.above != above ||
       oldDelegate.aboveY != aboveY;
 }

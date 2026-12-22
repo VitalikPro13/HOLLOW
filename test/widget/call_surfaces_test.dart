@@ -144,7 +144,6 @@ CallBarModel _bar({bool muted = false, bool cameraOn = false}) =>
       onLayout: () {},
       fullscreen: false,
       onFullscreen: () {},
-      watching: false,
       leaveLabel: 'Leave the room',
       onLeave: () {},
     );

@@ -9,6 +9,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hollow/src/theme/hollow_theme_data.dart';
 import 'package:hollow/src/ui/call/call_stage_bar.dart';
+import 'package:hollow/src/ui/call/call_stage_data.dart';
 import 'package:hollow/src/ui/call/call_stage_sources.dart';
 import 'package:hollow/src/ui/components/hollow_slider.dart';
 import 'package:hollow/src/ui/components/hollow_toggle.dart';
@@ -31,7 +32,15 @@ CallBarModel _watching() => CallBarModel(
       onLayout: null,
       fullscreen: false,
       onFullscreen: () {},
-      watching: true,
+      watched: const [
+        CallShare(
+          owner: 'mira',
+          master: 'mira',
+          isMine: false,
+          name: 'Mira',
+          watched: true,
+        ),
+      ],
       leaveLabel: 'Leave the call',
       onLeave: () {},
     );

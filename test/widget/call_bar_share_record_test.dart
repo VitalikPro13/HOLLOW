@@ -43,7 +43,6 @@ CallBarModel _bar({required bool sharing, VoidCallback? onChangeSource}) =>
       onLayout: null,
       fullscreen: false,
       onFullscreen: null,
-      watching: false,
       leaveLabel: 'Leave the room',
       onLeave: () {},
     );

@@ -13,7 +13,7 @@
 
 ## Opt-in Watching (issue #38)
 
-Remote shares are media-gated: the sharer only sends a `screen_offer` to peers that requested it via the targeted `screen_watch{want}` VC signal. Viewer methods on the provider: `watchScreenShare(peerId)` (optimistic `watchingScreenShares` add + focus + 20s "offer never came" timeout that reverts with a toast) and `stopWatchingScreenShare(peerId)` (closes the incoming PC, sends `want:false`, focus-repairs to another WATCHED source). `_handleScreenOffer` drops unsolicited offers; `_handleScreenState` never auto-focuses (badge must not hijack the view). Share audio rides the same gate (per-peer capture starts with the offer). ShareVolume controls gate on `isWatchingAnyShare`.
+Remote shares are media-gated: the sharer only sends a `screen_offer` to peers that requested it via the targeted `screen_watch{want}` VC signal. Viewer methods on the provider: `watchScreenShare(peerId)` (optimistic `watchingScreenShares` add + focus + 20s "offer never came" timeout that reverts with a toast) and `stopWatchingScreenShare(peerId)` (closes the incoming PC, sends `want:false`, focus-repairs to another WATCHED source). `_handleScreenOffer` drops unsolicited offers; `_handleScreenState` never auto-focuses (badge must not hijack the view). Share audio rides the same gate (per-peer capture starts with the offer). The bar's Stop watching and its share audio panel gate on `CallBarModel.watched` (wiki `ui_call_surfaces`).
 
 ### Receiver-driven resolution capping (media forwarding step 1, 2026-08-05)
 

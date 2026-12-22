@@ -39,6 +39,10 @@ abstract class CallStageSource {
   /// relay without TURN can leave unconnected. A DM call only reaches friends.
   bool get seatsNonFriends => false;
 
+  /// What [CallBarModel.followWatched] reads: empty once the call is gone.
+  List<CallShare> watchWatchedShares(BuildContext context, WidgetRef ref) =>
+      watchData(context, ref)?.watchedShares ?? const [];
+
   CallBarModel? watchBar(
     BuildContext context,
     WidgetRef ref,
@@ -102,6 +106,9 @@ class _CallStageState extends ConsumerState<CallStage> {
   int _pinned = 0;
   bool _closing = false;
 
+  bool _watching = false;
+  Timer? _barHold;
+
   bool get _reduced => ReduceMotionController.instance.isReduced;
 
   @override
@@ -117,6 +124,7 @@ class _CallStageState extends ConsumerState<CallStage> {
   void dispose() {
     if (widget.fullscreen) HardwareKeyboard.instance.removeHandler(_onKey);
     _hideTimer?.cancel();
+    _barHold?.cancel();
     super.dispose();
   }
 
@@ -188,6 +196,23 @@ class _CallStageState extends ConsumerState<CallStage> {
     }
   }
 
+  /// Holds the bar's presses once nothing is watched any more: its buttons
+  /// leave and the centred bar slides, so the second press of a double press
+  /// on Stop watching would open the share picker.
+  void _holdBar(bool watching) {
+    if (_watching && !watching) {
+      _barHold?.cancel();
+      _barHold = Timer(const Duration(milliseconds: 300), () {});
+    }
+    _watching = watching;
+  }
+
+  Widget _bar(CallBarModel bar) => CallStageBar(
+        model: bar,
+        pressesHeld: () => _barHold?.isActive ?? false,
+        onMenu: widget.fullscreen ? _pin : null,
+      );
+
   // --- build --------------------------------------------------------------------
 
   @override
@@ -200,6 +225,7 @@ class _CallStageState extends ConsumerState<CallStage> {
       }
       return const SizedBox.shrink();
     }
+    _holdBar(data.watchedShares.isNotEmpty);
     // A full screen of our own share films the screen showing it.
     final ownShareFocused = _ownShareFocused(data);
     if (widget.fullscreen && ownShareFocused) {
@@ -257,7 +283,7 @@ class _CallStageState extends ConsumerState<CallStage> {
               child: Center(
                 child: FittedBox(
                   fit: BoxFit.scaleDown,
-                  child: CallStageBar(model: bar),
+                  child: _bar(bar),
                 ),
               ),
             ),
@@ -358,7 +384,7 @@ class _CallStageState extends ConsumerState<CallStage> {
                   child: fade(Center(
                     child: FittedBox(
                       fit: BoxFit.scaleDown,
-                      child: CallStageBar(model: bar),
+                      child: _bar(bar),
                     ),
                   )),
                 ),
