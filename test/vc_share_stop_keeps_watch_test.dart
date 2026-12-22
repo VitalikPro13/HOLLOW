@@ -158,7 +158,7 @@ void main() {
     await vc.handleSignal(
         'bob',
         'screen_watch',
-        jsonEncode({'want': true, 'route': 'relay', 'relay_with': const []}),
+        jsonEncode({'want': true, 'route': 'relay'}),
         'srv',
         'vc');
     expect(vc.shareAudioTargets, {'bob'}, reason: 'bob rides the branch');

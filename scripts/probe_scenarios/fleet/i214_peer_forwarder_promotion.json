@@ -1,0 +1,991 @@
+{
+ "_": [
+  "#214 fleet proof: a viewer promoted to peer forwarder keeps every share leg sealed, and a",
+  "sharer's Disconnect (Leave the room, share still on) releases the capture.",
+  "a, b, c become friends pairwise first (non-friend legs are relay-only, HOL-SEC-237, which would",
+  "send c to the relay's forwarder instead). a shares Screen 1 with audio in a voice room; b watches",
+  "(the one direct copy, maxDirectShareCopies = 1); c watches, so upload spreading promotes b",
+  "(a's log: 'Upload spreading: direct viewer <c>', 'Promoted <b> to peer forwarder'; b's: 'Assigned",
+  "to OUR OWN engine'). share_frames on b and c over ~60 s. Then a leaves without stopping; the",
+  "spawned probe (base64 of a short PowerShell: a's CPU and threads over 4 s plus every",
+  "screen_audio_capturer.exe on the PC with its parent) runs before the share, during it, and",
+  "0-30 s after the leave (its line lands in the step result: capturers=[pid<-parent]; a's own two",
+  "helpers must be gone at D0, while b's and c's share-audio render helpers stay for their room).",
+  "After the run read hollow_debug.log beside each peer's exe (build/fleet/<letter>) for 'Promoted',",
+  "'Assigned to', 'still fails to decrypt', 'Peer forwarder' and a's '[HOLLOW-SCREEN] Send stats:'",
+  "(the last one must precede the leave). Screen 1 on an UNLOCKED desktop; spawns the gate's motion",
+  "window (scripts/gate/anim.ps1, 7 min max). Official relay, throwaway fixtures, -Onboard -Fresh.",
+  "run (Mac lead): FLEET_BACKEND=macos pwsh -NoProfile -File scripts/fleet.ps1 -Scenario",
+  "i214_peer_forwarder_promotion -Peers a=windows:a,b=windows:b,c=windows:c -AllowProduction"
+ ],
+ "peers": [
+  "a",
+  "b",
+  "c"
+ ],
+ "steps": [
+  {
+   "peer": "all",
+   "op": "wait_for",
+   "provider": "connection",
+   "equals": "connected",
+   "timeout_ms": 120000
+  },
+  {
+   "peer": "a",
+   "op": "capture",
+   "from": "provider",
+   "key": "peerId",
+   "as": "PEER_A"
+  },
+  {
+   "peer": "b",
+   "op": "capture",
+   "from": "provider",
+   "key": "peerId",
+   "as": "PEER_B"
+  },
+  {
+   "peer": "c",
+   "op": "capture",
+   "from": "provider",
+   "key": "peerId",
+   "as": "PEER_C"
+  },
+  {
+   "peer": "a",
+   "op": "log",
+   "message": "PART 1: a, b, c become friends pairwise, so every share leg may be direct (HOL-SEC-237)"
+  },
+  {
+   "peer": "a",
+   "op": "log",
+   "message": "friends: b asks a"
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "semantics:Add friend",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "type:_FriendsManager > text:Add friend",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "enter_text",
+   "target": "hint:Paste an ID, or type a nickname",
+   "value": "${PEER_A}"
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "text:Send request",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 1500
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "type:_FriendsManager > semantics:Close",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "gone": "type:_FriendsManager",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Add friend",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:Requests",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "semantics:Accept friend request",
+   "timeout_ms": 60000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Accept friend request",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "text:probe-b",
+   "timeout_ms": 60000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "type:_FriendsManager > semantics:Close",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "gone": "type:_FriendsManager",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "a",
+   "op": "log",
+   "message": "friends: c asks a"
+  },
+  {
+   "peer": "c",
+   "op": "tap",
+   "target": "semantics:Add friend",
+   "index": 0
+  },
+  {
+   "peer": "c",
+   "op": "tap",
+   "target": "type:_FriendsManager > text:Add friend",
+   "index": 0
+  },
+  {
+   "peer": "c",
+   "op": "enter_text",
+   "target": "hint:Paste an ID, or type a nickname",
+   "value": "${PEER_A}"
+  },
+  {
+   "peer": "c",
+   "op": "tap",
+   "target": "text:Send request",
+   "index": 0
+  },
+  {
+   "peer": "c",
+   "op": "wait",
+   "ms": 1500
+  },
+  {
+   "peer": "c",
+   "op": "tap",
+   "target": "type:_FriendsManager > semantics:Close",
+   "index": 0
+  },
+  {
+   "peer": "c",
+   "op": "wait_for",
+   "gone": "type:_FriendsManager",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Add friend",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:Requests",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "semantics:Accept friend request",
+   "timeout_ms": 60000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Accept friend request",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "text:probe-c",
+   "timeout_ms": 60000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "type:_FriendsManager > semantics:Close",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "gone": "type:_FriendsManager",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "a",
+   "op": "log",
+   "message": "friends: c asks b"
+  },
+  {
+   "peer": "c",
+   "op": "tap",
+   "target": "semantics:Add friend",
+   "index": 0
+  },
+  {
+   "peer": "c",
+   "op": "tap",
+   "target": "type:_FriendsManager > text:Add friend",
+   "index": 0
+  },
+  {
+   "peer": "c",
+   "op": "enter_text",
+   "target": "hint:Paste an ID, or type a nickname",
+   "value": "${PEER_B}"
+  },
+  {
+   "peer": "c",
+   "op": "tap",
+   "target": "text:Send request",
+   "index": 0
+  },
+  {
+   "peer": "c",
+   "op": "wait",
+   "ms": 1500
+  },
+  {
+   "peer": "c",
+   "op": "tap",
+   "target": "type:_FriendsManager > semantics:Close",
+   "index": 0
+  },
+  {
+   "peer": "c",
+   "op": "wait_for",
+   "gone": "type:_FriendsManager",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "semantics:Add friend",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "text:Requests",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "semantics:Accept friend request",
+   "timeout_ms": 60000
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "semantics:Accept friend request",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "text:probe-c",
+   "timeout_ms": 60000
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "type:_FriendsManager > semantics:Close",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "gone": "type:_FriendsManager",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 4000,
+   "why": "Friend rosters settle on all three."
+  },
+  {
+   "peer": "all",
+   "op": "dump",
+   "name": "friends"
+  },
+  {
+   "peer": "a",
+   "op": "log",
+   "message": "PART 2: a voice room on a's server; all three join muted"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Create a server"
+  },
+  {
+   "peer": "a",
+   "op": "enter_text",
+   "target": "hint:My Awesome Server",
+   "value": "s214-${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:Create",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "server:s214-${RUN}",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "a",
+   "op": "open_server",
+   "name": "s214-${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "channel:general",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Create channel",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "dialog > text:Create channel",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "dialog > text:Voice",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "enter_text",
+   "target": "dialog > type:TextField",
+   "value": "stage214-${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "dialog > text:Create",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "channel:stage214-${RUN}",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "a",
+   "op": "right_click",
+   "target": "server:s214-${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "menu > text:Invite people"
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "type:HollowCopyField",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "a",
+   "op": "capture",
+   "target": "type:HollowCopyField",
+   "as": "INVITE"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "dialog > semantics:Close",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "gone": "dialog",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "semantics:Create a server"
+  },
+  {
+   "peer": "b",
+   "op": "enter_text",
+   "target": "hint:Invite link",
+   "value": "${INVITE}"
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "text:Join",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "server:s214-${RUN}",
+   "timeout_ms": 90000
+  },
+  {
+   "peer": "b",
+   "op": "open_server",
+   "name": "s214-${RUN}"
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "channel:stage214-${RUN}",
+   "timeout_ms": 60000
+  },
+  {
+   "peer": "c",
+   "op": "tap",
+   "target": "semantics:Create a server"
+  },
+  {
+   "peer": "c",
+   "op": "enter_text",
+   "target": "hint:Invite link",
+   "value": "${INVITE}"
+  },
+  {
+   "peer": "c",
+   "op": "tap",
+   "target": "text:Join",
+   "index": 0
+  },
+  {
+   "peer": "c",
+   "op": "wait_for",
+   "target": "server:s214-${RUN}",
+   "timeout_ms": 90000
+  },
+  {
+   "peer": "c",
+   "op": "open_server",
+   "name": "s214-${RUN}"
+  },
+  {
+   "peer": "c",
+   "op": "wait_for",
+   "target": "channel:stage214-${RUN}",
+   "timeout_ms": 60000
+  },
+  {
+   "peer": "a",
+   "op": "open_channel",
+   "name": "stage214-${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "semantics:Leave the room",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Mute",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "semantics:Unmute",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "a",
+   "op": "open_channel",
+   "name": "stage214-${RUN}"
+  },
+  {
+   "peer": "b",
+   "op": "open_channel",
+   "name": "stage214-${RUN}"
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "semantics:Leave the room",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "semantics:Mute",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "semantics:Unmute",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "b",
+   "op": "open_channel",
+   "name": "stage214-${RUN}"
+  },
+  {
+   "peer": "c",
+   "op": "open_channel",
+   "name": "stage214-${RUN}"
+  },
+  {
+   "peer": "c",
+   "op": "wait_for",
+   "target": "semantics:Leave the room",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "c",
+   "op": "tap",
+   "target": "semantics:Mute",
+   "index": 0
+  },
+  {
+   "peer": "c",
+   "op": "wait_for",
+   "target": "semantics:Unmute",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "c",
+   "op": "open_channel",
+   "name": "stage214-${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "type:_VoiceParticipantRow",
+   "count": 3,
+   "timeout_ms": 60000
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "type:_VoiceParticipantRow",
+   "count": 3,
+   "timeout_ms": 60000
+  },
+  {
+   "peer": "c",
+   "op": "wait_for",
+   "target": "type:_VoiceParticipantRow",
+   "count": 3,
+   "timeout_ms": 60000
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 6000,
+   "why": "Legs connect."
+  },
+  {
+   "peer": "a",
+   "op": "log",
+   "message": "PART 3: a shares Screen 1 with audio; b watches (direct copy), then c watches (past the one-copy budget: b is promoted to peer forwarder for c)"
+  },
+  {
+   "peer": "a",
+   "op": "spawn",
+   "exe": "powershell.exe",
+   "args": [
+    "-NoProfile",
+    "-ExecutionPolicy",
+    "Bypass",
+    "-File",
+    "${REPO}/scripts/gate/anim.ps1",
+    "-Seconds",
+    "420"
+   ],
+   "why": "Motion on Screen 1 so every captured frame differs; closes after 7 min or with a."
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 2000
+  },
+  {
+   "peer": "a",
+   "op": "log",
+   "message": "probe P0-in-room"
+  },
+  {
+   "peer": "a",
+   "op": "spawn",
+   "exe": "powershell.exe",
+   "wait": true,
+   "timeout_ms": 60000,
+   "args": [
+    "-NoProfile",
+    "-ExecutionPolicy",
+    "Bypass",
+    "-EncodedCommand",
+    "JABQAHIAbwBnAHIAZQBzAHMAUAByAGUAZgBlAHIAZQBuAGMAZQAgAD0AIAAnAFMAaQBsAGUAbgB0AGwAeQBDAG8AbgB0AGkAbgB1AGUAJwAKACQARQByAHIAbwByAEEAYwB0AGkAbwBuAFAAcgBlAGYAZQByAGUAbgBjAGUAIAA9ACAAJwBTAGkAbABlAG4AdABsAHkAQwBvAG4AdABpAG4AdQBlACcACgBbAEUAbgB2AGkAcgBvAG4AbQBlAG4AdABdADoAOgBDAHUAcgByAGUAbgB0AEQAaQByAGUAYwB0AG8AcgB5ACAAPQAgACQAZQBuAHYAOgBUAEUATQBQAAoAUwBlAHQALQBMAG8AYwBhAHQAaQBvAG4AIAAkAGUAbgB2ADoAVABFAE0AUAAKACQAaAAgAD0AIAAoAEcAZQB0AC0AQwBpAG0ASQBuAHMAdABhAG4AYwBlACAAVwBpAG4AMwAyAF8AUAByAG8AYwBlAHMAcwAgAC0ARgBpAGwAdABlAHIAIAAiAFAAcgBvAGMAZQBzAHMASQBkAD0AJABQAEkARAAiACkALgBQAGEAcgBlAG4AdABQAHIAbwBjAGUAcwBzAEkAZAAKACQAcAAgAD0AIABHAGUAdAAtAFAAcgBvAGMAZQBzAHMAIAAtAEkAZAAgACQAaAAKACQAYwAwACAAPQAgACQAcAAuAFQAbwB0AGEAbABQAHIAbwBjAGUAcwBzAG8AcgBUAGkAbQBlAC4AVABvAHQAYQBsAE0AaQBsAGwAaQBzAGUAYwBvAG4AZABzAAoAJAB0ADAAIAA9ACAARwBlAHQALQBEAGEAdABlAAoAUwB0AGEAcgB0AC0AUwBsAGUAZQBwACAALQBTAGUAYwBvAG4AZABzACAANAAKACQAcAAuAFIAZQBmAHIAZQBzAGgAKAApAAoAJAB3AGEAbABsACAAPQAgACgAKABHAGUAdAAtAEQAYQB0AGUAKQAgAC0AIAAkAHQAMAApAC4AVABvAHQAYQBsAE0AaQBsAGwAaQBzAGUAYwBvAG4AZABzAAoAJABjAHAAdQAgAD0AIABbAG0AYQB0AGgAXQA6ADoAUgBvAHUAbgBkACgAMQAwADAALgAwACAAKgAgACgAJABwAC4AVABvAHQAYQBsAFAAcgBvAGMAZQBzAHMAbwByAFQAaQBtAGUALgBUAG8AdABhAGwATQBpAGwAbABpAHMAZQBjAG8AbgBkAHMAIAAtACAAJABjADAAKQAgAC8AIAAkAHcAYQBsAGwALAAgADEAKQAKACQAYwBhAHAAcwAgAD0AIABAACgARwBlAHQALQBQAHIAbwBjAGUAcwBzACAALQBOAGEAbQBlACAAcwBjAHIAZQBlAG4AXwBhAHUAZABpAG8AXwBjAGEAcAB0AHUAcgBlAHIAIAAtAEUAcgByAG8AcgBBAGMAdABpAG8AbgAgAFMAaQBsAGUAbgB0AGwAeQBDAG8AbgB0AGkAbgB1AGUAIAB8ACAARgBvAHIARQBhAGMAaAAtAE8AYgBqAGUAYwB0ACAAewAgACQAcABwACAAPQAgACgARwBlAHQALQBDAGkAbQBJAG4AcwB0AGEAbgBjAGUAIABXAGkAbgAzADIAXwBQAHIAbwBjAGUAcwBzACAALQBGAGkAbAB0AGUAcgAgACIAUAByAG8AYwBlAHMAcwBJAGQAPQAkACgAJABfAC4ASQBkACkAIgApAC4AUABhAHIAZQBuAHQAUAByAG8AYwBlAHMAcwBJAGQAOwAgACIAJAAoACQAXwAuAEkAZAApADwALQAkAHAAcAAiACAAfQApAAoAJABrAGkAZABzACAAPQAgAEAAKABHAGUAdAAtAEMAaQBtAEkAbgBzAHQAYQBuAGMAZQAgAFcAaQBuADMAMgBfAFAAcgBvAGMAZQBzAHMAIAAtAEYAaQBsAHQAZQByACAAIgBQAGEAcgBlAG4AdABQAHIAbwBjAGUAcwBzAEkAZAA9ACQAaAAiACAAfAAgAFcAaABlAHIAZQAtAE8AYgBqAGUAYwB0ACAAewAgACQAXwAuAFAAcgBvAGMAZQBzAHMASQBkACAALQBuAGUAIAAkAFAASQBEACAAfQAgAHwAIABGAG8AcgBFAGEAYwBoAC0ATwBiAGoAZQBjAHQAIAB7ACAAIgAkACgAJABfAC4ATgBhAG0AZQApADoAJAAoACQAXwAuAFAAcgBvAGMAZQBzAHMASQBkACkAIgAgAH0AKQAKACIAaABvAGwAbABvAHcAPQAkAGgAIABjAHAAdQA9ACQAYwBwAHUAIAB0AGgAcgBlAGEAZABzAD0AJAAoACQAcAAuAFQAaAByAGUAYQBkAHMALgBDAG8AdQBuAHQAKQAgAGMAYQBwAHQAdQByAGUAcgBzAD0AWwAkACgAJABjAGEAcABzACAALQBqAG8AaQBuACAAJwAsACcAKQBdACAAawBpAGQAcwA9AFsAJAAoACQAawBpAGQAcwAgAC0AagBvAGkAbgAgACcALAAnACkAXQAgAGEAdAA9ACQAKAAoAEcAZQB0AC0ARABhAHQAZQApAC4AVABvAFMAdAByAGkAbgBnACgAJwBIAEgAOgBtAG0AOgBzAHMAJwApACkAIgAKAGUAeABpAHQAIAAwAAoA"
+   ],
+   "why": "P0-in-room: a's own CPU and threads over 4 s, every screen_audio_capturer.exe on the PC"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Share your screen",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "type:ScreenShareDialog > text:Screen 1",
+   "timeout_ms": 15000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "type:ScreenShareDialog > text:Screen 1",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "type:ScreenShareDialog > semantics:Share audio",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "type:ScreenShareDialog > text:Share",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "gone": "type:ScreenShareDialog",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "semantics:Stop sharing",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "semantics:Watch probe-a's screen",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "semantics:Watch probe-a's screen",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "type:RTCVideoView",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 6000,
+   "why": "b's direct leg connects before c asks."
+  },
+  {
+   "peer": "b",
+   "op": "share_frames",
+   "advancing_ms": 3000,
+   "why": "b plays on its direct copy"
+  },
+  {
+   "peer": "c",
+   "op": "wait_for",
+   "target": "semantics:Watch probe-a's screen",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "c",
+   "op": "tap",
+   "target": "semantics:Watch probe-a's screen",
+   "index": 0
+  },
+  {
+   "peer": "c",
+   "op": "wait_for",
+   "target": "type:RTCVideoView",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 8000,
+   "why": "Promotion: a's ingest to b, b's self-assign, c's leg to b's engine."
+  },
+  {
+   "peer": "a",
+   "op": "log",
+   "message": "PROOF 60 s: share frames keep rising on b (own engine) and c (via b)"
+  },
+  {
+   "peer": "b",
+   "op": "share_frames",
+   "advancing_ms": 4000,
+   "why": "b sample 0"
+  },
+  {
+   "peer": "c",
+   "op": "share_frames",
+   "advancing_ms": 4000,
+   "why": "c sample 0"
+  },
+  {
+   "peer": "b",
+   "op": "shot",
+   "name": "fp-b-watching"
+  },
+  {
+   "peer": "c",
+   "op": "shot",
+   "name": "fp-c-watching"
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "fp-a-sharing"
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 7000,
+   "why": "share running, 15 s"
+  },
+  {
+   "peer": "b",
+   "op": "share_frames",
+   "advancing_ms": 4000,
+   "why": "b sample 1"
+  },
+  {
+   "peer": "c",
+   "op": "share_frames",
+   "advancing_ms": 4000,
+   "why": "c sample 1"
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 7000,
+   "why": "share running, 30 s"
+  },
+  {
+   "peer": "b",
+   "op": "share_frames",
+   "advancing_ms": 4000,
+   "why": "b sample 2"
+  },
+  {
+   "peer": "c",
+   "op": "share_frames",
+   "advancing_ms": 4000,
+   "why": "c sample 2"
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 7000,
+   "why": "share running, 45 s"
+  },
+  {
+   "peer": "b",
+   "op": "share_frames",
+   "advancing_ms": 4000,
+   "why": "b sample 3"
+  },
+  {
+   "peer": "c",
+   "op": "share_frames",
+   "advancing_ms": 4000,
+   "why": "c sample 3"
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 7000,
+   "why": "share running, 60 s"
+  },
+  {
+   "peer": "b",
+   "op": "share_frames",
+   "advancing_ms": 4000,
+   "why": "b sample 4"
+  },
+  {
+   "peer": "c",
+   "op": "share_frames",
+   "advancing_ms": 4000,
+   "why": "c sample 4"
+  },
+  {
+   "peer": "a",
+   "op": "log",
+   "message": "probe P1-sharing"
+  },
+  {
+   "peer": "a",
+   "op": "spawn",
+   "exe": "powershell.exe",
+   "wait": true,
+   "timeout_ms": 60000,
+   "args": [
+    "-NoProfile",
+    "-ExecutionPolicy",
+    "Bypass",
+    "-EncodedCommand",
+    "JABQAHIAbwBnAHIAZQBzAHMAUAByAGUAZgBlAHIAZQBuAGMAZQAgAD0AIAAnAFMAaQBsAGUAbgB0AGwAeQBDAG8AbgB0AGkAbgB1AGUAJwAKACQARQByAHIAbwByAEEAYwB0AGkAbwBuAFAAcgBlAGYAZQByAGUAbgBjAGUAIAA9ACAAJwBTAGkAbABlAG4AdABsAHkAQwBvAG4AdABpAG4AdQBlACcACgBbAEUAbgB2AGkAcgBvAG4AbQBlAG4AdABdADoAOgBDAHUAcgByAGUAbgB0AEQAaQByAGUAYwB0AG8AcgB5ACAAPQAgACQAZQBuAHYAOgBUAEUATQBQAAoAUwBlAHQALQBMAG8AYwBhAHQAaQBvAG4AIAAkAGUAbgB2ADoAVABFAE0AUAAKACQAaAAgAD0AIAAoAEcAZQB0AC0AQwBpAG0ASQBuAHMAdABhAG4AYwBlACAAVwBpAG4AMwAyAF8AUAByAG8AYwBlAHMAcwAgAC0ARgBpAGwAdABlAHIAIAAiAFAAcgBvAGMAZQBzAHMASQBkAD0AJABQAEkARAAiACkALgBQAGEAcgBlAG4AdABQAHIAbwBjAGUAcwBzAEkAZAAKACQAcAAgAD0AIABHAGUAdAAtAFAAcgBvAGMAZQBzAHMAIAAtAEkAZAAgACQAaAAKACQAYwAwACAAPQAgACQAcAAuAFQAbwB0AGEAbABQAHIAbwBjAGUAcwBzAG8AcgBUAGkAbQBlAC4AVABvAHQAYQBsAE0AaQBsAGwAaQBzAGUAYwBvAG4AZABzAAoAJAB0ADAAIAA9ACAARwBlAHQALQBEAGEAdABlAAoAUwB0AGEAcgB0AC0AUwBsAGUAZQBwACAALQBTAGUAYwBvAG4AZABzACAANAAKACQAcAAuAFIAZQBmAHIAZQBzAGgAKAApAAoAJAB3AGEAbABsACAAPQAgACgAKABHAGUAdAAtAEQAYQB0AGUAKQAgAC0AIAAkAHQAMAApAC4AVABvAHQAYQBsAE0AaQBsAGwAaQBzAGUAYwBvAG4AZABzAAoAJABjAHAAdQAgAD0AIABbAG0AYQB0AGgAXQA6ADoAUgBvAHUAbgBkACgAMQAwADAALgAwACAAKgAgACgAJABwAC4AVABvAHQAYQBsAFAAcgBvAGMAZQBzAHMAbwByAFQAaQBtAGUALgBUAG8AdABhAGwATQBpAGwAbABpAHMAZQBjAG8AbgBkAHMAIAAtACAAJABjADAAKQAgAC8AIAAkAHcAYQBsAGwALAAgADEAKQAKACQAYwBhAHAAcwAgAD0AIABAACgARwBlAHQALQBQAHIAbwBjAGUAcwBzACAALQBOAGEAbQBlACAAcwBjAHIAZQBlAG4AXwBhAHUAZABpAG8AXwBjAGEAcAB0AHUAcgBlAHIAIAAtAEUAcgByAG8AcgBBAGMAdABpAG8AbgAgAFMAaQBsAGUAbgB0AGwAeQBDAG8AbgB0AGkAbgB1AGUAIAB8ACAARgBvAHIARQBhAGMAaAAtAE8AYgBqAGUAYwB0ACAAewAgACQAcABwACAAPQAgACgARwBlAHQALQBDAGkAbQBJAG4AcwB0AGEAbgBjAGUAIABXAGkAbgAzADIAXwBQAHIAbwBjAGUAcwBzACAALQBGAGkAbAB0AGUAcgAgACIAUAByAG8AYwBlAHMAcwBJAGQAPQAkACgAJABfAC4ASQBkACkAIgApAC4AUABhAHIAZQBuAHQAUAByAG8AYwBlAHMAcwBJAGQAOwAgACIAJAAoACQAXwAuAEkAZAApADwALQAkAHAAcAAiACAAfQApAAoAJABrAGkAZABzACAAPQAgAEAAKABHAGUAdAAtAEMAaQBtAEkAbgBzAHQAYQBuAGMAZQAgAFcAaQBuADMAMgBfAFAAcgBvAGMAZQBzAHMAIAAtAEYAaQBsAHQAZQByACAAIgBQAGEAcgBlAG4AdABQAHIAbwBjAGUAcwBzAEkAZAA9ACQAaAAiACAAfAAgAFcAaABlAHIAZQAtAE8AYgBqAGUAYwB0ACAAewAgACQAXwAuAFAAcgBvAGMAZQBzAHMASQBkACAALQBuAGUAIAAkAFAASQBEACAAfQAgAHwAIABGAG8AcgBFAGEAYwBoAC0ATwBiAGoAZQBjAHQAIAB7ACAAIgAkACgAJABfAC4ATgBhAG0AZQApADoAJAAoACQAXwAuAFAAcgBvAGMAZQBzAHMASQBkACkAIgAgAH0AKQAKACIAaABvAGwAbABvAHcAPQAkAGgAIABjAHAAdQA9ACQAYwBwAHUAIAB0AGgAcgBlAGEAZABzAD0AJAAoACQAcAAuAFQAaAByAGUAYQBkAHMALgBDAG8AdQBuAHQAKQAgAGMAYQBwAHQAdQByAGUAcgBzAD0AWwAkACgAJABjAGEAcABzACAALQBqAG8AaQBuACAAJwAsACcAKQBdACAAawBpAGQAcwA9AFsAJAAoACQAawBpAGQAcwAgAC0AagBvAGkAbgAgACcALAAnACkAXQAgAGEAdAA9ACQAKAAoAEcAZQB0AC0ARABhAHQAZQApAC4AVABvAFMAdAByAGkAbgBnACgAJwBIAEgAOgBtAG0AOgBzAHMAJwApACkAIgAKAGUAeABpAHQAIAAwAAoA"
+   ],
+   "why": "P1-sharing: a's own CPU and threads over 4 s, every screen_audio_capturer.exe on the PC"
+  },
+  {
+   "peer": "a",
+   "op": "log",
+   "message": "PROOF DISCONNECT: a leaves the room WITHOUT stopping the share"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Leave the room",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "gone": "semantics:Leave the room",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "a",
+   "op": "log",
+   "message": "probe D0-after-leave"
+  },
+  {
+   "peer": "a",
+   "op": "spawn",
+   "exe": "powershell.exe",
+   "wait": true,
+   "timeout_ms": 60000,
+   "args": [
+    "-NoProfile",
+    "-ExecutionPolicy",
+    "Bypass",
+    "-EncodedCommand",
+    "JABQAHIAbwBnAHIAZQBzAHMAUAByAGUAZgBlAHIAZQBuAGMAZQAgAD0AIAAnAFMAaQBsAGUAbgB0AGwAeQBDAG8AbgB0AGkAbgB1AGUAJwAKACQARQByAHIAbwByAEEAYwB0AGkAbwBuAFAAcgBlAGYAZQByAGUAbgBjAGUAIAA9ACAAJwBTAGkAbABlAG4AdABsAHkAQwBvAG4AdABpAG4AdQBlACcACgBbAEUAbgB2AGkAcgBvAG4AbQBlAG4AdABdADoAOgBDAHUAcgByAGUAbgB0AEQAaQByAGUAYwB0AG8AcgB5ACAAPQAgACQAZQBuAHYAOgBUAEUATQBQAAoAUwBlAHQALQBMAG8AYwBhAHQAaQBvAG4AIAAkAGUAbgB2ADoAVABFAE0AUAAKACQAaAAgAD0AIAAoAEcAZQB0AC0AQwBpAG0ASQBuAHMAdABhAG4AYwBlACAAVwBpAG4AMwAyAF8AUAByAG8AYwBlAHMAcwAgAC0ARgBpAGwAdABlAHIAIAAiAFAAcgBvAGMAZQBzAHMASQBkAD0AJABQAEkARAAiACkALgBQAGEAcgBlAG4AdABQAHIAbwBjAGUAcwBzAEkAZAAKACQAcAAgAD0AIABHAGUAdAAtAFAAcgBvAGMAZQBzAHMAIAAtAEkAZAAgACQAaAAKACQAYwAwACAAPQAgACQAcAAuAFQAbwB0AGEAbABQAHIAbwBjAGUAcwBzAG8AcgBUAGkAbQBlAC4AVABvAHQAYQBsAE0AaQBsAGwAaQBzAGUAYwBvAG4AZABzAAoAJAB0ADAAIAA9ACAARwBlAHQALQBEAGEAdABlAAoAUwB0AGEAcgB0AC0AUwBsAGUAZQBwACAALQBTAGUAYwBvAG4AZABzACAANAAKACQAcAAuAFIAZQBmAHIAZQBzAGgAKAApAAoAJAB3AGEAbABsACAAPQAgACgAKABHAGUAdAAtAEQAYQB0AGUAKQAgAC0AIAAkAHQAMAApAC4AVABvAHQAYQBsAE0AaQBsAGwAaQBzAGUAYwBvAG4AZABzAAoAJABjAHAAdQAgAD0AIABbAG0AYQB0AGgAXQA6ADoAUgBvAHUAbgBkACgAMQAwADAALgAwACAAKgAgACgAJABwAC4AVABvAHQAYQBsAFAAcgBvAGMAZQBzAHMAbwByAFQAaQBtAGUALgBUAG8AdABhAGwATQBpAGwAbABpAHMAZQBjAG8AbgBkAHMAIAAtACAAJABjADAAKQAgAC8AIAAkAHcAYQBsAGwALAAgADEAKQAKACQAYwBhAHAAcwAgAD0AIABAACgARwBlAHQALQBQAHIAbwBjAGUAcwBzACAALQBOAGEAbQBlACAAcwBjAHIAZQBlAG4AXwBhAHUAZABpAG8AXwBjAGEAcAB0AHUAcgBlAHIAIAAtAEUAcgByAG8AcgBBAGMAdABpAG8AbgAgAFMAaQBsAGUAbgB0AGwAeQBDAG8AbgB0AGkAbgB1AGUAIAB8ACAARgBvAHIARQBhAGMAaAAtAE8AYgBqAGUAYwB0ACAAewAgACQAcABwACAAPQAgACgARwBlAHQALQBDAGkAbQBJAG4AcwB0AGEAbgBjAGUAIABXAGkAbgAzADIAXwBQAHIAbwBjAGUAcwBzACAALQBGAGkAbAB0AGUAcgAgACIAUAByAG8AYwBlAHMAcwBJAGQAPQAkACgAJABfAC4ASQBkACkAIgApAC4AUABhAHIAZQBuAHQAUAByAG8AYwBlAHMAcwBJAGQAOwAgACIAJAAoACQAXwAuAEkAZAApADwALQAkAHAAcAAiACAAfQApAAoAJABrAGkAZABzACAAPQAgAEAAKABHAGUAdAAtAEMAaQBtAEkAbgBzAHQAYQBuAGMAZQAgAFcAaQBuADMAMgBfAFAAcgBvAGMAZQBzAHMAIAAtAEYAaQBsAHQAZQByACAAIgBQAGEAcgBlAG4AdABQAHIAbwBjAGUAcwBzAEkAZAA9ACQAaAAiACAAfAAgAFcAaABlAHIAZQAtAE8AYgBqAGUAYwB0ACAAewAgACQAXwAuAFAAcgBvAGMAZQBzAHMASQBkACAALQBuAGUAIAAkAFAASQBEACAAfQAgAHwAIABGAG8AcgBFAGEAYwBoAC0ATwBiAGoAZQBjAHQAIAB7ACAAIgAkACgAJABfAC4ATgBhAG0AZQApADoAJAAoACQAXwAuAFAAcgBvAGMAZQBzAHMASQBkACkAIgAgAH0AKQAKACIAaABvAGwAbABvAHcAPQAkAGgAIABjAHAAdQA9ACQAYwBwAHUAIAB0AGgAcgBlAGEAZABzAD0AJAAoACQAcAAuAFQAaAByAGUAYQBkAHMALgBDAG8AdQBuAHQAKQAgAGMAYQBwAHQAdQByAGUAcgBzAD0AWwAkACgAJABjAGEAcABzACAALQBqAG8AaQBuACAAJwAsACcAKQBdACAAawBpAGQAcwA9AFsAJAAoACQAawBpAGQAcwAgAC0AagBvAGkAbgAgACcALAAnACkAXQAgAGEAdAA9ACQAKAAoAEcAZQB0AC0ARABhAHQAZQApAC4AVABvAFMAdAByAGkAbgBnACgAJwBIAEgAOgBtAG0AOgBzAHMAJwApACkAIgAKAGUAeABpAHQAIAAwAAoA"
+   ],
+   "why": "D0-after-leave: a's own CPU and threads over 4 s, every screen_audio_capturer.exe on the PC"
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 4000
+  },
+  {
+   "peer": "a",
+   "op": "log",
+   "message": "probe D1-after-leave-10s"
+  },
+  {
+   "peer": "a",
+   "op": "spawn",
+   "exe": "powershell.exe",
+   "wait": true,
+   "timeout_ms": 60000,
+   "args": [
+    "-NoProfile",
+    "-ExecutionPolicy",
+    "Bypass",
+    "-EncodedCommand",
+    "JABQAHIAbwBnAHIAZQBzAHMAUAByAGUAZgBlAHIAZQBuAGMAZQAgAD0AIAAnAFMAaQBsAGUAbgB0AGwAeQBDAG8AbgB0AGkAbgB1AGUAJwAKACQARQByAHIAbwByAEEAYwB0AGkAbwBuAFAAcgBlAGYAZQByAGUAbgBjAGUAIAA9ACAAJwBTAGkAbABlAG4AdABsAHkAQwBvAG4AdABpAG4AdQBlACcACgBbAEUAbgB2AGkAcgBvAG4AbQBlAG4AdABdADoAOgBDAHUAcgByAGUAbgB0AEQAaQByAGUAYwB0AG8AcgB5ACAAPQAgACQAZQBuAHYAOgBUAEUATQBQAAoAUwBlAHQALQBMAG8AYwBhAHQAaQBvAG4AIAAkAGUAbgB2ADoAVABFAE0AUAAKACQAaAAgAD0AIAAoAEcAZQB0AC0AQwBpAG0ASQBuAHMAdABhAG4AYwBlACAAVwBpAG4AMwAyAF8AUAByAG8AYwBlAHMAcwAgAC0ARgBpAGwAdABlAHIAIAAiAFAAcgBvAGMAZQBzAHMASQBkAD0AJABQAEkARAAiACkALgBQAGEAcgBlAG4AdABQAHIAbwBjAGUAcwBzAEkAZAAKACQAcAAgAD0AIABHAGUAdAAtAFAAcgBvAGMAZQBzAHMAIAAtAEkAZAAgACQAaAAKACQAYwAwACAAPQAgACQAcAAuAFQAbwB0AGEAbABQAHIAbwBjAGUAcwBzAG8AcgBUAGkAbQBlAC4AVABvAHQAYQBsAE0AaQBsAGwAaQBzAGUAYwBvAG4AZABzAAoAJAB0ADAAIAA9ACAARwBlAHQALQBEAGEAdABlAAoAUwB0AGEAcgB0AC0AUwBsAGUAZQBwACAALQBTAGUAYwBvAG4AZABzACAANAAKACQAcAAuAFIAZQBmAHIAZQBzAGgAKAApAAoAJAB3AGEAbABsACAAPQAgACgAKABHAGUAdAAtAEQAYQB0AGUAKQAgAC0AIAAkAHQAMAApAC4AVABvAHQAYQBsAE0AaQBsAGwAaQBzAGUAYwBvAG4AZABzAAoAJABjAHAAdQAgAD0AIABbAG0AYQB0AGgAXQA6ADoAUgBvAHUAbgBkACgAMQAwADAALgAwACAAKgAgACgAJABwAC4AVABvAHQAYQBsAFAAcgBvAGMAZQBzAHMAbwByAFQAaQBtAGUALgBUAG8AdABhAGwATQBpAGwAbABpAHMAZQBjAG8AbgBkAHMAIAAtACAAJABjADAAKQAgAC8AIAAkAHcAYQBsAGwALAAgADEAKQAKACQAYwBhAHAAcwAgAD0AIABAACgARwBlAHQALQBQAHIAbwBjAGUAcwBzACAALQBOAGEAbQBlACAAcwBjAHIAZQBlAG4AXwBhAHUAZABpAG8AXwBjAGEAcAB0AHUAcgBlAHIAIAAtAEUAcgByAG8AcgBBAGMAdABpAG8AbgAgAFMAaQBsAGUAbgB0AGwAeQBDAG8AbgB0AGkAbgB1AGUAIAB8ACAARgBvAHIARQBhAGMAaAAtAE8AYgBqAGUAYwB0ACAAewAgACQAcABwACAAPQAgACgARwBlAHQALQBDAGkAbQBJAG4AcwB0AGEAbgBjAGUAIABXAGkAbgAzADIAXwBQAHIAbwBjAGUAcwBzACAALQBGAGkAbAB0AGUAcgAgACIAUAByAG8AYwBlAHMAcwBJAGQAPQAkACgAJABfAC4ASQBkACkAIgApAC4AUABhAHIAZQBuAHQAUAByAG8AYwBlAHMAcwBJAGQAOwAgACIAJAAoACQAXwAuAEkAZAApADwALQAkAHAAcAAiACAAfQApAAoAJABrAGkAZABzACAAPQAgAEAAKABHAGUAdAAtAEMAaQBtAEkAbgBzAHQAYQBuAGMAZQAgAFcAaQBuADMAMgBfAFAAcgBvAGMAZQBzAHMAIAAtAEYAaQBsAHQAZQByACAAIgBQAGEAcgBlAG4AdABQAHIAbwBjAGUAcwBzAEkAZAA9ACQAaAAiACAAfAAgAFcAaABlAHIAZQAtAE8AYgBqAGUAYwB0ACAAewAgACQAXwAuAFAAcgBvAGMAZQBzAHMASQBkACAALQBuAGUAIAAkAFAASQBEACAAfQAgAHwAIABGAG8AcgBFAGEAYwBoAC0ATwBiAGoAZQBjAHQAIAB7ACAAIgAkACgAJABfAC4ATgBhAG0AZQApADoAJAAoACQAXwAuAFAAcgBvAGMAZQBzAHMASQBkACkAIgAgAH0AKQAKACIAaABvAGwAbABvAHcAPQAkAGgAIABjAHAAdQA9ACQAYwBwAHUAIAB0AGgAcgBlAGEAZABzAD0AJAAoACQAcAAuAFQAaAByAGUAYQBkAHMALgBDAG8AdQBuAHQAKQAgAGMAYQBwAHQAdQByAGUAcgBzAD0AWwAkACgAJABjAGEAcABzACAALQBqAG8AaQBuACAAJwAsACcAKQBdACAAawBpAGQAcwA9AFsAJAAoACQAawBpAGQAcwAgAC0AagBvAGkAbgAgACcALAAnACkAXQAgAGEAdAA9ACQAKAAoAEcAZQB0AC0ARABhAHQAZQApAC4AVABvAFMAdAByAGkAbgBnACgAJwBIAEgAOgBtAG0AOgBzAHMAJwApACkAIgAKAGUAeABpAHQAIAAwAAoA"
+   ],
+   "why": "D1-after-leave-10s: a's own CPU and threads over 4 s, every screen_audio_capturer.exe on the PC"
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 15000
+  },
+  {
+   "peer": "a",
+   "op": "log",
+   "message": "probe D2-after-leave-30s"
+  },
+  {
+   "peer": "a",
+   "op": "spawn",
+   "exe": "powershell.exe",
+   "wait": true,
+   "timeout_ms": 60000,
+   "args": [
+    "-NoProfile",
+    "-ExecutionPolicy",
+    "Bypass",
+    "-EncodedCommand",
+    "JABQAHIAbwBnAHIAZQBzAHMAUAByAGUAZgBlAHIAZQBuAGMAZQAgAD0AIAAnAFMAaQBsAGUAbgB0AGwAeQBDAG8AbgB0AGkAbgB1AGUAJwAKACQARQByAHIAbwByAEEAYwB0AGkAbwBuAFAAcgBlAGYAZQByAGUAbgBjAGUAIAA9ACAAJwBTAGkAbABlAG4AdABsAHkAQwBvAG4AdABpAG4AdQBlACcACgBbAEUAbgB2AGkAcgBvAG4AbQBlAG4AdABdADoAOgBDAHUAcgByAGUAbgB0AEQAaQByAGUAYwB0AG8AcgB5ACAAPQAgACQAZQBuAHYAOgBUAEUATQBQAAoAUwBlAHQALQBMAG8AYwBhAHQAaQBvAG4AIAAkAGUAbgB2ADoAVABFAE0AUAAKACQAaAAgAD0AIAAoAEcAZQB0AC0AQwBpAG0ASQBuAHMAdABhAG4AYwBlACAAVwBpAG4AMwAyAF8AUAByAG8AYwBlAHMAcwAgAC0ARgBpAGwAdABlAHIAIAAiAFAAcgBvAGMAZQBzAHMASQBkAD0AJABQAEkARAAiACkALgBQAGEAcgBlAG4AdABQAHIAbwBjAGUAcwBzAEkAZAAKACQAcAAgAD0AIABHAGUAdAAtAFAAcgBvAGMAZQBzAHMAIAAtAEkAZAAgACQAaAAKACQAYwAwACAAPQAgACQAcAAuAFQAbwB0AGEAbABQAHIAbwBjAGUAcwBzAG8AcgBUAGkAbQBlAC4AVABvAHQAYQBsAE0AaQBsAGwAaQBzAGUAYwBvAG4AZABzAAoAJAB0ADAAIAA9ACAARwBlAHQALQBEAGEAdABlAAoAUwB0AGEAcgB0AC0AUwBsAGUAZQBwACAALQBTAGUAYwBvAG4AZABzACAANAAKACQAcAAuAFIAZQBmAHIAZQBzAGgAKAApAAoAJAB3AGEAbABsACAAPQAgACgAKABHAGUAdAAtAEQAYQB0AGUAKQAgAC0AIAAkAHQAMAApAC4AVABvAHQAYQBsAE0AaQBsAGwAaQBzAGUAYwBvAG4AZABzAAoAJABjAHAAdQAgAD0AIABbAG0AYQB0AGgAXQA6ADoAUgBvAHUAbgBkACgAMQAwADAALgAwACAAKgAgACgAJABwAC4AVABvAHQAYQBsAFAAcgBvAGMAZQBzAHMAbwByAFQAaQBtAGUALgBUAG8AdABhAGwATQBpAGwAbABpAHMAZQBjAG8AbgBkAHMAIAAtACAAJABjADAAKQAgAC8AIAAkAHcAYQBsAGwALAAgADEAKQAKACQAYwBhAHAAcwAgAD0AIABAACgARwBlAHQALQBQAHIAbwBjAGUAcwBzACAALQBOAGEAbQBlACAAcwBjAHIAZQBlAG4AXwBhAHUAZABpAG8AXwBjAGEAcAB0AHUAcgBlAHIAIAAtAEUAcgByAG8AcgBBAGMAdABpAG8AbgAgAFMAaQBsAGUAbgB0AGwAeQBDAG8AbgB0AGkAbgB1AGUAIAB8ACAARgBvAHIARQBhAGMAaAAtAE8AYgBqAGUAYwB0ACAAewAgACQAcABwACAAPQAgACgARwBlAHQALQBDAGkAbQBJAG4AcwB0AGEAbgBjAGUAIABXAGkAbgAzADIAXwBQAHIAbwBjAGUAcwBzACAALQBGAGkAbAB0AGUAcgAgACIAUAByAG8AYwBlAHMAcwBJAGQAPQAkACgAJABfAC4ASQBkACkAIgApAC4AUABhAHIAZQBuAHQAUAByAG8AYwBlAHMAcwBJAGQAOwAgACIAJAAoACQAXwAuAEkAZAApADwALQAkAHAAcAAiACAAfQApAAoAJABrAGkAZABzACAAPQAgAEAAKABHAGUAdAAtAEMAaQBtAEkAbgBzAHQAYQBuAGMAZQAgAFcAaQBuADMAMgBfAFAAcgBvAGMAZQBzAHMAIAAtAEYAaQBsAHQAZQByACAAIgBQAGEAcgBlAG4AdABQAHIAbwBjAGUAcwBzAEkAZAA9ACQAaAAiACAAfAAgAFcAaABlAHIAZQAtAE8AYgBqAGUAYwB0ACAAewAgACQAXwAuAFAAcgBvAGMAZQBzAHMASQBkACAALQBuAGUAIAAkAFAASQBEACAAfQAgAHwAIABGAG8AcgBFAGEAYwBoAC0ATwBiAGoAZQBjAHQAIAB7ACAAIgAkACgAJABfAC4ATgBhAG0AZQApADoAJAAoACQAXwAuAFAAcgBvAGMAZQBzAHMASQBkACkAIgAgAH0AKQAKACIAaABvAGwAbABvAHcAPQAkAGgAIABjAHAAdQA9ACQAYwBwAHUAIAB0AGgAcgBlAGEAZABzAD0AJAAoACQAcAAuAFQAaAByAGUAYQBkAHMALgBDAG8AdQBuAHQAKQAgAGMAYQBwAHQAdQByAGUAcgBzAD0AWwAkACgAJABjAGEAcABzACAALQBqAG8AaQBuACAAJwAsACcAKQBdACAAawBpAGQAcwA9AFsAJAAoACQAawBpAGQAcwAgAC0AagBvAGkAbgAgACcALAAnACkAXQAgAGEAdAA9ACQAKAAoAEcAZQB0AC0ARABhAHQAZQApAC4AVABvAFMAdAByAGkAbgBnACgAJwBIAEgAOgBtAG0AOgBzAHMAJwApACkAIgAKAGUAeABpAHQAIAAwAAoA"
+   ],
+   "why": "D2-after-leave-30s: a's own CPU and threads over 4 s, every screen_audio_capturer.exe on the PC"
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "fp-a-after-leave"
+  },
+  {
+   "peer": "b",
+   "op": "shot",
+   "name": "fp-b-after-leave"
+  },
+  {
+   "peer": "a",
+   "op": "log",
+   "message": "i214 forwarder promotion done"
+  }
+ ]
+}

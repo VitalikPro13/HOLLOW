@@ -35,6 +35,7 @@ void main() {
     api.offers.clear();
     api.watchRoutes.clear();
     api.attaches.clear();
+    api.detaches.clear();
     api.registers.clear();
     api.watches.clear();
     api.direct.clear();
@@ -89,7 +90,7 @@ void main() {
     bool want = true,
     String route = '',
     bool fwdCapable = false,
-    List<String>? relayWith,
+    String? refused,
     (int, int)? display,
   }) => vc.handleSignal(
     viewer,
@@ -98,7 +99,7 @@ void main() {
       'want': want,
       'route': route,
       'fwd_capable': fwdCapable,
-      'relay_with': ?relayWith,
+      'refused': ?refused,
       'viewer_width': ?display?.$1,
       'viewer_height': ?display?.$2,
     }),
@@ -131,7 +132,7 @@ void main() {
     test('strangers on a relayed path all ride the ONE infra branch', () async {
       final r = await sharing();
       for (final v in ['s1', 's2', 's3', 's4']) {
-        await watch(r.vc, v, route: 'relay', relayWith: const []);
+        await watch(r.vc, v, route: 'relay');
       }
       expect(api.assigns, {
         's1': 'fwd-vps',
@@ -156,7 +157,6 @@ void main() {
             v,
             route: 'direct',
             fwdCapable: true,
-            relayWith: const [],
           );
         }
         // One direct copy and one branch ingest, whatever the room's size.
@@ -177,51 +177,87 @@ void main() {
           'f1',
           route: 'direct',
           fwdCapable: true,
-          relayWith: const [],
         );
-        await watch(r.vc, 's1', route: 'relay', relayWith: const []);
+        await watch(r.vc, 's1', route: 'relay');
         expect(api.assigns['s1'], 'f1');
       },
     );
 
-    test(
-      'a viewer that keeps the forwarder relayed rides the infra branch',
-      () async {
-        final r = await sharing(friends: {'f1'}, audioConnected: {'f1'});
-        await watch(
-          r.vc,
-          'f1',
-          route: 'direct',
-          fwdCapable: true,
-          relayWith: const [],
-        );
-        await watch(r.vc, 's1', route: 'relay', relayWith: const ['f1']);
-        expect(api.assigns['s1'], 'fwd-vps');
-      },
-    );
+    // Option A (Dec 20): a viewer's list of relayed members never leaves its
+    // device; it refuses the one forwarder we name and we pick again at once.
+    test('a viewer that refuses our forwarder is moved on at once', () async {
+      final r = await sharing(friends: {'f1'}, audioConnected: {'f1'});
+      await watch(r.vc, 'f1', route: 'direct', fwdCapable: true);
+      await watch(r.vc, 's1', route: 'relay');
+      expect(api.assigns['s1'], 'f1', reason: 'we know nothing of its list');
 
-    test(
-      'a forwarder that keeps the viewer relayed never carries it',
-      () async {
-        final r = await sharing(friends: {'f1'}, audioConnected: {'f1'});
-        await watch(
-          r.vc,
-          'f1',
-          route: 'direct',
-          fwdCapable: true,
-          relayWith: const ['s1'],
-        );
-        await watch(r.vc, 's1', route: 'relay', relayWith: const []);
-        expect(api.assigns['s1'], 'fwd-vps');
-      },
-    );
+      await watch(r.vc, 's1', route: 'direct_failed', refused: 'f1');
+      expect(api.assigns['s1'], 'fwd-vps');
+
+      // Named again later, the refused forwarder stays out of its picks.
+      await watch(r.vc, 's1', route: 'relay');
+      expect(api.assigns['s1'], 'fwd-vps');
+    });
+
+    test('a refusal costs no rung of the failure ladder', () async {
+      final r = await sharing(
+        friends: {'f1', 'f2'},
+        audioConnected: {'f1', 'f2', 's1'},
+      );
+      await watch(r.vc, 'f1', route: 'direct', fwdCapable: true);
+      await watch(r.vc, 'f2', route: 'direct', fwdCapable: true);
+      await watch(r.vc, 's1', route: 'relay');
+      final first = api.assigns['s1']!;
+      expect(first, isIn(['f1', 'f2']));
+
+      await watch(r.vc, 's1', route: 'direct_failed', refused: first);
+      final second = api.assigns['s1']!;
+      expect(second, isIn(['f1', 'f2']));
+      expect(second, isNot(first));
+
+      await watch(r.vc, 's1', route: 'direct_failed', refused: second);
+      expect(
+        api.assigns['s1'],
+        'fwd-vps',
+        reason: "two refusals are not two failures: the relay's forwarder is next",
+      );
+      expect(api.offers, isNot(contains('s1')));
+    });
+
+    test('a refusal of an assignment we replaced leaves the viewer be', () async {
+      final r = await sharing(
+        friends: {'f1', 'f2'},
+        audioConnected: {'f1', 'f2'},
+      );
+      await watch(r.vc, 'f1', route: 'direct', fwdCapable: true);
+      await watch(r.vc, 'f2', route: 'direct', fwdCapable: true);
+      await watch(r.vc, 's1', route: 'relay');
+      final riding = api.assigns['s1']!;
+      final other = riding == 'f1' ? 'f2' : 'f1';
+      api.assigns.clear();
+
+      // A late refusal of another forwarder, and one naming nobody we hold.
+      await watch(r.vc, 's1', route: 'direct_failed', refused: other);
+      await watch(r.vc, 's1', route: 'direct_failed', refused: 'nobody');
+      expect(api.assigns, isEmpty, reason: 's1 still rides $riding');
+      expect(api.offers, isNot(contains('s1')));
+      expect(
+        r.vc.debugFwdRefusalsOf('s1'),
+        {other},
+        reason: 'only a forwarder we could have named is kept',
+      );
+
+      // The refused one is still never named to it.
+      await watch(r.vc, 's1', route: 'direct_failed', refused: riding);
+      expect(api.assigns['s1'], 'fwd-vps');
+    });
 
     test(
       'past the direct copy a viewer goes to the infra branch, started now',
       () async {
         final r = await sharing(audioConnected: {'v1', 'v2', 'v3'});
         for (final v in ['v1', 'v2', 'v3']) {
-          await watch(r.vc, v, route: 'direct', relayWith: const []);
+          await watch(r.vc, v, route: 'direct');
         }
         expect(api.offers, ['v1']);
         expect(api.assigns['v2'], 'fwd-vps');
@@ -236,7 +272,7 @@ void main() {
       () async {
         final r = await sharing(vps: false, audioConnected: {'s1', 's2', 's3'});
         for (final v in ['s1', 's2', 's3']) {
-          await watch(r.vc, v, route: 'relay', relayWith: const []);
+          await watch(r.vc, v, route: 'relay');
         }
         expect(api.offers, ['s1', 's2', 's3']);
         expect(api.assigns, isEmpty);
@@ -576,8 +612,7 @@ void main() {
       return vc;
     }
 
-    // HOL-SEC-237: the watch tells the sharer which members our legs keep
-    // relayed, so it neither routes us through them nor them through us.
+    // HOL-SEC-237, Option A: what the watch tells the sharer.
     Future<Map<String, dynamic>> watchFrom({
       required Set<String> friends,
     }) async {
@@ -598,11 +633,14 @@ void main() {
       return api.watches.last;
     }
 
-    test('names the members it keeps relayed, never the sharer', () async {
-      // bob, the sharer, is a stranger too: our own leg to him is judged by
-      // us alone and never named.
+    test('never names a member it keeps relayed', () async {
+      // carol is a stranger and dave a friend: neither is the sharer's
+      // business, or a block would show through.
       final w = await watchFrom(friends: {'dave'});
-      expect(w['relay_with'], ['carol']);
+      expect(w.keys, isNot(contains('relay_with')));
+      expect(w.keys, isNot(contains('refused')));
+      expect(jsonEncode(w), isNot(contains('carol')));
+      expect(jsonEncode(w), isNot(contains('dave')));
       expect(
         w['relay_private'],
         isFalse,
@@ -639,10 +677,66 @@ void main() {
       await pumpEventQueue();
 
       expect(api.attaches, isEmpty, reason: 'we attached to a stranger');
+      expect(api.watchRoutes, ['direct_failed']);
       expect(
-        api.watchRoutes,
-        contains('direct_failed'),
-        reason: 'the ladder walks on instead',
+        api.watches.last['refused'],
+        'carol',
+        reason: 'the sharer hears at once which forwarder we will not take',
+      );
+      expect(api.watches.last.keys, isNot(contains('relay_with')));
+    });
+
+    Future<void> assign(VoiceChannelNotifier vc, String forwarder) =>
+        vc.handleSignal(
+          'bob',
+          'screen_assign',
+          jsonEncode({
+            'origin': {'peer': 'bob', 'kind': 'screen', 'stream': 's'},
+            'forwarder': forwarder,
+          }),
+          'srv',
+          'vc',
+        );
+
+    test('answers every refusal, its failure ladder spent or not', () async {
+      final vc = await watching();
+      for (final f in ['carol', 'erin', 'frank']) {
+        await assign(vc, f);
+      }
+      await pumpEventQueue();
+      expect(
+        [for (final w in api.watches) w['refused']],
+        ['carol', 'erin', 'frank'],
+        reason: 'a third refusal used to go unanswered, the sharer waiting',
+      );
+    });
+
+    test('a refusal leaves the forwarder it replaces', () async {
+      final vc = await watching();
+      await assign(vc, 'fwd-vps');
+      expect(api.attaches, ['fwd-vps']);
+      await assign(vc, 'carol');
+      await pumpEventQueue();
+      expect(
+        api.detaches,
+        ['fwd-vps'],
+        reason: 'the sharer took us off that branch when it named carol',
+      );
+      expect(api.watches.last['refused'], 'carol');
+    });
+
+    test('stops answering refusals past its cap', () async {
+      final vc = await watching();
+      final cap = VoiceChannelNotifier.maxAssignRefusals;
+      for (var i = 0; i <= cap; i++) {
+        await assign(vc, 'stranger$i');
+      }
+      await pumpEventQueue();
+      expect(api.watches.where((w) => w['refused'] != null).length, cap);
+      expect(
+        api.watches.last.keys,
+        isNot(contains('refused')),
+        reason: 'past the cap a refusal walks the failure ladder',
       );
     });
 
@@ -854,6 +948,7 @@ class _Api implements RustLibApi {
   final offers = <String>[];
   final watchRoutes = <String>[];
   final attaches = <String>[];
+  final detaches = <String>[];
   final registers = <String>[];
   final watches = <Map<String, dynamic>>[];
 
@@ -874,6 +969,7 @@ class _Api implements RustLibApi {
     required String payload,
   }) async {
     if (signalType == 'fwd_attach') attaches.add(forwarderPeerId);
+    if (signalType == 'fwd_detach') detaches.add(forwarderPeerId);
     if (signalType == 'fwd_stream_register') {
       registers.add(forwarderPeerId);
       events.add('register');

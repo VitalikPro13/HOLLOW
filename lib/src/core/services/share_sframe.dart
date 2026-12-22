@@ -121,3 +121,12 @@ String? shareSdpAnsweredLeg(String sdp) {
   }
   return null;
 }
+
+/// The sender-side cryptor name of our forwarder ingest leg to [forwarderId].
+///
+/// Apart from a direct leg's `screen:<peer>`: a viewer being promoted to
+/// forwarder holds both legs at once, and one name would let either leg's
+/// build take the other's cryptor off its live sender.
+/// Local bookkeeping only: voice keys are shared, the frame carries just the
+/// key index, and every receiver decrypts under `screen:<originator>`.
+String ingestCryptorName(String forwarderId) => 'ingest:$forwarderId';

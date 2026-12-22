@@ -91460,3 +91460,159 @@ async fn r4_planted_copies_give_way_to_the_answers_a_rebuild_proves() {
     }
     drop((o, a, m, relay, global_tmp));
 }
+
+// relay-with-a: a viewer's screen watch hands the sharer at most ONE refused
+// forwarder and never a list of the members it keeps relayed (HOL-SEC-237).
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other test
+async fn rwa_a_screen_watch_carries_one_refused_forwarder_and_no_relay_list() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+
+    let relay = MockRelay::new();
+
+    const O_MASTER: u8 = 173;
+    const J_MASTER: u8 = 183;
+    let o_master = NativeKeypair::from_secret_bytes(&seed_bytes(O_MASTER)).peer_id();
+    let j_master = NativeKeypair::from_secret_bytes(&seed_bytes(J_MASTER)).peer_id();
+
+    let mut o = spawn_node_with_friends(&relay, O_MASTER, O_MASTER, &[&j_master]).await;
+    let mut j = spawn_node_with_friends(&relay, J_MASTER, J_MASTER, &[&o_master]).await;
+    expect_dm_pair_ready(&relay, &o, &j, 15).await;
+
+    let server_id = create_server_and_wait(&mut o, "Refusal Server").await;
+    o.cmd_tx
+        .send(NodeCommand::CreateChannel {
+            server_id: server_id.clone(),
+            channel_id: crate::node::new_channel_id(&server_id),
+            name: "Voice".to_string(),
+            category: None,
+            channel_type: "voice".to_string(),
+        })
+        .await
+        .unwrap();
+    let mut voice_cid = None;
+    let made = wait_event(&mut o, std::time::Duration::from_secs(3), |ev| {
+        if let NetworkEvent::ChannelAdded { channel_id, channel_type, .. } = ev
+            && channel_type == "voice"
+        {
+            voice_cid = Some(channel_id.clone());
+            return true;
+        }
+        false
+    })
+    .await;
+    assert!(made, "owner should create a voice channel");
+    let voice_cid = voice_cid.expect("voice channel id");
+
+    j.cmd_tx
+        .send(NodeCommand::JoinServer { server_id: server_id.clone(), twitch_proof_json: None, nsfw_confirmed: false, owner_pin: None, join_key: invite_key(&server_id) })
+        .await
+        .unwrap();
+    let joined = wait_event(&mut j, std::time::Duration::from_secs(8), |ev| {
+        matches!(ev, NetworkEvent::ServerJoined { server_id: sid, .. } if *sid == server_id)
+    })
+    .await;
+    assert!(joined, "joiner should join the server");
+    expect_mls_group(&[&o, &j], &server_id, 10).await;
+
+    j.cmd_tx
+        .send(NodeCommand::VoiceChannelJoin { server_id: server_id.clone(), channel_id: voice_cid.clone() })
+        .await
+        .unwrap();
+    let o_saw_join = wait_event(&mut o, std::time::Duration::from_secs(4), |ev| {
+        matches!(ev, NetworkEvent::VoiceChannelJoined { channel_id, .. } if *channel_id == voice_cid)
+    })
+    .await;
+    assert!(o_saw_join, "owner must see the joiner enter the voice channel");
+    o.cmd_tx
+        .send(NodeCommand::VoiceChannelJoin { server_id: server_id.clone(), channel_id: voice_cid.clone() })
+        .await
+        .unwrap();
+    let j_saw_join = wait_event(&mut j, std::time::Duration::from_secs(4), |ev| {
+        matches!(ev, NetworkEvent::VoiceChannelJoined { channel_id, .. } if *channel_id == voice_cid)
+    })
+    .await;
+    assert!(j_saw_join, "joiner must see the owner enter the voice channel");
+    drain_events(&mut o);
+    drain_events(&mut j);
+
+    async fn watch_from_j(
+        j: &TestNode,
+        o: &mut TestNode,
+        server_id: &str,
+        voice_cid: &str,
+        o_master: &str,
+        extra: serde_json::Value,
+    ) -> serde_json::Value {
+        let mut payload = serde_json::json!({
+            "want": true, "viewer_width": 1920, "viewer_height": 1080,
+            "route": "direct_failed", "fwd_capable": false, "relay_private": false,
+        });
+        for (k, v) in extra.as_object().expect("extra keys") {
+            payload[k] = v.clone();
+        }
+        j.cmd_tx
+            .send(NodeCommand::VoiceChannelSendSignal {
+                server_id: server_id.to_string(),
+                channel_id: voice_cid.to_string(),
+                peer_id: o_master.to_string(),
+                signal_type: "screen_watch".to_string(),
+                payload: payload.to_string(),
+            })
+            .await
+            .unwrap();
+        let mut got = None;
+        let ok = wait_event(o, std::time::Duration::from_secs(4), |ev| {
+            if let NetworkEvent::VoiceChannelSignal { signal_type, payload, .. } = ev
+                && signal_type == "screen_watch"
+            {
+                got = Some(payload.clone());
+                return true;
+            }
+            false
+        })
+        .await;
+        assert!(ok, "sharer must receive the screen_watch");
+        serde_json::from_str(&got.expect("payload")).expect("valid json")
+    }
+
+    let ids: Vec<String> = (1..=3u8)
+        .map(|t| NativeKeypair::from_secret_bytes(&seed_bytes(t)).peer_id())
+        .collect();
+    let known = [
+        "want", "viewer_width", "viewer_height", "route", "fwd_capable",
+        "relay_private", "fwd_simulcast", "fwd_feed", "refused",
+    ];
+
+    // An older viewer's list and any other key it adds stay on its device's side
+    // of the node; the one refused forwarder arrives.
+    let w = watch_from_j(&j, &mut o, &server_id, &voice_cid, &o_master, serde_json::json!({
+        "relay_with": [ids[1], ids[2]],
+        "blocked": [ids[2]],
+        "refused": ids[0],
+    }))
+    .await;
+    assert_eq!(w["refused"], serde_json::json!(ids[0]), "the refusal must reach the sharer: {w}");
+    for key in w.as_object().expect("object").keys() {
+        assert!(known.contains(&key.as_str()), "the watch carried {key} to the sharer: {w}");
+    }
+    assert!(!w.to_string().contains(&ids[1]), "a relayed member reached the sharer: {w}");
+    assert_eq!(w["route"], serde_json::json!("direct_failed"));
+
+    // A refusal that names no peer is dropped, the watch itself still arrives.
+    let w = watch_from_j(&j, &mut o, &server_id, &voice_cid, &o_master, serde_json::json!({
+        "refused": "not a peer id",
+    }))
+    .await;
+    assert!(w.get("refused").is_none(), "a malformed refusal must not reach Dart: {w}");
+
+    // No refusal, no key.
+    let w = watch_from_j(&j, &mut o, &server_id, &voice_cid, &o_master, serde_json::json!({})).await;
+    assert!(w.get("refused").is_none(), "{w}");
+    assert!(w.get("relay_with").is_none(), "{w}");
+
+    drop((o, j, relay, global_tmp));
+}

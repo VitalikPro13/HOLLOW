@@ -123,7 +123,7 @@ Padding: `fromLTRB(HollowSpacing.sm + 2, HollowSpacing.md, HollowSpacing.sm, Hol
 
 `file:_AnimatedChannelTile` extends `StatelessWidget`. Props: `visible` (bool), `child` (Widget).
 
-Uses `AnimatedSize` with `HollowDurations.fast` and `HollowCurves.enter`. When `visible` is true, the child renders at natural height. When false, forces `SizedBox(height: 0)` containing `SizedBox.shrink()`. The `AnimatedSize` smoothly transitions the height to zero, creating a folding animation.
+Uses `_AnimatedHeight` (an `AnimatedSize` from the top edge) with `HollowDurations.fast` and `HollowCurves.enter`; under Reduce motion it returns the bare child, because an `AnimatedSize` at a zero duration resizes inside its own layout and trips a debug assert on every change. When `visible` is true, the child renders at natural height. When false, forces `SizedBox(height: 0)` containing `SizedBox.shrink()`. The `AnimatedSize` smoothly transitions the height to zero, creating a folding animation.
 
 Alignment is `Alignment.topCenter` so the collapse visually shrinks from the bottom.
 
@@ -162,7 +162,9 @@ This widget has significantly different behavior from text channel tiles:
 - `participants` -- `vcState.getParticipants(serverId, channelId)` returns the current set of peer IDs in this voice channel.
 
 **Leave detection:**
-Each build compares `_prevParticipants` with current `participants`. Any peer in `_prevParticipants` not in `participants` is added to `_leavingPeers`. The `visible` list is `[...participants, ..._leavingPeers]` so leaving peers remain in the tree during their fade-out animation.
+Each build compares `_prevParticipants` with current `participants`. Any peer in `_prevParticipants` not in `participants` is added to `_leavingPeers`, and every current participant is removed from it. The `visible` list follows `_order` (the order last drawn), keeping every id still a participant or still leaving, then appends new arrivals. A leaving row fades where it stood, and a peer back mid-fade keeps their place even though the room lists them last.
+
+**Trap (#211, fixed after 0.15.2):** a peer who rejoins before their fade-out finished must leave `_leavingPeers` at once. Before the fix they were listed twice under one `ValueKey` (a debug-only assert, silent in release), both rows faded, and the survivor sat at opacity 0: a blank gap holding the person's slot for as long as they stayed. Fades freeze while the sidebar still builds under an opaque route (the fullscreen call or share stage mutes its tickers), so a leave and rejoin while someone watched a share fullscreen was enough. A minimized window stops builds too, so it never saw the leave. `test/widget/vc_rejoin_row_visible_test.dart`.
 
 **Tap behavior:**
 - If already connected to this voice channel, tapping calls `onChannelSelected(channelId)` to select it in the main pane (for viewing voice channel text chat).
@@ -174,7 +176,7 @@ Each build compares `_prevParticipants` with current `participants`. Any peer in
 - Connected = the same flat `hollow.accentMuted` fill as a selected text channel.
 
 **Participant list:**
-Below the channel row, an `AnimatedSize` container (duration: `HollowDurations.normal`, `Curves.easeOutCubic`) holds a `Column` of `_AnimatedParticipantRow` widgets. The column is left-padded by `HollowSpacing.sm + 2 + 18 + HollowSpacing.sm` to align under the channel name (past the volume icon).
+Below the channel row, an `_AnimatedHeight` container (bare under Reduce motion) (duration: `HollowDurations.normal`, `Curves.easeOutCubic`) holds a `Column` of `_AnimatedParticipantRow` widgets. The column is left-padded by `HollowSpacing.sm + 2 + 18 + HollowSpacing.sm` to align under the channel name (past the volume icon).
 
 Each participant row has `ValueKey('vp-$peerId')` and passes `leaving: _leavingPeers.contains(peerId)`. When a leave animation completes, `onLeaveComplete` removes the peer from `_leavingPeers` via `setState()` (guarded by `mounted` check).
 
@@ -184,14 +186,14 @@ Each participant row has `ValueKey('vp-$peerId')` and passes `leaving: _leavingP
 
 `file:_AnimatedParticipantRow` extends `StatefulWidget` with `SingleTickerProviderStateMixin`. Props: `child`, `leaving` (bool), `onLeaveComplete` (nullable VoidCallback).
 
-Uses an `AnimationController` at `HollowDurations.fast` (zero under Reduce motion).
+Uses an `AnimationController` whose duration is set to `HollowDurations.fast` as each fade starts (zero under Reduce motion), so a live Reduce motion change reaches rows already on screen.
 
 **Init behavior:**
 - If `leaving` is true at init, the controller starts at 1.0 and reverses. When reverse completes, calls `onLeaveComplete`.
 - If not leaving, the controller forwards from 0.0 to 1.0 (fade in).
 
 **Update behavior:**
-When `leaving` transitions from false to true (via `didUpdateWidget`), starts reverse animation and calls `onLeaveComplete` when done.
+When `leaving` transitions from false to true (via `didUpdateWidget`), starts reverse animation and calls `onLeaveComplete` when done. When it transitions back to false (the peer returned mid-fade), it forwards from where it stopped; that cancels the reverse's `TickerFuture`, so the removal callback never fires for a peer who is back.
 
 Renders as `FadeTransition(opacity: _controller, child: child)`.
 

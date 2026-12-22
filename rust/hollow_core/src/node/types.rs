@@ -4331,6 +4331,12 @@ pub(crate) enum MessageEnvelope {
         /// to a branch head that advertised this. Absent (old client) = false.
         #[serde(default)]
         fwd_feed: bool,
+        /// The ONE peer forwarder of an assignment this viewer refuses (HOL-SEC-237),
+        /// sent with `route` "direct_failed" so an older sharer still walks its
+        /// ladder. It names no reason and no other member: the viewer's list of
+        /// members it keeps relayed never leaves its device. Empty = no refusal.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        refused: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target: Option<String>,
     },
@@ -6102,7 +6108,7 @@ mod screen_assign_route_tests {
             sid: "s".into(), cid: "c".into(), want: true,
             viewer_width: 2560, viewer_height: 1440,
             route: "relay".into(), fwd_capable: false, relay_private: false,
-            fwd_simulcast: false, fwd_feed: false,
+            fwd_simulcast: false, fwd_feed: false, refused: String::new(),
             target: None,
         };
         let json = serde_json::to_string(&env).unwrap();
@@ -6123,7 +6129,7 @@ mod screen_assign_route_tests {
             sid: "s".into(), cid: "c".into(), want: true,
             viewer_width: 1920, viewer_height: 1080,
             route: "direct".into(), fwd_capable: true, relay_private: true,
-            fwd_simulcast: true, fwd_feed: true,
+            fwd_simulcast: true, fwd_feed: true, refused: String::new(),
             target: None,
         };
         let json = serde_json::to_string(&env).unwrap();
@@ -6151,6 +6157,29 @@ mod screen_assign_route_tests {
             }
             other => panic!("unexpected variant: {other:?}"),
         }
+    }
+
+    /// HOL-SEC-237 (Option A, Dec 20): a watch never carries a viewer's list of
+    /// relayed members. Viewers 0.14.4 to 0.15.2 put one in their Dart payload as
+    /// `relay_with`; the envelope has no such field, so a frame naming it parses
+    /// and travels on without it. The one refused forwarder round-trips, and no
+    /// refusal leaves no key.
+    #[test]
+    fn screen_watch_drops_any_relay_list_and_carries_one_refusal() {
+        let wire = r#"{"t":"vc_screen_watch","sid":"s","cid":"c","want":true,"route":"direct_failed","relay_with":["12D3KooWAlice"],"blocked":["x"],"refused":"12D3KooWFwd"}"#;
+        let env = serde_json::from_str::<MessageEnvelope>(wire).unwrap();
+        let again = serde_json::to_value(&env).unwrap();
+        assert!(again.get("relay_with").is_none(), "{again}");
+        assert!(again.get("blocked").is_none(), "{again}");
+        assert_eq!(again["refused"], "12D3KooWFwd");
+
+        let none = r#"{"t":"vc_screen_watch","sid":"s","cid":"c","want":true}"#;
+        let env = serde_json::from_str::<MessageEnvelope>(none).unwrap();
+        match &env {
+            MessageEnvelope::VoiceChannelScreenWatch { refused, .. } => assert!(refused.is_empty()),
+            other => panic!("unexpected variant: {other:?}"),
+        }
+        assert!(serde_json::to_value(&env).unwrap().get("refused").is_none());
     }
 
     #[test]
