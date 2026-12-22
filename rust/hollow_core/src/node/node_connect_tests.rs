@@ -182,7 +182,7 @@ impl NodeTransport for Recording {
         for (k, v) in &req.headers {
             seen.push_str(&format!("\n{k}: {v}"));
         }
-        seen.push_str(&format!("\n{}?{}", req.path, req.query));
+        seen.push_str(&format!("\n{} {}?{}", req.method, req.path, req.query));
         self.1.lock().unwrap().push(seen.to_ascii_lowercase());
         self.0.send(req)
     }
@@ -265,4 +265,176 @@ fn s8_only_the_connect_path_sets_a_node_as_ours() {
     let reads = text("/src/node/storage_nodes.rs");
     let at = reads.find(site).unwrap();
     assert!(reads[at..].starts_with("OwnBody::Node { endpoint, key, removed: false } => "), "the store read only matches");
+}
+
+// -- e16-refback: a node of ours that does not know this device yet (R-SN-33) --
+
+use crate::identity::roster;
+use crate::node::node_offer::tests::kp;
+
+impl Recording {
+    fn posts(&self) -> Vec<String> {
+        self.1.lock().unwrap().iter().filter(|r| r.contains("post /admin/roster?")).cloned().collect()
+    }
+}
+
+/// A node at `endpoint` that `owner`'s first device claimed under `held`.
+async fn rb_claimed(endpoint: &str, seed: u8, owner: &Ident, held: &Roster) -> (Recording, NodeAddr) {
+    let nodes = Recording(FakeNodes::default(), Default::default());
+    let node = nodes.0.add(endpoint, seed, 0);
+    storage_nodes::claim(&nodes.0, &owner.d[0], &node.endpoint, &token(seed), held).await.unwrap();
+    (nodes, node)
+}
+
+/// The person's press, the compare included.
+async fn rb_press(nodes: &dyn NodeTransport, dev: &NativeKeypair, r: &Roster, node: &NodeAddr) -> Result<NodeAddr, ConnectRefused> {
+    probe(nodes, &node.endpoint, now()).await.unwrap();
+    connect(nodes, dev, r, &node.endpoint, &id_of(node), "", now()).await
+}
+
+/// `held` with `f` taken in by the phrase: admitted beside the others, or alone.
+fn rb_by_phrase(me: &Ident, held: &Roster, f: &NativeKeypair, alone: bool) -> Roster {
+    let mut r = held.clone();
+    r.add_consent(roster::sign_consent(f, &me.master()));
+    let (rec, admit) = if alone {
+        (Some(roster::sign_recovery(&me.m, &me.r, now(), &[f.peer_id()], true)), None)
+    } else {
+        (None, Some(roster::sign_phrase_admit(&me.m, &me.r, now(), &f.peer_id())))
+    };
+    r.add_phrase_statement(&roster::r_pub_of(&me.r), rec, admit).unwrap();
+    r
+}
+
+/// A device the phrase took in connects the node its lost sibling claimed, with no token:
+/// the node is shown only the statements that count this device, once, and judges them. A
+/// recovery that dropped the lost device drops it at the node too.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn e16rb_a_restored_device_connects_its_own_node_without_a_token() {
+    let _g = guard();
+    let me = Ident::new(100, 3);
+    let held = me.roster();
+    let f = kp(109);
+    for alone in [false, true] {
+        let (nodes, node) = rb_claimed("https://back.rb.example.com/", 110, &me, &held).await;
+        let ours = rb_by_phrase(&me, &held, &f, alone);
+        assert_eq!(rb_press(&nodes, &f, &ours, &node).await, Ok(node.clone()), "alone={alone}");
+        assert!(nodes.0.counts(&node.endpoint, &f.peer_id()), "the node counts it now");
+        assert_eq!(nodes.0.counts(&node.endpoint, &me.dev(0)), !alone, "alone={alone}: the lost device");
+        let posts = nodes.posts();
+        assert_eq!(posts.len(), 1, "shown once");
+        for d in [me.dev(1), me.dev(2)] {
+            assert!(!posts[0].contains(&d.to_ascii_lowercase()), "a device its own statements do not name was shown");
+        }
+        assert_eq!(rb_press(&nodes, &f, &ours, &node).await, Ok(node.clone()), "and connects again");
+        assert_eq!(nodes.posts().len(), 1, "a node that serves us is shown nothing");
+    }
+}
+
+/// Another identity's node, typed and confirmed by mistake: refused, unchanged, and shown
+/// nothing of our roster.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn e16rb_a_strangers_claimed_node_is_never_shown_our_devices() {
+    let _g = guard();
+    let (me, them) = (Ident::new(112, 2), Ident::new(118, 1));
+    let (nodes, node) = rb_claimed("https://theirs.rb.example.com/", 124, &them, &them.roster()).await;
+    assert_eq!(rb_press(&nodes, &me.d[0], &me.roster(), &node).await, Err(ConnectRefused::NotOurs));
+    assert!(nodes.posts().is_empty(), "our roster went to a stranger's node");
+    assert!(nodes.0.counts(&node.endpoint, &them.dev(0)) && !nodes.0.counts(&node.endpoint, &me.dev(0)), "and it stays theirs");
+    let sent = nodes.1.lock().unwrap();
+    for id in [me.master(), me.dev(1)] {
+        assert!(sent.iter().all(|r| !r.contains(&id.to_ascii_lowercase())), "{id} was named to it");
+    }
+}
+
+/// A device our node removed, whose own copy of the roster never heard of it, and one that
+/// only asked to join: neither gets the node, and the second sends nothing.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn e16rb_a_removed_or_waiting_device_never_connects_our_node() {
+    let _g = guard();
+    let me = Ident::new(130, 2);
+    let mut removed = me.roster();
+    me.remove(&mut removed, 0, 1);
+    let (nodes, node) = rb_claimed("https://removed.rb.example.com/", 136, &me, &removed).await;
+    assert!(me.roster().authority().counts(&me.dev(1)), "premise: its own copy still counts it");
+    assert_eq!(rb_press(&nodes, &me.d[1], &me.roster(), &node).await, Err(ConnectRefused::NotOurs));
+    assert_eq!(nodes.posts().len(), 1, "the node judged it, once");
+    assert!(!nodes.0.counts(&node.endpoint, &me.dev(1)));
+
+    let p = kp(139);
+    let mut waiting = me.roster();
+    waiting.add_consent(roster::sign_consent(&p, &me.master()));
+    waiting.add_pending(roster::sign_pending(&me.m, &waiting.base(), &p.peer_id()));
+    let (nodes, node) = rb_claimed("https://waiting.rb.example.com/", 137, &me, &me.roster()).await;
+    assert_eq!(rb_press(&nodes, &p, &waiting, &node).await, Err(ConnectRefused::NotOurs));
+    assert!(nodes.posts().is_empty(), "a device its own roster does not count sends nothing");
+    assert!(!nodes.0.counts(&node.endpoint, &p.peer_id()));
+}
+
+/// Answers `req` matching `method` on `/admin/roster` with a fixed reply.
+struct Fixed(Recording, &'static str, u16, &'static str);
+
+impl NodeTransport for Fixed {
+    fn send(&self, req: storage_nodes::NodeRequest) -> storage_nodes::NodeFuture<'_> {
+        if req.method == self.1 && req.path == "/admin/roster" {
+            let (status, body) = (self.2, self.3.as_bytes().to_vec());
+            drop(self.0.send(req));
+            return Box::pin(async move { Ok(storage_nodes::NodeReply { status, headers: Vec::new(), body }) });
+        }
+        self.0.send(req)
+    }
+}
+
+/// One press shows the statements at most once, whatever the node answers, and only to the
+/// key the person compared; a node too busy to judge them is a failure, not someone else's.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn e16rb_a_press_shows_our_statements_once_and_only_to_the_compared_key() {
+    let _g = guard();
+    let me = Ident::new(142, 1);
+    let f = kp(148);
+    let ours = rb_by_phrase(&me, &me.roster(), &f, false);
+    let (nodes, node) = rb_claimed("https://stuck.rb.example.com/", 149, &me, &me.roster()).await;
+    let stuck = Fixed(nodes, "GET", 403, r#"{"error":"not_counted"}"#);
+    assert_eq!(rb_press(&stuck, &f, &ours, &node).await, Err(ConnectRefused::NotOurs), "a second no");
+    assert_eq!(stuck.0.posts().len(), 1, "never asked in a loop");
+
+    let (nodes, node) = rb_claimed("https://busy.rb.example.com/", 150, &me, &me.roster()).await;
+    let busy = Fixed(nodes, "POST", 429, r#"{"error":"slow_down"}"#);
+    assert!(matches!(rb_press(&busy, &f, &ours, &node).await, Err(ConnectRefused::Failed(_))));
+
+    // Compared under one key, answered by another: nothing leaves.
+    let (nodes, node) = rb_claimed("https://swapped.rb.example.com/", 151, &me, &me.roster()).await;
+    probe(&nodes, &node.endpoint, now()).await.unwrap();
+    nodes.0.add(&node.endpoint, 152, 0);
+    storage_nodes::claim(&nodes.0, &me.d[0], &node.endpoint, &token(152), &me.roster()).await.unwrap();
+    assert_eq!(connect(&nodes, &f, &ours, &node.endpoint, &id_of(&node), "", now()).await, Err(ConnectRefused::KeyMoved));
+    assert!(nodes.posts().is_empty(), "shown to a key nobody compared");
+}
+
+/// Only the person's Connect shows a node our statements: `show_device` has one caller,
+/// `connect` one, `spawn_connect` one, the command the dialog sends.
+#[test]
+fn e16rb_only_the_connect_press_shows_a_node_our_statements() {
+    let mut files = Vec::new();
+    sources(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
+    let callers = |site: &str| -> Vec<(String, usize)> {
+        let mut found: Vec<_> = files
+            .iter()
+            .map(|(n, t)| (n.split("/src/").last().unwrap_or(n).to_string(), t.split("#[cfg(test)]\nmod ").next().unwrap_or(t)))
+            .filter(|(n, _)| !n.ends_with("_tests.rs") && !n.contains("test_harness"))
+            .map(|(n, t)| (n, t.matches(site).count() - t.matches(&format!("fn {site}")).count()))
+            .filter(|(_, c)| *c > 0)
+            .collect();
+        found.sort();
+        found
+    };
+    assert_eq!(callers("show_device("), [("node/node_connect.rs".to_string(), 1)]);
+    assert_eq!(callers("node_connect::connect("), [("node/node_offer_wire.rs".to_string(), 1)]);
+    assert_eq!(callers("spawn_connect("), [("node/node_offer_wire.rs".to_string(), 1)]);
+    let wire = files.iter().find(|(n, _)| n.ends_with("/node/node_offer_wire.rs")).map(|(_, t)| t.as_str()).unwrap();
+    let arm = wire.find("NodeCommand::NodeConnect {").expect("the command's arm");
+    assert!(wire[arm..].find("spawn_connect(").is_some_and(|at| at < 600), "spawned by the dialog's command");
 }

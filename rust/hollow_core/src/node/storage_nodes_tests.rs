@@ -85,6 +85,8 @@ impl FakeNodes {
             ("GET", "/admin/roster") => {
                 return Ok(match node.auth.judge(&r, now) {
                     Ok(_) => answer(200, serde_json::to_vec(node.auth.roster().unwrap()).unwrap()),
+                    // As hollow-blobd words it: connect acts on this very code.
+                    Err(crate::node::hbp_auth::Refusal::NotCounted) => answer(403, r#"{"error":"not_counted"}"#),
                     Err(e) => answer(403, format!("{e:?}")),
                 });
             }

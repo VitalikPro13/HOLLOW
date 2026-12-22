@@ -124,7 +124,7 @@ fn a_partial_holder_serves_from_x_and_says_so() {
     assert_eq!(above.held_from, None, "a stretch above X says nothing of it");
     // A catch-up reaching below X starts at X and says so; one above it does not.
     let mut book = DmChangeAsks::default();
-    let req = FriendAsk { since: T0, both: true, gap: None, changes: None, changes_after: None, gap_after: None, ask: Some(7), newest_first: false, limit: None, until: None };
+    let req = FriendAsk { since: T0, both: true, gap: None, changes: None, changes_after: None, gap_after: None, ask: Some(7), newest_first: false, limit: None, until: None, refs: Vec::new() };
     let pages = dm_sync::answer_friend(&s, &mut book, "a-dev", &b(), &req, Instant::now()).pages;
     let MessageEnvelope::DmSyncBatch { messages, held_from, total, .. } = &pages[0] else { panic!("a DM page") };
     assert_eq!(messages.first().and_then(|m| m.mid.clone()), Some(mid(201)));
@@ -379,6 +379,7 @@ fn a_sibling_fill_ask_serves_only_its_conversations_and_tails_serve_the_unnamed(
         per_convo_since: vec![(a(), 10)], gaps: HashMap::new(), changes: HashMap::new(), changes_after: HashMap::new(), gap_after: HashMap::new(),
         ask: Some(3), tails: false, limit: Some(50),
         desc: HashMap::from([(a(), DescCursor { since: -1, until: Some(RowCursor { ts: T0 + 100, mid: mid(100) }) })]),
+        refs: Vec::new(),
     };
     let pages = dm_sync::answer_sibling(&s, &mut book, "sib-dev", &me, &fill, Instant::now());
     assert_eq!(pages.len(), 1, "only the named conversation");

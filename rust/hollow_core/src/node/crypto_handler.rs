@@ -47,10 +47,10 @@ pub(crate) fn request_sibling_dm_backfill(
     let build = move || {
         let Ok(store) = crate::storage::MessageStore::lease(&path, &pass) else { return };
         let ask = super::dm_sync::dm_sibling_sync_request(&store, &mut super::dm_change_asks::BookAt(&path), &sibling, Instant::now());
-        if let HavenMessage::DmSiblingSyncRequest { per_convo_since, gaps, changes, .. } = &ask {
+        if let HavenMessage::DmSiblingSyncRequest { per_convo_since, gaps, changes, refs, .. } = &ask {
             hollow_log!(
-                "[HOLLOW-SYNC] Requesting sibling DM backfill from {sibling} ({} known convo(s), {} gap digest(s), {} change digest(s))",
-                per_convo_since.len(), gaps.len(), changes.len()
+                "[HOLLOW-SYNC] Requesting sibling DM backfill from {sibling} ({} known convo(s), {} gap digest(s), {} change digest(s), {} post(s) without their ref)",
+                per_convo_since.len(), gaps.len(), changes.len(), refs.len()
             );
         }
         super::olm_lane::carry(&ws_cmd_tx, &sibling, None, &ask, super::olm_lane::NoSession::Queue);

@@ -13670,15 +13670,15 @@ async fn handle_incoming_request_inner(
             }
         }
 
-        HavenMessage::DmSyncRequest { since_timestamp, both_directions, gap, changes, changes_after, gap_after, ask, newest_first, limit, until, until_mid } => {
+        HavenMessage::DmSyncRequest { since_timestamp, both_directions, gap, changes, changes_after, gap_after, ask, newest_first, limit, until, until_mid, refs } => {
             #[cfg(test)]
-            let (newest_first, limit, until) = if super::dm_history::acts_old(device_peer_id) { (false, None, None) } else { (newest_first, limit, until) };
+            let (newest_first, limit, until, refs) = if super::dm_history::acts_old(device_peer_id) { (false, None, None, Vec::new()) } else { (newest_first, limit, until, refs) };
             hollow_log!("[HOLLOW-SYNC] DmSyncRequest from {peer_str} since {since_timestamp} (both_directions={both_directions}, gap={}, changes={})", gap.is_some(), changes.is_some());
             let ask_key = (since_timestamp, both_directions, gap.clone());
             let req = super::dm_sync::FriendAsk {
                 since: since_timestamp, both: both_directions, gap,
                 changes: changes.map(|c| *c), changes_after: changes_after.map(|c| *c), gap_after: gap_after.map(|c| *c), ask,
-                newest_first, limit, until: until.map(|ts| (ts, until_mid.unwrap_or_default())),
+                newest_first, limit, until: until.map(|ts| (ts, until_mid.unwrap_or_default())), refs,
             };
             #[allow(unused_mut)]
             let mut answer = Box::pin(super::dm_sync::answer_friend_off_loop(db_path, db_passphrase, peer_str, local_peer_str, req)).await;
@@ -13713,12 +13713,12 @@ async fn handle_incoming_request_inner(
             }
         }
 
-        HavenMessage::DmSiblingSyncRequest { per_convo_since, gaps, changes, changes_after, gap_after, ask, tails, limit, desc } => {
+        HavenMessage::DmSiblingSyncRequest { per_convo_since, gaps, changes, changes_after, gap_after, ask, tails, limit, desc, refs } => {
             // Multi-device: a sibling device asks for our FULL DM history across ALL
             // conversations, both directions. Honoured ONLY for our own other device.
             #[cfg(test)]
-            let (tails, limit, desc) = if super::dm_history::acts_old(device_peer_id) { (false, None, HashMap::new()) } else { (tails, limit, desc) };
-            let req = super::dm_sync::SiblingAsk { per_convo_since, gaps, changes, changes_after, gap_after, ask, tails, limit, desc };
+            let (tails, limit, desc, refs) = if super::dm_history::acts_old(device_peer_id) { (false, None, HashMap::new(), Vec::new()) } else { (tails, limit, desc, refs) };
+            let req = super::dm_sync::SiblingAsk { per_convo_since, gaps, changes, changes_after, gap_after, ask, tails, limit, desc, refs };
             #[allow(unused_mut)]
             let mut pages = Box::pin(super::dm_sync::answer_sibling_off_loop(db_path, db_passphrase, peer_str, local_peer_str, req)).await;
             #[cfg(test)]

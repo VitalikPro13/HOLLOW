@@ -1118,7 +1118,16 @@ pub(crate) struct BlobBind<'a> {
     pub local_master: &'a str,
     /// The supplier is a counted device of `author` (the no-row branch needs it).
     pub from_author: bool,
+    /// The friend handing us back the ref of a post of ours (R-SN-27): it binds only to our
+    /// own row in the conversation with exactly them, and as LENT.
+    pub lender: Option<&'a str>,
 }
+
+/// `files.blob_lent`: the held ref is a friend's word no fetch has proven, so a ref from one of
+/// our own devices replaces it and nobody is served it.
+const BLOB_LENT: i64 = 1;
+/// `files.blob_lent`: a lent ref failed, so no friend's word is taken for this file again.
+const BLOB_LENT_FAILED: i64 = 2;
 
 /// A held blob ref and what it must bind to.
 pub(crate) struct BlobCandidate {
@@ -1140,6 +1149,25 @@ const SET_FILE_BLOB_RULE: &str = "file_id = ?2 AND context_type = 'dm'
                   WHERE m.message_id = ?4 AND m.blob_pin = ?6 AND m.hidden_at IS NULL
                     AND ((m.is_mine = 1 AND ?5 = ?7) OR (m.is_mine = 0 AND m.peer_id = ?5)))
          OR (?8 = 1 AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.message_id = ?4)))";
+
+/// A DM post whose storage-node ref this device lacks ([`MessageStore::dm_posts_without_ref`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MissingRef {
+    pub mid: String,
+    pub convo: String,
+    pub mine: bool,
+    /// A friend's word was taken already (held unproven, or failed): only our own devices help.
+    pub lent: bool,
+}
+
+/// `fid`'s ref and placement job go and no ref binds again.
+fn kill_blob(conn: &Connection, fid: &str) -> Result<(), String> {
+    conn.execute("UPDATE files SET blob_json = NULL, blob_dead = 1 WHERE file_id = ?1", params![fid])
+        .map_err(|e| e.to_string())?;
+    conn.execute("DELETE FROM blob_placements WHERE file_id = ?1 AND kind = 'place'", params![fid])
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
 
 /// Empty `fid`'s held 0.15 ref and its node-pinned mark (callers turn `secure_delete` on).
 fn erase_held_blob_ref(conn: &Connection, fid: &str) -> Result<(), String> {
@@ -2422,6 +2450,8 @@ impl MessageStore {
         // 1 = an over-limit DM card that landed only because a ref named it (`node_only`). NULL on
         // every older row: a card that never saw a ref keeps its peer pulls.
         migrate(conn, "ALTER TABLE files ADD COLUMN node_only INTEGER;");
+        // `BLOB_LENT` / `BLOB_LENT_FAILED`; NULL = the ref is its author's or our own word.
+        migrate(conn, "ALTER TABLE files ADD COLUMN blob_lent INTEGER;");
         ddl(conn, "blob_placements table",
             "CREATE TABLE IF NOT EXISTS blob_placements (
                 file_id   TEXT PRIMARY KEY,
@@ -11435,12 +11465,72 @@ impl MessageStore {
     /// only for the DM card of `fid` whose committed mid, author and size it names, never over
     /// a held or dead ref or an expired file, and only when the author's own v4 row for that mid
     /// (not hidden) pins exactly this ref, or, before any row exists, when the author supplies it.
+    /// A ref with a `lender` binds only over nothing, once, to our own row in the conversation
+    /// with them; anyone else's also takes the place of a lent one no fetch has proven.
     pub(crate) fn set_file_blob(&self, b: &BlobBind<'_>) -> Result<bool, String> {
+        let slot = match b.lender {
+            None => format!("blob_lent = NULL WHERE {SET_FILE_BLOB_RULE} AND (blob_json IS NULL OR blob_lent = {BLOB_LENT}) AND ?9 IS NULL"),
+            Some(_) => format!(
+                "blob_lent = {BLOB_LENT} WHERE {SET_FILE_BLOB_RULE} AND blob_json IS NULL AND blob_lent IS NULL
+                    AND EXISTS (SELECT 1 FROM messages m WHERE m.message_id = ?4 AND m.is_mine = 1 AND m.peer_id = ?9)"
+            ),
+        };
         let n = self.conn.execute(
-            &format!("UPDATE files SET blob_json = ?1 WHERE {SET_FILE_BLOB_RULE} AND blob_json IS NULL"),
-            params![b.json, b.fid, b.size as i64, b.mid, b.author, b.pin, b.local_master, b.from_author as i64],
+            &format!("UPDATE files SET blob_json = ?1, {slot}"),
+            params![b.json, b.fid, b.size as i64, b.mid, b.author, b.pin, b.local_master, b.from_author as i64, b.lender],
         ).map_err(|e| format!("Failed to set blob ref: {e}"))?;
         Ok(n > 0)
+    }
+
+    /// Whether `fid`'s held ref is a friend's word no fetch has proven.
+    pub(crate) fn file_blob_lent(&self, fid: &str) -> bool {
+        self.conn
+            .query_row("SELECT blob_lent FROM files WHERE file_id = ?1", params![fid], |r| r.get::<_, Option<i64>>(0))
+            .ok()
+            .flatten()
+            == Some(BLOB_LENT)
+    }
+
+    /// `fid`'s bytes came through its lent ref and hash to the file id: the ref is proven.
+    pub(crate) fn prove_lent_blob(&self, fid: &str) -> Result<(), String> {
+        self.conn
+            .execute(&format!("UPDATE files SET blob_lent = NULL WHERE file_id = ?1 AND blob_lent = {BLOB_LENT}"), params![fid])
+            .map(|_| ())
+            .map_err(|e| format!("Failed to prove a lent blob ref: {e}"))
+    }
+
+    /// Our DM file posts and their partners' held here over `over` bytes whose author pinned a
+    /// storage-node blob while this device holds neither the bytes nor a ref it can trust, as
+    /// (message id, conversation, ours, a lent ref is held or failed), newest first.
+    pub(crate) fn dm_posts_without_ref(&self, over: u64, limit: usize) -> Result<Vec<MissingRef>, String> {
+        let err = |e: rusqlite::Error| format!("dm_posts_without_ref: {e}");
+        let mut st = self
+            .conn
+            .prepare_cached(&format!(
+                "SELECT m.message_id, m.peer_id, m.is_mine, f.blob_lent IS NOT NULL
+                   FROM files f JOIN messages m ON m.message_id = f.message_id AND m.file_id = f.file_id
+                  WHERE f.context_type = 'dm' AND f.size_bytes > ?1 AND f.completed_at IS NULL
+                    AND (f.blob_json IS NULL OR f.blob_lent = {BLOB_LENT})
+                    AND f.blob_dead IS NULL AND f.expired_at IS NULL
+                    AND m.blob_pin IS NOT NULL AND m.hidden_at IS NULL
+                  ORDER BY m.timestamp DESC, m.message_id DESC LIMIT ?2"
+            ))
+            .map_err(err)?;
+        st.query_map(params![over as i64, limit as i64], |r| Ok(MissingRef { mid: r.get(0)?, convo: r.get(1)?, mine: r.get(2)?, lent: r.get(3)? }))
+            .map_err(err)?
+            .collect::<Result<_, _>>()
+            .map_err(err)
+    }
+
+    /// The DM row of `mid`, not deleted.
+    pub(crate) fn dm_row_of(&self, mid: &str) -> Option<StoredMessage> {
+        self.query_dm_messages(
+            &format!("SELECT {DM_MSG_COLS} FROM messages WHERE message_id = ?1 AND hidden_at IS NULL"),
+            &[&mid],
+            "dm_row_of",
+        )
+        .ok()?
+        .pop()
     }
 
     /// The held ref of `fid` with what it must bind to, unless it is dead or the file expired.
@@ -11467,13 +11557,34 @@ impl MessageStore {
 
     /// A ref failed as its author's fault: it and its placement job go, and none binds again.
     /// The node keeps the bytes; a deletion's tombstone stays (R-SN-32).
+    #[cfg(test)]
     pub(crate) fn kill_file_blob(&self, fid: &str) -> Result<(), String> {
+        in_write_tx(&self.conn, |conn| kill_blob(conn, fid))
+    }
+
+    /// Strip `fid`'s held ref when `failed` says it is the one that failed: for good
+    /// ([`kill_blob`]), or a lent one alone, whose lender is not heard again for this file.
+    pub(crate) fn strip_file_blob(&self, fid: &str, failed: impl FnOnce(&str) -> bool) -> Result<crate::node::blob_ref::Stripped, String> {
+        use crate::node::blob_ref::Stripped;
         in_write_tx(&self.conn, |conn| {
-            conn.execute("UPDATE files SET blob_json = NULL, blob_dead = 1 WHERE file_id = ?1", params![fid])
+            let held: Option<(zeroize::Zeroizing<String>, Option<i64>)> = conn
+                .query_row("SELECT blob_json, blob_lent FROM files WHERE file_id = ?1 AND blob_json IS NOT NULL", params![fid], |r| {
+                    Ok((zeroize::Zeroizing::new(r.get(0)?), r.get(1)?))
+                })
+                .optional()
                 .map_err(|e| e.to_string())?;
-            conn.execute("DELETE FROM blob_placements WHERE file_id = ?1 AND kind = 'place'", params![fid])
-                .map_err(|e| e.to_string())?;
-            Ok(())
+            match held {
+                Some((json, lent)) if failed(&json) => {
+                    if lent != Some(BLOB_LENT) {
+                        kill_blob(conn, fid)?;
+                        return Ok(Stripped::Dead);
+                    }
+                    conn.execute("UPDATE files SET blob_json = NULL, blob_lent = ?2 WHERE file_id = ?1", params![fid, BLOB_LENT_FAILED])
+                        .map_err(|e| e.to_string())?;
+                    Ok(Stripped::Lent)
+                }
+                _ => Ok(Stripped::Replaced),
+            }
         })
     }
 

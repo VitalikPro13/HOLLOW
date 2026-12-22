@@ -163,7 +163,7 @@ impl Fix {
             .expect("row");
         let json = serde_json::to_string(&r).expect("json");
         let bound = w.store.set_file_blob(&BlobBind {
-            fid: &fid, json: &json, size: o.size, mid: MID, author: &author, pin: &pin, local_master: &me, from_author: true,
+            fid: &fid, json: &json, size: o.size, mid: MID, author: &author, pin: &pin, local_master: &me, from_author: true, lender: None,
         });
         assert_eq!(bound, Ok(true), "the ref binds");
         assert!(super::super::blob_ref::bound_blob(&w.store, &me, &fid).is_some());
@@ -1471,4 +1471,135 @@ async fn s9_a_home_network_node_leaves_an_ordinary_card_to_the_peers() {
     t.ask(&f, NodeLeg::Home { generation: node_gen(&f.author) }, false);
     t.upsert(&f, false).await;
     assert!(t.peer_asked(&f), "the online friend is asked");
+}
+
+// ── a post's ref handed back by the friend it went to (e16-refback, R-SN-27) ──
+
+impl Fix {
+    fn held_ref(&self) -> BlobRef {
+        super::super::blob_ref::bound_blob(&self.w.store, &self.ctx.local_master, &self.fid).expect("bound")
+    }
+
+    /// `r` arrives for our own post by catch-up from the device `from`; the slot is emptied
+    /// first when `fresh`, as on a device that never held one.
+    fn hand_back(&self, from: &str, r: &BlobRef, fresh: bool) {
+        if fresh {
+            super::super::blob_ref::tests::empty_slot(&self.w.store, &self.fid);
+        }
+        let sha = super::super::file_commit::sha256_hex(&self.data);
+        let card = crate::node::types::SyncFileMetaItem {
+            dev: None, vm: None, blob: Some(Box::new(r.clone())), fid: self.fid.clone(), name: "clip.mp4".into(), ext: "mp4".into(),
+            mime: "video/mp4".into(), size: r.size, img: false, w: None, h: None, mid: Some(MID.into()), ts: 1,
+            sender: self.ctx.local_master.clone(), vthumb: None, thumb: None, sha256: Some(sha),
+        };
+        super::super::blob_ref::ingest_synced(&self.w.store, &self.ctx.local_master, from, &card);
+    }
+
+    fn lent(&self) -> bool {
+        self.w.store.file_blob_lent(&self.fid)
+    }
+
+    fn index_gets(&self) -> usize {
+        self.raw.requests.lock().unwrap().iter().filter(|l| l.contains(".idx")).count()
+    }
+}
+
+/// A true ref from the friend fills from our own node, and its bytes make it ours.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e16rb_a_handed_back_ref_fills_from_our_own_node_and_is_proven_by_its_bytes() {
+    let mut f = Fix::new(Opts { whose: Whose::Ours, ..Opts::default() }).await;
+    let good = f.held_ref();
+    f.hand_back(&f.friend.dev(0), &good, true);
+    assert!(f.bound() && f.lent(), "premise: held on the friend's word");
+    assert!(f.plan().expect("a plan").target.own, "our own node");
+    assert_eq!(f.fill().await, Outcome::Complete);
+    let path = f.completed_event().expect("completed");
+    assert!(super::super::at_rest::read_all(Path::new(&path)).unwrap() == f.data);
+    assert!(f.bound() && !f.lent(), "the bytes proved it");
+}
+
+/// A false ref (another key or nonce prefix under the same blob id, which our post's pin
+/// cannot tell apart) costs one look at the index: no byte of a file, no card shown broken, and
+/// neither the friend's next try nor our own device's true ref is confused by it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e16rb_a_false_handed_back_ref_costs_one_fetch_and_no_more() {
+    for nonce in [false, true] {
+        let mut f = Fix::new(Opts { whose: Whose::Ours, ..Opts::default() }).await;
+        let good = f.held_ref();
+        let mut bad = good.clone();
+        if nonce {
+            bad.nonce = "77".repeat(8);
+        } else {
+            bad.key = zeroize::Zeroizing::new("77".repeat(32));
+        }
+        f.hand_back(&f.friend.dev(0), &bad, true);
+        assert!(f.lent(), "premise: it binds until it is tried");
+        assert_eq!(f.fill().await, Outcome::NoPlan(NoPlan::NoRef), "a friend's lie is no broken file");
+        assert!(!f.dead() && !f.bound() && !f.partial_any());
+        assert_eq!((f.blob_gets(), f.index_gets()), (0, 1), "one look at the index");
+        assert!(f.completed_event().is_none());
+        for r in [&bad, &good] {
+            f.hand_back(&f.friend.dev(0), r, false);
+            assert!(!f.bound(), "the friend is not heard again for this file");
+        }
+        f.hand_back(&f.w.me.dev(0), &good, false);
+        assert!(!f.lent(), "our own device's word");
+        assert_eq!(f.fill().await, Outcome::Complete, "and the file opens");
+    }
+}
+
+/// Bytes that are another file than our post names are never shown, whoever's ref led there;
+/// on a friend's word the file is not dead for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e16rb_a_handed_back_ref_to_other_bytes_never_completes() {
+    let mut f = Fix::new(Opts { whose: Whose::Ours, other_bytes: true, ..Opts::default() }).await;
+    let r = f.held_ref();
+    f.hand_back(&f.friend.dev(0), &r, true);
+    assert_eq!(f.fill().await, Outcome::NoPlan(NoPlan::NoRef));
+    assert!(f.completed_event().is_none() && !f.partial_any());
+    assert!(!super::super::file_handler::file_bytes_on_disk(&f.w.store, &f.fid));
+    assert!(!f.dead() && !f.bound());
+}
+
+/// Our own device's ref lands while the fill of a friend's false one runs: the end of that
+/// fill leaves it alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e16rb_a_late_failure_of_a_lent_ref_never_strips_ours() {
+    let f = Fix::new(Opts { whose: Whose::Ours, other_bytes: true, ..Opts::default() }).await;
+    let r = f.held_ref();
+    f.hand_back(&f.friend.dev(0), &r, true);
+    let (fid, tag) = (f.fid.clone(), part_tag(&r));
+    let part = partial_path(&fid, &tag, "mp4");
+    let other_key = BlobRef { key: zeroize::Zeroizing::new("55".repeat(32)), ..r.clone() };
+    let other_nonce = BlobRef { nonce: "55".repeat(8), ..r.clone() };
+    for ours in [other_key, other_nonce] {
+        f.hand_back(&f.w.me.dev(0), &ours, true);
+        assert_eq!(f.held_ref(), ours, "premise: ours took its place");
+        assert_eq!(strip(&f.ctx, &fid, &tag, &part, "late"), Outcome::NoPlan(NoPlan::NoRef));
+        assert_eq!(f.held_ref(), ours);
+    }
+}
+
+/// The ref names a node the friend runs, one we even accepted for the friend's own files: our
+/// post is still only ever asked of the node OUR settings name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e16rb_a_handed_back_ref_never_leads_to_another_node() {
+    let f = Fix::new(Opts { whose: Whose::Ours, ..Opts::default() }).await;
+    let me = f.ctx.local_master.clone();
+    let theirs = off::addr(7);
+    let t = off::now();
+    let offer = node_offer::sign_offer(&f.friend.d[0], &f.friend.master(), &me, t, Some(theirs.clone()));
+    node_offer::ingest_offer(&f.w.store, &me, &f.friend.dev(0), &offer, t);
+    node_offer::record_own_choice(&f.w.store, &node_offer::sign_choice(&f.w.me.d[0], &me, &f.friend.master(), &offer, true, t + 1));
+    let id = theirs.node_id().unwrap();
+    assert!(node_offer::usable(&f.w.store, &me, &f.friend.master(), &id).is_some(), "premise: we do use the friend's node for its files");
+    let good = f.held_ref();
+    let named = BlobRef { nodes: vec![id.clone()], ..good.clone() };
+    f.hand_back(&f.friend.dev(0), &named, true);
+    assert!(f.lent(), "premise: it binds");
+    assert_eq!(f.plan().err(), Some(NoPlan::NoNode), "the friend's node was planned for our own post");
+    // Naming both leads to ours.
+    let both = BlobRef { nodes: vec![id, f.addr.node_id().unwrap()], ..good };
+    f.hand_back(&f.w.me.dev(0), &both, false);
+    assert_eq!(f.plan().expect("a plan").target.addr, f.addr);
 }

@@ -270,7 +270,7 @@ fn row(s: &MessageStore, mid: &str, author_peer: &str, mine: bool, pin: Option<&
 }
 
 fn bind<'a>(r: &'a BlobRef, json: &'a str, pin: &'a str, fid: &'a str, author: &'a str, from_author: bool) -> BlobBind<'a> {
-    BlobBind { fid, json, size: r.size, mid: MID, author, pin, local_master: ME, from_author }
+    BlobBind { fid, json, size: r.size, mid: MID, author, pin, local_master: ME, from_author, lender: None }
 }
 
 #[test]
@@ -380,7 +380,7 @@ fn s5_set_file_blob_is_one_statement_across_two_handles() {
                 barrier.wait();
                 // A busy database is retried, as the node's lease would.
                 for _ in 0..50 {
-                    match s.set_file_blob(&BlobBind { fid: &fid, json: &json, size: r.size, mid: MID, author: AUTHOR, pin: &pin, local_master: ME, from_author: true }) {
+                    match s.set_file_blob(&BlobBind { fid: &fid, json: &json, size: r.size, mid: MID, author: AUTHOR, pin: &pin, local_master: ME, from_author: true, lender: None }) {
                         Ok(done) => return done,
                         Err(_) => std::thread::sleep(std::time::Duration::from_millis(5)),
                     }
@@ -583,7 +583,7 @@ fn s5_a_dead_blob_never_binds_again() {
     card(&s, "fid1", r.size, MID, AUTHOR);
     row(&s, MID, AUTHOR, false, Some(&pin));
     assert!(s.set_file_blob(&bind(&r, &json, &pin, "fid1", AUTHOR, false)).unwrap());
-    strip_blob(&s, "fid1", "test");
+    assert_eq!(strip_blob(&s, "fid1", &crate::node::blob_fill::part_tag(&r), "test"), Stripped::Dead);
     assert_eq!(bound_blob(&s, ME, "fid1"), None);
     assert!(!s.set_file_blob(&bind(&r, &json, &pin, "fid1", AUTHOR, true)).unwrap(), "a dead file takes no ref again");
 }
@@ -612,7 +612,7 @@ fn s5_storage_migrates_an_old_db() {
         s.conn_for_test()
             .execute_batch(
                 "ALTER TABLE files DROP COLUMN blob_json; ALTER TABLE files DROP COLUMN blob_dead;
-                 ALTER TABLE files DROP COLUMN node_only; DROP TABLE blob_placements;",
+                 ALTER TABLE files DROP COLUMN node_only; ALTER TABLE files DROP COLUMN blob_lent; DROP TABLE blob_placements;",
             )
             .unwrap();
     }
@@ -624,6 +624,7 @@ fn s5_storage_migrates_an_old_db() {
     assert!(s.blob_placement("fid1").is_none());
     assert!(s.set_own_file_blob("fid1", "{}", "aa", b"i").unwrap(), "the new columns and table exist");
     assert!(!node_only(&s, "fid1"), "an old row is no node-only card");
+    assert!(!s.file_blob_lent("fid1"), "and its ref is nobody's loan");
 }
 
 #[test]
@@ -677,9 +678,16 @@ fn s5_a_held_ref_is_never_replaced() {
 
 #[test]
 fn s5_only_the_author_or_we_supply_a_ref() {
-    assert!(may_supply(AUTHOR, AUTHOR, ME), "the author's own devices");
-    assert!(may_supply(ME, AUTHOR, ME), "our own devices");
-    assert!(!may_supply("12D3KooWThird", AUTHOR, ME), "a third friend, even one our roster counts");
+    for c in [Carrier::Header, Carrier::Synced, Carrier::Held] {
+        assert_eq!(may_supply(AUTHOR, AUTHOR, ME, c), Some(Supplier::Author), "the author's own devices");
+        assert_eq!(may_supply(ME, AUTHOR, ME, c), Some(Supplier::Ours), "our own devices");
+        assert_eq!(may_supply(ME, ME, ME, c), Some(Supplier::Author), "our own devices, for our own post");
+        assert_eq!(may_supply("12D3KooWThird", AUTHOR, ME, c), None, "a third friend, even one our roster counts");
+    }
+    // R-SN-27: a post of ours, handed back by catch-up alone.
+    assert_eq!(may_supply(AUTHOR, ME, ME, Carrier::Synced), Some(Supplier::Partner));
+    assert_eq!(may_supply(AUTHOR, ME, ME, Carrier::Header), None, "never by a header of theirs");
+    assert_eq!(may_supply(AUTHOR, ME, ME, Carrier::Held), None, "nor one 0.15 held");
 }
 
 #[test]
@@ -909,6 +917,7 @@ fn s5_a_gap_page_carries_the_ref_for_the_device_that_asked() {
         tails: false,
         limit: None,
         desc: std::collections::HashMap::new(),
+        refs: Vec::new(),
     };
     let pages = crate::node::dm_sync::answer_sibling(s, &mut DmChangeAsks::default(), &w.me.dev(1), &me, &ask, std::time::Instant::now());
     let card = pages.iter().find_map(|p| match p {
@@ -959,6 +968,7 @@ fn e16cu_a_newest_first_page_carries_the_ref_for_the_device_that_asked() {
         let ask = SiblingAsk {
             per_convo_since: Vec::new(), gaps: HashMap::new(), changes: HashMap::new(), changes_after: HashMap::new(),
             gap_after: HashMap::new(), ask: Some(7), tails, limit: None, desc,
+            refs: Vec::new(),
         };
         card_of(answer_sibling(s, &mut DmChangeAsks::default(), &w.me.dev(1), &me, &ask, std::time::Instant::now()))
     };
@@ -969,7 +979,7 @@ fn e16cu_a_newest_first_page_carries_the_ref_for_the_device_that_asked() {
     let friend = || {
         let ask = FriendAsk {
             since: -1, both: true, gap: None, changes: None, changes_after: None, gap_after: None, ask: Some(8),
-            newest_first: true, limit: None, until: None,
+            newest_first: true, limit: None, until: None, refs: Vec::new(),
         };
         card_of(answer_friend(s, &mut DmChangeAsks::default(), &p1.dev(0), &me, &ask, std::time::Instant::now()).pages)
     };
@@ -1032,4 +1042,282 @@ fn live_offer(s: &MessageStore, w: &crate::node::node_offer::tests::World, frien
     let offer = no::sign_offer(&w.me.d[0], &me, friend, off::now(), Some(node));
     no::record_sent_offer(s, &offer);
     offer
+}
+
+// -- e16-refback: a post's ref handed back to its author (R-SN-27) --
+
+/// `fid`'s card as on a device no ref ever reached.
+pub(crate) fn empty_slot(s: &MessageStore, fid: &str) {
+    s.conn_for_test().execute("UPDATE files SET blob_json = NULL WHERE file_id = ?1", [fid]).unwrap();
+}
+
+/// A large DM post of `author` between us and `partner`, its card and its row with the pin.
+fn rb_dm(s: &MessageStore, me: &str, partner: &str, mid: &str, mine: bool) -> (String, BlobRef) {
+    let size = crate::node::file_transfer::DEFAULT_MAX_FILE_SIZE + 1;
+    let author = if mine { me } else { partner };
+    let fid = committed_card(s, author, mid, size, partner);
+    let r = sized_ref(size);
+    s.insert(partner, "[file:x]", mine, 2, Some("sig"), Some("pk"), Some(mid), None, Some(&fid), Some(2_000), None, RowV4::new(Some(&r.pin().unwrap()), None))
+        .unwrap();
+    (fid, r)
+}
+
+fn rb_served(s: &MessageStore, me: &str, partner: &str, mid: &str, to: &str) -> Option<BlobRef> {
+    let msg = s.dm_row_of(mid).expect("the row");
+    assert_eq!(msg.peer_id, partner);
+    let file = s.get_file_metadata(msg.file_id.as_deref().unwrap()).unwrap().unwrap();
+    serve_for(s, me, &file, &msg, to).map(|r| *r)
+}
+
+/// The friend's side: the ref of a post goes back to its author's own counted devices and to
+/// nobody else: not a device that only waited seven days, a removed one, the bare master key,
+/// another friend, or the author of another conversation, and never for a channel's card.
+#[test]
+fn e16rb_a_ref_goes_back_only_to_a_counted_device_of_the_posts_author() {
+    use crate::identity::roster::{sign_consent, sign_pending};
+    use crate::node::node_offer::tests::{kp, now, Ident};
+    let _g = crate::node::node_offer::tests::guard();
+    let (author, other) = (Ident::new(10, 3), Ident::new(50, 1));
+    let w = identity_world(&[&author, &other]);
+    let (s, me, a) = (&w.store, w.me.master(), author.master());
+    // Device 1 is removed; `p` joined by the seven quiet days alone.
+    let (mut r, p) = (author.roster(), kp(19));
+    author.remove(&mut r, 0, 1);
+    r.add_consent(sign_consent(&p, &a));
+    r.add_pending(sign_pending(&author.m, &r.base(), &p.peer_id()));
+    crate::node::roster_book::merge_for_test(s, &r, &me, &w.me.dev(0));
+    s.set_roster_seen(&a, &r.base(), &p.peer_id(), now() - 8 * 24 * 60 * 60 * 1000).unwrap();
+    crate::node::roster_book::merge_for_test(s, &r, &me, &w.me.dev(0));
+    assert_eq!(crate::node::resolver::resolve(&p.peer_id()), a, "premise: our fold places the device that waited");
+
+    let mid = "a1".repeat(16);
+    let (fid, r) = rb_dm(s, &me, &a, &mid, false);
+    ingest_synced(s, &me, &author.dev(0), &synced(&fid, &a, r.size, &r));
+    assert!(bound_blob(s, &me, &fid).is_some(), "premise: we hold the author's ref");
+    let to = |d: &str| rb_served(s, &me, &a, &mid, d);
+    assert_eq!(to(&author.dev(0)).as_ref(), Some(&r), "the author's own device");
+    assert_eq!(to(&author.dev(2)).as_ref(), Some(&r), "any its identity counts");
+    assert_eq!(to(&author.dev(1)), None, "a removed device");
+    assert_eq!(to(&p.peer_id()), None, "a device that only waited");
+    assert_eq!(to(&a), None, "the bare master key");
+    assert_eq!(to(&other.dev(0)), None, "another friend");
+    assert_eq!(to(&w.me.dev(1)).as_ref(), Some(&r), "our own device still");
+
+    // The other friend's own post is not this author's.
+    let mid2 = "a2".repeat(16);
+    let (fid2, r2) = rb_dm(s, &me, &other.master(), &mid2, false);
+    ingest_synced(s, &me, &other.dev(0), &synced(&fid2, &other.master(), r2.size, &r2));
+    assert_eq!(rb_served(s, &me, &other.master(), &mid2, &other.dev(0)).as_ref(), Some(&r2), "premise: it goes back to its own author");
+    assert_eq!(rb_served(s, &me, &other.master(), &mid2, &author.dev(0)), None, "never to the author of another conversation");
+
+    // A card a server holds is no DM post, whatever its row says.
+    s.conn_for_test().execute("UPDATE files SET context_type = 'channel' WHERE file_id = ?1", [&fid]).unwrap();
+    assert_eq!(to(&author.dev(0)), None, "never a channel's card");
+}
+
+/// The author's side: a friend's word binds only for a post of OURS, in the conversation with
+/// exactly them, that we hold without a ref, through a device their roster counts, by
+/// catch-up, and it is never the overwriting of a ref.
+#[test]
+fn e16rb_a_handed_back_ref_binds_only_to_our_own_post_to_that_friend() {
+    use crate::node::node_offer::tests::Ident;
+    let _g = crate::node::node_offer::tests::guard();
+    let (b, c) = (Ident::new(10, 2), Ident::new(50, 1));
+    let w = identity_world(&[&b, &c]);
+    let (s, me, bm, cm) = (&w.store, w.me.master(), b.master(), c.master());
+    let mut roster = b.roster();
+    b.remove(&mut roster, 0, 1);
+    crate::node::roster_book::merge_for_test(s, &roster, &me, &w.me.dev(0));
+    let held = |fid: &str| bound_blob(s, &me, fid);
+    let lend = |dev: &str, fid: &str, r: &BlobRef| ingest_synced(s, &me, dev, &synced(fid, &me, r.size, r));
+
+    let (fid, r) = rb_dm(s, &me, &bm, &"b1".repeat(16), true);
+    lend(&c.dev(0), &fid, &r);
+    assert_eq!(held(&fid), None, "a friend our post never went to");
+    lend(&b.dev(1), &fid, &r);
+    assert_eq!(held(&fid), None, "a device the friend removed");
+    lend(&bm, &fid, &r);
+    assert_eq!(held(&fid), None, "the friend's bare master key");
+    ingest_header(s, &me, &b.dev(0), &fid, None, r.size, &Some(Box::new(r.clone())), true);
+    assert_eq!(held(&fid), None, "a header of theirs");
+    assert!(!node_only(s, &fid));
+    // A ref our own signed post does not pin.
+    lend(&b.dev(0), &fid, &sized_ref(r.size));
+    assert_eq!(held(&fid), None, "another blob than our post names");
+    lend(&b.dev(0), &fid, &r);
+    assert_eq!(held(&fid).as_ref(), Some(&r), "the friend our post went to");
+    assert!(node_only(s, &fid) && s.file_blob_lent(&fid), "a node-only card on a lent ref");
+    let mut other = r.clone();
+    other.key = Zeroizing::new("99".repeat(32));
+    lend(&b.dev(0), &fid, &other);
+    assert_eq!(held(&fid).as_ref(), Some(&r), "never over a held one");
+
+    // A post of another friend is theirs to restate, never B's.
+    let (fid, r) = rb_dm(s, &me, &cm, &"b2".repeat(16), false);
+    ingest_synced(s, &me, &b.dev(0), &synced(&fid, &cm, r.size, &r));
+    assert_eq!(held(&fid), None, "a third person's post");
+    // Our post whose row has not landed is no post we hold.
+    let size = crate::node::file_transfer::DEFAULT_MAX_FILE_SIZE + 1;
+    let fid = committed_card(s, &me, &"b3".repeat(16), size, &bm);
+    lend(&b.dev(0), &fid, &sized_ref(size));
+    assert!(s.blob_candidate(&fid).is_none(), "no row, no friend's word");
+}
+
+/// A friend's word and ours: a lent ref no fetch has proven gives way to our own device's and is
+/// served to nobody (a sibling would take it as ours), a failed one ends the friend's say and
+/// not our devices', and one the bytes proved is as good as ours.
+#[test]
+fn e16rb_a_lent_ref_never_stands_in_the_way_of_our_own() {
+    use crate::node::blob_fill::part_tag;
+    use crate::node::node_offer::tests::Ident;
+    let _g = crate::node::node_offer::tests::guard();
+    let b = Ident::new(10, 1);
+    let w = identity_world(&[&b]);
+    let (s, me, bm) = (&w.store, w.me.master(), b.master());
+    let held = |fid: &str| bound_blob(s, &me, fid);
+    let take = |dev: &str, fid: &str, r: &BlobRef| ingest_synced(s, &me, dev, &synced(fid, &me, r.size, r));
+    // Same id, salt and size, so our post pins it: only a fetch shows the key is wrong.
+    let falsed = |r: &BlobRef| {
+        let mut f = r.clone();
+        f.key = Zeroizing::new("99".repeat(32));
+        f
+    };
+
+    let mid = "c1".repeat(16);
+    let (fid, good) = rb_dm(s, &me, &bm, &mid, true);
+    let bad = falsed(&good);
+    take(&b.dev(0), &fid, &bad);
+    assert_eq!(held(&fid).as_ref(), Some(&bad), "premise: a false ref binds until it is tried");
+    assert_eq!(rb_served(s, &me, &bm, &mid, &w.me.dev(1)), None, "never handed on as our word");
+    take(&w.me.dev(1), &fid, &good);
+    assert_eq!(held(&fid).as_ref(), Some(&good), "our own device's takes its place");
+    assert!(!s.file_blob_lent(&fid));
+    // The fill of the false one ends only now: it strips nothing.
+    assert_eq!(strip_blob(s, &fid, &part_tag(&bad), "late"), Stripped::Replaced);
+    assert_eq!(held(&fid).as_ref(), Some(&good));
+    take(&b.dev(0), &fid, &bad);
+    assert_eq!(held(&fid).as_ref(), Some(&good), "and never the other way round");
+    assert_eq!(rb_served(s, &me, &bm, &mid, &w.me.dev(1)).as_ref(), Some(&good));
+
+    let (fid, good) = rb_dm(s, &me, &bm, &"c2".repeat(16), true);
+    let bad = falsed(&good);
+    take(&b.dev(0), &fid, &bad);
+    assert_eq!(strip_blob(s, &fid, &part_tag(&bad), "the key"), Stripped::Lent);
+    assert!(held(&fid).is_none() && !s.file_blob_dead(&fid), "gone, and the file is not dead");
+    take(&b.dev(0), &fid, &bad);
+    take(&b.dev(0), &fid, &good);
+    assert_eq!(held(&fid), None, "one failed fetch is all a friend's word costs");
+    take(&w.me.dev(1), &fid, &good);
+    assert_eq!(held(&fid).as_ref(), Some(&good), "our own device still helps");
+    assert_eq!(strip_blob(s, &fid, &part_tag(&good), "ours"), Stripped::Dead, "our own word failing is for good, as ever");
+
+    let mid = "c3".repeat(16);
+    let (fid, good) = rb_dm(s, &me, &bm, &mid, true);
+    take(&b.dev(0), &fid, &good);
+    s.prove_lent_blob(&fid).unwrap();
+    assert_eq!(rb_served(s, &me, &bm, &mid, &w.me.dev(1)).as_ref(), Some(&good), "proven by its bytes, it is ours to hand on");
+}
+
+/// The ask that repairs a post held without its ref: our own device is asked for any large one
+/// (a friend's unproven word included), the friend only for ours to them, each device once and
+/// then not at every connect; the answer carries only posts the asker may have the ref of.
+#[test]
+fn e16rb_an_ask_names_the_large_posts_without_a_ref_and_not_at_every_connect() {
+    use crate::node::dm_change_asks::DmChangeAsks;
+    use crate::node::dm_sync::{answer_friend, answer_sibling, dm_sibling_sync_request, dm_sync_request, FriendAsk, SiblingAsk};
+    use crate::node::node_offer::tests::Ident;
+    use crate::node::types::{HavenMessage, MessageEnvelope};
+    use std::collections::HashMap;
+    use std::time::{Duration, Instant};
+    let _g = crate::node::node_offer::tests::guard();
+    let (b, c) = (Ident::new(10, 1), Ident::new(50, 1));
+    let w = identity_world(&[&b, &c]);
+    let (s, me, bm, cm) = (&w.store, w.me.master(), b.master(), c.master());
+    let [ours, lent, theirs, to_c, small, hidden] = ["d1", "d2", "d3", "d4", "d5", "d6"].map(|m| m.repeat(16));
+    let (_, r_ours) = rb_dm(s, &me, &bm, &ours, true);
+    let (fid, r) = rb_dm(s, &me, &bm, &lent, true);
+    ingest_synced(s, &me, &b.dev(0), &synced(&fid, &me, r.size, &r));
+    assert!(s.file_blob_lent(&fid), "premise");
+    rb_dm(s, &me, &bm, &theirs, false);
+    rb_dm(s, &me, &cm, &to_c, true);
+    let fid = committed_card(s, &me, &small, 5, &bm);
+    s.insert(&bm, "[file:x]", true, 2, Some("sig"), Some("pk"), Some(&small), None, Some(&fid), Some(2_000), None, RowV4::new(Some(&sized_ref(5).pin().unwrap()), None))
+        .unwrap();
+    rb_dm(s, &me, &bm, &hidden, true);
+    s.conn_for_test().execute("UPDATE messages SET hidden_at = 5 WHERE message_id = ?1", [&hidden]).unwrap();
+
+    let t0 = Instant::now();
+    let mut book = DmChangeAsks::default();
+    let sib = |book: &mut DmChangeAsks, at: Instant| match dm_sibling_sync_request(s, book, &w.me.dev(1), at) {
+        HavenMessage::DmSiblingSyncRequest { mut refs, .. } => {
+            refs.sort();
+            refs
+        }
+        _ => unreachable!(),
+    };
+    let friend = |book: &mut DmChangeAsks, dev: &str, at: Instant| match dm_sync_request(s, book, dev, &bm, true, at) {
+        Some(HavenMessage::DmSyncRequest { refs, .. }) => refs,
+        _ => unreachable!(),
+    };
+    assert_eq!(friend(&mut book, &b.dev(0), t0), vec![ours.clone()], "the friend: ours to them, without their word yet");
+    let all = vec![ours.clone(), lent.clone(), theirs.clone(), to_c.clone()];
+    assert_eq!(sib(&mut book, t0), all, "our own device: every large one");
+    let min = Duration::from_secs(60);
+    for at in [t0, t0 + 9 * min] {
+        assert!(sib(&mut book, at).is_empty() && friend(&mut book, &b.dev(0), at).is_empty(), "asked again at the next connect");
+    }
+    assert_eq!(sib(&mut book, t0 + 11 * min), all, "once more: the first answer may have been lost");
+    for h in [1, 5, 23] {
+        assert!(sib(&mut book, t0 + 11 * min + h * 60 * min).is_empty(), "then not for a day");
+    }
+
+    crate::node::blocklist::block(&cm);
+    assert_eq!(sib(&mut DmChangeAsks::default(), t0), all[..3], "nothing of a conversation we blocked, whose page would be dropped");
+    crate::node::blocklist::clear_for_test();
+
+    // The responder's side, over the same store: we hold B's posts and are B's friend.
+    let ask = |refs: &[&String]| FriendAsk {
+        since: i64::MAX, both: true, gap: None, changes: None, changes_after: None, gap_after: None, ask: Some(3), newest_first: false,
+        limit: None, until: None, refs: refs.iter().map(|m| m.to_string()).collect(),
+    };
+    let served = |pages: Vec<MessageEnvelope>| -> Vec<(String, bool)> {
+        pages
+            .iter()
+            .flat_map(|p| match p {
+                MessageEnvelope::DmSyncBatch { messages, .. } | MessageEnvelope::DmSiblingSyncBatch { messages, .. } => messages.as_slice(),
+                _ => &[],
+            })
+            .map(|m| (m.mid.clone().unwrap(), m.file_meta.as_ref().is_some_and(|f| f.blob.is_some())))
+            .collect()
+    };
+    let give = |dev: &str, mine: &str, theirs: &[&String]| served(answer_friend(s, &mut DmChangeAsks::default(), dev, mine, &ask(theirs), t0).pages);
+    assert!(give(&b.dev(0), &me, &[&theirs]).is_empty(), "a post we hold no ref of is not served again");
+    let fid = s.dm_row_of(&theirs).unwrap().file_id.unwrap();
+    let r_theirs = {
+        // The very ref B's post pins: bind it as B's device would have.
+        let pin = s.dm_row_of(&theirs).unwrap().blob_pin.unwrap();
+        let r = sized_ref(r_ours.size);
+        s.conn_for_test().execute("UPDATE messages SET blob_pin = ?1 WHERE message_id = ?2", [&r.pin().unwrap(), &theirs]).unwrap();
+        assert_ne!(Some(pin), r.pin());
+        r
+    };
+    ingest_synced(s, &me, &b.dev(0), &synced(&fid, &bm, r_theirs.size, &r_theirs));
+    assert_eq!(give(&b.dev(0), &me, &[&theirs, &theirs, &to_c]), vec![(theirs.clone(), true)], "B's own post, once, and nothing of another conversation");
+    assert!(give(&c.dev(0), &me, &[&theirs]).is_empty(), "never to another friend");
+    crate::node::blocklist::block(&bm);
+    assert!(give(&b.dev(0), &me, &[&theirs]).is_empty(), "nothing to someone we blocked");
+    crate::node::blocklist::clear_for_test();
+    let from_sib = |dev: &str| {
+        let req = SiblingAsk {
+            per_convo_since: s.get_dm_peer_ids().into_iter().map(|c| (c, i64::MAX)).collect(), gaps: HashMap::new(), changes: HashMap::new(),
+            changes_after: HashMap::new(), gap_after: HashMap::new(), ask: Some(4), tails: false, limit: None, desc: HashMap::new(),
+            refs: vec![theirs.clone(), lent.clone(), ours.clone()],
+        };
+        served(answer_sibling(s, &mut DmChangeAsks::default(), dev, &me, &req, t0))
+    };
+    assert_eq!(from_sib(&w.me.dev(1)), vec![(theirs.clone(), true)], "our device gets what we hold on a proven word");
+    assert!(from_sib(&b.dev(0)).is_empty(), "a friend's device is no sibling");
+    crate::node::blocklist::block(&bm);
+    assert!(from_sib(&w.me.dev(1)).is_empty(), "nor anything of a conversation we blocked");
+    crate::node::blocklist::clear_for_test();
 }

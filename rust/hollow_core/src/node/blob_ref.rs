@@ -260,18 +260,37 @@ enum Carrier {
     Held,
 }
 
-/// The identity a sender device speaks for when it supplies a ref, if it may supply one at all:
-/// the file's author or our own identity, through a device that identity's held roster counts
-/// (never a removed device, one that only waited, or the bare master).
-fn supplier(store: &crate::storage::MessageStore, local_master: &str, device: &str, author: &str) -> Option<String> {
-    let identity = super::resolver::resolve(device);
-    let may = may_supply(&identity, author, local_master) && super::node_offer::counted_for(store, &identity, device);
-    may.then_some(identity)
+/// Whose word a supplied ref is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Supplier {
+    /// A device of the file's author (ours, for our own post).
+    Author,
+    /// Another device of ours.
+    Ours,
+    /// The other person of a DM, handing back the ref of a post of ours (R-SN-27): LENT, so
+    /// it proves nothing until its bytes hash to the file id.
+    Partner,
 }
 
-/// Whose devices may hand us a file's ref at all: its author's or our own.
-fn may_supply(identity: &str, author: &str, local_master: &str) -> bool {
-    identity == author || identity == local_master
+/// The identity a sender device speaks for when it supplies a ref and as whom, if it may supply
+/// one at all, through a device that identity's held roster counts (never a removed device, one
+/// that only waited, or the bare master).
+fn supplier(store: &crate::storage::MessageStore, local_master: &str, device: &str, author: &str, carrier: Carrier) -> Option<(String, Supplier)> {
+    let identity = super::resolver::resolve(device);
+    let who = may_supply(&identity, author, local_master, carrier)?;
+    super::node_offer::counted_for(store, &identity, device).then_some((identity, who))
+}
+
+/// Whose devices may hand us a file's ref at all: its author's, our own, and by DM catch-up
+/// alone anyone ELSE's for a post of OURS (the bind then takes only the post's own partner).
+fn may_supply(identity: &str, author: &str, local_master: &str, carrier: Carrier) -> Option<Supplier> {
+    if identity == author {
+        Some(Supplier::Author)
+    } else if identity == local_master {
+        Some(Supplier::Ours)
+    } else {
+        (author == local_master && carrier == Carrier::Synced).then_some(Supplier::Partner)
+    }
 }
 
 /// Keep the ref a DM FileHeader carried, once its card is written. Strips (logs, keeps nothing)
@@ -340,8 +359,8 @@ fn ingest_refused(
     if row.context_type != "dm" || row.size_bytes != r.size {
         return Some("the card is not this DM file");
     }
-    let Some(identity) = supplier(store, local_master, sender_device, &author) else {
-        return Some("only the author's or our own counted devices supply one");
+    let Some((identity, who)) = supplier(store, local_master, sender_device, &author, carrier) else {
+        return Some("only the author's or our own counted devices supply one, or by catch-up the friend our post went to");
     };
     // The header's card is here only by the ref (or was the author's to restate), so it stays
     // node-only even if the ref does not bind; a synced card only once its ref binds.
@@ -351,7 +370,8 @@ fn ingest_refused(
     let (Some(json), Some(pin)) = (ref_json(r), r.pin()) else { return Some("unwritable") };
     let bind = crate::storage::messages::BlobBind {
         fid, json: &json, size: r.size, mid: &mid, author: &row.sender_id,
-        pin: &pin, local_master, from_author: identity == author,
+        pin: &pin, local_master, from_author: who == Supplier::Author,
+        lender: (who == Supplier::Partner).then_some(identity.as_str()),
     };
     let bound = match carrier {
         Carrier::Held => store.bind_held_blob_ref(&bind, super::file_transfer::DEFAULT_MAX_FILE_SIZE),
@@ -447,21 +467,45 @@ pub(crate) fn bound_blob(store: &crate::storage::MessageStore, local_master: &st
     (r.size == c.size && store.dm_row_pins(&c.mid, &c.author, local_master, &pin)).then_some(r)
 }
 
-/// Drop `fid`'s ref for good: it failed as the author's fault (S1 `Fault::Ref`) or its bytes
-/// did not hash to the file id. A dead file never binds or serves a ref again.
-#[allow(dead_code)] // called by S6's fetch ladder
-pub(crate) fn strip_blob(store: &crate::storage::MessageStore, fid: &str, why: &str) {
-    hollow_log!("[HOLLOW-SECURITY] STRIPPED blob ref for {fid} for good: {why}");
-    let _ = store.kill_file_blob(fid);
+/// Drop the ref of `fid` a fill of partial `tag` failed with, as the ref's own fault (S1
+/// `Fault::Ref`, or bytes that do not hash to the file id). The author's or our own word: for
+/// good, a dead file never binds or serves a ref again. A lent one: only the friend's, whose
+/// word is never taken for this file again while our own devices' still is. A ref that took its
+/// place meanwhile stays.
+pub(crate) fn strip_blob(store: &crate::storage::MessageStore, fid: &str, tag: &str, why: &str) -> Stripped {
+    let failed = |json: &str| {
+        let mut de = serde_json::Deserializer::from_str(json);
+        lenient(&mut de).ok().flatten().is_none_or(|r| super::blob_fill::part_tag(&r) == tag)
+    };
+    let done = store.strip_file_blob(fid, failed);
+    match done {
+        Ok(Stripped::Dead) => hollow_log!("[HOLLOW-SECURITY] STRIPPED blob ref for {fid} for good: {why}"),
+        Ok(Stripped::Lent) => hollow_log!("[HOLLOW-SECURITY] STRIPPED the blob ref a friend handed back for {fid}: {why}"),
+        Ok(Stripped::Replaced) => hollow_log!("[HOLLOW-FILE] The blob ref {fid} failed with is held no more: {why}"),
+        Err(_) => hollow_log!("[HOLLOW-STORAGE] The failed blob ref of {fid} was not stripped: the store refused it"),
+    }
+    done.unwrap_or(Stripped::Replaced)
+}
+
+/// What [`strip_blob`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stripped {
+    Dead,
+    /// A lent ref: the file waits for one of our own devices' refs.
+    Lent,
+    /// Another ref (or none) is held by now: nothing stripped.
+    Replaced,
 }
 
 // -- Serve side --
 
 /// The ref a DM sync item may carry to `target_device`, `None` unless every rule holds: the card
 /// is the row's own DM file (its mid, its author), the ref still binds, and the target is a
-/// counted device of ours, or (when we are the author) a device of the DM partner that the live
-/// send would hand the ref to (`blob_send::ref_targets`: our node is offered to them and
-/// taken). The same rule a receiver applies to the supplier.
+/// counted device of ours, of the DM partner whose own post it is (their file back to them), or
+/// (when we are the author) one of the partner's that the live send would hand the ref to
+/// (`blob_send::ref_targets`: our node is offered to them and taken). The same rule a receiver
+/// applies to the supplier. A lent ref no fetch has proven goes to nobody: our sibling would
+/// take it as our own word.
 pub(crate) fn serve_for(
     store: &crate::storage::MessageStore,
     local_master: &str,
@@ -483,14 +527,18 @@ pub(crate) fn serve_for(
     // sibling echo's card is filed under our own id.
     let audience_ok = if target == local_master {
         true
+    } else if author == target {
+        // Its own post, back to its author (a device restored from the phrase holds none).
+        true
     } else {
-        // Catch-up never hands out what the live send withheld (R-SN-27).
+        // Our post to its partner: catch-up never hands out what the live send withheld (R-SN-27).
         let device = target_device.to_string();
-        author == local_master
-            && target == msg.peer_id
-            && super::blob_send::ref_targets(store, local_master, &msg.peer_id, [&device]).contains(&device)
+        super::blob_send::ref_targets(store, local_master, &msg.peer_id, [&device]).contains(&device)
     };
-    if !audience_ok || super::node_offer::endpoint_audience(store, &target, [target_device.to_string()]).is_empty() {
+    if !audience_ok
+        || super::node_offer::endpoint_audience(store, &target, [target_device.to_string()]).is_empty()
+        || store.file_blob_lent(&file.file_id)
+    {
         return None;
     }
     bound_blob(store, local_master, &file.file_id).map(Box::new)

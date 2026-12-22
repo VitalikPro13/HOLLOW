@@ -42,8 +42,8 @@ pub(crate) const DM_SIBLING_COMPARE_MAX: usize = 128;
 /// A continuation waits this long for the rest of an ask's part pages.
 pub(crate) const DM_CONTINUE_AFTER: Duration = Duration::from_secs(2);
 const WANTED_MAX: usize = 256;
-/// Pages one ask of ours may bring (HOL-SEC-259): a routine answer's gap, main and change
-/// pages and a change part parked until the responder's keys are fresh.
+/// Pages one ask of ours may bring (HOL-SEC-259): a routine answer's gap, main, change (now or
+/// parked until the responder's keys are fresh) and storage-node ref pages.
 pub(crate) const DM_PAGES_PER_ASK: u32 = 4;
 /// Pages a device may hold credit for at once, however often we ask it.
 pub(crate) const DM_PAGE_CREDITS_MAX: u32 = 16;
@@ -58,6 +58,17 @@ pub(crate) const DM_FILL_RESERVE: usize = 8;
 pub(crate) const DM_PAGE_WINDOW: Duration = Duration::from_secs(60);
 /// Next-page asks one device may have waiting for the window.
 const DM_HELD_PER_DEVICE: usize = DM_PAGES_PER_ASK as usize;
+
+/// Posts whose storage-node ref one routine ask names (0.16).
+pub(crate) const REFS_PER_ASK: usize = 64;
+/// Posts read when picking them.
+pub(crate) const REFS_READ_MAX: usize = 1_024;
+/// The refs asked of each device that are remembered: a full book asks for no more.
+const REF_ASKS_MAX: usize = 4_096;
+/// A device that gave no ref is asked for it once more this long after (the answer may have
+/// died with a socket), then not before [`REF_ASK_TTL`], however often it connects.
+const REF_ASK_AGAIN: Duration = Duration::from_secs(10 * 60);
+const REF_ASK_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
 type Key = (String, String);
 
@@ -487,6 +498,8 @@ pub(crate) struct DmChangeAsks {
     chains: FairMap<Vec<Instant>, DM_KEYS_MAX>,
     rotation: usize,
     wanted: VecDeque<String>,
+    /// Keyed (device, message id): the posts whose ref we asked a device for, how often, when.
+    ref_asks: HashMap<Key, (u8, Instant)>,
     /// Newest-first DM asks and the filler's state (`dm_history`, 0.15.1).
     pub(crate) history: super::dm_history::DmHistory,
 }
@@ -884,6 +897,28 @@ impl DmChangeAsks {
         self.wanted.retain(|c| c != convo);
     }
 
+    /// Which of `lacking` (posts held without their storage-node ref) an ask to `device` names
+    /// now, noted as asked.
+    pub(crate) fn refs_to_ask(&mut self, device: &str, lacking: Vec<String>, now: Instant) -> Vec<String> {
+        let mut out = Vec::new();
+        for mid in lacking {
+            if out.len() >= REFS_PER_ASK {
+                break;
+            }
+            let k = key(device, &mid);
+            let asked = self.ref_asks.get(&k).copied();
+            let due = asked.is_none_or(|(tries, at)| {
+                now.saturating_duration_since(at) >= if tries > 1 { REF_ASK_TTL } else { REF_ASK_AGAIN }
+            });
+            if !due || (asked.is_none() && self.ref_asks.len() >= REF_ASKS_MAX) {
+                continue;
+            }
+            self.ref_asks.insert(k, (asked.map_or(1, |(tries, _)| tries.saturating_add(1)), now));
+            out.push(mid);
+        }
+        out
+    }
+
     /// Drop what expired (the swarm's periodic tick).
     pub(crate) fn prune(&mut self, now: Instant) {
         self.budget.retain(|_, s| s.iter().any(|t| now.saturating_duration_since(*t) < COMPARE_WINDOW));
@@ -899,6 +934,7 @@ impl DmChangeAsks {
         self.asks.retain(|_, a| now.saturating_duration_since(a.at) < DM_PARKED_TTL);
         self.sent.retain(|_, r| now.saturating_duration_since(r.at) < DM_SENT_TTL);
         self.settled.prune(now);
+        self.ref_asks.retain(|_, (_, at)| now.saturating_duration_since(*at) < REF_ASK_TTL);
         self.chains.retain(|_, s| s.iter().any(|t| now.saturating_duration_since(*t) < DM_CHAIN_WINDOW));
     }
 

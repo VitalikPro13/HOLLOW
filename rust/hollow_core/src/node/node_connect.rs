@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 use super::node_offer::{self, NodeAddr};
-use super::storage_nodes::{self, NodeTransport};
+use super::storage_nodes::{self, NodeTransport, Serves};
 use crate::identity::native_identity::NativeKeypair;
 use crate::identity::roster::Roster;
 
@@ -28,7 +28,8 @@ pub(crate) enum ConnectRefused {
     /// The node is unclaimed and needs its setup token.
     NeedsToken,
     BadToken,
-    /// The node is claimed, and not by our identity.
+    /// The node is claimed and does not take this device: another identity's, or ours and
+    /// not one it (or our own roster) counts.
     NotOurs,
     Failed(String),
 }
@@ -43,7 +44,7 @@ impl std::fmt::Display for ConnectRefused {
             ConnectRefused::NeedsToken => "Enter the setup token hollow-blobd printed on the node computer.",
             ConnectRefused::BadToken => "That setup token isn't valid. Copy it again from the node computer.",
             ConnectRefused::NotOurs => {
-                "This node is set up for someone else. Run hollow-blobd release-owner on the node computer to set it up again."
+                "This node doesn't accept this device. If the node is yours, approve this device on one you already use, then connect again. If it was set up for someone else, run hollow-blobd release-owner on the node computer first."
             }
             ConnectRefused::Failed(why) => why,
         })
@@ -124,8 +125,10 @@ fn token_shape(token: &str) -> Result<zeroize::Zeroizing<String>, ConnectRefused
 }
 
 /// Makes the node the person compared ours: claims it with `token` while unclaimed, or
-/// adopts it when it already serves our roster (a new address, a reinstalled key that
-/// kept its owner). Returns the node to set as our own.
+/// adopts it when it serves our roster (a new address, a reinstalled key that kept its
+/// owner). A node of ours that does not count this device yet, as after a restore from the
+/// phrase with every other device lost, is shown the statements that count it, once, and
+/// asked again; the node judges them. Returns the node to set as our own.
 pub(crate) async fn connect(
     t: &dyn NodeTransport,
     device: &NativeKeypair,
@@ -140,7 +143,11 @@ pub(crate) async fn connect(
     // The compared key must still answer: a swap since the probe fails here.
     let fresh = storage_nodes::fresh_status(t, &addr, true).await.map_err(|_| ConnectRefused::KeyMoved)?;
     if fresh.body.get("claimed").and_then(|c| c.as_bool()).unwrap_or(false) {
-        if !storage_nodes::serves_us(t, device, &roster.master, &addr).await.map_err(ConnectRefused::Failed)? {
+        let mut serves = storage_nodes::serves_us(t, device, &roster.master, &addr).await.map_err(ConnectRefused::Failed)?;
+        if serves == Serves::NotThisDevice && storage_nodes::show_device(t, device, &addr, roster).await.map_err(ConnectRefused::Failed)? {
+            serves = storage_nodes::serves_us(t, device, &roster.master, &addr).await.map_err(ConnectRefused::Failed)?;
+        }
+        if serves != Serves::Us {
             return Err(ConnectRefused::NotOurs);
         }
     } else {

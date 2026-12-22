@@ -2408,6 +2408,11 @@ pub(crate) enum HavenMessage {
         until: Option<i64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         until_mid: Option<String>,
+        /// 0.16: message ids of the asker's OWN large posts it holds without their
+        /// storage-node ref; the responder re-serves those it may hand the ref of
+        /// (`blob_ref::serve_for`). An older app ignores it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        refs: Vec<String>,
     },
 
     /// Multi-device sibling DM backfill: a sibling device asks for the FULL DM
@@ -2448,6 +2453,10 @@ pub(crate) enum HavenMessage {
         /// its cursor; `per_convo_since` is then read by 0.15.0 apps only.
         #[serde(default, skip_serializing_if = "HashMap::is_empty")]
         desc: HashMap<String, DescCursor>,
+        /// 0.16: message ids of large posts, of any conversation, the asker holds without
+        /// their storage-node ref; see `DmSyncRequest::refs`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        refs: Vec<String>,
     },
 
     /// Multi-device: the creator of a NEW server tells its OWN siblings that the
