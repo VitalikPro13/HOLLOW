@@ -224,14 +224,23 @@ Gates and tests: `security_write_gates.md` section 100 (connect, health reads), 
   checks its header (a text starting "MMORPG", "GIF89a" or "8BPS" stays a text, swept with
   every signature in front of the repo's text files); a failed check falls back to the
   by-name answer. An ISO movie is SOUND when every track is `soun`/`text` (damaged: the
-  handler boxes left, else a sound brand, else `SOUND_EXTS`): it keeps its tags and loses
-  only `©xyz`, `loci` and the `mdta` capture keys (`strip_sound`). A sound walk that FAILS
+  handler boxes left, else a sound brand, else `SOUND_EXTS`): it keeps its iTunes tags,
+  `ilst` `©day` (a song's year) included, and loses (`strip_sound`) `©xyz`, `loci`, the
+  `mdta` capture keys (location, make, model, and every date: `creation_time`, `date`, any
+  `...creationdate`), the date boxes in user data (`SOUND_DATES`: `©day`, `date`, 3GPP
+  `yrrc`), an XMP `uuid`, a top-level `prft` and its `mvhd`/`tkhd`/`mdhd` times (0.16).
+  TRAPS: `udta` `©day` and `ilst` `©day` are two boxes, one a recording date, one a year (KEPT, decided:
+  though an Apple app writing a QuickTime creation date into an M4A puts the whole time there; its
+  common creation date lands in `udta` `date`, which goes);
+  a song a converter tagged the QuickTime, 3GPP or key-list way (ffmpeg `-f mov`, `-f 3gp`,
+  `use_metadata_tags`) loses its year with the date; NEVER free every `uuid` in sound as
+  the video walk does (PIFF keeps the licence data in one). A sound walk that FAILS
   REFUSES (a key list or `meta` that parses to no handler too): the byte scan
   `names_a_place` (`©xyz`/`loci` headers, any location key) is a second guard, never what
   lets a file through; a `moov` past the end makes a CUT movie (`known_box`, as `mdat` did;
   the walk refuses it) and a sound name over unclaimed bytes refuses (not `.aac`); the only cut
-  read as whole is a last `mdat` past the end AFTER a walked `moov`, sent untouched only when
-  the walk found no `©xyz`/`loci`/key list; top-level user data is walked too (HOL-SEC-287). A GIF is never cut
+  read as whole is a last `mdat` past the end AFTER a walked `moov`, sent (its dates still
+  removed) only when the walk found no `©xyz`/`loci`/key list; top-level user data is walked too (HOL-SEC-287). A GIF is never cut
   (a broken block or junk past `;` refuses), a JPEG keeps an ALLOWLIST of blocks
   (`keeps_jpeg_segment`: SOFn, DHT, DAC, DQT, DRI, SOS, DNL, JFIF/AVI1 APP0, ICC APP2,
   Adobe APP14): tables and headers exactly as long as their fields say (`jpeg_segment_fits`,
