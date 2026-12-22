@@ -81939,7 +81939,7 @@ async fn t7ip_always_relay_keeps_a_friends_call_signals_off_direct_addresses() {
     let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
     unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
     let relay = MockRelay::new();
-    let (a, mut b) = friend_pair(&relay, 239, 240).await;
+    let (mut a, mut b) = friend_pair(&relay, 239, 240).await;
     let send = async |a: &TestNode, b: &mut TestNode, signal_type: &str, payload: serde_json::Value| {
         drain_events(b);
         a.cmd_tx
@@ -81960,6 +81960,15 @@ async fn t7ip_always_relay_keeps_a_friends_call_signals_off_direct_addresses() {
     send(&a, &mut b, "invite", serde_json::json!({"call_id": "t7ip-call", "video": false, "sframe_key": "k"}))
         .await
         .expect("the friend's call rings");
+    b.cmd_tx
+        .send(NodeCommand::CallSendSignal {
+            peer_id: a.master_id.clone(),
+            signal_type: "accept".into(),
+            payload: serde_json::json!({"call_id": "t7ip-call", "sframe_key": ""}).to_string(),
+        })
+        .await
+        .unwrap();
+    next_call_signal(&mut a, "accept", 15).await.expect("the friend answers");
     let direct = send(&a, &mut b, "sdp_offer", serde_json::json!({"call_id": "t7ip-call", "sdp": t7ip_sdp()}))
         .await
         .expect("the offer arrives");
@@ -91921,4 +91930,82 @@ async fn optin_a_burst_of_flips_settles_on_the_last_one() {
     assert!(optin_worn(&[&v, &o, &m], &sid, &v, &label, false, 60).await);
     expect_no_mls_leaf(&o, &sub, &v.device_id, 60).await;
     drop((o, v, m, global_tmp));
+}
+
+// legs-fix
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a_ringing_call_takes_no_media_signal_before_our_accept_or_after_our_end() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (mut f, mut n1, mut n2) = call_trio(&relay, 91, 92, 93, 94).await;
+    let id = "early";
+    let sdp = serde_json::json!({ "call_id": id, "sdp": "v=0" }).to_string();
+    let ice = serde_json::json!({ "call_id": id, "candidate": "c", "sdpMid": "0", "sdpMLineIndex": 0 });
+    let mut screen_ice = ice.clone();
+    screen_ice["role"] = "offerer".into();
+    let on = serde_json::json!({ "call_id": id, "enabled": true }).to_string();
+    let media = [
+        ("sdp_offer", sdp.clone()),
+        ("sdp_answer", sdp.clone()),
+        ("ice", ice.to_string()),
+        ("media_restart", id.to_string()),
+        ("video_state", on.clone()),
+        ("screen_state", on),
+        ("screen_offer", sdp.clone()),
+        ("screen_answer", sdp.clone()),
+        ("screen_ice", screen_ice.to_string()),
+        ("screen_watch", serde_json::json!({ "call_id": id, "want": true, "viewer_width": 1, "viewer_height": 1 }).to_string()),
+        ("recording_start", serde_json::json!({ "call_id": id }).to_string()),
+    ];
+    let badge = serde_json::json!({ "call_id": id, "muted": true, "deafened": false }).to_string();
+
+    /// Every signal kind `to` hears up to a mute badge `from` sends last.
+    async fn heard(from: &TestNode, to: &mut TestNode, media: &[(&str, String)], badge: &str) -> Vec<String> {
+        drain_events(to);
+        let device = to.device_id.clone();
+        for (kind, payload) in media {
+            send_call_signal(from, &device, kind, payload.clone()).await;
+        }
+        send_call_signal(from, &device, "audio_state", badge.to_string()).await;
+        let mut kinds = Vec::new();
+        let last = wait_event(to, std::time::Duration::from_secs(15), |ev| match ev {
+            NetworkEvent::CallSignal { signal_type, .. } if signal_type == "audio_state" => true,
+            NetworkEvent::CallSignal { signal_type, .. } => {
+                kinds.push(signal_type.clone());
+                false
+            }
+            _ => false,
+        })
+        .await;
+        assert!(last, "the mute badge passes at every stage");
+        kinds
+    }
+    let every: Vec<String> = media.iter().map(|(k, _)| k.to_string()).collect();
+
+    send_call_signal(&f, &n1.master_id, "invite", invite_json(id)).await;
+    assert!(next_call_signal(&mut n1, "invite", 15).await.is_some());
+    assert!(next_call_signal(&mut n2, "invite", 15).await.is_some());
+    // Straight to the device, as a modified caller sends them: a stock node holds
+    // a signal addressed to the master until someone answers.
+    assert_eq!(heard(&f, &mut n1, &media, &badge).await, Vec::<String>::new(), "it still rings");
+    assert_eq!(heard(&f, &mut n2, &media, &badge).await, Vec::<String>::new());
+
+    send_call_signal(&n1, &f.device_id, "accept", serde_json::json!({ "call_id": id, "sframe_key": "" }).to_string()).await;
+    assert!(next_call_signal(&mut f, "accept", 15).await.is_some());
+    assert_eq!(heard(&f, &mut n1, &media, &badge).await, every, "the device that answered is in the call");
+    // The caller's side: a call we dialled needs no accept of ours.
+    assert_eq!(heard(&n1, &mut f, &media, &badge).await, every);
+
+    // One signal per round: more would meet the frame rate limit.
+    for word in ["end", "reject", "busy"] {
+        send_call_signal(&n1, &f.device_id, "accept", serde_json::json!({ "call_id": id, "sframe_key": "" }).to_string()).await;
+        assert_eq!(heard(&f, &mut n1, &media[..1], &badge).await, ["sdp_offer"]);
+        send_call_signal(&n1, &f.device_id, word, id.to_string()).await;
+        assert_eq!(heard(&f, &mut n1, &media[..1], &badge).await, Vec::<String>::new(), "we left it with {word}");
+    }
+    drop((f, n1, n2));
 }

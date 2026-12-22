@@ -2393,12 +2393,15 @@ class CallNotifier extends Notifier<CallState> {
   bool _mayBuildMedia(String callId) => state.callId == callId && _accepted;
 
   /// Whether media just built for [callId] still has its call. One that ended
-  /// meanwhile found nothing to close, so its microphone is closed here; a
-  /// newer accepted call owns the voice service and is left alone.
+  /// meanwhile found nothing to close, so its microphone is closed here, and
+  /// before a newer accepted call's offer could be answered on it; media that
+  /// is already the newer call's is left alone.
   Future<bool> _mediaKept(String callId) async {
     if (_mayBuildMedia(callId)) return true;
     _callLog('[HOLLOW-CALL] Call $callId ended while its media was built');
-    if (!_accepted) await _service.endCall();
+    if (!_accepted || _service.activeCallId == callId) {
+      await _service.endCall();
+    }
     return false;
   }
 
@@ -2840,16 +2843,21 @@ class CallNotifier extends Notifier<CallState> {
       return;
     }
     _callLog('[HOLLOW-CALL] Call $callId was answered on another device');
-    await _endOnce(CallEndCause.answeredElsewhere, () async {
-      await _service.endCall();
-      await _cleanup();
-    });
+    await _endOnce(CallEndCause.answeredElsewhere, _endWithMedia);
   }
 
   Future<void> _handleReject(String peerId, String callId) async {
     if (state.callId != callId) return;
     debugPrint('[HOLLOW-CALL] Call rejected by $peerId');
-    await _endOnce(CallEndCause.remoteReject, _cleanup);
+    await _endOnce(CallEndCause.remoteReject, _endWithMedia);
+  }
+
+  /// A decline or busy ends a call at whatever stage it is, and one already
+  /// picked up has a microphone open: the screen must never go first and leave
+  /// it to the peer.
+  Future<void> _endWithMedia() async {
+    await _service.endCall();
+    await _cleanup();
   }
 
   Future<void> _handleEnd(String peerId, String callId) async {
@@ -2874,7 +2882,7 @@ class CallNotifier extends Notifier<CallState> {
     // Tear the call down FIRST: a thrown toast used to abort _handleBusy before
     // cleanup, leaving the "Calling..." sheet stuck on screen.
     final busyPeer = peerId;
-    if (await _endOnce(CallEndCause.remoteBusy, _cleanup)) {
+    if (await _endOnce(CallEndCause.remoteBusy, _endWithMedia)) {
       _showBusyToast(busyPeer);
     }
   }
@@ -3432,6 +3440,9 @@ class CallNotifier extends Notifier<CallState> {
     ref.read(callMediaRouteProvider.notifier).clear();
     ref.read(callShareRouteProvider.notifier).clear();
     ref.read(callNetworkDelayProvider.notifier).clear();
+    // Whoever recorded this call has stopped, or says so once we no longer
+    // listen: the mark must not reach the next call.
+    ref.read(recordingProvider.notifier).dropRemoteRecorders(_fromCallPeer);
     // _undeliveredEnd is deliberately NOT cleared here: _cleanup runs as part of
     // the teardown that queued it. It is cleared on delivery.
     _iceRepairTimer?.cancel();

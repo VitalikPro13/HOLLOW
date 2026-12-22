@@ -1,5 +1,5 @@
-// A screen-share leg never takes sound from its far end, and a general data
-// leg takes no media at all: libwebrtc plays anything a connection receives
+// A screen share we send takes no media back, one we watch no sound, and a
+// general data leg takes none either way: libwebrtc plays anything a connection receives
 // with no Dart involved, past deafen and every volume slider.
 
 import 'dart:io';
@@ -45,7 +45,7 @@ void main() {
     test('of a screen offers no audio section', () async {
       final pc = _Pc('sharer');
       final sdp = await leg(pc).createOfferFromStream(_Capture());
-      expect(_sections(sdp), ['video sendrecv']);
+      expect(_sections(sdp), ['video sendonly']);
     });
 
     test('hears nothing from a viewer that answers with sound', () async {
@@ -63,11 +63,21 @@ void main() {
       final pc = _Pc('sharer'), viewer = _Pc('viewer');
       final s = leg(pc);
       final offer = await s.createOfferFromStream(_Capture(audio: true));
-      expect(_sections(offer), ['video sendrecv', 'audio sendonly']);
+      expect(_sections(offer), ['video sendonly', 'audio sendonly']);
       await viewer.setRemoteDescription(RTCSessionDescription(offer, 'offer'));
       await viewer.addTrack(FakeJsepTrack('tone'));
       await s.handleAnswer((await viewer.createAnswer()).sdp!);
       expect(pc.hearsPeer, isFalse);
+    });
+
+    test('takes no picture its viewer adds', () async {
+      final pc = _Pc('sharer'), viewer = _Pc('viewer');
+      final s = leg(pc);
+      final offer = await s.createOfferFromStream(_Capture());
+      await viewer.setRemoteDescription(RTCSessionDescription(offer, 'offer'));
+      await viewer.addTrack(FakeJsepTrack('junk', kind: 'video'));
+      await s.handleAnswer((await viewer.createAnswer()).sdp!);
+      expect(pc.live.single.current, TransceiverDirection.SendOnly);
     });
 
     test('is not offered when its offer would still take sound', () async {
@@ -230,6 +240,14 @@ void main() {
   });
 
   for (final kind in ['audio', 'video']) {
+    test('no leg is offered while its offer would take $kind', () async {
+      for (final leg in SilentLeg.values) {
+        final pc = _Pc('me')
+          ..offers = 'v=0\r\nm=$kind 9 X 96\r\na=mid:0\r\na=sendrecv\r\n';
+        await expectLater(leg.createOffer(pc), throwsA(isA<LegHearsPeer>()));
+      }
+    });
+
     test('a data leg turns off $kind it is offered, or is not answered',
         () async {
       final far = _Pc('far');
@@ -329,6 +347,9 @@ class _Pc extends FakeJsepPc {
   /// A native side that asks for sound whatever the constraints say.
   bool ignoresConstraints = false;
 
+  /// A native side that offers this whatever it holds.
+  String? offers;
+
   /// A native side whose transceivers refuse a new direction.
   bool keepsDirections = false;
   int localApplied = 0;
@@ -336,7 +357,9 @@ class _Pc extends FakeJsepPc {
   @override
   Future<RTCSessionDescription> createOffer(
           [Map<String, dynamic>? constraints]) =>
-      super.createOffer(ignoresConstraints ? null : constraints);
+      offers != null
+          ? Future.value(RTCSessionDescription(offers, 'offer'))
+          : super.createOffer(ignoresConstraints ? null : constraints);
 
   @override
   Future<RTCSessionDescription> createAnswer(

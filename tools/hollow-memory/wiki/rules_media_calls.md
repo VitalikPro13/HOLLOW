@@ -149,7 +149,16 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   while the phone rang. A new call signal is refused while ringing unless you add it there, and it
   must not build or feed media. Every await on the way to `_service.handleOffer`/`createOffer` is
   followed by `_mayBuildMedia(callId)`, and the build itself by `_mediaKept(callId)`: an end that
-  lands meanwhile finds nothing to close. `test/call_accept_gate_test.dart`.
+  lands meanwhile finds nothing to close. The node drops the same signals for a call it holds as
+  ringing us (`CallBook::not_accepted`). `test/call_accept_gate_test.dart`.
+- `VoiceService` media belongs to a BUILD (`_build`: `createOffer`, `handleOffer` and `endCall` each
+  start one). A native step can outlast its call (a microphone prompt nobody answered, over a
+  hang-up and a redial), and the end that should have freed its result ran before it landed. So:
+  open devices only through `_capture(build, ...)`, `_checkBuild(build)` after every other await
+  before touching a field or `_pc!`, free what landed late, and never call `endCall()` from an older
+  build's failure (it would end the newer call). `test/voice_build_race_test.dart`.
+- Whatever takes a call off the screen closes its media first (`_endWithMedia`): a peer can send
+  `reject` or `busy` into a live call.
 - A blocked master is never called and never rings: `startDmCallFlow` says why, `CallNotifier`
   refuses `startCall` and drops the invite (the node already drops it in `call_invite_allowed`),
   and a block (here or from a sibling) ends a ringing or live call with them. A new call entry
@@ -868,8 +877,9 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   life. Share legs and general data legs make every description through `SilentLeg`
   (`silent_leg.dart`, source-guarded): never call `createOffer`/`createAnswer` there directly, and a
   new kind of connection that is not a voice leg uses it too. Never mute a receiver instead: its
-  volume covers only the SSRC the peer's SDP names, sound under another one plays at full level. `SilentLeg.share` leaves the VIDEO
-  receive constraint out, so that section stays `sendrecv` as before. Peers up to 0.15.2 list empty
+  volume covers only the SSRC the peer's SDP names, sound under another one plays at full level. Our own offer on
+  either leg takes nothing back, picture included (`sendonly`); only an ANSWER differs between the
+  two: a share's keeps the sharer's video. Peers up to 0.15.2 list empty
   `recvonly` sections in every offer: answer them `inactive`, never refuse the offer for them. A
   share track that really carries audio must open exactly its own section, sealed and muted first.
   `test/silent_leg_test.dart` (`FakeJsepPc.modelOfferToReceive` models the constraints).

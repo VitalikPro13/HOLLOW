@@ -352,7 +352,7 @@ Caller (CallNotifier) triggers SDP renegotiation after toggleVideo returns (a no
 5. Disposes `_frameCryptor`
 6. Clears media state
 
-`createOffer`/`handleOffer` also wrap their body in try/catch -> `await endCall(); rethrow` so a throw mid-setup (e.g. unsupported-codec SDP) disposes the partial PC + capturers instead of leaking them.
+`createOffer`/`handleOffer` also wrap their body in try/catch -> `await endCall(); rethrow` so a throw mid-setup (e.g. unsupported-codec SDP) disposes the partial PC + capturers instead of leaking them. A build that is no longer the newest (`_build`) throws `MediaSuperseded` instead and ends nothing: the newer build or end already took the fields, and what lands late frees itself (`_capture`, `_initPeerConnection`, `_initLocalRenderer`; the camera toggle and camera switch follow the same number). `_teardownMedia` stops between its steps once overtaken, and clears the stream fields before its first await.
 
 ### SDP Opus Munging
 
@@ -756,7 +756,7 @@ Gate lives in ONE place, `flutter_screen_capture.cc::BuildDesktopSourcesList`: i
 6. Adds screen video track via `pc.addTransceiver(track, init: sendEncodings=[cap])` (see Resolution and Bitrate Capping)
 7. Applies resolution/bitrate cap via setParameters (second layer + degradationPreference)
 8. If audio tracks present, adds them all via `pc.addTrack()`
-9. Creates the offer with `SilentLeg.share` (never asks to receive audio, R-ME-20), sets local description
+9. Creates the offer with `SilentLeg.share` (sends only: never asks to receive audio or video, R-ME-20), sets local description
 10. Starts track poller (2s interval checks if screen track is still enabled)
 11. Returns SDP offer string
 

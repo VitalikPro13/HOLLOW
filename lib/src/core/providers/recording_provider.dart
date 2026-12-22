@@ -272,6 +272,10 @@ class RecordingNotifier extends Notifier<RecordingState> {
     state = state.copyWith(remoteRecorders: next);
   }
 
+  /// Drops every remote recorder [gone] names: their call is over.
+  void dropRemoteRecorders(bool Function(String peerId) gone) =>
+      state.remoteRecorders.where(gone).toList().forEach(onRemoteRecordingStop);
+
   /// Drop all remote-recording state for a peer that disconnected.
   void onPeerDisconnected(String peerId) => onRemoteRecordingStop(peerId);
 
