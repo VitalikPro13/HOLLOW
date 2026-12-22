@@ -247,17 +247,11 @@ final iceServers = turnUris.map((uri) => {
 {'video': {'optional': [{'sourceId': deviceId}], 'width': 640, 'height': 480}}
 ```
 
-### Forked flutter_webrtc: WASAPI audio track must NOT attach to returned stream
+### Forked flutter_webrtc: a desktop capture carries no audio
 
-**Rule:** When using `getDisplayMedia({audio: true})` on the forked flutter_webrtc (Windows), the WASAPI loopback audio track must NOT be attached to the returned MediaStream at the native C++ level. Dart adds it via `pc.addTrack(audioTrack, stream)` on the screen-share PC.
+**Rule:** On Windows and Linux `getDisplayMedia` answers with a video track only, whatever its `audio` constraint asks. A share's sound is the capture helper over `0x03`, or `ShareAudioTrack` (rules_media_calls "Screen share"). Do not bring upstream's audio block back in a merge: #2060 (Windows, `application_loopback_capturer`) and #2115 (Linux, PulseAudio) are both left out (`HOLLOW_FORK.md`), guarded by `test/share_audio_track_test.dart`.
 
-**Why:** Calling `stream->AddTrack(audioTrack)` at the native level crashes libwebrtc's sender iteration. The crash is inside libwebrtc's internal transceiver management when it tries to enumerate senders after the track is added natively to the stream.
-
-**Where:**
-- Native C++: `../flutter-webrtc-1.4.1/` -- the WASAPI loopback capture in `getDisplayMedia`
-- Dart: `lib/src/core/services/screen_share_service.dart:createOffer()` -- adds audio tracks via `pc.addTrack()` after video
-
-**Correct approach:** At the C++ level, capture the WASAPI audio but return it as a separate track (not added to the stream). In Dart, iterate `getDisplayMedia` result's audio tracks and add each individually via `pc.addTrack(audioTrack, stream)`.
+**Why:** Upstream's block kept ONE capturer without a lock. A stream's dispose (platform thread) and the capturer's `OnStop` (signaling thread) both stopped it, which aborted the app on the first source switch (measured Dec 21, 2026, in a live call on Windows), and ending the old capture silenced the new one on both platforms. Its sound is plain system loopback for an entire-screen share, so it also carries the call's voices. Before libwebrtc m150 `stream->AddTrack` on that track crashed the sender iteration as well; since m150 it does not.
 
 ### Forked flutter_webrtc: rebuild cache invalidation
 

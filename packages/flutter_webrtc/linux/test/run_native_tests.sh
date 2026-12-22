@@ -17,6 +17,13 @@
 #                thread: the whole real plugin over a fake libwebrtc and engine
 #                (TSan + ASan): data_channel_race_test.cc. Case logsink:
 #                libwebrtc's warnings reach Dart in the app's call order.
+#   share-audio  the share-audio tracks of the same plugin over the same fakes,
+#                with a real helper process (share_helper_stub.cc): a source
+#                change stops the old helper first, no capture or stream end
+#                touches them, a wedged helper is killed, none outlives the
+#                plugin (TSan + ASan); and the pipe alone, helper_pipe_test.cc
+#                (Windows: windows/test/helper_pipe_test.cmd). Case sharemute (in data-channels): a
+#                share connection's received audio starts at volume 0.
 #   share-pick   #185: which processes a Windows WINDOW share captures
 #                (share_audio_pick.cc of screen_audio_capturer.exe): the top
 #                process of each family only, never Hollow or anything above
@@ -152,7 +159,7 @@ libwebrtc="${LIBWEBRTC_INCLUDE:-$plugin/third_party/libwebrtc/include}"
 out="${OUT_DIR:-$(mktemp -d)}"
 cxx="${CXX:-clang++}"
 
-all_modes="race lifetime events order renderer firstframe winrenderer runner vector string ice-servers data-channels share-pick share-target-linux voice-swap voice-glue voice-glue-darwin voice-swap-darwin voice-abi voice-abi-real voice-real-darwin input-gate input-gate-darwin rec-audio-darwin rec-call-tap-darwin adm-rate-darwin adm-device-darwin gum-source-darwin share-windows-darwin broadcast-parser-darwin broadcast-math-darwin broadcast-socket-darwin broadcast-log-darwin log-sink-severity-darwin event-race-darwin"
+all_modes="race lifetime events order renderer firstframe winrenderer runner vector string ice-servers data-channels share-audio share-pick share-target-linux voice-swap voice-glue voice-glue-darwin voice-swap-darwin voice-abi voice-abi-real voice-real-darwin input-gate input-gate-darwin rec-audio-darwin rec-call-tap-darwin adm-rate-darwin adm-device-darwin gum-source-darwin share-windows-darwin broadcast-parser-darwin broadcast-math-darwin broadcast-socket-darwin broadcast-log-darwin log-sink-severity-darwin event-race-darwin"
 if [ "$#" -gt 0 ]; then
   modes="$*"
 else
@@ -242,7 +249,7 @@ data_channels() {
     mkdir "$dir/$san"
     pids=()
     for src in "$common"/src/*.cc "$wrapper/standard_codec.cc" \
-               "$here/portable_stub.cc" "$here/data_channel_race_test.cc"; do
+               "$linux/hollow_helper_pipe_posix.cc" "$here/portable_stub.cc" "$here/data_channel_race_test.cc"; do
       # Windows only.
       case "$src" in */flutter_voice_redirect.cc) continue ;; esac
       # shellcheck disable=SC2086
@@ -256,7 +263,7 @@ data_channels() {
     for pid in "${pids[@]}"; do wait "$pid" || return 1; done
     "$cxx" "-fsanitize=$san" "$dir/$san"/*.o -lpthread -ldl \
       -o "$dir/data_channels_$san" || return 1
-    for name in ${DATA_CHANNEL_CASES:-churn handler first refused leftover cap disposed streams track logsink}; do
+    for name in ${DATA_CHANNEL_CASES:-churn handler first refused leftover cap disposed streams track logsink sharemute}; do
       if ! TSAN_OPTIONS="halt_on_error=1" ASAN_OPTIONS="halt_on_error=1:detect_leaks=0" \
            "${run[@]}" "$dir/data_channels_$san" "$name" 2>"$dir/err"; then
         rc=1
@@ -265,6 +272,31 @@ data_channels() {
       fi
     done
   done
+  return $rc
+}
+
+share_audio() {
+  local tmp rc=0
+  tmp="$(mktemp -d)"
+  "$cxx" -std=c++17 -O1 "$here/share_helper_stub.cc" -o "$tmp/helper" || return 1
+  # A subshell: data_channels leaves its RETURN trap behind.
+  (
+    export SHARE_HELPER="$tmp/helper"
+    export DATA_CHANNEL_CASES="${DATA_CHANNEL_CASES:-shareswitch shareslot shareinuse sharewedged sharemissing sharegone}"
+    data_channels
+  ) || rc=1
+  local san
+  for san in thread address; do
+    "$cxx" -std=c++17 -g -O1 -Wall "-fsanitize=$san" -I"$common/include" \
+      -I"$libwebrtc" "$here/helper_pipe_test.cc" \
+      "$common/src/hollow_helper_pipe.cc" "$linux/hollow_helper_pipe_posix.cc" \
+      -o "$tmp/helper_pipe_$san" -lpthread || { rc=1; continue; }
+    local -a run=(env)
+    [ "$(uname -s)" = Linux ] && run=(setarch "$(uname -m)" -R)
+    TSAN_OPTIONS="halt_on_error=1" ASAN_OPTIONS="halt_on_error=1:detect_leaks=0" \
+      "${run[@]}" "$tmp/helper_pipe_$san" "$tmp/helper" || rc=1
+  done
+  rm -rf "$tmp"
   return $rc
 }
 
@@ -670,6 +702,10 @@ for mode in $modes; do
       ;;
     data-channels)
       judge data_channels
+      continue
+      ;;
+    share-audio)
+      judge share_audio
       continue
       ;;
     share-pick)

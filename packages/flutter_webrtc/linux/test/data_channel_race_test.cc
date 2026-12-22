@@ -18,9 +18,25 @@
 //   track     a track the peer replaces stays alive while a call uses it
 //   logsink   libwebrtc's warnings reach Dart (onLogData) in the app's call
 //             order: the log listener's setLogSeverity, then initialize
+//   sharemute a `hollowShare` connection's received audio is at volume 0
+//             before Dart hears of it; any other connection's is left alone
+//
+// The share-audio tracks (run_native_tests.sh share-audio, with a helper
+// process, share_helper_stub.cc, named by SHARE_HELPER):
+//
+//   shareswitch  two source changes on one track: each stops the old helper
+//                before it answers, no frame of an old source follows
+//   shareslot    a capture that stops and a stream that is disposed leave
+//                the share-audio track and its helper alone
+//   shareinuse   a dispose under a sender silences the track and keeps it; a
+//                closed connection frees it
+//   sharewedged  a helper deaf to its stop is killed, in bounded time
+//   sharemissing a helper that cannot start says so and the track stays usable
+//   sharegone    the plugin's end and a Dart restart end every helper
 //
 // run_native_tests.sh data-channels builds and runs them under TSan and ASan.
 
+#include <signal.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -28,7 +44,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <chrono>
 #include <deque>
+#include <fstream>
 #include <functional>
 #include <map>
 #include <memory>
@@ -42,7 +60,6 @@
 
 #include "flutter_webrtc.h"
 #include "helper.h"
-#include "loopback_capturer.h"
 #include "rtc_dtls_transport.h"
 #include "task_runner.h"
 #ifdef __linux__
@@ -210,6 +227,149 @@ class FakeVideoTrack : public RTCVideoTrack {
   std::string id_;
 };
 
+// Received audio: what it was told, against what Dart had heard by then.
+class FakeAudioTrack : public RTCAudioTrack {
+ public:
+  explicit FakeAudioTrack(std::string id) : id_(std::move(id)) {}
+  RTCTrackState state() const override { return kLive; }
+  const string kind() const override { return "audio"; }
+  const string id() const override { return id_.c_str(); }
+  bool enabled() const override { return true; }
+  bool set_enabled(bool enable) override { return true; }
+  void SetVolume(double volume) override {
+    Signaling().BlockingCall([&] {
+      if (on_volume) on_volume();
+      volumes.push_back(volume);
+    });
+  }
+  void AddSink(AudioTrackSink*) override {}
+  void RemoveSink(AudioTrackSink*) override {}
+
+  std::vector<double> volumes;      // signaling thread only
+  std::function<void()> on_volume;  // before a volume is taken
+
+ private:
+  std::string id_;
+};
+
+class FakeRtcp : public RTCRtcpParameters {
+ public:
+  uint32_t ssrc() override { return 0; }
+  void set_ssrc(uint32_t) override {}
+  const string cname() override { return ""; }
+  void set_cname(const string) override {}
+  bool reduced_size() override { return false; }
+  void set_reduced_size(bool) override {}
+  bool mux() override { return true; }
+  void set_mux(bool) override {}
+  bool operator==(scoped_refptr<RTCRtcpParameters>) const override {
+    return false;
+  }
+  bool operator!=(scoped_refptr<RTCRtcpParameters>) const override {
+    return true;
+  }
+};
+
+class FakeParameters : public RTCRtpParameters {
+ public:
+  const string transaction_id() override { return ""; }
+  void set_transaction_id(const string) override {}
+  const string mid() override { return ""; }
+  void set_mid(const string) override {}
+  const vector<scoped_refptr<RTCRtpCodecParameters>> codecs() override {
+    return std::vector<scoped_refptr<RTCRtpCodecParameters>>();
+  }
+  void set_codecs(
+      const vector<scoped_refptr<RTCRtpCodecParameters>>) override {}
+  const vector<scoped_refptr<RTCRtpExtension>> header_extensions() override {
+    return std::vector<scoped_refptr<RTCRtpExtension>>();
+  }
+  void set_header_extensions(
+      const vector<scoped_refptr<RTCRtpExtension>>) override {}
+  const vector<scoped_refptr<RTCRtpEncodingParameters>> encodings() override {
+    return std::vector<scoped_refptr<RTCRtpEncodingParameters>>();
+  }
+  void set_encodings(
+      const vector<scoped_refptr<RTCRtpEncodingParameters>>) override {}
+  scoped_refptr<RTCRtcpParameters> rtcp_parameters() override {
+    return new RefCountedObject<FakeRtcp>();
+  }
+  void set_rtcp_parameters(scoped_refptr<RTCRtcpParameters>) override {}
+  RTCDegradationPreference GetDegradationPreference() override {
+    return RTCDegradationPreference::BALANCED;
+  }
+  void SetDegradationPreference(RTCDegradationPreference) override {}
+  bool operator==(scoped_refptr<RTCRtpParameters>) const override {
+    return false;
+  }
+  bool operator!=(scoped_refptr<RTCRtpParameters>) const override {
+    return true;
+  }
+  scoped_refptr<RTCRtpFecProtection> fec_protection() override {
+    return nullptr;
+  }
+  void set_fec_protection(scoped_refptr<RTCRtpFecProtection>) override {}
+};
+
+class FakeReceiver : public RTCRtpReceiver {
+ public:
+  explicit FakeReceiver(scoped_refptr<RTCMediaTrack> track) : track_(track) {}
+  scoped_refptr<RTCMediaTrack> track() const override { return track_; }
+  scoped_refptr<RTCDtlsTransport> dtls_transport() const override {
+    return nullptr;
+  }
+  const vector<string> stream_ids() const override {
+    return std::vector<string>();
+  }
+  vector<scoped_refptr<RTCMediaStream>> streams() const override {
+    return std::vector<scoped_refptr<RTCMediaStream>>();
+  }
+  RTCMediaType media_type() const override { return RTCMediaType::AUDIO; }
+  const string id() const override { return "receiver"; }
+  scoped_refptr<RTCRtpParameters> parameters() const override {
+    return new RefCountedObject<FakeParameters>();
+  }
+  bool set_parameters(scoped_refptr<RTCRtpParameters>) override {
+    return false;
+  }
+  void SetObserver(RTCRtpReceiverObserver*) override {}
+  void SetJitterBufferMinimumDelay(double) override {}
+
+ private:
+  scoped_refptr<RTCMediaTrack> track_;
+};
+
+// A capture source: the frames it was handed, by sample value.
+class FakeAudioSource : public RTCAudioSource {
+ public:
+  void CaptureFrame(const void* data, int bits, int rate, size_t channels,
+                    size_t frames) override {
+    Check(bits == 16 && rate == 48000 && channels == 2 && frames == 480,
+          "a frame that is not 10 ms of 48 kHz stereo");
+    const int16_t* pcm = static_cast<const int16_t*>(data);
+    Check(pcm[0] != 0, "a frame that starts late");
+    for (size_t i = 0; i < frames; i++) {
+      const int left = i + 1 < frames ? pcm[0] : 0;
+      Check(pcm[2 * i] == left && pcm[2 * i + 1] == -left,
+            "a frame cut in two");
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    got_[pcm[0]]++;
+  }
+  SourceType GetSourceType() const override { return kCustom; }
+  int Got(int value) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return got_[value];
+  }
+
+ private:
+  std::mutex mutex_;
+  std::map<int, int> got_;
+};
+
+scoped_refptr<FakeAudioSource> last_audio_source;
+bool last_audio_raw = false;  // no echo cancelling, gain or noise suppression
+
 class FakeStream : public RTCMediaStream {
  public:
   FakeStream(std::string id, scoped_refptr<RTCVideoTrack> track)
@@ -254,7 +414,7 @@ class FakeSender : public RTCRtpSender {
     sent = track->id().std_string();
     return true;
   }
-  scoped_refptr<RTCMediaTrack> track() const override { return nullptr; }
+  scoped_refptr<RTCMediaTrack> track() const override { return holds; }
   scoped_refptr<RTCDtlsTransport> dtls_transport() const override {
     return nullptr;
   }
@@ -270,7 +430,7 @@ class FakeSender : public RTCRtpSender {
     return std::vector<scoped_refptr<RTCRtpEncodingParameters>>();
   }
   scoped_refptr<RTCRtpParameters> parameters() const override {
-    return nullptr;
+    return new RefCountedObject<FakeParameters>();
   }
   bool set_parameters(
       const scoped_refptr<RTCRtpParameters> parameters) override {
@@ -279,6 +439,40 @@ class FakeSender : public RTCRtpSender {
   scoped_refptr<RTCDtmfSender> dtmf_sender() const override { return nullptr; }
 
   std::string sent;
+  scoped_refptr<RTCMediaTrack> holds;
+};
+
+class FakeTransceiver : public RTCRtpTransceiver {
+ public:
+  explicit FakeTransceiver(scoped_refptr<RTCRtpReceiver> receiver)
+      : receiver_(receiver) {}
+  RTCMediaType media_type() const override { return RTCMediaType::AUDIO; }
+  const string mid() const override { return "1"; }
+  scoped_refptr<RTCRtpSender> sender() const override { return sender_; }
+  scoped_refptr<RTCRtpReceiver> receiver() const override { return receiver_; }
+  bool Stopped() const override { return false; }
+  bool Stopping() const override { return false; }
+  RTCRtpTransceiverDirection direction() const override {
+    return RTCRtpTransceiverDirection::kRecvOnly;
+  }
+  const string SetDirectionWithError(RTCRtpTransceiverDirection) override {
+    return "";
+  }
+  RTCRtpTransceiverDirection current_direction() const override {
+    return direction();
+  }
+  RTCRtpTransceiverDirection fired_direction() const override {
+    return direction();
+  }
+  const string StopStandard() override { return ""; }
+  void StopInternal() override {}
+  void SetCodecPreferences(
+      vector<scoped_refptr<RTCRtpCodecCapability>>) override {}
+  const string transceiver_id() const override { return "transceiver"; }
+
+ private:
+  scoped_refptr<RTCRtpReceiver> receiver_;
+  scoped_refptr<RTCRtpSender> sender_ = new RefCountedObject<FakeSender>();
 };
 
 std::atomic<int> connections_alive{0};
@@ -456,8 +650,13 @@ class FakeFactory : public RTCPeerConnectionFactory {
     return nullptr;
   }
   scoped_refptr<RTCAudioSource> CreateAudioSource(
-      const string, RTCAudioSource::SourceType, RTCAudioOptions) override {
-    return nullptr;
+      const string, RTCAudioSource::SourceType type,
+      RTCAudioOptions options) override {
+    Check(type == RTCAudioSource::kCustom, "not a custom source");
+    last_audio_raw = !options.echo_cancellation && !options.auto_gain_control &&
+                     !options.noise_suppression && !options.highpass_filter;
+    last_audio_source = new RefCountedObject<FakeAudioSource>();
+    return last_audio_source;
   }
   scoped_refptr<RTCVideoSource> CreateVideoSource(
       scoped_refptr<RTCVideoCapturer>, const string,
@@ -474,15 +673,15 @@ class FakeFactory : public RTCPeerConnectionFactory {
     return nullptr;
   }
   scoped_refptr<RTCAudioTrack> CreateAudioTrack(scoped_refptr<RTCAudioSource>,
-                                                const string) override {
-    return nullptr;
+                                                const string id) override {
+    return new RefCountedObject<FakeAudioTrack>(id.std_string());
   }
   scoped_refptr<RTCVideoTrack> CreateVideoTrack(scoped_refptr<RTCVideoSource>,
                                                 const string) override {
     return nullptr;
   }
-  scoped_refptr<RTCMediaStream> CreateStream(const string) override {
-    return nullptr;
+  scoped_refptr<RTCMediaStream> CreateStream(const string id) override {
+    return new RefCountedObject<FakeStream>(id.std_string(), nullptr);
   }
   scoped_refptr<RTCRtpCapabilities> GetRtpSenderCapabilities(
       RTCMediaType) override {
@@ -576,9 +775,6 @@ scoped_refptr<RTCRtpTransceiverInit> RTCRtpTransceiverInit::Create(
 
 #ifdef __linux__
 namespace flutter_webrtc_plugin {
-std::unique_ptr<LoopbackCapturer> CreateLoopbackCapturer(const std::string&) {
-  return nullptr;
-}
 }  // namespace flutter_webrtc_plugin
 
 namespace hollow_pulse {
@@ -682,6 +878,10 @@ class FakeTaskRunner : public TaskRunner {
     std::lock_guard<std::mutex> lock(mutex_);
     tasks_.push_back(std::move(task));
   }
+  size_t Waiting() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return tasks_.size();
+  }
   void Pump() {
     for (;;) {
       TaskClosure task;
@@ -701,7 +901,13 @@ class FakeTaskRunner : public TaskRunner {
 };
 
 struct Outcome {
-  bool answered = false;
+  std::atomic<bool> answered{false};
+  Outcome() = default;
+  // The answer is written last, so whoever saw it reads the rest whole.
+  Outcome(const Outcome& other)
+      : answered(other.answered.load()),
+        error(other.error),
+        value(other.value) {}
   std::string error;
   EncodableMap value;
 };
@@ -712,19 +918,19 @@ class ResultProxy : public MethodResultProxy {
       : outcome_(std::move(outcome)) {}
   void Success() override { outcome_->answered = true; }
   void Success(const EncodableValue& result) override {
-    outcome_->answered = true;
     if (TypeIs<EncodableMap>(result)) {
       outcome_->value = GetValue<EncodableMap>(result);
     }
+    outcome_->answered = true;
   }
   void Error(const std::string& code, const std::string& message,
              const EncodableValue& details) override {
-    outcome_->answered = true;
     outcome_->error = code;
+    outcome_->answered = true;
   }
   void Error(const std::string& code, const std::string& message) override {
-    outcome_->answered = true;
     outcome_->error = code;
+    outcome_->answered = true;
   }
   void NotImplemented() override { Error("notImplemented", ""); }
 
@@ -748,10 +954,25 @@ class App : public FlutterWebRTCPlugin {
     return *outcome;
   }
 
-  std::string Connect(FakePeerConnection** connection) {
+  // A call answered later, from the plugin's worker.
+  Outcome CallAndWait(const std::string& method, EncodableMap arguments) {
+    auto outcome = std::make_shared<Outcome>();
+    MethodCall call(method, std::make_unique<EncodableValue>(arguments));
+    plugin->HandleMethodCall(*MethodCallProxy::Create(call),
+                             std::make_unique<ResultProxy>(outcome));
+    for (int i = 0; i < 5000 && !outcome->answered; i++) {
+      tasks.Pump();
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    Check(outcome->answered, method + " was not answered");
+    return *outcome;
+  }
+
+  std::string Connect(FakePeerConnection** connection,
+                      EncodableMap constraints = EncodableMap()) {
     const auto made = Call("createPeerConnection",
                            Map({{"configuration", EncodableMap()},
-                                {"constraints", EncodableMap()}}));
+                                {"constraints", constraints}}));
     *connection = last_connection;
     return findString(made.value, "peerConnectionId");
   }
@@ -1112,6 +1333,267 @@ void LogSink() {
                    std::to_string(g_log_sinks_set) + ")");
 }
 
+void ShareMute() {
+  App app;
+  const auto hear = [&](EncodableMap constraints) {
+    FakePeerConnection* connection;
+    const std::string pc = app.Connect(&connection, constraints);
+    app.engine.Listen(PcChannel(pc));
+    scoped_refptr<FakeAudioTrack> track =
+        new RefCountedObject<FakeAudioTrack>("theirs");
+    app.tasks.Pump();
+    track->on_volume = [&] {
+      Check(app.tasks.Waiting() == 0, "Dart was told before the mute");
+    };
+    Signaling().BlockingCall([&] {
+      connection->observer->OnTrack(new RefCountedObject<FakeTransceiver>(
+          new RefCountedObject<FakeReceiver>(track)));
+      // Still inside WebRTC's callback: no event can have run yet.
+      const std::vector<double> want =
+          findBoolean(constraints, "hollowShare") ? std::vector<double>{0.0}
+                                                  : std::vector<double>();
+      Check(track->volumes == want,
+            findBoolean(constraints, "hollowShare")
+                ? "share audio reached Dart before it was muted"
+                : "a voice connection's audio was touched");
+    });
+    app.tasks.Pump();
+    Check(app.engine.events[PcChannel(pc)].size() == 1, "no onTrack event");
+    // The peer takes its audio away and brings it back.
+    Signaling().BlockingCall([&] {
+      connection->observer->OnTrack(new RefCountedObject<FakeTransceiver>(
+          new RefCountedObject<FakeReceiver>(track)));
+      Check(track->volumes.size() ==
+                (findBoolean(constraints, "hollowShare") ? 2u : 0u),
+            "audio that came back was not muted again");
+    });
+  };
+  hear(Map({{"hollowShare", true}}));
+  hear(Map({{"mandatory", EncodableMap()}, {"hollowShare", true}}));
+  hear(EncodableMap());
+  hear(Map({{"hollowShare", false}}));
+  // A share's own picture arrives on the same connection.
+  FakePeerConnection* connection;
+  app.Connect(&connection, Map({{"hollowShare", true}}));
+  Signaling().BlockingCall([&] {
+    connection->observer->OnTrack(new RefCountedObject<FakeTransceiver>(
+        new RefCountedObject<FakeReceiver>(scoped_refptr<RTCMediaTrack>(
+            new RefCountedObject<FakeVideoTrack>("picture")))));
+  });
+}
+
+// ---- share-audio tracks -----------------------------------------------------
+
+struct HelperStub {
+  int value;
+  std::string facts;
+  EncodableMap source;
+};
+
+HelperStub MakeHelper(int value, bool deaf = false) {
+  const char* exe = std::getenv("SHARE_HELPER");
+  Check(exe != nullptr, "SHARE_HELPER is not set");
+  HelperStub h;
+  h.value = value;
+  h.facts = std::string(exe) + ".facts" + std::to_string(getpid()) + "-" +
+            std::to_string(value);
+  EncodableList args{EncodableValue(std::to_string(value)),
+                     EncodableValue(h.facts)};
+  if (deaf) args.push_back(EncodableValue("deaf"));
+  h.source = Map({{"exe", std::string(exe)}, {"args", args}});
+  return h;
+}
+
+// The helper's process id once it wrote it, and the descriptors it inherited.
+long PidOf(const HelperStub& h, int* extra = nullptr) {
+  for (int i = 0; i < 5000; i++) {
+    std::ifstream in(h.facts);
+    long pid = 0;
+    int fds = -1;
+    if (in >> pid >> fds) {
+      if (extra) *extra = fds;
+      return pid;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  Check(false, "the helper never started");
+  return 0;
+}
+
+bool Alive(long pid) { return kill(static_cast<pid_t>(pid), 0) == 0; }
+
+void AwaitFrames(int value) {
+  const int from = last_audio_source->Got(value);
+  for (int i = 0; i < 5000; i++) {
+    if (last_audio_source->Got(value) >= from + 5) return;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  Check(false, "no audio from source " + std::to_string(value));
+}
+
+std::string CreateShare(App& app, const HelperStub& h) {
+  const auto made = app.CallAndWait("createShareAudioTrack", h.source);
+  Check(made.error.empty(), "createShareAudioTrack: " + made.error);
+  Check(findBoolean(made.value, "started"), "the helper did not start");
+  Check(last_audio_raw, "the share's audio goes through voice processing");
+  const std::string id = findString(made.value, "trackId");
+  Check(app.plugin->MediaTrackForId(id) != nullptr,
+        "the track cannot be added to a connection");
+  return id;
+}
+
+Outcome SetSource(App& app, const std::string& id, const HelperStub* h) {
+  EncodableMap args = Map({{"trackId", id}});
+  if (h) args[EncodableValue("source")] = EncodableValue(h->source);
+  return app.CallAndWait("setShareAudioSource", args);
+}
+
+void ShareSwitch() {
+  App app;
+  // A descriptor some library left open to every child.
+  int careless[2];
+  Check(pipe(careless) == 0, "no pipe");
+  const HelperStub one = MakeHelper(11), two = MakeHelper(22),
+                   three = MakeHelper(33);
+  const std::string id = CreateShare(app, one);
+  auto source = last_audio_source;
+  AwaitFrames(11);
+  int extra = -1;
+  long old_pid = PidOf(one, &extra);
+  Check(extra == 0, "the helper inherited " + std::to_string(extra) +
+                        " of our descriptors");
+  int old_value = 11;
+  for (const HelperStub* next : {&two, &three}) {
+    Check(SetSource(app, id, nullptr).error.empty(), "stopping failed");
+    Check(!Alive(old_pid), "answered before the old helper was gone");
+    const int late = source->Got(old_value);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    Check(source->Got(old_value) == late, "the old source still speaks");
+    const auto started = SetSource(app, id, next);
+    Check(findBoolean(started.value, "started"), "the new helper did not start");
+    AwaitFrames(next->value);
+    old_pid = PidOf(*next);
+    old_value = next->value;
+  }
+  Check(source.get() == last_audio_source.get(), "a switch made a new track");
+  // Straight from one to the other: the old one still goes first.
+  const HelperStub four = MakeHelper(44);
+  Check(findBoolean(SetSource(app, id, &four).value, "started"), "no start");
+  Check(!Alive(old_pid), "two helpers feed one track");
+  AwaitFrames(44);
+  const long pid = PidOf(four);
+  const auto gone =
+      app.CallAndWait("disposeShareAudioTrack", Map({{"trackId", id}}));
+  Check(findBoolean(gone.value, "disposed"), "not disposed");
+  Check(!Alive(pid), "a disposed track kept its helper");
+  Check(app.plugin->MediaTrackForId(id) == nullptr, "the track is still there");
+  Check(SetSource(app, id, &four).error == "shareAudioTrackNotFound",
+        "a disposed track took a source");
+  Check(app.CallAndWait("disposeShareAudioTrack", Map({{"trackId", id}}))
+                .error == "shareAudioTrackNotFound",
+        "a second dispose found the track");
+}
+
+void ShareSlot() {
+  App app;
+  const HelperStub h = MakeHelper(11);
+  const std::string id = CreateShare(app, h);
+  AwaitFrames(11);
+  const long pid = PidOf(h);
+  app.plugin->flutter_webrtc_plugin::FlutterScreenCapture::
+      CleanupNativeCapturersForStream("some capture");
+  const auto stream = app.Call("createLocalMediaStream", EncodableMap());
+  app.CallAndWait("streamDispose",
+                  Map({{"streamId", findString(stream.value, "streamId")}}));
+  app.CallAndWait("trackDispose", Map({{"trackId", "a capture's track"}}));
+  app.tasks.Pump();
+  AwaitFrames(11);
+  Check(Alive(pid) && app.plugin->MediaTrackForId(id) != nullptr,
+        "a capture's end took the share audio with it");
+  // Dart stopping the track itself is a dispose, never half of one.
+  app.CallAndWait("trackDispose", Map({{"trackId", id}}));
+  Check(!Alive(pid), "a stopped track kept its helper");
+  Check(SetSource(app, id, nullptr).error == "shareAudioTrackNotFound",
+        "a stopped track is still held");
+}
+
+void ShareInUse() {
+  App app;
+  const HelperStub h = MakeHelper(11);
+  const std::string id = CreateShare(app, h);
+  auto source = last_audio_source;
+  AwaitFrames(11);
+  FakePeerConnection* connection;
+  const std::string pc = app.Connect(&connection);
+  connection->sender->holds = app.plugin->MediaTrackForId(id);
+  const auto refused =
+      app.CallAndWait("disposeShareAudioTrack", Map({{"trackId", id}}));
+  Check(refused.error.empty() && !findBoolean(refused.value, "disposed"),
+        "disposed under a sender");
+  Check(app.plugin->MediaTrackForId(id) != nullptr, "the track went anyway");
+  const int late = source->Got(11);
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  Check(source->Got(11) == late && !Alive(PidOf(h)),
+        "a refused dispose kept capturing");
+  app.Call("peerConnectionClose", Map({{"peerConnectionId", pc}}));
+  const auto gone =
+      app.CallAndWait("disposeShareAudioTrack", Map({{"trackId", id}}));
+  Check(findBoolean(gone.value, "disposed"),
+        "a closed connection still holds the track");
+}
+
+void ShareWedged() {
+  App app;
+  const HelperStub deaf = MakeHelper(11, true);
+  const std::string id = CreateShare(app, deaf);
+  AwaitFrames(11);
+  const long pid = PidOf(deaf);
+  const auto from = std::chrono::steady_clock::now();
+  Check(SetSource(app, id, nullptr).error.empty(), "stopping failed");
+  const auto took = std::chrono::steady_clock::now() - from;
+  Check(!Alive(pid), "a wedged helper lives on");
+  Check(took < std::chrono::seconds(4), "a wedged helper held the stop");
+}
+
+void ShareMissing() {
+  App app;
+  const auto made = app.CallAndWait(
+      "createShareAudioTrack",
+      Map({{"exe", "/nowhere/no_such_helper"}, {"args", EncodableList()}}));
+  Check(made.error.empty() && !findBoolean(made.value, "started"),
+        "a missing helper reads as started");
+  const std::string id = findString(made.value, "trackId");
+  const HelperStub h = MakeHelper(11);
+  Check(findBoolean(SetSource(app, id, &h).value, "started"), "no start");
+  AwaitFrames(11);
+  // A helper that dies by itself is silence, and the next one still starts.
+  kill(static_cast<pid_t>(PidOf(h)), SIGKILL);
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  const HelperStub next = MakeHelper(22);
+  Check(findBoolean(SetSource(app, id, &next).value, "started"), "no restart");
+  AwaitFrames(22);
+}
+
+void ShareGone() {
+  long first, second;
+  {
+    App app;
+    const HelperStub one = MakeHelper(11), two = MakeHelper(22);
+    CreateShare(app, one);
+    first = PidOf(one);
+    // A Dart hot restart: the new isolate's first call.
+    app.Call("initialize", Map({{"options", EncodableMap()}}));
+    for (int i = 0; i < 3000 && Alive(first); i++) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    Check(!Alive(first), "a helper outlived the Dart that started it");
+    CreateShare(app, two);
+    second = PidOf(two);
+    AwaitFrames(22);
+  }
+  Check(!Alive(second), "a helper outlived the plugin");
+}
+
 int main(int argc, char** argv) {
   const std::string name = argc > 1 ? argv[1] : "";
   alarm(60);  // a deadlock between the two threads dies here
@@ -1136,6 +1618,20 @@ int main(int argc, char** argv) {
     Track();
   } else if (name == "logsink") {
     LogSink();
+  } else if (name == "sharemute") {
+    ShareMute();
+  } else if (name == "shareswitch") {
+    ShareSwitch();
+  } else if (name == "shareslot") {
+    ShareSlot();
+  } else if (name == "shareinuse") {
+    ShareInUse();
+  } else if (name == "sharewedged") {
+    ShareWedged();
+  } else if (name == "sharemissing") {
+    ShareMissing();
+  } else if (name == "sharegone") {
+    ShareGone();
   } else {
     std::fprintf(stderr, "unknown case: %s\n", name.c_str());
     return 2;

@@ -20,6 +20,7 @@ export 'src/native/adapter_type.dart';
 export 'src/native/camera_utils.dart';
 export 'src/native/rtc_rtp_fec_protection.dart';
 export 'src/native/audio_management.dart';
+export 'src/native/share_audio_track.dart';
 export 'src/native/android/audio_configuration.dart';
 export 'src/native/ios/audio_configuration.dart';
 export 'src/native/rtc_video_platform_view_controller.dart';

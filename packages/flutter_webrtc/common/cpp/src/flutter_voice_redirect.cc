@@ -3,6 +3,7 @@
 #ifdef _WIN32
 
 #include "flutter_webrtc_base.h"
+#include "../../../windows/hollow_spawn.h"
 
 #include <algorithm>
 #include <cstring>
@@ -134,41 +135,16 @@ bool FlutterVoiceRedirect::SpawnChild() {
     return false;
   }
 
-  // Anonymous pipe for the child's stdin. The READ end must be inheritable (the
-  // child reads it); keep OUR write end non-inheritable.
-  SECURITY_ATTRIBUTES sa = {};
-  sa.nLength = sizeof(sa);
-  sa.bInheritHandle = TRUE;
-  sa.lpSecurityDescriptor = nullptr;
-
   HANDLE stdin_rd = nullptr, stdin_wr = nullptr;
-  if (!CreatePipe(&stdin_rd, &stdin_wr, &sa, 0)) {
+  if (!MakePrivatePipe(&stdin_rd, &stdin_wr)) {
     OutputDebugStringA("[VOICE-REDIRECT] CreatePipe failed\n");
     return false;
   }
-  // Our write end stays in-process only.
-  SetHandleInformation(stdin_wr, HANDLE_FLAG_INHERIT, 0);
-
-  STARTUPINFOW si = {};
-  si.cb = sizeof(si);
-  si.dwFlags = STARTF_USESTDHANDLES;
-  si.hStdInput = stdin_rd;
-  // Let the child's stdout/stderr go to ours (diagnostics). NULL is also fine.
-  si.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
-  si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
-
   PROCESS_INFORMATION pi = {};
-  std::wstring cmd = L"\"" + exe + L"\" --mode render-pcm";
-  // CreateProcessW may modify the command-line buffer -> use a mutable copy.
-  std::vector<wchar_t> cmd_buf(cmd.begin(), cmd.end());
-  cmd_buf.push_back(L'\0');
-
-  BOOL ok = CreateProcessW(
-      nullptr, cmd_buf.data(), nullptr, nullptr, /*bInheritHandles=*/TRUE,
-      CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
-
-  // The child owns the read end now; close our copy regardless of success.
-  CloseHandle(stdin_rd);
+  // The child gets its own end of this pipe and no other handle of ours: it
+  // must never hold a share-audio helper's pipe open.
+  const bool ok = SpawnHelper(L"\"" + exe + L"\" --mode render-pcm", stdin_rd,
+                              nullptr, nullptr, &pi);
 
   if (!ok) {
     OutputDebugStringA("[VOICE-REDIRECT] CreateProcess(render-pcm) failed\n");

@@ -15,7 +15,8 @@ class FlutterPeerConnectionObserver : public RTCPeerConnectionObserver {
                                 BinaryMessenger* messenger,
                                 TaskRunner* task_runner,
                                 const std::string& channel_name,
-                                std::string& peerConnectionId);
+                                std::string& peerConnectionId,
+                                bool mute_received_audio);
   ~FlutterPeerConnectionObserver() override;
 
   virtual void OnSignalingState(RTCSignalingState state) override;
@@ -61,6 +62,7 @@ class FlutterPeerConnectionObserver : public RTCPeerConnectionObserver {
   std::map<std::string, scoped_refptr<RTCMediaTrack>> remote_tracks_;
   FlutterWebRTCBase* base_;
   std::string id_;
+  const bool mute_received_audio_;
 };
 
 class FlutterPeerConnection {

@@ -4,9 +4,6 @@
 #include "flutter_common.h"
 #include "flutter_webrtc_base.h"
 
-#include "loopback_capturer.h"
-#include "rtc_audio_source.h"
-#include "rtc_audio_track.h"
 #include "rtc_desktop_capturer.h"
 #include "rtc_desktop_media_list.h"
 
@@ -103,13 +100,6 @@ class FlutterScreenCapture : public MediaListObserver,
   // Dart. OnError arrives on the signaling thread, hence the lock.
   std::mutex capture_tracks_mutex_;
   std::map<RTCDesktopCapturer*, std::string> capture_tracks_;
-
-  // Loopback (system/app) audio session for screen share — adopted from
-  // upstream 1.5.2 (#2060). Single session (Hollow shares one screen at a
-  // time). CreateLoopbackCapturer returns nullptr off-Windows, so these stay
-  // null there. Cross-platform interface, so NOT inside the _WIN32 block.
-  std::unique_ptr<LoopbackCapturer> loopback_capturer_;
-  scoped_refptr<RTCAudioSource> loopback_audio_source_;
 
 #if defined(_WIN32)
   std::map<std::string, std::unique_ptr<ScreenAudioCapturer>>
