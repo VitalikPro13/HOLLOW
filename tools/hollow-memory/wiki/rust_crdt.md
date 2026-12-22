@@ -331,7 +331,7 @@ The complete replicated state of a Hollow server. Every field is either an add-w
 
 **`MemberInfo`** — `{ peer_id: String, display_name: String }`.
 
-**`LabelInfo`** — `{ label_id, name, color, access: bool (#[serde(default)]) }`. Cosmetic tag/badge; `access: true` = channel-gating, staff-assigned only.
+**`LabelInfo`** — `{ label_id, name, color, access: bool (#[serde(default)]) }`. Either kind can sit on a channel's gate (`visibility_labels` / `posting_labels`; `holds_any_label` asks no kind). `access: true` = staff-assigned only; a cosmetic one is self-toggled, so a gate with one on it is an opt-in channel (#137). Turning `access` off on a gating label opens its channels to anyone who picks it: Rust allows it, the label editor asks first.
 
 ### Construction
 

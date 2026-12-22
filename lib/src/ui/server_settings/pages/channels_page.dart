@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/fold_text.dart';
+import 'package:hollow/src/core/label_channels.dart';
 import 'package:hollow/src/core/models/channel_info.dart';
 import 'package:hollow/src/core/models/channel_layout.dart';
 import 'package:hollow/src/core/moderation_format.dart';
@@ -63,10 +64,12 @@ String channelSummary(
   final voice = channel.channelType == ChannelType.voice;
   final parts = <String>[
     if (channel.visibility != 'everyone' || channel.visibilityLabels.isNotEmpty)
-      '${_gateName(channel.visibility, channel.visibilityLabels, labels)} can see',
+      '${_gateName(channel.visibility, channel.visibilityLabels, labels)} can see'
+          '${gateIsOptIn(channel.visibilityLabels, labels) ? ', opt-in' : ''}',
     if (!voice) ...[
       if (channel.posting != 'everyone' || channel.postingLabels.isNotEmpty)
-        '${_gateName(channel.posting, channel.postingLabels, labels)} can post',
+        '${_gateName(channel.posting, channel.postingLabels, labels)} can post'
+            '${gateIsOptIn(channel.postingLabels, labels) ? ', opt-in' : ''}',
       if (channel.slowModeSecs > 0)
         'Slow ${slowModeDurationLabel(channel.slowModeSecs)}',
       if (channel.mediaOnly) 'Media only',
@@ -632,61 +635,53 @@ class _ChannelPanel extends ConsumerWidget {
       showHollowConfirm(
         context: context,
         title: 'Stop using labels here?',
-        message: '#${channel.name} will go by role again, and its access '
-            'labels stop counting.',
+        message: '#${channel.name} will go by role again, and its labels '
+            'stop counting.',
         confirmLabel: 'Stop using labels',
       );
 
+  Future<void> _setGate(BuildContext context, WidgetRef ref,
+          AccessLabelGate gate, GateSetting setting) =>
+      _commit(
+        context,
+        ref,
+        (ch) => setting.on(ch, gate),
+        () => setting.write(serverId: serverId, channelId: _id, gate: gate),
+      );
+
   Future<void> _setTier(BuildContext context, WidgetRef ref, String tier,
-      {required bool see}) async {
-    final hadLabels =
-        see ? channel.visibilityLabels.isNotEmpty : channel.postingLabels.isNotEmpty;
-    if (hadLabels && !await _confirmClearLabels(context)) return;
+      {required AccessLabelGate gate}) async {
+    if (_gate(gate).isNotEmpty && !await _confirmClearLabels(context)) return;
     if (!context.mounted) return;
-    await _commit(
-      context,
-      ref,
-      // Rust's tier handler clears a label gate too.
-      (ch) => see
-          ? ch.copyWith(visibility: tier, visibilityLabels: const [])
-          : ch.copyWith(posting: tier, postingLabels: const []),
-      () => see
-          ? crdt_api.setChannelVisibility(
-              serverId: serverId, channelId: _id, visibility: tier)
-          : crdt_api.setChannelPosting(
-              serverId: serverId, channelId: _id, posting: tier),
-    );
+    await _setGate(context, ref, gate, GateSetting.tier(tier));
   }
 
   Future<void> _pickLabels(BuildContext context, WidgetRef ref,
-      {required bool see}) async {
-    final initial = see ? channel.visibilityLabels : channel.postingLabels;
+      {required AccessLabelGate gate}) async {
     final picked = await showAccessLabelPicker(
       context: context,
       serverId: serverId,
-      gate: see ? AccessLabelGate.see : AccessLabelGate.post,
+      gate: gate,
       target: '#${channel.name}',
-      initial: initial.toSet(),
+      initial: _gate(gate).toSet(),
     );
     if (picked == null || !context.mounted) return;
-    final ids = picked.toList();
-    await _commit(
-      context,
-      ref,
-      // Mirrors the Rust handler's stamp for old clients.
-      (ch) => see
-          ? ch.copyWith(
-              visibilityLabels: ids,
-              visibility: ids.isEmpty ? ch.visibility : 'admin')
-          : ch.copyWith(
-              postingLabels: ids,
-              posting: ids.isEmpty ? ch.posting : 'admin'),
-      () => see
-          ? crdt_api.setChannelVisibilityLabels(
-              serverId: serverId, channelId: _id, labels: ids)
-          : crdt_api.setChannelPostingLabels(
-              serverId: serverId, channelId: _id, labels: ids),
-    );
+    await _setGate(context, ref, gate, picked);
+  }
+
+  List<String> _gate(AccessLabelGate gate) => gate == AccessLabelGate.see
+      ? channel.visibilityLabels
+      : channel.postingLabels;
+
+  /// Who a label gate lets through, null on a plain tier.
+  String? _gateNote(AccessLabelGate gate) {
+    if (_gate(gate).isEmpty) return null;
+    if (!gateIsOptIn(_gate(gate), labels)) {
+      return 'Only members staff gave a label';
+    }
+    return gate == AccessLabelGate.see
+        ? 'Anyone can join by picking a label'
+        : 'Anyone who can see it can post by picking a label';
   }
 
   void _rename(BuildContext context, WidgetRef ref) {
@@ -734,14 +729,17 @@ class _ChannelPanel extends ConsumerWidget {
         children: [
           SettingsRow(
             title: 'Who can see it',
+            subtitle: _gateNote(AccessLabelGate.see),
             trailing: ChannelAccessPicker(
               icon: LucideIcons.eye,
               semanticLabel: 'Who can see #${channel.name}',
               value: channel.visibility,
               gateLabels: channel.visibilityLabels,
               allLabels: labels,
-              onChanged: (t) => _setTier(context, ref, t, see: true),
-              onCustomPressed: () => _pickLabels(context, ref, see: true),
+              onChanged: (t) =>
+                  _setTier(context, ref, t, gate: AccessLabelGate.see),
+              onLabelsPressed: () =>
+                  _pickLabels(context, ref, gate: AccessLabelGate.see),
             ),
           ),
           if (voice)
@@ -767,14 +765,17 @@ class _ChannelPanel extends ConsumerWidget {
           if (!voice) ...[
             SettingsRow(
               title: 'Who can post',
+              subtitle: _gateNote(AccessLabelGate.post),
               trailing: ChannelAccessPicker(
                 icon: LucideIcons.messageSquare,
                 semanticLabel: 'Who can post in #${channel.name}',
                 value: channel.posting,
                 gateLabels: channel.postingLabels,
                 allLabels: labels,
-                onChanged: (t) => _setTier(context, ref, t, see: false),
-                onCustomPressed: () => _pickLabels(context, ref, see: false),
+                onChanged: (t) =>
+                    _setTier(context, ref, t, gate: AccessLabelGate.post),
+                onLabelsPressed: () =>
+                    _pickLabels(context, ref, gate: AccessLabelGate.post),
               ),
             ),
             SettingsRow(

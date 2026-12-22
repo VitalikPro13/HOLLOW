@@ -307,13 +307,13 @@
           "title": "Roles and permissions",
           "sections": [
             {
-              "text": "Roles decide what people can do in your server. Hollow keeps this simple with four power roles, plus optional cosmetic labels that are purely for show."
+              "text": "Roles decide what people can do in your server. Hollow keeps this simple with four power roles, plus labels that can open single channels."
             },
             {
               "text": "The four power roles are Owner, Admin, Moderator, and Member, in descending order of what they can do. Owner has everything. Admins can manage most of the server. Moderators handle day-to-day moderation. Members are everyone else. You can adjust exactly which permissions each role gets in the Roles tab."
             },
             {
-              "text": "Editing is tier-gated, which means you can only grant or change permissions at or below your own level. This stops a moderator from quietly handing themselves owner powers. Labels, by contrast, are just decorative tags (like a colored badge on someone's profile) and carry no permissions at all. Set them up from the Labels tab."
+              "text": "Editing is tier-gated, which means you can only grant or change permissions at or below your own level. This stops a moderator from quietly handing themselves owner powers. Labels are colored badges on someone's profile, and a channel can ask for one before it lets people in. Staff hand out access labels. Anyone can pick a cosmetic label on their Profile page in the server settings. You make labels on the Labels page there."
             }
           ]
         },

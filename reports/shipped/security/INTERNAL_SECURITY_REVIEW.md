@@ -31,10 +31,10 @@ released on 2026-12-13, and 0.15.2 (2026-12-14 to 2026-12-17).
 
 ### Headline numbers
 
-This edition reports 280 advisories, numbered between HOL-SEC-001 and HOL-SEC-310. Each
+This edition reports 281 advisories, numbered between HOL-SEC-001 and HOL-SEC-314. Each
 one was in a version of Hollow that people could install, or in the official relay while
-it ran the flawed code. The numbers 166 to 169 were never used, and 26 numbers
-went to flaws the reviews caught before a release (see section 3.10).
+it ran the flawed code. The numbers 166 to 169 were never used, 311 to 313 are reserved,
+and 26 numbers went to flaws the reviews caught before a release (see section 3.10).
 Every advisory reported here is fixed. What a fix did not remove is recorded as a residual
 in the finding and, where it is a decision, in the accepted-risk register (section 6).
 
@@ -48,9 +48,9 @@ so the tables below leave them out, and the review records in
 | Critical | 8 |
 | High | 33 |
 | Medium | 108 |
-| Low | 127 |
+| Low | 128 |
 | Info | 4 |
-| Total | 280 |
+| Total | 281 |
 
 Every advisory also has a class, so that the totals do not read as if every bug were a
 break of confidentiality:
@@ -67,9 +67,9 @@ break of confidentiality:
 | Critical | 7 | 1 | 0 | 0 | 8 |
 | High | 27 | 6 | 0 | 0 | 33 |
 | Medium | 56 | 37 | 14 | 1 | 108 |
-| Low | 71 | 37 | 18 | 1 | 127 |
+| Low | 72 | 37 | 18 | 1 | 128 |
 | Info | 2 | 0 | 2 | 0 | 4 |
-| Total | 163 | 81 | 34 | 2 | 280 |
+| Total | 164 | 81 | 34 | 2 | 281 |
 
 Where the fixes shipped:
 
@@ -86,8 +86,9 @@ Where the fixes shipped:
 | 0.15.0 (with relay 0.15.0; HOL-SEC-256 and 257 went with features 0.14.4 removed) | 37 | 0 | 0 | 13 | 23 | 1 |
 | 0.15.1 | 3 | 0 | 0 | 0 | 3 | 0 |
 | 0.15.2 | 5 | 0 | 0 | 3 | 2 | 0 |
+| 0.15.3 | 1 | 0 | 0 | 0 | 1 | 0 |
 | 0.16.0 (with relay 0.16.0) | 2 | 0 | 0 | 0 | 2 | 0 |
-| Total | 280 | 8 | 33 | 108 | 127 | 4 |
+| Total | 281 | 8 | 33 | 108 | 128 | 4 |
 
 ### Verdict
 
@@ -179,6 +180,10 @@ computer, saving a file from a server's vault could open its dialog over the app
 them, and the stream overlay showed such nicknames to the stream's audience
 (HOL-SEC-293).
 
+0.15.3 adds one advisory, Low and class C. Staff who turned an access label cosmetic opened
+the channels behind it to every member, while the app said the label opens none
+(HOL-SEC-314).
+
 0.16.0 adds two advisories, both Low, one class C and one class P. The relay refused a
 login from a lost device on 0.12.0 before handing it the destroy order waiting for it
 (HOL-SEC-298). An M4A, M4B or 3GA recording still carried the time it was made
@@ -214,6 +219,10 @@ on an internal review, and the limits below are real.
   on the relay's client floor found HOL-SEC-298. A run of the 0.16 work on several devices
   and the review that followed found HOL-SEC-299. They sit in sections 4 and 5, and the
   totals above count them. HOL-SEC-299 also closes a residual of HOL-SEC-283.
+- **One new advisory**, HOL-SEC-314, Low and fixed in 0.15.3. The work on opt-in channels
+  found it. It sits in sections 4 and 5, and the totals above count it.
+- **Requirements.** R-CH-29 is new: a channel opens to every member only when staff were
+  told so.
 
 ### What changed since the 0.15.1 edition
 
@@ -335,12 +344,13 @@ on an internal review, and the limits below are real.
 
 ### Published advisories
 
-These 280 findings were in a version of Hollow that people could install, or in the official relay while it ran the flawed code. Each one is an advisory, because anyone on an affected version was exposed until they updated. A flaw in the official relay counts as an advisory even when no released client used the feature it sits in, because the relay ran the flawed code. They are listed newest first, by the release that fixed them. The "Affected releases" column gives the released versions that had the flaw, as in the finding's file and its section 5 entry.
+These 281 findings were in a version of Hollow that people could install, or in the official relay while it ran the flawed code. Each one is an advisory, because anyone on an affected version was exposed until they updated. A flaw in the official relay counts as an advisory even when no released client used the feature it sits in, because the relay ran the flawed code. They are listed newest first, by the release that fixed them. The "Affected releases" column gives the released versions that had the flaw, as in the finding's file and its section 5 entry.
 
 | ID | Title | Severity | Affected releases | Fixed in |
 |-------------|--------------------------------|--------|----------------------|--------|
 | HOL-SEC-299 | A sound recording left with the time it was made | Low | 0.15.0 to 0.15.2 | 0.16.0 |
 | HOL-SEC-298 | The relay turned away a lost device on 0.12.0 before telling it to destroy itself | Low | the official relay and relay builds 0.15.0 to 0.15.2 | 0.16.0 |
+| HOL-SEC-314 | Making an access label cosmetic opened its channels, and the app said it opened none | Low | 0.9.4 to 0.15.2 | 0.15.3 |
 | HOL-SEC-297 | On a computer, a file saved from a server's vault could open its save dialog over the app lock | Low | desktop, 0.12.0 to 0.15.1 | 0.15.2 |
 | HOL-SEC-296 | On Windows and Linux a connected peer could corrupt memory by opening data channels or streams | Medium | Windows and Linux, 0.4.0 to 0.15.1 | 0.15.2 |
 | HOL-SEC-295 | A push notification could show a post from a restricted channel the person may not see | Medium | Android 0.6.0 to 0.15.1; iPhone 0.6.0 | 0.15.2 |
@@ -865,8 +875,8 @@ counter hands out the lowest free number, so new findings fill the free numbers 
 The findings of 0.14.4 took HOL-SEC-233 to 239 and 270 to 278. Those of 0.15.0 took 279 to
 289, and 0.15.0 also ships 310 and every number reserved at 0.14.4 (209, 210, 240 to 243,
 245 to 247, 250 to 266 and 300). Those of 0.15.1 took 290 to 292, those of
-0.15.2 took 293 to 297 and those of 0.16.0 took 298 and 299, all ten flaws in released code,
-so no number is reserved at this edition. A number taken by a finding
+0.15.2 took 293 to 297, that of 0.15.3 took 314 and those of 0.16.0 took 298 and 299, all
+eleven flaws in released code. At this edition 311 to 313 are reserved. A number taken by a finding
 whose fix has not shipped is listed as reserved, with no detail. Its finding is added to
 this report, and its file published, with the release that fixes it.
 
@@ -898,7 +908,7 @@ this folder is written so that outside reviewers can start from it.
 
 ## 4. Findings table
 
-The table lists every number from HOL-SEC-001 to HOL-SEC-310 in order. Status is Fixed for
+The table lists every number from HOL-SEC-001 to HOL-SEC-314 in order. Status is Fixed for
 every finding reported here; a number whose fix has not shipped reads Reserved and carries
 no detail, and numbers never handed out read Not used (section 3.10). The 26 numbers given to flaws caught before a
 release read Not an advisory and name their review record. "Fixed in" names the first release that carries the
@@ -1217,6 +1227,8 @@ the client release.
 | HOL-SEC-308 | A HEIC motion photo's clip kept its location | Low | P | Fixed | 0.14.3 (c8337ce1) |
 | HOL-SEC-309 | Samsung's `sefd` box kept the capture time and country code | Low | P | Fixed | 0.14.3 (5126de3e) |
 | HOL-SEC-310 | A HEIF image sequence's item list was freed and its Exif left behind | Info | P | Fixed | 0.15.0 (c55908c1) |
+| HOL-SEC-311 to 313 | Reserved | | | | |
+| HOL-SEC-314 | Making an access label cosmetic opened its channels, and the app said it opened none | Low | C | Fixed | 0.15.3 |
 
 ## 5. Findings
 
@@ -4886,6 +4898,20 @@ One section per finding, condensed from its file in `reports/shipped/security/au
 
 **Test.** `media_strip::tests::the_items_a_freed_meta_names_lose_their_bytes`, `a_udta_ending_in_quicktimes_terminator_loses_its_items`, `an_item_list_the_walk_cannot_read_refuses_the_file`, `a_second_item_table_refuses_the_file`, `an_xmp_item_named_by_an_early_entry_loses_its_bytes`, `an_item_without_a_location_refuses_the_file`, `xmp_under_any_prefixes_refuses_a_heif_or_a_raw`, `a_clip_inside_a_movie_becomes_padding`, `exif_or_xmp_the_heif_walk_does_not_reach_refuses_the_file`, `many_item_lists_cost_what_the_file_holds`, `a_forwarded_sequence_loses_its_movies_items`; harness `fms310_a_sequence_sent_on_leaves_without_its_movies_items`, `strip_answers_as_0_14_did`.
 
+### HOL-SEC-314: Making an access label cosmetic opened its channels, and the app said it opened none
+
+**Severity:** Low (Impact M, Exploitability L). **Class:** C. **Fixed in:** 0.15.3. **Affected:** 0.9.4 to 0.15.2. From 0.12.0 the app also said the label opens no channels.
+
+**Impact.** Every member of a server could read a staff channel, older messages included, or post in one, after staff turned its label cosmetic. A member could not cause that change.
+
+**Description.** Staff hand out an access label, and any member can pick a cosmetic one alone. A channel that asks for a label has never asked which kind it is. Staff could only put access labels on a channel, but a label already on one could be edited and turned cosmetic. The editor saved that without a question, and since 0.12.0 it said "It doesn't open any channels" under the choice. From then on every member could pick the label and walk in.
+
+**Fix.** Saving the change names the channels the label opens, says older messages are included, and waits for a yes. It saves nothing when the channels cannot be read, or when other staff deleted the label or changed its kind while the editor was open. The Channels page marks a channel anyone can join by picking a label with "opt-in".
+
+**Residual.** The fix is in the app's screens: staff on an older version or a modified app still make the change with no question. A channel opened before the update stays open, so owners should look for "opt-in" on their Channels page. When two staff act at the same moment, one putting the label on a channel and the other making it cosmetic, both changes apply and nobody is asked.
+
+**Test.** Harness `optin_an_access_label_made_cosmetic_opens_its_channels_to_any_member`; widget `optin_channels_test` ("Access to Cosmetic names its channels and waits for a yes" on desktop and phone, "a flip saves nothing while its channels cannot be read", "a label that became Access under the editor saves nothing yet", "a label deleted under the editor is not written back").
+
 ## 6. Accepted risks and open items
 
 ### 6.1 Accepted risks
@@ -5327,6 +5353,9 @@ step, or a residual already stated in a finding or an accepted risk.
   template still opens its dialog without the lock check, and a phone backup's sheet can
   still open over the cover (HOL-SEC-297). Posts sent before the update keep a private
   nickname until they are edited or deleted (HOL-SEC-293).
+- **From 0.15.3.** A channel opened by turning its access label cosmetic before the update
+  stays open until staff take the label off, and staff on an older app still make that
+  change with no question asked (HOL-SEC-314).
 - **From 0.16.0.** A recording time an app writes into a sound file's iTunes year tag still
   leaves with it (HOL-SEC-299).
 - **Assurance.** An external audit, a formal model of at least one protocol, and property
@@ -6122,6 +6151,12 @@ the full suites.
 | Push channel banners | Which posts and channel names a push fetch may show | HOL-SEC-295 | R-PU-14 |
 | WebRTC plugin, Windows and Linux | The channel, stream and track maps across threads | HOL-SEC-296 | R-ME-18 |
 | Saving vaulted files | What opens and what is decrypted while the app is locked | HOL-SEC-297 | R-AR-17 |
+
+#### 0.15.3
+
+| Work | Examined | Found | Source |
+|---|---|---|---|
+| Opt-in channels | Who may open a channel to every member, and what the app says first | HOL-SEC-314 | R-CH-29 |
 
 #### 0.16.0
 

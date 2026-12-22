@@ -110,6 +110,41 @@ void main() {
     expect(r!.visLabels, ['vip']);
   });
 
+  testWidgets('taking every label off again means admins only, not the old pick',
+      (tester) async {
+    final result = await pumpDialog(tester);
+    await tester.tap(find.byType(HollowToggle).first);
+    await tester.pumpAndSettle();
+    for (final open in ['Labels…', '1 label']) {
+      await tester.tap(find.text(open));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('VIP'));
+      await tester.pump();
+      await tester.tap(find.text('Apply'));
+      await tester.pumpAndSettle();
+    }
+    expect(find.text('1 label'), findsNothing);
+    await tester.tap(find.text('Apply to 3'));
+    await tester.pumpAndSettle();
+    final r = result()!;
+    expect(r.visLabels, isEmpty);
+    expect(r.visMode, 'admin');
+  });
+
+  testWidgets('a picker closed with nothing chosen changes nothing',
+      (tester) async {
+    final result = await pumpDialog(tester);
+    await tester.tap(find.byType(HollowToggle).first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Labels…'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Apply'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Apply to 3'));
+    await tester.pumpAndSettle();
+    expect(result()!.visMode, 'everyone');
+  });
+
   testWidgets('Apply keeps the dialog open and loading until the writes land',
       (tester) async {
     final writes = Completer<void>();
