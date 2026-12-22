@@ -85,8 +85,9 @@ function seal(keys, inner) {
 }
 
 // VISIBLE alert push (priority 10), not a silent background push, which iOS throttles
-// to a few an hour. The alert is generic; mutable-content lets the extension fill it in
-// on the device, content-available wakes the Dart handler.
+// to a few an hour. The alert is generic; mutable-content lets the extension fetch and
+// fill it in on the device. No content-available: it made iOS launch a dead app behind
+// the screen for every push, and the extension already does all the work.
 function apnsBlock(collapseId) {
   return {
     headers: {
@@ -99,7 +100,6 @@ function apnsBlock(collapseId) {
         alert: { title: 'Hollow', body: 'New message' },
         sound: 'default',
         'mutable-content': 1,
-        'content-available': 1,
       },
     },
   };

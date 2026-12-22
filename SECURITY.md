@@ -74,4 +74,14 @@ We follow coordinated disclosure. Once a fix is ready, we:
 2. Credit the reporter (unless they'd rather stay anonymous)
 3. Publish a short advisory describing the issue and the fix
 
-Our past advisories are in the [Internal Security Review](reports/shipped/security/SECURITY_AUDIT_2026_10.pdf), which also lists, separately, the flaws our reviews caught before they reached a release.
+Flaws we find ourselves go the same way. The fix ships first, and the finding is published with the release that carries it.
+
+## How we review
+
+Every change to the Rust core, the relay or the push service gets a hostile review before it merges, and so does any other change that touches security. The reviewer looks for the path nobody tested and proves each finding with a test that fails until the fix lands. Logic that runs between devices is tested in a harness that runs several nodes at once, and the parsers for anything another person sends run under fuzzers. For the key rules we break each one on purpose and check that a test notices. The review is our own. Vitalii Rovinskyi, who maintains Hollow, runs it with AI agents, so it isn't the work of an independent firm. An external audit is planned.
+
+## What counts as an advisory
+
+An advisory is a flaw in a version of Hollow that someone could install, or in the official relay while it ran the flawed code. It gets a HOL-SEC number and a finding file, and the [Internal Security Review](reports/shipped/security/INTERNAL_SECURITY_REVIEW.pdf) lists it with the releases it affected and the release that fixed it. Some also have a GitHub security advisory.
+
+A flaw our reviews catch before any release carries it isn't an advisory, because no released version had it and nobody had anything to update. We fix it before the release and add a line to that release's [review record](reports/shipped/security/reviews/README.md), under an id such as `R-0.15.1-03`. Until December 2026 such catches were given HOL-SEC numbers too. Those 26 keep their numbers, and the review records list them.

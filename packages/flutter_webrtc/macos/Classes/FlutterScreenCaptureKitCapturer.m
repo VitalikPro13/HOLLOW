@@ -15,7 +15,8 @@
 @property(nonatomic, weak) id<RTCVideoCapturerDelegate> delegate;
 @property(nonatomic, strong) dispatch_queue_t captureQueue;
 #if __has_include(<ScreenCaptureKit/ScreenCaptureKit.h>)
-@property(nonatomic, strong) SCStream *stream;
+// Atomic: set on ScreenCaptureKit's thread, cleared by stop on the main thread.
+@property(atomic, strong) SCStream *stream;
 #endif
 @end
 

@@ -1,10 +1,10 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 
-import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/time_labels.dart';
@@ -19,6 +19,7 @@ import 'package:hollow/src/ui/components/hollow_text_field.dart';
 import 'package:hollow/src/ui/components/hollow_toast.dart';
 import 'package:hollow/src/ui/settings/settings_shared.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
+import 'package:hollow/src/core/services/picked_copies.dart';
 
 /// Opens the proof checker as a dialog, the desktop Security page's entry.
 Future<void> showVerifyProofDialog(BuildContext context) {
@@ -226,21 +227,29 @@ class VerifyProofSectionState extends State<VerifyProofSection> {
 
   Future<void> importFile() async {
     try {
-      final result = await FilePicker.platform.pickFiles(
-        dialogTitle: 'Import proof JSON',
-        type: FileType.custom,
-        allowedExtensions: ['json'],
-        withData: true, // mobile pickers may not expose a filesystem path
-      );
-      if (result == null || result.files.isEmpty) return;
-      final file = result.files.single;
-      final String content;
-      if (file.bytes != null) {
-        content = utf8.decode(file.bytes!);
-      } else if (file.path != null) {
-        content = await File(file.path!).readAsString();
-      } else {
+      final pick = await PickedCopies.pickImport(ImportKind.proof,
+          dialogTitle: 'Import proof JSON',
+          withData: true); // mobile pickers may not expose a filesystem path
+      if (pick == null) return;
+      if (pick.wrongKind) {
+        if (mounted) {
+          HollowToast.show(context, ImportKind.proof.wrongFile,
+              type: HollowToastType.error);
+        }
         return;
+      }
+      final file = pick.file!;
+      final String content;
+      try {
+        if (file.bytes != null) {
+          content = utf8.decode(file.bytes!);
+        } else if (file.path != null) {
+          content = await File(file.path!).readAsString();
+        } else {
+          return;
+        }
+      } finally {
+        unawaited(PickedCopies.forget([file.path]));
       }
       _controller.text = content;
       _verify(content);

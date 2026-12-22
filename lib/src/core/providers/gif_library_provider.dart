@@ -26,6 +26,9 @@ const kMaxGifListNameLength = 32;
 final _mediaPathRe =
     RegExp(r'^m/[A-Za-z0-9_-]{1,100}\.(?:still|sm)\.[a-z0-9]{2,5}$');
 
+/// An own GIF's rail hash.
+final _ownHashRe = RegExp(r'^[0-9a-f]{64}$');
+
 /// The pick-time source path shape, also from gifs/.htaccess: `f/<id>`.
 final _fullPathRe = RegExp(r'^f/[A-Za-z0-9_-]{1,100}$');
 
@@ -47,6 +50,10 @@ class SavedGif {
   final int h;
   final String title;
 
+  /// Set for one of your own GIFs (a recents row): its rail blob, drawn from
+  /// the local store, never a URL. Its media paths are empty.
+  final String? hash;
+
   /// Proxy-relative media paths (see [_mediaPathRe]) — or, for direct-mode
   /// picks, absolute https CDN URLs (see [_isAbsoluteMedia]).
   final String stillPath;
@@ -65,7 +72,21 @@ class SavedGif {
     required this.stillPath,
     required this.smPath,
     required this.fullPath,
+    this.hash,
   });
+
+  /// A recents row for one of your own GIFs.
+  const SavedGif.own({
+    required String this.hash,
+    required this.w,
+    required this.h,
+    this.title = '',
+  })  : id = hash,
+        stillPath = '',
+        smPath = '',
+        fullPath = '';
+
+  bool get isOwn => hash != null;
 
   /// Under [base] → stored relative. Otherwise absolute (a direct-mode pick;
   /// Rust host-checked it at parse time). Null when neither shape fits — for
@@ -115,7 +136,9 @@ class SavedGif {
     );
   }
 
-  Map<String, Object?> toJson() => {
+  Map<String, Object?> toJson() => hash != null
+      ? {'id': id, 'w': w, 'h': h, 't': title, 'hash': hash}
+      : {
         'id': id,
         'w': w,
         'h': h,
@@ -132,6 +155,16 @@ class SavedGif {
     final id = raw['id'];
     final w = raw['w'];
     final h = raw['h'];
+    // An own row names a rail blob by hash; a build that does not know the
+    // key drops the row (no media paths), on this device only.
+    final ownHash = raw['hash'];
+    if (ownHash != null) {
+      if (ownHash is! String || !_ownHashRe.hasMatch(ownHash)) return null;
+      if (w is! int || h is! int || w <= 0 || h <= 0) return null;
+      final title = raw['t'];
+      return SavedGif.own(
+          hash: ownHash, w: w, h: h, title: title is String ? title : '');
+    }
     final still = raw['p'];
     final sm = raw['s'];
     if (id is! String || id.isEmpty) return null;
@@ -208,6 +241,7 @@ class GifLibrary {
   static const empty = GifLibrary();
 
   bool _shown(SavedGif g) =>
+      g.isOwn ||
       !hiddenLocations.contains(g.stillPath) &&
       !hiddenLocations.contains(g.smPath) &&
       !hiddenLocations.contains(g.fullPath);
@@ -294,7 +328,11 @@ class GifLibraryNotifier extends Notifier<GifLibrary> {
   Future<void> revalidate() async {
     try {
       final base = _base;
-      final rows = [...state.recents, ...state.favorites];
+      // Own rows name a local blob: there is nothing to fetch to judge.
+      final rows = [
+        ...state.recents,
+        ...state.favorites,
+      ].where((g) => !g.isOwn).toList();
       if (rows.isEmpty) {
         if (state.hiddenLocations.isNotEmpty) {
           state = state.copyWith(hiddenLocations: const {});
@@ -364,6 +402,18 @@ class GifLibraryNotifier extends Notifier<GifLibrary> {
           ]
         : state.favorites;
     state = state.copyWith(recents: recents, favorites: favorites);
+    _persist();
+  }
+
+  /// Record a pick of one of your own GIFs. Most-recent first, deduped.
+  void noteUsedOwn(String hash, int w, int h) {
+    final saved = SavedGif.own(hash: hash, w: w, h: h);
+    final recents = [
+      saved,
+      ...state.recents.where((g) => g.id != saved.id),
+    ];
+    if (recents.length > _kMaxRecents) recents.removeRange(_kMaxRecents, recents.length);
+    state = state.copyWith(recents: recents);
     _persist();
   }
 

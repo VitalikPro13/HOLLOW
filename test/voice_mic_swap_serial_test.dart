@@ -156,8 +156,8 @@ void main() {
             ],
             'videoTracks': [],
           };
-        case 'getNoiseSuppressAiActive':
-          return {'available': true, 'bailed': false, 'formatOk': true};
+        case 'setVoiceChain':
+          return true;
       }
       return null;
     });
@@ -175,8 +175,8 @@ void main() {
         localStream: _FakeStream(_FakeTrack('mic-0')));
 
     final swapped = await Future.wait([
-      svc.updateNoiseSuppressAi(false),
-      svc.updateNoiseSuppressAi(true),
+      svc.updateNoiseSuppression(false),
+      svc.updateNoiseSuppression(true),
     ]);
 
     expect(swapped, [true, true]);
@@ -210,7 +210,7 @@ void main() {
     svc.debugAdoptPeerConnection(_FakePc(),
         localStream: _FakeStream(_FakeTrack('mic-0')));
     gumGate = Completer<void>();
-    final swap = svc.updateNoiseSuppressAi(false);
+    final swap = svc.updateNoiseSuppression(false);
     while (captures < 1) {
       await Future<void>.delayed(const Duration(milliseconds: 1));
     }

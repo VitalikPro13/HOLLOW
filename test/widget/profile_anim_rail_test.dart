@@ -102,7 +102,7 @@ Future<void> _pump(
       ]),
       child: MaterialApp(
         theme: HollowThemeData.dark(),
-        home: Scaffold(
+        home: const Scaffold(
           body: Center(
             child: HollowAvatar(peerId: _peer, size: 48, animate: true),
           ),

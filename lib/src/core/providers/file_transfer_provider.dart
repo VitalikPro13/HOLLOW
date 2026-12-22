@@ -736,6 +736,24 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
     state = updated;
   }
 
+  /// Drops what an earlier rebuild of [contentId] left here once its cached file
+  /// is gone (the media budget and "Clear vault cache" remove those without an
+  /// event): whoever asks for the file again would take the old path for the
+  /// answer.
+  void forgetGoneRebuild(String contentId) {
+    bool stale(FileTransferState t) {
+      final path = t.diskPath;
+      return t.contentId == contentId &&
+          t.isComplete &&
+          path != null &&
+          !File(path).existsSync();
+    }
+
+    if (!state.values.any(stale)) return;
+    state = Map<String, FileTransferState>.from(state)
+      ..removeWhere((_, t) => stale(t));
+  }
+
   void onVaultDownloadComplete(String contentId, String diskPath) {
     final updated = Map<String, FileTransferState>.from(state);
     bool found = false;

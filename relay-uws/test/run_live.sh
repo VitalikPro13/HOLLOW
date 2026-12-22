@@ -8,7 +8,7 @@
 #   RELAY_LIVE_BUILD=<dir>    keep the relay's objects there between runs
 #   RELAY_LIVE_PORTS=lo-hi    pick the relay's port in this range (a machine others share)
 #   RELAY_LIVE_JOBS=n         compile at most n objects at once
-#   RELAY_LIVE_VARIANTS="a b" run only these variants (main, deny, exempt, backpressure,
+#   RELAY_LIVE_VARIANTS="a b" run only these variants (main, push, fetch_fuzz, deny, exempt, backpressure,
 #                             breaker_shadow, breaker_enforce, oom, batch, shadow_env, window,
 #                             window_total, connected, cgnat, refuse, floor, people, license, license_unread,
 #                             license_grace); "none" builds only
@@ -248,6 +248,14 @@ run_variant() {
     printf '{"version":1,"servers":[],"identities":[],"networks":[]}\n' > "$denylist"
     if [ "$name" = deny ]; then
         only=deny
+    elif [ "$name" = push ]; then
+        # Its cases sit out real wake gaps: about 260 s under ASan on the Mac.
+        only=push
+        client_timeout=420
+    elif [ "$name" = fetch_fuzz ]; then
+        # A phone holds up to four sockets at once and logs in as often as the dice say.
+        only=fetch_fuzz
+        limits=(CONN_LIMIT_IPV4=64 CONN_RATE_IPV4=6000)
     elif [ "$name" = refuse ]; then
         only=refuse
         old_apps=(CLIENT_FLOOR=0.14)
@@ -417,7 +425,7 @@ run_variant() {
         return
     fi
     if [ $rc = 124 ]; then
-        echo "FAIL test_relay_live/$name (hung, killed after 120 s)"
+        echo "FAIL test_relay_live/$name (hung, killed after $client_timeout s)"
     elif [ $exited = 0 ]; then
         echo "FAIL test_relay_live/$name (the relay ignored SIGTERM)"
     elif [ "$said" != ok ]; then
@@ -432,6 +440,10 @@ run_variant() {
 }
 
 wanted main && run_variant main
+# The push pacing cases sit out real gaps, two minutes in all: a relay and a run of their own.
+wanted push && run_variant main push
+# Random lives of push fetches beside the app: a fixed seed, about forty seconds.
+wanted fetch_fuzz && run_variant main fetch_fuzz
 # The operator denylist against a relay of its own: the client rewrites its file.
 wanted deny && run_variant main deny
 # Apps before 0.14 against a relay that refuses them, as every relay does by default.

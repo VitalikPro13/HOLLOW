@@ -1,5 +1,6 @@
 // What Google and Apple get for each wake (fcm.js). A 0.12.1 token (a bare FCM token) gets
-// exactly the payload it always got; a token that carries a key set gets one sealed field.
+// the payload it always got, less iOS content-available; a token that carries a key set
+// gets one sealed field.
 //   NODE_PATH=<web-push modules> node --test
 const test = require('node:test');
 const assert = require('node:assert');
@@ -33,12 +34,11 @@ test('a plain android token gets exactly the 0.12.1 payload', () => {
   );
 });
 
-test('a plain ios token gets exactly the 0.12.1 payload', () => {
+test('a plain ios token gets the alert the extension fills in', () => {
   const aps = {
     alert: { title: 'Hollow', body: 'New message' },
     sound: 'default',
     'mutable-content': 1,
-    'content-available': 1,
   };
   assert.deepStrictEqual(buildMessage({ token: 'tok', platform: 'ios', sender: 'dev1' }), {
     message: {
@@ -109,7 +109,7 @@ test('a keyed ios token keeps the generic alert and carries no collapse id', () 
     assert.deepStrictEqual(message.apns, {
       headers: { 'apns-priority': '10', 'apns-push-type': 'alert' },
       payload: {
-        aps: { alert: { title: 'Hollow', body: 'New message' }, sound: 'default', 'mutable-content': 1, 'content-available': 1 },
+        aps: { alert: { title: 'Hollow', body: 'New message' }, sound: 'default', 'mutable-content': 1 },
       },
     });
     const wire = outsideTheBlob(message);
@@ -135,4 +135,14 @@ test('a JSON token that is not a valid key set is refused, never sent to FCM as 
     assert.deepStrictEqual(buildMessage({ token: bad, platform: 'android', sender: 'd' }), { error: 'bad_token' });
   }
   assert.deepStrictEqual(parseNativeToken('plain-token'), { fcm: 'plain-token', keys: null });
+});
+
+test('no ios push asks iOS to launch or wake the app', () => {
+  // The extension handles every push; content-available launched a dead app behind
+  // the screen, which booted, posted a second banner and was ended for a held lock.
+  for (const token of ['tok', keyedToken().token]) {
+    const { message } = buildMessage({ token, platform: 'ios', sender: 'dev1' });
+    assert.ok(message.apns.payload.aps['mutable-content'] === 1);
+    assert.ok(!('content-available' in message.apns.payload.aps));
+  }
 });

@@ -8,6 +8,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hollow/src/core/providers/identity_provider.dart';
 import 'package:hollow/src/rust/api/identity.dart';
@@ -37,12 +38,14 @@ class _BootApi implements RustLibApi {
   @override
   Future<void> crateApiStorageMarkLinkThrowaway() async {}
 
-  // An existing identity holds here, the shell already up behind the unlock;
-  // a first launch has nothing to unlock and load() makes the identity.
+  /// An existing identity's unlock; it holds until a test completes it.
+  Completer<IdentityInfo> unlock = Completer();
+
+  // A first launch has nothing to unlock and load() makes the identity.
   @override
   Future<IdentityInfo> crateApiIdentityUnlockIdentity({String? password}) =>
       identityOnDisk
-          ? Completer<IdentityInfo>().future
+          ? unlock.future
           : Future.error(StateError('no identity'));
 
   @override
@@ -169,9 +172,22 @@ void _expectNoShell() {
 void main() {
   final api = _BootApi();
   setUpAll(() => RustLib.initMock(api: api));
+  // Set to hold every folder lookup (the settle of stored picks reads one).
+  Completer<void>? holdFolders;
   setUp(() {
+    // A phone with no identity clears what a gone one left in its folders
+    // before Welcome; no folders here.
+    holdFolders = null;
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(
+            const MethodChannel('plugins.flutter.io/path_provider'),
+            (_) async {
+      await holdFolders?.future;
+      return null;
+    });
     api.identityOnDisk = false;
     api.identityCheck = null;
+    api.unlock = Completer();
   });
 
   for (final platform in [TargetPlatform.iOS, TargetPlatform.android]) {
@@ -276,12 +292,28 @@ void main() {
     });
   });
 
-  testWidgets('an identity on disk builds the shell as before', (tester) async {
+  // Review rr4 F1: the shell stood behind the unlock, so an update's first
+  // launch had settings and the archive list live while it sealed old picks.
+  testWidgets('an identity on disk opens the shell once unlocked and its '
+      'picks are settled', (tester) async {
     api.identityOnDisk = true;
-    await _launch(tester, const Size(390, 844), TargetPlatform.iOS, () {
+    // Made in the test's own zone, so completing it runs under its clock.
+    api.unlock = Completer();
+    holdFolders = Completer();
+    await _launch(tester, const Size(390, 844), TargetPlatform.iOS, () async {
       expect(find.text('Welcome to Hollow'), findsNothing);
-      expect(find.byType(MobileShell), findsOneWidget,
-          reason: 'the shell stands behind the unlock, as it always has');
+      _expectNoShell();
+      api.unlock.complete(
+          const IdentityInfo(peerId: 'me', devicePeerId: 'me-device'));
+      for (var i = 0; i < 10; i++) {
+        await tester.pump(const Duration(milliseconds: 50));
+        _expectNoShell();
+      }
+      holdFolders!.complete();
+      for (var i = 0; i < 10; i++) {
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+      expect(find.byType(MobileShell), findsOneWidget);
     });
   });
 

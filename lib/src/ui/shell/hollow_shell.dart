@@ -2,7 +2,6 @@
 import 'dart:io';
 
 import 'package:flutter/material.dart';
-import 'package:flutter_webrtc/flutter_webrtc.dart' show Helper;
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/services/engine_gone_hang_up.dart';
@@ -10,6 +9,7 @@ import 'package:hollow/src/core/services/android_version.dart';
 import 'package:hollow/src/core/hollow_data_dir.dart';
 import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/services/destroy_flow.dart';
+import 'package:hollow/src/core/services/stored_picks.dart';
 import 'package:hollow/src/core/services/overlay_publisher.dart';
 import 'package:hollow/src/core/providers/overlay_settings_provider.dart';
 import 'package:hollow/src/core/app_relaunch.dart'
@@ -23,6 +23,7 @@ import 'package:hollow/src/core/services/app_lock_service.dart';
 import 'package:hollow/src/core/services/channel_topic_service.dart';
 import 'package:hollow/src/core/services/deep_link_service.dart';
 import 'package:hollow/src/core/services/ios_data_dir_migration.dart';
+import 'package:hollow/src/core/services/ios_push_heartbeat.dart';
 import 'package:hollow/src/core/services/privacy_screen.dart';
 import 'package:hollow/src/core/services/push_hints_cache.dart';
 import 'package:hollow/src/core/services/relay_triggers.dart';
@@ -199,6 +200,17 @@ class HollowShell extends ConsumerStatefulWidget {
 class _HollowShellState extends ConsumerState<HollowShell>
     with TickerProviderStateMixin, WidgetsBindingObserver {
   bool _initialized = false;
+
+  /// iOS only: the extension's "app on screen" mark, in the App Group
+  /// container, the PARENT of the data dir.
+  late final IosPushHeartbeat? _pushHeartbeat = Platform.isIOS
+      ? IosPushHeartbeat(
+          touch: () => IosDataDirMigration.touchHeartbeat(
+              Directory(hollowDataDir).parent.path),
+          clear: () => IosDataDirMigration.clearHeartbeat(
+              Directory(hollowDataDir).parent.path),
+        )
+      : null;
 
   // True while the identity unlocks and the DB loads. Argon2id is deliberately
   // slow (~1.5-3s on a phone, that is the at-rest protection), so the shell
@@ -686,6 +698,7 @@ class _HollowShellState extends ConsumerState<HollowShell>
       // First: the offers below concern the identity this copy runs on, and the
       // person may want the other one.
       await _noteDefaultProfileLeftBehind();
+      await _tellStoredPicksDropped();
       await _askTermsAgreement();
       await _offerPhraseUpgrade();
       await _offerProtection();
@@ -1160,6 +1173,8 @@ class _HollowShellState extends ConsumerState<HollowShell>
   Future<void> _bootstrap() async {
     if (_initialized) return;
     _initialized = true;
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    if (lifecycle != null) _pushHeartbeat?.onLifecycle(lifecycle);
 
     // Before every boot gate: an earlier Android engine's node and store are
     // still open in this process, and the gates spare an open identity.
@@ -1219,11 +1234,9 @@ class _HollowShellState extends ConsumerState<HollowShell>
       _openShell();
       rethrow;
     }
-    if (hasExisting) {
-      _openShell();
-    } else {
-      unawaited(clearTracesOfAGoneIdentity());
-    }
+    // An existing identity's shell opens once its picks are settled below:
+    // until then nothing on screen reads the settings or the archive list.
+    if (!hasExisting) await clearTracesOfAGoneIdentity();
 
     WelcomeResult? welcomeResult;
     if (!hasExisting && mounted) {
@@ -1248,8 +1261,14 @@ class _HollowShellState extends ConsumerState<HollowShell>
     }
 
     if (hasExisting && mounted) {
+      // No spinner waits behind an unlock prompt; the unlock's own shows.
+      _setPreparing(false);
       final unlocked = await _unlockIdentity();
-      if (!unlocked || !mounted) return;
+      if (!unlocked || !mounted) {
+        _openShell();
+        return;
+      }
+      _setPreparing(true);
     } else {
       // A file something held at launch kept the wipe from finishing; it may be
       // free by now, and the identity about to be made must not wait for a
@@ -1269,11 +1288,13 @@ class _HollowShellState extends ConsumerState<HollowShell>
     if (welcomeResult?.action == 'link_device') {
       await storage_api.markLinkThrowaway().catchError((_) {});
     }
+    await _settleStoredPicks();
     // The throwaway is never the person's: every way out of the first-run
-    // link relaunches, so no shell is built for it.
+    // link relaunches, so no shell is built for it. A load that failed shows
+    // the repair screen, and the repair opens the shell once it settled.
     if (welcomeResult?.action == 'link_device') {
       _setPreparing(false);
-    } else {
+    } else if (ref.read(identityProvider).error == null) {
       _openShell();
     }
 
@@ -1311,6 +1332,7 @@ class _HollowShellState extends ConsumerState<HollowShell>
   Future<void> _afterRepair(String relay) async {
     await ref.read(identityProvider.notifier).load();
     if (ref.read(identityProvider).error != null || !mounted) return;
+    await _settleStoredPicks();
     _openShell();
     if (relay != kDefaultRelayDomain) {
       await ref.read(relayDomainProvider.notifier).setDomain(relay);
@@ -1322,6 +1344,32 @@ class _HollowShellState extends ConsumerState<HollowShell>
           type: HollowToastType.success);
     }
     await _afterIdentity(welcomeResult: null, linkedThisLaunch: false);
+  }
+
+  /// With the database open and before the shell opens on it: the ringtone and
+  /// imported archives an earlier version stored by the picker's path are
+  /// kept, and kept picks no setting names go.
+  Future<void> _settleStoredPicks() async {
+    if (ref.read(identityProvider).error != null) return;
+    if (await settleStoredPicks().catchError((_) => false)) {
+      ref.invalidate(ringtonePathProvider);
+      ref.invalidate(importedArchivePathsProvider);
+    }
+    _storedPicksNotice ??= takeStoredPicksNotice();
+  }
+
+  /// What the launch could not keep of the picks an earlier version stored,
+  /// told once the app is unlocked.
+  String? _storedPicksNotice;
+
+  Future<void> _tellStoredPicksDropped() async {
+    final notice = _storedPicksNotice;
+    if (notice == null) return;
+    _storedPicksNotice = null;
+    await _untilUnlocked();
+    if (!mounted) return;
+    HollowToast.show(context, notice,
+        type: HollowToastType.error, duration: const Duration(seconds: 10));
   }
 
   /// Everything a launch does once the identity and its database are open.
@@ -1362,19 +1410,6 @@ class _HollowShellState extends ConsumerState<HollowShell>
       await ref.read(reduceMotionProvider.future);
       if (ReduceMotionController.instance.isReduced) {
         if (!_shellFade.isCompleted) _shellFade.value = 1.0;
-      }
-    } catch (_) {}
-
-    // Engine create is a one-time per-process cost: instant for RNNoise, but
-    // DFN3's model load measured 15 SECONDS on a Pixel, and kicked at first call
-    // it eats the start of the call with undenoised frames.
-    try {
-      final aiNs = await ref.read(noiseSuppressAiProvider.future);
-      if (aiNs) {
-        final engine = noiseSuppressEngineToNative(
-            await ref.read(noiseSuppressEngineProvider.future));
-        unawaited(Helper.setNoiseSuppressAi(true, engine: engine)
-            .catchError((_) {}));
       }
     } catch (_) {}
 
@@ -1430,6 +1465,7 @@ class _HollowShellState extends ConsumerState<HollowShell>
     await ref.read(stickerRecentsProvider.notifier).loadCached();
     await ref.read(stickerLastTabProvider.notifier).loadCached();
     await ref.read(stickerPacksProvider.notifier).loadCached();
+    await ref.read(stickerPackOrderProvider.notifier).loadCached();
     // Warmed late so the GIF picker opens without a spinner.
     Future.delayed(const Duration(seconds: 5), () {
       if (mounted) {
@@ -1675,28 +1711,13 @@ class _HollowShellState extends ConsumerState<HollowShell>
     if (!_initialized) return;
     // The relay socket follows the lifecycle in RelayTriggers: closed a few
     // seconds into the background, resumed by its foreground probe.
+    // Off screen the live node lets go of the relay soon after, so the NSE
+    // runs its own fetch while we are gone.
+    _pushHeartbeat?.onLifecycle(state);
     if (state == AppLifecycleState.resumed) {
       _lockAfterBackground();
-      _updateIosPushHeartbeat(active: true);
     } else if (state == AppLifecycleState.paused) {
       _pausedAt ??= DateTime.now();
-      // The live node lets go of the relay soon after, so the NSE runs its own
-      // fetch while we are gone.
-      _updateIosPushHeartbeat(active: false);
-    }
-  }
-
-  /// iOS push heartbeat: the NSE skips its own fetch while the app has reported
-  /// itself active recently, because the live node already has the message. The
-  /// file lives in the App Group container, the PARENT of the data dir.
-  void _updateIosPushHeartbeat({required bool active}) {
-    if (!Platform.isIOS) return;
-    final dataDir = hollowDataDir; // <AppGroupContainer>/hollow_data
-    final container = Directory(dataDir).parent.path;
-    if (active) {
-      IosDataDirMigration.touchHeartbeat(container);
-    } else {
-      IosDataDirMigration.clearHeartbeat(container);
     }
   }
 
@@ -1705,6 +1726,7 @@ class _HollowShellState extends ConsumerState<HollowShell>
     if (Platform.isAndroid || Platform.isIOS) {
       WidgetsBinding.instance.removeObserver(this);
     }
+    _pushHeartbeat?.stop();
     HardwareKeyboard.instance.removeHandler(_handleGlobalKey);
     _idleTimer?.cancel();
     _shellFadeCurve.dispose();
@@ -2124,12 +2146,16 @@ class _HollowShellState extends ConsumerState<HollowShell>
       return DataTroubleScreen(error: identityError, onRepaired: _afterRepair);
     }
     if (!_shellOpen) {
-      return ColoredBox(
+      final canvas = ColoredBox(
         color: hollow.background,
-        child: _preparing
+        child: _preparing && !_unlocking
             ? const Center(child: HollowSpinner.large(delayed: true))
             : null,
       );
+      if (!_unlocking) return canvas;
+      return Stack(
+          fit: StackFit.expand,
+          children: [canvas, _UnlockingOverlay(hollow: hollow)]);
     }
 
     final nodeState = ref.watch(nodeProvider);

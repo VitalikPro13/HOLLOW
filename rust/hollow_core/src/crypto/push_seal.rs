@@ -110,7 +110,7 @@ impl PushKeys {
 }
 
 /// The key pair this root holds: `Ok(None)` when it holds none, `Err` when the file is
-/// there but unreadable (a wake sealed for it can no longer be opened).
+/// there but unreadable (broken, or an iPhone not yet unlocked since it started).
 fn load(root: &Path) -> Result<Option<PushKeys>, ()> {
     match std::fs::read(root.join(KEY_FILE)) {
         Ok(raw) => PushKeys::decode(&Zeroizing::new(raw)).map(Some).ok_or(()),
@@ -327,22 +327,34 @@ fn seen_ts(name: &str) -> Option<u64> {
     name.split_once('-').and_then(|(ts, _)| ts.parse().ok())
 }
 
-/// True the first time `reader` opens the blob with this salt and seal time. The
-/// record is one file made with `create_new`, so two processes racing on one blob
-/// cannot both win, and it outlives a restart.
-fn first_open(root: &Path, reader: Reader, salt: &[u8], ts: u64, now: u64) -> bool {
-    let Some(tag) = reader.tag() else { return true };
+/// What the replay record says of a blob.
+#[derive(PartialEq, Eq, Debug)]
+enum Record {
+    First,
+    /// This reader opened it before: a replay.
+    Again,
+    /// The record could not be written, so nothing says whether it is a replay.
+    Unwritable,
+}
+
+/// [`Record::First`] the first time `reader` opens the blob with this salt and seal
+/// time. The record is one file made with `create_new`, so two processes racing on one
+/// blob cannot both win, and it outlives a restart.
+fn first_open(root: &Path, reader: Reader, salt: &[u8], ts: u64, now: u64) -> Record {
+    let Some(tag) = reader.tag() else { return Record::First };
     let dir = root.join(SEEN_DIR);
     let _ = std::fs::create_dir(&dir);
     if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
-        return false;
+        return Record::Unwritable;
     }
     let name = format!("{ts:011}-{}.{tag}", hex::encode(salt));
-    if std::fs::OpenOptions::new().write(true).create_new(true).open(dir.join(name)).is_err() {
-        return false;
+    match std::fs::OpenOptions::new().write(true).create_new(true).open(dir.join(name)) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Record::Again,
+        Err(_) => return Record::Unwritable,
     }
     prune_seen(&dir, now);
-    true
+    Record::First
 }
 
 /// Drops records a wake that old could no longer pass, then the oldest past the cap.
@@ -366,48 +378,96 @@ fn prune_seen(dir: &Path, now: u64) {
     }
 }
 
+/// What a push's wake holds for this install.
+#[derive(PartialEq, Eq, Debug)]
+pub(crate) enum WakeVerdict {
+    Opened(BTreeMap<String, String>),
+    /// Known to hold nothing for this install: not sealed to its keys, altered,
+    /// replayed, or sealed while this install holds no key.
+    Refused,
+    /// Nothing says the wake is empty: this install could not read its key file or
+    /// write the replay record, or the wake is ours but outside the time window (the
+    /// iOS extension keeps the generic alert for it).
+    Unreadable,
+}
+
+impl WakeVerdict {
+    pub(crate) fn opened(self) -> Option<BTreeMap<String, String>> {
+        match self {
+            WakeVerdict::Opened(wake) => Some(wake),
+            WakeVerdict::Refused | WakeVerdict::Unreadable => None,
+        }
+    }
+}
+
 /// The wake a push carried, or `None` to drop it. Once this root holds a key pair only
 /// a block sealed to it counts, so a plain or tampered wake (from Google, Apple or
 /// anyone who can reach the token) is never read, and a sealed one only while fresh
 /// and only once per reader, so a captured blob cannot be delivered again.
 pub(crate) fn open_wake(root: &Path, fields: &BTreeMap<String, String>, reader: Reader) -> Option<BTreeMap<String, String>> {
-    open_wake_at(root, fields, reader, now_secs())
+    judge_wake(root, fields, reader).opened()
 }
 
+/// [`open_wake`] that tells a refused wake from one this install could not judge.
+pub(crate) fn judge_wake(root: &Path, fields: &BTreeMap<String, String>, reader: Reader) -> WakeVerdict {
+    judge_wake_at(root, fields, reader, now_secs())
+}
+
+#[cfg(any(fuzzing, test))]
 fn open_wake_at(
     root: &Path,
     fields: &BTreeMap<String, String>,
     reader: Reader,
     now: u64,
 ) -> Option<BTreeMap<String, String>> {
-    match load(root) {
-        Err(()) => None,
+    judge_wake_at(root, fields, reader, now).opened()
+}
+
+fn judge_wake_at(root: &Path, fields: &BTreeMap<String, String>, reader: Reader, now: u64) -> WakeVerdict {
+    let keys = match load(root) {
+        Err(()) => return WakeVerdict::Unreadable,
         Ok(None) => {
             if fields.contains_key(SEALED_FIELD) {
-                return None;
+                return WakeVerdict::Refused;
             }
-            Some(
+            return WakeVerdict::Opened(
                 fields
                     .iter()
                     .filter(|(k, _)| WAKE_FIELDS.contains(&k.as_str()))
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect(),
-            )
+            );
         }
-        Ok(Some(keys)) => {
-            let sealed = fields.get(SEALED_FIELD)?;
-            if sealed.len() > MAX_SEALED_B64 {
-                return None;
-            }
-            let body = Zeroizing::new(URL_SAFE_NO_PAD.decode(sealed.trim_end_matches('=')).ok()?);
-            let plain = open_body(&keys, &body).ok()?;
-            let wake = parse_sealed_wake(&plain)?;
-            if reader != Reader::Tap && !(fresh(wake.ts, now) && first_open(root, reader, &body[..SALT_LEN], wake.ts, now)) {
-                return None;
-            }
-            Some(wake.fields)
+        Ok(Some(keys)) => keys,
+    };
+    let Some((wake, ts, salt)) = open_sealed(&keys, fields) else { return WakeVerdict::Refused };
+    if reader != Reader::Tap {
+        // Authentic but outside the window: our clock or a late delivery, not proof
+        // the wake holds nothing.
+        if !fresh(ts, now) {
+            return WakeVerdict::Unreadable;
+        }
+        match first_open(root, reader, &salt, ts, now) {
+            Record::First => {}
+            Record::Again => return WakeVerdict::Refused,
+            Record::Unwritable => return WakeVerdict::Unreadable,
         }
     }
+    WakeVerdict::Opened(wake)
+}
+
+/// The sealed block's wake fields, seal time and salt, or `None` when it is not a block
+/// sealed to `keys`.
+fn open_sealed(keys: &PushKeys, fields: &BTreeMap<String, String>) -> Option<(BTreeMap<String, String>, u64, [u8; SALT_LEN])> {
+    let sealed = fields.get(SEALED_FIELD)?;
+    if sealed.len() > MAX_SEALED_B64 {
+        return None;
+    }
+    let body = Zeroizing::new(URL_SAFE_NO_PAD.decode(sealed.trim_end_matches('=')).ok()?);
+    let plain = open_body(keys, &body).ok()?;
+    let wake = parse_sealed_wake(&plain)?;
+    let salt: [u8; SALT_LEN] = body[..SALT_LEN].try_into().ok()?;
+    Some((wake.fields, wake.ts, salt))
 }
 
 /// A wake as a push delivers it, opened with the sidecar fixture's receiver keys
@@ -651,6 +711,7 @@ mod tests {
         let root = crate::test_tmp::tempdir().unwrap();
         std::fs::write(root.path().join(KEY_FILE), [0u8; FILE_LEN]).unwrap();
         assert_eq!(open_wake(root.path(), &fields(&[("type", "wake")]), Reader::App), None);
+        assert_eq!(judge_wake(root.path(), &fields(&[("type", "wake")]), Reader::App), WakeVerdict::Unreadable);
     }
 
     const WAKE: &[u8] = br#"{"type":"wake","sender":"d1"}"#;
@@ -830,6 +891,7 @@ mod tests {
         std::fs::write(root.path().join(SEEN_DIR), b"not a folder").unwrap();
         let wake = sealed(&keys, &format!(r#"{{"type":"wake","sender":"d1","ts":{}}}"#, now_secs()));
         assert_eq!(open_wake(root.path(), &wake, Reader::App), None);
+        assert_eq!(judge_wake(root.path(), &wake, Reader::App), WakeVerdict::Unreadable);
         // Nor does a record go through a link out of the root.
         #[cfg(unix)]
         {
@@ -839,6 +901,78 @@ mod tests {
             let wake = sealed(&keys, &format!(r#"{{"type":"wake","sender":"d1","ts":{}}}"#, now_secs()));
             assert_eq!(open_wake(root.path(), &wake, Reader::App), None);
             assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 0);
+        }
+    }
+
+    /// The iOS extension shows nothing only for a refused wake: a root it cannot read
+    /// (a key file it cannot open, a replay record it cannot write) is no proof the
+    /// wake is empty. The app still drops both.
+    #[test]
+    fn push_seal_tells_a_refused_wake_from_an_unreadable_root() {
+        use WakeVerdict::{Opened, Refused, Unreadable};
+        let v = fixture();
+        let sealed_blob: BTreeMap<String, String> = serde_json::from_value(v["cases"][0]["data"].clone()).unwrap();
+        let plain = fields(&[("type", "wake"), ("sender", "d1")]);
+        let bare = crate::test_tmp::tempdir().unwrap();
+        assert_eq!(judge_wake_at(bare.path(), &sealed_blob, Reader::Extension, sealed_at(&v)), Refused, "no key file");
+        assert_eq!(judge_wake(bare.path(), &plain, Reader::Extension), Opened(plain.clone()), "never registered");
+
+        // A key file that will not read: a folder in its place fails like a locked file.
+        let locked = crate::test_tmp::tempdir().unwrap();
+        std::fs::create_dir(locked.path().join(KEY_FILE)).unwrap();
+        for reader in [Reader::Extension, Reader::App, Reader::Tap] {
+            assert_eq!(judge_wake_at(locked.path(), &sealed_blob, reader, sealed_at(&v)), Unreadable);
+            assert_eq!(judge_wake(locked.path(), &plain, reader), Unreadable);
+        }
+        let broken = crate::test_tmp::tempdir().unwrap();
+        std::fs::write(broken.path().join(KEY_FILE), [0u8; FILE_LEN]).unwrap();
+        assert_eq!(judge_wake(broken.path(), &plain, Reader::Extension), Unreadable);
+
+        let (root, keys) = keyed_root();
+        let now = now_secs();
+        let wake = sealed(&keys, &format!(r#"{{"type":"wake","sender":"d1","ts":{now}}}"#));
+        assert!(matches!(judge_wake(root.path(), &wake, Reader::Extension), Opened(_)));
+        assert_eq!(judge_wake(root.path(), &wake, Reader::Extension), Refused, "a replay");
+        assert_eq!(judge_wake(root.path(), &plain, Reader::Extension), Refused, "unsealed once keyed");
+        let stale = sealed(&keys, &format!(r#"{{"type":"wake","sender":"d1","ts":{}}}"#, now - WINDOW_SECS - 60));
+        assert_eq!(judge_wake(root.path(), &stale, Reader::Extension), Unreadable, "ours, but stale: a clock or a late delivery");
+        assert_eq!(open_wake(root.path(), &stale, Reader::App), None, "the app still drops it");
+        let ahead = sealed(&keys, &format!(r#"{{"type":"wake","sender":"d1","ts":{}}}"#, now + WINDOW_SECS + 60));
+        assert_eq!(judge_wake(root.path(), &ahead, Reader::Extension), Unreadable);
+        let mut raw = b64(&wake[SEALED_FIELD]);
+        let last = raw.len() - 1;
+        raw[last] ^= 0x01;
+        let fresh_twin = sealed(&keys, &format!(r#"{{"type":"wake","sender":"d2","ts":{now}}}"#));
+        let mut raw_twin = b64(&fresh_twin[SEALED_FIELD]);
+        let last_twin = raw_twin.len() - 1;
+        raw_twin[last_twin] ^= 0x01;
+        for altered in [raw, raw_twin] {
+            let tampered = fields(&[(SEALED_FIELD, &URL_SAFE_NO_PAD.encode(&altered))]);
+            assert_eq!(judge_wake(root.path(), &tampered, Reader::Extension), Refused, "altered");
+        }
+
+        // No folder for the record.
+        let (root, keys) = keyed_root();
+        std::fs::write(root.path().join(SEEN_DIR), b"not a folder").unwrap();
+        let wake = sealed(&keys, &format!(r#"{{"type":"wake","sender":"d1","ts":{now}}}"#));
+        assert_eq!(judge_wake(root.path(), &wake, Reader::Extension), Unreadable);
+        assert!(matches!(judge_wake(root.path(), &wake, Reader::Tap), Opened(_)), "a tap records nothing");
+
+        // A folder the record cannot be written into.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let (root, keys) = keyed_root();
+            let dir = root.path().join(SEEN_DIR);
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+            let writable = std::fs::write(dir.join("probe"), b"").is_ok();
+            let wake = sealed(&keys, &format!(r#"{{"type":"wake","sender":"d1","ts":{now}}}"#));
+            let verdict = judge_wake(root.path(), &wake, Reader::Extension);
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            if !writable {
+                assert_eq!(verdict, Unreadable, "a record that cannot be made is no replay");
+            }
         }
     }
 

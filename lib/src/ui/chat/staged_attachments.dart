@@ -1,6 +1,10 @@
 import 'dart:io';
+import 'dart:math' show max;
 
+import 'package:file_picker/file_picker.dart';
+import 'package:hollow/src/core/services/picked_copies.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show MethodChannel;
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
 import 'package:hollow/src/core/album_grouping.dart';
@@ -18,6 +22,81 @@ import 'package:hollow/src/ui/media/media_item.dart';
 
 const _imageExtensions = {'png', 'jpg', 'jpeg', 'gif', 'bmp', 'webp'};
 
+/// The phone composer's picker filter, or null for Android's "Photo or
+/// video" row, which takes the system photo picker ([pickPhotosAndVideos]).
+/// [photosAndVideos] = that row, the other one being File.
+///
+/// iOS's media picker is the photo library itself, untouched (no transcode, a
+/// file copied by path; a narrow desktop window gets its own media filter);
+/// the plugin takes no list there, so a media-only channel's own formats are
+/// kept by `admitStagedAttachments`. The plugin has
+/// no photo picker on Android: its media type offers every file, and a list
+/// opens the documents browser.
+({FileType type, List<String>? extensions})? phonePickFilter(
+  TargetPlatform platform, {
+  required bool photosAndVideos,
+  required bool mediaOnly,
+}) {
+  if (photosAndVideos) {
+    return platform == TargetPlatform.android
+        ? null
+        : (type: FileType.media, extensions: null);
+  }
+  if (mediaOnly) {
+    return (type: FileType.custom, extensions: kMediaOnlyExtensions.toList());
+  }
+  return (type: FileType.any, extensions: null);
+}
+
+const _mediaPick = MethodChannel('hollow/media_pick');
+
+/// Android's system photo picker, pictures and videos (`MediaPick.kt`), at
+/// most [maxItems]; null when cancelled. Each pick arrives as a copy in the
+/// picker folder `PickedCopies` sweeps; one over [maxBytes] (the send limit, or
+/// what our storage node takes in this DM) is not kept and comes with no path,
+/// for `admitStagedAttachments` to refuse by its size, and one that could not be
+/// copied comes back by name in `failed`.
+Future<({List<StagedAttachment> picks, List<String> failed})?>
+    pickPhotosAndVideos(
+        {int maxItems = kMaxAlbumItems,
+        int maxBytes = kMaxFileSendBytes}) async {
+  final picked = await _mediaPick.invokeListMethod<Map<Object?, Object?>>(
+      'pick', {'maxBytes': maxBytes, 'maxItems': maxItems});
+  if (picked == null) return null;
+  PickedCopies.notePicked([
+    for (final m in picked)
+      if (m['path'] case final String path) path,
+  ]);
+  return (
+    picks: [
+      for (final m in picked)
+        if (m['path'] is String)
+          StagedAttachment(
+            path: m['path']! as String,
+            name: m['name'] as String? ?? 'picked',
+            sizeBytes: (m['size'] as num?)?.toInt() ?? 0,
+            picked: true,
+          )
+        else if (m['failed'] != true)
+          StagedAttachment(
+            path: '',
+            name: m['name'] as String? ?? 'picked',
+            sizeBytes:
+                max((m['size'] as num?)?.toInt() ?? 0, maxBytes + 1),
+          ),
+    ],
+    failed: [
+      for (final m in picked)
+        if (m['failed'] == true) m['name'] as String? ?? 'picked',
+    ],
+  );
+}
+
+/// What the composer says when [count] picks could not be copied.
+String pickFailedNotice(int count) => count == 1
+    ? "Couldn't add 1 photo or video. Try picking it again."
+    : "Couldn't add $count photos or videos. Try picking them again.";
+
 /// A file picked, dropped or pasted into a composer and not sent yet.
 @immutable
 class StagedAttachment {
@@ -29,15 +108,24 @@ class StagedAttachment {
   /// file that large is sent.
   final bool viaNode;
 
+  /// The file picker's own copy of what was picked, deleted once its use is
+  /// over ([forgetPickedCopies]); never the person's original.
+  final bool picked;
+
   const StagedAttachment({
     required this.path,
     required this.name,
     required this.sizeBytes,
     this.viaNode = false,
+    this.picked = false,
   });
 
   StagedAttachment throughNode() => StagedAttachment(
-      path: path, name: name, sizeBytes: sizeBytes, viaNode: true);
+      path: path,
+      name: name,
+      sizeBytes: sizeBytes,
+      viaNode: true,
+      picked: picked);
 
   /// Reads the size from disk; 0 when the file cannot be stat'ed.
   factory StagedAttachment.fromPath(String path, {String? name}) {
@@ -105,7 +193,8 @@ Future<List<StagedAttachment>> admitStagedAttachments(
     final byNode = <StagedAttachment>{
       if (routes != null)
         for (var i = 0; i < large.length; i++)
-          if (routes[i].friend == 'node') large[i],
+          // A pick the phone's picker did not keep has no bytes to send.
+          if (routes[i].friend == 'node' && large[i].path.isNotEmpty) large[i],
     };
     final refused = [
       for (var i = 0; i < large.length; i++)
@@ -203,6 +292,17 @@ Future<List<node_api.SendRouteFfi>?> _routesFor(
     debugPrint('[HOLLOW] storage node routes unavailable: $e');
     return null;
   }
+}
+
+/// Deletes the picker copies behind [gone] that no item of [kept] still
+/// stages: a pick sent and read, unstaged, refused, or left behind.
+Future<void> forgetPickedCopies(Iterable<StagedAttachment> gone,
+    {Iterable<StagedAttachment> kept = const []}) {
+  final still = {for (final k in kept) k.path};
+  return PickedCopies.forget({
+    for (final g in gone)
+      if (g.picked && !still.contains(g.path)) g.path,
+  });
 }
 
 /// [current] plus [accepted], never past the album cap.

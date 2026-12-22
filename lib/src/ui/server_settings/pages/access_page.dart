@@ -303,6 +303,7 @@ class _AccessPageState extends ConsumerState<AccessPage>
             ),
             SettingsSwitchRow(
               title: 'Adult content',
+              // What the switch costs every phone member stays in view.
               subtitle: "People confirm they're 18 or older before they join. "
                   'Phones hide it until each person allows age-restricted '
                   'servers.',
@@ -330,9 +331,10 @@ class _AccessPageState extends ConsumerState<AccessPage>
                 title: 'New members per day',
                 stackWhenNarrow: true,
                 stackLeadShare: 0.6,
-                subtitle: 'How many people who were never here before can '
-                    'join each day. The rest wait and get in later on their '
-                    'own. Blank means $kFreshMemberPaceDefault.',
+                subtitle: 'How many new people can join each day. Blank '
+                    'means $kFreshMemberPaceDefault.',
+                info: 'People past the limit wait and get in later on their '
+                    'own.',
                 trailing: SizedBox(
                   width: 112,
                   child: HollowTextField(
@@ -478,8 +480,9 @@ class _AccessPageState extends ConsumerState<AccessPage>
             SettingsSwitchRow(
               title: 'Offline catch-up',
               subtitle: 'The relay keeps encrypted channel messages so '
-                  'members catch up when nobody else is online. Text and '
-                  "file cards only, and the relay can't read them.",
+                  "members can catch up. It can't read them.",
+              info: 'Members catch up from it when nobody else is online. It '
+                  'keeps text and file cards only, never the files.',
               value: catchup > 0,
               onChanged: _loaded
                   ? (v) => _write({

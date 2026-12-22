@@ -507,7 +507,15 @@ layers down one egress SSRC); the VPS forwarder is assumed capable (deploy-first
 **Engine layer selection (`forwarder/simulcast.rs` + leg.rs):** the ingest pump resolves each
 SSRC's rid once (header ext, then str0m's Mid+Rid mapping — the ext stops after RTCP) and
 tags the fanout; each egress leg runs a pure `LayerSelect` state machine — rid-less sources
-(old sharers) pass through BYTE-IDENTICAL to phase 1/2; layered sources forward exactly one
+(old sharers) pass through with ts, payload and the seq's low 16 bits untouched; every leg's
+OUTPUT sequence starts in rollover 0 and never jumps (#202, 0.15.2): str0m protects with the high
+bits of the extended seq it is handed and a viewer's SRTP context starts at ROC 0, so a leg
+attached after the ingest's seq wrapped (65,536 packets, minutes of a busy share) failed SRTP
+auth on every packet (`err=7`, black picture, share audio fine), and a replaced ingest (new str0m
+register or new SSRC) is stitched on at last+1 (a step of 0x8000 or more either way, or a new
+SSRC, is a new source); a packet from shortly before its source began on the leg (the leg's first, a stitch, a layer switch's keyframe) drops, since any number it got would repeat one already used. Proof
+`a_viewer_attaching_after_the_share_wrapped_decrypts_its_leg` (real pumps, str0m sharer and
+viewer; 0 of 24,720 packets authenticated on the old code). Layered sources forward exactly one
 layer, switching ONLY on the target layer's VP8 keyframe-start with seq/ts/PictureID/
 TL0PICIDX/KEYIDX continuity via str0m's `Vp8Patch` (make-before-break: the old layer flows
 until the keyframe lands). Per-layer PLI end to end. Pump policy: dry-layer fallback (wanted

@@ -177,11 +177,18 @@ class _MobileShellState extends ConsumerState<MobileShell> {
     if (!mounted || _holdWhileLocked(replay)) return;
     // The route header needs a name, which only the local DB has.
     var channelName = '';
+    var hidden = false;
     try {
       final channels = await ChannelListNotifier.fetchChannels(serverId);
       channelName = channels[channelId]?.name ?? '';
+      hidden = channels[channelId]?.meCanSee == false;
     } catch (_) {}
     if (!mounted || _holdWhileLocked(replay)) return;
+    // A banner may outlive our access to its channel: the server's page instead.
+    if (hidden) {
+      await openMobileServer(context, ref, serverId);
+      return;
+    }
     _subscribeActiveChannel(serverId, channelId);
     // Lands under that server's page, so a swipe back shows its channels.
     await openMobileChannelOn(Navigator.of(context, rootNavigator: true),
@@ -204,9 +211,14 @@ class _MobileShellState extends ConsumerState<MobileShell> {
               child: Stack(
                 children: [
                   // Switching tabs is instant; every tab stays mounted so
-                  // its scroll and state survive the switch.
+                  // its scroll and state survive the switch. A hidden tab
+                  // holds no focus: the tab being left takes its keyboard
+                  // with it, and no late request raises one there.
                   for (final MapEntry(key: tab, value: body) in _tabs.entries)
-                    Offstage(offstage: tab != currentTab, child: body),
+                    ExcludeFocus(
+                      excluding: tab != currentTab,
+                      child: Offstage(offstage: tab != currentTab, child: body),
+                    ),
                 ],
               ),
             ),

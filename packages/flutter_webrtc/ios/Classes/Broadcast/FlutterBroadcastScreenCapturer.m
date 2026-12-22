@@ -41,8 +41,12 @@ NSString* const kRTCScreenSharingExtension = @"RTCScreenSharingExtension";
   NSString* socketFilePath = [self filePathForApplicationGroupIdentifier:self.appGroupIdentifier];
   FlutterSocketConnectionFrameReader* frameReader =
       [[FlutterSocketConnectionFrameReader alloc] initWithDelegate:self.delegate];
+  frameReader.onEnded = self.onEnded;
+  // Hollow fork: about one frame (the extension's send buffer matches), so a
+  // frame is one read instead of dozens. The audio socket keeps the default.
   FlutterSocketConnection* connection =
-      [[FlutterSocketConnection alloc] initWithFilePath:socketFilePath];
+      [[FlutterSocketConnection alloc] initWithFilePath:socketFilePath
+                                     receiveBufferBytes:128 * 1024];
   self.capturer = frameReader;
   [self.capturer startCaptureWithConnection:connection];
 

@@ -456,10 +456,10 @@ mod open_files;
 /// C-ABI entry point for the iOS Notification Service Extension. Raw `extern "C"`,
 /// intentionally OUTSIDE `api` so flutter_rust_bridge codegen never scans it.
 pub mod push_enrich;
-/// C-ABI + Android JNI surface for DeepFilterNet3 noise suppression, bound at
+/// C-ABI + Android JNI surface for the capture voice chain (`hollow_voice`), bound at
 /// runtime by the forked flutter_webrtc capture processors. Outside `api` for the
 /// same reason as `push_enrich`.
-pub mod dfn_ffi;
+pub mod voice_ffi;
 mod crdt;
 mod engine_gone;
 mod crypto;

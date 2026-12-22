@@ -33,6 +33,9 @@ import 'package:hollow/src/ui/settings/network_section.dart';
 import 'package:hollow/src/ui/settings/pages/network_page.dart';
 import 'package:hollow/src/ui/settings/settings_place.dart' show settingsSearchHits;
 import 'package:hollow/src/ui/settings/storage_section.dart';
+import 'package:hollow/src/core/providers/channel_provider.dart';
+import 'package:hollow/src/ui/mobile/mobile_chat_route.dart';
+import 'package:hollow/src/ui/mobile/server/mobile_server_route.dart';
 
 import 'helpers/test_app.dart';
 
@@ -64,7 +67,9 @@ class _Api implements RustLibApi {
   @override
   Future<List<ChannelFfi>> crateApiCrdtGetServerChannels(
           {required String serverId}) async =>
-      const [];
+      channels;
+
+  List<ChannelFfi> channels = const [];
 
   @override
   dynamic noSuchMethod(Invocation invocation) => Completer<Never>().future;
@@ -385,7 +390,7 @@ void main() {
             timestamp: 1,
             messageId: 'm1',
             replyToMid: '',
-            replyToOwn: false,
+            mentionsMe: true,
             duplicate: false,
             isOwn: false));
     await tester.pump();
@@ -462,6 +467,35 @@ void main() {
     PushNotificationService.debugDeliverOpenChannel('shown', 'ch');
     await tester.pump(const Duration(milliseconds: 300));
     expect(container.read(selectedServerProvider), 'shown', reason: 'control');
+  });
+
+  // Access can go while a banner waits on the lock screen, and a push can name any
+  // channel of the server for its tap: neither opens one we may not see.
+  testWidgets('a banner tap opens no channel we may not see', (tester) async {
+    debugPushTapsOnHost = true;
+    ChannelFfi channel(String id, {required bool seen}) => ChannelFfi(
+        channelId: id, name: id, category: '', channelType: 'text', visibility: 'everyone',
+        posting: 'everyone', slowMode: 0, mediaOnly: false, visibilityLabels: const [],
+        postingLabels: const [], meCanSee: seen, meCanPost: seen, chatOpen: true, voiceChat: '');
+    _api.channels = [channel('open', seen: true), channel('layoffs', seen: false)];
+    addTearDown(() {
+      debugPushTapsOnHost = false;
+      _api.channels = const [];
+    });
+    await pumpHollowMobile(tester, extraOverrides: [
+      ageGateModeProvider.overrideWithValue(AgeGateMode.desktop),
+      ageGateProvider.overrideWith(() => _Gate(_open)),
+    ]);
+    final container =
+        ProviderScope.containerOf(tester.element(find.byType(MaterialApp)));
+    PushNotificationService.debugDeliverOpenChannel('crew', 'layoffs');
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(container.read(selectedChannelProvider), isNull);
+    expect(find.byType(MobileChatRoute, skipOffstage: false), findsNothing);
+    expect(find.byType(MobileServerRoute, skipOffstage: false), findsOneWidget);
+    PushNotificationService.debugDeliverOpenChannel('crew', 'open');
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(container.read(selectedChannelProvider), 'open', reason: 'control');
   });
 
   test('no banner names a hidden server or one a closed phone does not list',
@@ -544,13 +578,14 @@ void main() {
         reason: 'a server the gate hides is never named');
   });
   test('a channel wake of an 18+ server with nothing read shows no banner', () {
-    bool shows({bool posted = false, bool adult = false, String level = 'all'}) =>
+    bool shows({bool fetched = false, bool posted = false, bool adult = false, String level = 'all'}) =>
         channelWakeShowsFallback(
-            posted: posted, ageRestricted: adult, notifLevel: level);
+            fetched: fetched, posted: posted, ageRestricted: adult, notifLevel: level);
     expect(shows(), isTrue, reason: 'an unread wake of a normal server');
     expect(shows(adult: true), isFalse,
         reason: 'an unread 18+ wake named its server');
     expect(shows(posted: true), isFalse);
+    expect(shows(fetched: true), isFalse, reason: 'a fetch that found nothing new');
     expect(shows(level: 'mentions'), isFalse);
   });
 }

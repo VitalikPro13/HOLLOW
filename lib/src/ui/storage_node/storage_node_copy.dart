@@ -22,6 +22,12 @@ const kNodeTokenHint = 'Printed by hollow-blobd setup-token';
 const kNodeSetupNote =
     'Run hollow-blobd setup-token on the node. It prints the token and the '
     "node's fingerprint, which Hollow asks you to compare next.";
+const kNodeSetupLine =
+    "Set up hollow-blobd on the node's computer first, then connect to it here.";
+const kNodeSetupInfo =
+    'Run hollow-blobd setup-token on the node. It prints a setup token and the '
+    "node's fingerprint. You type the token here and compare the fingerprint "
+    'before Hollow trusts the node.';
 const kNodeConnect = 'Connect';
 const kNodeConnectTitle = 'Connect a storage node';
 const kNodeChangeTitle = 'Change the node address';
@@ -47,9 +53,11 @@ const kNodeRemoveSubtitle =
 const kNodeRemove = 'Remove';
 const kNodeCheckKey = 'Check fingerprint';
 const kNodeLimitsNote = 'The node computer sets these limits.';
-const kNodeHomeWarning =
-    "Friends can't reach a home network address. Use one that works from "
-    'outside your home, or ignore this if yours does.';
+const kNodeHomeWarning = "Friends can't reach a home network address.";
+const kNodeHomeInfo =
+    'This address leads to your home network, so only devices there can reach '
+    'it. Change it to one that works from outside your home. If yours already '
+    'does, ignore the warning.';
 
 String nodeStatusText(OwnNodeView n, DateTime now) => switch (n.health) {
       OwnNodeHealth.checking => 'Checking...',
@@ -140,11 +148,18 @@ const kNodeWhoOptions = [
 ];
 String nodeWhoSubtitle(String mode, {int leftOut = 0}) => switch (mode) {
       'all' when leftOut > 0 =>
-        'Every friend except the ones you left out gets an offer.',
-      'all' => 'Every friend gets an offer and decides whether to use it.',
-      'picked' => 'Only the friends you pick get an offer.',
+        "Friends you didn't leave out get an offer, which shows them your "
+            "node's address.",
+      'all' =>
+        "Every friend gets an offer, which shows them your node's address.",
+      'picked' =>
+        "Friends you pick get an offer, which shows them your node's address.",
       _ => 'Only your own devices use it.',
     };
+const kNodeWhoInfo =
+    'Each friend decides whether to use it. One who accepts can download what '
+    'you send them from your node while your devices are off, and gets files '
+    'too big to send without a node. You can stop offering it to anyone later.';
 const kNodeWhoNoNode = 'Connect a storage node first.';
 const kNodePickedTitle = 'Picked friends';
 const kNodePickedNone = 'No one picked yet.';
@@ -184,11 +199,16 @@ const kNodeOffersOptions = [
   ('never', 'Never'),
 ];
 String nodeOffersSubtitle(String value) => switch (value) {
-      'always' => "You use a friend's node as soon as they offer it. Its host "
-          'sees your IP address when you download.',
+      'always' => "You use a friend's node as soon as they offer it, and its "
+          'host sees your IP address.',
       'never' => 'Offers are turned down for you, and your friend sees that.',
       _ => 'You choose each time a friend offers their node.',
     };
+
+const kNodeOffersInfo =
+    "A friend's storage node keeps the files they send you, so you can download "
+    'them while your friend is offline. Its host sees your IP address when you '
+    'download from it.';
 
 // -- The incoming offer --
 

@@ -32,10 +32,10 @@ bool voiceSwitchLeavesPeople(
       p.isNotEmpty && p != master && (device == null || p != device));
 }
 
-/// Asks before a voice-room join that would leave people behind; true when the
-/// join should go ahead. Every surface that joins a voice room calls this
-/// first, desktop and phone, so switching asks in exactly one situation, and
-/// "Don't ask again" (#106) silences it everywhere until Settings turns it on.
+/// Asks before a voice-room join that would leave people behind, or leave a
+/// meeting's call; true when the join should go ahead. Every surface that
+/// joins a voice room calls this first, desktop and phone, and "Don't ask
+/// again" (#106) silences it everywhere until Settings turns it on.
 /// A server this relay refuses asks nothing and keeps the room we are in.
 Future<bool> confirmVoiceRoomSwitch(
   BuildContext context,
@@ -67,13 +67,16 @@ Future<bool> confirmVoiceRoomSwitch(
 /// again. The conference notifier asks it on every way in, desktop and phone
 /// alike, before anything is left; the relay's verdict on the meeting is the
 /// notifier's own to ask. [endsOwnMeeting]: the switch ends the meeting we
-/// host for everyone in it. [onAgreed] runs only when a question was shown
-/// and answered Switch.
+/// host for everyone in it; [leavesOtherMeeting]: another meeting we hold
+/// (seated, stepped out or still knocking, [otherIsKnock]) is left.
+/// [onAgreed] runs only when a question was shown and answered Switch.
 Future<bool> confirmMeetingVoiceSwitch(
   Ref ref, {
   required String confId,
   bool starting = false,
   bool endsOwnMeeting = false,
+  bool leavesOtherMeeting = false,
+  bool otherIsKnock = false,
   VoidCallback? onAgreed,
 }) {
   final context = hollowNavigatorKey.currentContext;
@@ -82,94 +85,252 @@ Future<bool> confirmMeetingVoiceSwitch(
   return _askBeforeLeaving(context, ref.read,
       serverId: conferenceServerId(confId),
       channelId: kConferenceChannelId,
-      meeting: (starting: starting, endsOwn: endsOwnMeeting),
+      meeting: (
+        starting: starting,
+        endsOwn: endsOwnMeeting,
+        leavesOther: leavesOtherMeeting || endsOwnMeeting,
+        knock: otherIsKnock,
+      ),
       onAgreed: onAgreed);
 }
 
-/// The question itself, shared by voice rooms and meetings. [joining] names a
-/// voice room; a [meeting] switch words itself.
+typedef _Meeting = ({bool starting, bool endsOwn, bool leavesOther, bool knock});
+typedef _Question = ({
+  String title,
+  String message,
+  String confirm,
+  bool destructive,
+  bool endsOwn,
+});
+
+/// The question a join asks, or null when it leaves nothing worth asking
+/// about. [joining] names a voice room; a [meeting] switch words itself.
+///
+/// Between voice rooms it asks only when people are left behind. Crossing
+/// between a voice room and a meeting asks whenever we sit in a call (#192:
+/// an empty room is still somewhere we chose to wait), and so does leaving
+/// another meeting we hold, seated or not.
+_Question? _leaveQuestion(
+  T Function<T>(ProviderListenable<T>) read, {
+  required String serverId,
+  required String channelId,
+  String joining = '',
+  _Meeting? meeting,
+}) {
+  final vc = read(voiceChannelProvider);
+  final from = vc.currentServerId;
+  final seatedElsewhere = from != null &&
+      vc.currentChannelId != null &&
+      !(from == serverId && vc.currentChannelId == channelId);
+  final fromMeetingCall = seatedElsewhere && _isMeetingSid(from);
+  final leavesMeeting = fromMeetingCall || (meeting?.leavesOther ?? false);
+  final endsOwn = meeting?.endsOwn ?? false;
+  final leaves = meeting != null
+      ? seatedElsewhere || leavesMeeting || endsOwn
+      : fromMeetingCall ||
+          voiceSwitchLeavesPeople(
+            vc,
+            serverId: serverId,
+            channelId: channelId,
+            master: read(identityProvider).peerId ?? '',
+            device: read(localDevicePeerIdProvider).valueOrNull,
+          );
+  if (!leaves) return null;
+  final q = _switchQuestion(vc,
+      joining: joining,
+      meeting: meeting,
+      room: seatedElsewhere && !fromMeetingCall ? _roomName(vc) : null,
+      leavesMeeting: leavesMeeting);
+  return (
+    title: q.title,
+    message: q.message,
+    confirm: q.confirm,
+    destructive: q.destructive,
+    endsOwn: endsOwn,
+  );
+}
+
+/// Whether [q] is asked at all: "Don't ask again" silences every switch but
+/// ending our own meeting for everyone.
+Future<bool> _shouldAsk(
+    T Function<T>(ProviderListenable<T>) read, _Question q) async {
+  if (q.endsOwn) return true;
+  return read(askBeforeVoiceSwitchProvider.future)
+      .catchError((_) => kAskBeforeVoiceSwitchDefault);
+}
+
+Future<bool> _showLeaveQuestion(
+  BuildContext context,
+  T Function<T>(ProviderListenable<T>) read,
+  _Question q,
+) {
+  return showHollowConfirm(
+    context: context,
+    title: q.title,
+    message: q.message,
+    confirmLabel: q.confirm,
+    destructive: q.destructive,
+    optOutLabel: q.endsOwn ? null : "Don't ask again",
+    onOptOut: q.endsOwn
+        ? null
+        : () => read(askBeforeVoiceSwitchProvider.notifier).setEnabled(false),
+  );
+}
+
+/// Asks [_leaveQuestion]'s question, if any; true when the join goes ahead.
 Future<bool> _askBeforeLeaving(
   BuildContext context,
   T Function<T>(ProviderListenable<T>) read, {
   required String serverId,
   required String channelId,
   String joining = '',
-  ({bool starting, bool endsOwn})? meeting,
+  _Meeting? meeting,
   VoidCallback? onAgreed,
 }) async {
-  final vc = read(voiceChannelProvider);
-  final leaves = voiceSwitchLeavesPeople(
-    vc,
-    serverId: serverId,
-    channelId: channelId,
-    master: read(identityProvider).peerId ?? '',
-    device: read(localDevicePeerIdProvider).valueOrNull,
-  );
-  if (!leaves) return true;
-  final ask = await read(askBeforeVoiceSwitchProvider.future)
-      .catchError((_) => kAskBeforeVoiceSwitchDefault);
-  if (!ask) return true;
+  final q = _leaveQuestion(read,
+      serverId: serverId,
+      channelId: channelId,
+      joining: joining,
+      meeting: meeting);
+  if (q == null || !await _shouldAsk(read, q)) return true;
   if (!context.mounted) return false;
-  final q = _switchQuestion(vc, joining: joining, meeting: meeting);
-  final agreed = await showHollowConfirm(
-    context: context,
-    title: q.title,
-    message: q.message,
-    confirmLabel: q.confirm,
-    destructive: q.destructive,
-    optOutLabel: "Don't ask again",
-    onOptOut: () =>
-        read(askBeforeVoiceSwitchProvider.notifier).setEnabled(false),
-  );
+  final agreed = await _showLeaveQuestion(context, read, q);
   if (agreed) onAgreed?.call();
   return agreed;
 }
 
-/// The words of a switch: from a voice room or a meeting, into a voice room
-/// ([joining]) or a meeting. "This one" never reads as the meeting being left.
+/// Where we sit and which meeting we hold when a leave was agreed to: a join
+/// that still finds the same goes ahead without asking again.
+typedef MeetingLeaveSnapshot = ({
+  String? serverId,
+  String? channelId,
+  String? meetingId,
+});
+
+MeetingLeaveSnapshot meetingLeaveSnapshot(
+        VoiceChannelState vc, ConferenceState conf) =>
+    (
+      serverId: vc.currentServerId,
+      channelId: vc.currentChannelId,
+      meetingId: conf.activeConfId,
+    );
+
+/// The ONE question a meeting link asks: [plainQuestion] (the link's own
+/// "join this meeting?") when joining leaves nothing, else a single question
+/// that both joins and names what is left, so the knock does not ask again.
+/// [answered] is set only for that merged question, for
+/// [ConferenceNotifier.requestJoin]'s `answered`.
+Future<({bool go, MeetingLeaveSnapshot? answered})> confirmMeetingLinkJoin(
+  BuildContext context,
+  T Function<T>(ProviderListenable<T>) read, {
+  required String confId,
+  required Future<bool> Function() plainQuestion,
+}) async {
+  final conf = read(conferenceProvider);
+  final endsOwn =
+      conf.meetingActive && conf.isHost && conf.activeConfId != confId;
+  final q = _leaveQuestion(read,
+      serverId: conferenceServerId(confId),
+      channelId: kConferenceChannelId,
+      meeting: (
+        starting: false,
+        endsOwn: endsOwn,
+        leavesOther: endsOwn || holdsMeetingOtherThan(conf, confId),
+        knock: conf.lobbyStatus == ConferenceLobbyStatus.waiting,
+      ));
+  if (q == null || !await _shouldAsk(read, q)) {
+    return (go: await plainQuestion(), answered: null);
+  }
+  if (!context.mounted) return (go: false, answered: null);
+  final snapshot =
+      meetingLeaveSnapshot(read(voiceChannelProvider), read(conferenceProvider));
+  final go = await _showLeaveQuestion(context, read, (
+    title: q.endsOwn ? q.title : 'Join this meeting?',
+    message: 'You opened a meeting invite link. ${q.message}',
+    confirm: q.endsOwn ? 'End and join' : 'Join',
+    destructive: q.destructive,
+    endsOwn: q.endsOwn,
+  ));
+  return (go: go, answered: go ? snapshot : null);
+}
+
+bool _isMeetingSid(String serverId) =>
+    serverId.startsWith(conferenceServerId(''));
+
+String _roomName(VoiceChannelState vc) {
+  final current = vc.currentChannelName;
+  return current == null || current.isEmpty
+      ? 'your current voice room'
+      : '#$current';
+}
+
+/// The words of a switch into a voice room ([joining]) or a meeting. [room]
+/// names the voice room we sit in, null when that is a meeting call or
+/// nothing; [leavesMeeting]: another meeting we hold is left. "This one" never
+/// reads as the meeting being left.
 ({String title, String message, String confirm, bool destructive})
     _switchQuestion(
   VoiceChannelState vc, {
   required String joining,
-  ({bool starting, bool endsOwn})? meeting,
+  _Meeting? meeting,
+  String? room,
+  required bool leavesMeeting,
 }) {
-  final current = vc.currentChannelName;
-  final fromMeeting =
-      vc.currentServerId?.startsWith(conferenceServerId('')) ?? false;
-  final room = current == null || current.isEmpty
-      ? 'your current voice room'
-      : '#$current';
   if (meeting == null) {
-    final leaving = fromMeeting ? "the meeting you're in" : room;
+    // The meeting runs on and keeps our place: Rejoin brings us back.
+    if (leavesMeeting) {
+      return (
+        title: 'Step out of the meeting?',
+        message: "You'll step out of the meeting and join $joining. "
+            'You can rejoin it later.',
+        confirm: 'Switch',
+        destructive: false,
+      );
+    }
     return (
       title: 'Switch voice room?',
-      message: "You'll leave $leaving and join $joining.",
+      message: "You'll leave ${_roomName(vc)} and join $joining.",
       confirm: 'Switch',
       destructive: false,
     );
   }
   final verb = meeting.starting ? 'start' : 'join';
-  if (fromMeeting && meeting.endsOwn) {
+  if (meeting.endsOwn) {
     return (
       title: 'End your meeting?',
-      message: "You'll end your meeting for everyone in it and $verb this one.",
+      message: room == null
+          ? "You'll end your meeting for everyone in it and $verb this one."
+          : "You'll leave $room, end your meeting for everyone in it and "
+              '$verb this one.',
       confirm: 'End and switch',
       destructive: true,
     );
   }
-  if (fromMeeting) {
+  if (leavesMeeting && meeting.knock) {
+    final then = meeting.starting ? 'start your own' : 'join this one';
     return (
       title: 'Switch meetings?',
-      message: meeting.starting
-          ? "You'll leave the meeting you're in and start your own."
-          : "You'll leave the meeting you're in and join this one.",
+      message: room == null
+          ? "You'll stop waiting for the other meeting and $then."
+          : "You'll leave $room, stop waiting for the other meeting and $then.",
+      confirm: 'Switch',
+      destructive: false,
+    );
+  }
+  if (leavesMeeting) {
+    final then = meeting.starting ? 'start your own' : 'join this one';
+    return (
+      title: 'Switch meetings?',
+      message: room == null
+          ? "You'll leave the meeting you're in and $then."
+          : "You'll leave $room and the meeting you're in, then $then.",
       confirm: 'Switch',
       destructive: false,
     );
   }
   return (
-    title: 'Switch voice room?',
-    message: "You'll leave $room and $verb this meeting.",
+    title: 'Leave the voice room?',
+    message: "You'll leave ${room ?? _roomName(vc)} and $verb this meeting.",
     confirm: 'Switch',
     destructive: false,
   );

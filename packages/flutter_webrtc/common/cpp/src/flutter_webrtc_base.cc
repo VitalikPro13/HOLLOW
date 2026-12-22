@@ -180,9 +180,9 @@ FlutterWebRTCBase::FlutterWebRTCBase(BinaryMessenger* messenger,
   video_device_ = factory_->GetVideoDevice();
   desktop_device_ = factory_->GetDesktopDevice();
   audio_processing_ = factory_->GetAudioProcessing();
-  // Hollow fork: install the post-APM makeup gain + limiter so calls aren't
-  // left at WebRTC's conservative AGC target. Process-global — covers DM
-  // calls and voice channels alike. Gain is driven live via setCaptureGain.
+  // Hollow fork: install the post-APM voice chain glue (hollow_core's Rust
+  // chain). Process-global: covers DM calls and voice channels alike. Driven
+  // live via setVoiceChain.
   if (audio_processing_) {
     capture_gain_processor_ = new FlutterCaptureGainProcessor();
     audio_processing_->SetCapturePostProcessing(capture_gain_processor_);
@@ -211,11 +211,11 @@ FlutterWebRTCBase::~FlutterWebRTCBase() {
   }
   LibWebRTC::Terminate();
   // Deleted after Terminate() so the audio pipeline no longer references it,
-  // unless a detached engine create still runs: at exit it is left to the OS
+  // unless a detached voice handle create still runs: at exit it is left to the OS
   // rather than freed under that thread (no new create can start, they begin
   // on this thread).
   if (capture_gain_processor_) {
-    if (!capture_gain_processor_->DfnCreateRunning()) {
+    if (!capture_gain_processor_->CreateRunning()) {
       delete capture_gain_processor_;
     }
     capture_gain_processor_ = nullptr;
@@ -334,6 +334,42 @@ void FlutterWebRTCBase::RemovePeerConnectionObserversForId(
   auto it = peerconnection_observers_.find(id);
   if (it != peerconnection_observers_.end())
     peerconnection_observers_.erase(it);
+}
+
+void FlutterWebRTCBase::AddRemoteDataChannel(
+    const std::string& uuid,
+    std::shared_ptr<FlutterRTCDataChannelObserver> observer,
+    const EncodableMap& announce) {
+  auto pco = peerconnection_observers_.find(observer->peer_connection_id());
+  size_t held = 0;
+  for (const auto& kv : data_channel_observers_) {
+    if (kv.second->peer_connection_id() == observer->peer_connection_id()) {
+      ++held;
+    }
+  }
+  if (pco == peerconnection_observers_.end() ||
+      held >= kMaxDataChannelsPerConnection) {
+    // Close waits out a running callback, so the observer can go.
+    observer->data_channel()->Close();
+    return;
+  }
+  observer->event_channel()->Register();
+  data_channel_observers_[uuid] = std::move(observer);
+  pco->second->AnnounceDataChannel(announce);
+}
+
+void FlutterWebRTCBase::RemoveDataChannelsOf(
+    const std::string& peerConnectionId) {
+  for (auto it = data_channel_observers_.begin();
+       it != data_channel_observers_.end();) {
+    if (it->second->peer_connection_id() != peerConnectionId) {
+      ++it;
+      continue;
+    }
+    // Close waits out a running callback, so the observer can go.
+    it->second->data_channel()->Close();
+    it = data_channel_observers_.erase(it);
+  }
 }
 
 scoped_refptr<RTCMediaStream> FlutterWebRTCBase::MediaStreamForId(

@@ -10,13 +10,16 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:hollow/src/core/providers/event_provider.dart';
 import 'package:hollow/src/core/providers/mention_preview_provider.dart';
 import 'package:hollow/src/core/providers/notification_provider.dart';
+import 'package:hollow/src/core/providers/profile_provider.dart';
 import 'package:hollow/src/core/providers/system_notification_provider.dart';
 import 'package:hollow/src/core/providers/unread_provider.dart';
 import 'package:hollow/src/rust/api/crdt.dart';
 import 'package:hollow/src/rust/api/network.dart';
+import 'package:hollow/src/rust/api/storage.dart' as storage_api;
 import 'package:hollow/src/rust/frb_generated.dart';
 
 import 'helpers/test_app.dart';
+import 'helpers/test_data.dart';
 
 class _Api implements RustLibApi {
   @override
@@ -44,6 +47,26 @@ class _Notes extends SystemNotificationNotifier {
       texts.add(text);
 }
 
+class _Profiles extends ProfileNotifier {
+  @override
+  Map<String, storage_api.UserProfile> build() => {
+        kLocalPeerId: const storage_api.UserProfile(
+          peerId: kLocalPeerId,
+          displayName: 'Alex',
+          status: '',
+          aboutMe: '',
+          updatedAt: 0,
+          twitchUsername: '',
+          showcaseBoard: '',
+          avatarFrame: '',
+          avatarAnim: '',
+          bannerAnim: '',
+          supportCreds: '',
+          nameColor: '',
+        ),
+      };
+}
+
 class _Levels extends NotificationSettingsNotifier {
   _Levels(this.initial);
   final NotificationSettingsState initial;
@@ -52,7 +75,8 @@ class _Levels extends NotificationSettingsNotifier {
   NotificationSettingsState build() => initial;
 }
 
-NetworkEvent _post(String server, String mid, String text) =>
+NetworkEvent _post(String server, String mid, String text,
+        {bool mentionsMe = false}) =>
     NetworkEvent.channelMessageReceived(
         serverId: server,
         channelId: 'ch',
@@ -61,7 +85,7 @@ NetworkEvent _post(String server, String mid, String text) =>
         timestamp: 1,
         messageId: mid,
         replyToMid: '',
-        replyToOwn: false,
+        mentionsMe: mentionsMe,
         duplicate: false,
         isOwn: false);
 
@@ -75,6 +99,7 @@ void main() {
     await tester.pumpWidget(ProviderScope(
       overrides: hollowTestOverrides(extra: [
         systemNotificationProvider.overrideWith(() => notes),
+        profileProvider.overrideWith(_Profiles.new),
         notificationSettingsProvider.overrideWith(() => _Levels(
               const NotificationSettingsState(serverLevels: {
                 'all': NotificationLevel.all,
@@ -95,7 +120,7 @@ void main() {
     final c = await pump(tester);
     final events = c.read(eventStreamProvider.notifier);
     events.debugDispatch(_post('unset', 'm1', 'plain post'));
-    events.debugDispatch(_post('unset', 'm2', '@everyone look'));
+    events.debugDispatch(_post('unset', 'm2', '@everyone look', mentionsMe: true));
     await tester.pump();
     expect(unread(c, 'unset'), 2, reason: 'badges as before');
     expect(notes.texts, ['@everyone look'], reason: 'no toast for a plain post');
@@ -115,7 +140,7 @@ void main() {
     final c = await pump(tester);
     final events = c.read(eventStreamProvider.notifier);
     events.debugDispatch(_post('mentions', 'n1', 'plain post'));
-    events.debugDispatch(_post('mentions', 'n2', '@everyone look'));
+    events.debugDispatch(_post('mentions', 'n2', '@everyone look', mentionsMe: true));
     await tester.pump();
     expect(unread(c, 'mentions'), 1);
     expect(notes.texts, ['@everyone look']);
@@ -130,16 +155,53 @@ void main() {
         channelId: 'ch',
         fromPeer: 'someone',
         messageId: 'r1',
-        hasEveryone: true,
-        mentionedNames: [],
-        isReplyToOwn: false));
-    events.debugDispatch(_post('unset', 'r1', '@everyone look'));
+        mentionsMe: true));
+    events.debugDispatch(_post('unset', 'r1', '@everyone look', mentionsMe: true));
     await tester.pump();
     expect(unread(c, 'unset'), 1, reason: 'the hint counted it already');
     expect(notes.texts, ['@everyone look'],
         reason: 'the hint never notifies, so the live post must');
     expect(c.read(mentionPreviewProvider)['unset:ch']?.text, '@everyone look',
         reason: 'the hint has no text, so the live post records the Home preview');
+  });
+
+  // We are named 'Alex' here, so a rule of Dart's own reading the text would answer the
+  // other way on each of these.
+  testWidgets('a live post mentions whom Rust says, whatever its text reads like',
+      (tester) async {
+    final c = await pump(tester);
+    final events = c.read(eventStreamProvider.notifier);
+    events.debugDispatch(_post('mentions', 'l1', 'hey @alex, look', mentionsMe: true));
+    events.debugDispatch(_post('mentions', 'l2', '@Alex Smith hi'));
+    events.debugDispatch(_post('mentions', 'l3', '@Alexander hi'));
+    await tester.pump();
+    expect(notes.texts, ['hey @alex, look']);
+    expect(unread(c, 'mentions'), 1);
+    expect(c.read(unreadProvider).channelMentionCounts['mentions:ch'], 1);
+    expect(c.read(mentionPreviewProvider)['mentions:ch']?.text, 'hey @alex, look');
+  });
+
+  testWidgets('a hint counts a mention only when Rust says it is one',
+      (tester) async {
+    final c = await pump(tester);
+    final events = c.read(eventStreamProvider.notifier);
+    NetworkEvent hint(String server, String mid, {required bool mentionsMe}) =>
+        NetworkEvent.channelNotificationHint(
+            serverId: server,
+            channelId: 'ch',
+            fromPeer: 'someone',
+            messageId: mid,
+            mentionsMe: mentionsMe);
+    events.debugDispatch(hint('mentions', 'h1', mentionsMe: false));
+    events.debugDispatch(hint('mentions', 'h2', mentionsMe: true));
+    events.debugDispatch(hint('all', 'h3', mentionsMe: false));
+    events.debugDispatch(hint('all', 'h4', mentionsMe: true));
+    await tester.pump();
+    expect(unread(c, 'mentions'), 1);
+    expect(unread(c, 'all'), 2);
+    final mentions = c.read(unreadProvider).channelMentionCounts;
+    expect(mentions['mentions:ch'], 1);
+    expect(mentions['all:ch'], 1);
   });
 
   testWidgets('a message its hint counted long ago is counted and notified once',
@@ -152,9 +214,7 @@ void main() {
         channelId: 'ch',
         fromPeer: 'someone',
         messageId: 'h1',
-        hasEveryone: false,
-        mentionedNames: [],
-        isReplyToOwn: false));
+        mentionsMe: false));
     events.debugDispatch(_post('all', 'h1', 'late body'));
     await tester.pump();
     expect(unread(c, 'all'), 1, reason: 'the hint counted it already');

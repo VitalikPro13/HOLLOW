@@ -4,7 +4,9 @@
 // against the REAL FlutterCaptureGainProcessor (the Windows and Linux port).
 // Every check compares a gated processor with an ungated twin fed the same
 // frames: the gate sits after the chain and never feeds back into it, so the
-// twin's output is exactly what the gate scales.
+// twin's output is exactly what the gate scales. Each check runs without a
+// voice handle (frames pass through) and with a fake stateful one standing in
+// for hollow_core's Rust chain.
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -12,21 +14,40 @@
 #include <vector>
 
 #include "flutter_capture_gain_processor.h"
-#include "hollow_dfn_binding.h"
+#include "hollow_voice_binding.h"
 
 using flutter_webrtc_plugin::FlutterCaptureGainProcessor;
 
-// The AI denoiser is never enabled here; the chain links against its ABI.
-namespace hollow_dfn {
+// A stand-in for the Rust chain with state carried across frames (a one-pole
+// smoother and a level-dependent gain), so any feedback from the gate into
+// the chain would show. The binding is never bound: no create runs.
+namespace {
+struct FakeChain {
+  float y1 = 0.0f;
+  float g = 1.0f;
+};
+}  // namespace
+
+namespace hollow_voice {
 bool Bind() { return false; }
 bool IsBound() { return false; }
-void* CreateEngine(int) { return nullptr; }
-void FreeEngine(void*) {}
-int ProcessFrameEx(void*, float*, int, int, int, int) { return 0; }
-float LastVad(void*) { return -1.0f; }
-void SetAttenLim(void*, float) {}
-void SetPostFilterBeta(void*, float) {}
-}  // namespace hollow_dfn
+void* Create(int, const char*) { return nullptr; }
+int SetSettings(void*, const char*) { return 0; }
+int Process(void* handle, float* buf, int len, int) {
+  auto* c = static_cast<FakeChain*>(handle);
+  for (int i = 0; i < len; ++i) {
+    c->y1 = 0.6f * buf[i] + 0.4f * c->y1;
+    c->g = 0.999f * c->g + 0.001f * (std::fabs(c->y1) > 3000.0f ? 0.5f : 1.5f);
+    buf[i] = c->y1 * c->g;
+  }
+  return 0;
+}
+void SetMuted(void*, bool) {}
+void SetHold(void*, bool) {}
+void Reset(void* handle) { *static_cast<FakeChain*>(handle) = FakeChain(); }
+int Stats(void*, HollowVoiceStats*) { return 1; }
+void Free(void* handle) { delete static_cast<FakeChain*>(handle); }
+}  // namespace hollow_voice
 
 namespace {
 
@@ -54,11 +75,9 @@ std::vector<float> Tone(float peak_db, int frame_index) {
   return f;
 }
 
-FlutterCaptureGainProcessor* Make(bool enhance) {
+FlutterCaptureGainProcessor* Make(bool chain) {
   auto* p = new FlutterCaptureGainProcessor();
-  p->SetGain(1.0f);
-  p->SetEnhance(enhance);
-  p->SetEnhanceDynamic(enhance);
+  if (chain) (void)p->PublishVoiceHandle(new FakeChain(), kRate);
   p->Initialize(kRate, 1);
   return p;
 }
@@ -77,10 +96,10 @@ bool AllZero(const std::vector<float>& a) {
 // Off = the processor as it was before the gate existed: never configured,
 // configured off, and switched off after running on all give the ungated
 // output bit for bit.
-void OffIsUntouched(bool enhance) {
-  auto* plain = Make(enhance);
-  auto* off = Make(enhance);
-  auto* was_on = Make(enhance);
+void OffIsUntouched(bool chain) {
+  auto* plain = Make(chain);
+  auto* off = Make(chain);
+  auto* was_on = Make(chain);
   off->SetInputGate(false, -40.0f);
   was_on->SetInputGate(true, -40.0f);
   for (int n = 0; n < 200; ++n) {
@@ -104,8 +123,8 @@ void OffIsUntouched(bool enhance) {
 }
 
 // Under the line nothing leaves, from the first frame on.
-void QuietIsSilence(bool enhance) {
-  auto* p = Make(enhance);
+void QuietIsSilence(bool chain) {
+  auto* p = Make(chain);
   p->SetInputGate(true, -40.0f);
   for (int n = 0; n < 100; ++n) {
     auto f = Tone(-60.0f, n);
@@ -125,7 +144,7 @@ void QuietIsSilence(bool enhance) {
 
   // Switched off while shut: the readouts say off at once (the glow and
   // the Settings bar read them).
-  auto* shut = Make(enhance);
+  auto* shut = Make(chain);
   shut->SetInputGate(true, -40.0f);
   for (int n = 0; n < 20; ++n) {
     auto q = Tone(-60.0f, n);
@@ -143,9 +162,9 @@ void QuietIsSilence(bool enhance) {
 
 // A word: its onset passes within the open ramp, its tail and the gaps
 // after it pass whole during the hold, then a short fade, then silence.
-void WordPassesWhole(bool enhance) {
-  auto* gated = Make(enhance);
-  auto* plain = Make(enhance);
+void WordPassesWhole(bool chain) {
+  auto* gated = Make(chain);
+  auto* plain = Make(chain);
   gated->SetInputGate(true, -40.0f);
   const int quiet_before = 20, loud = 30, quiet_after = 100;
   const int hold_frames = 400 / 10;  // kInputGateHoldMs
@@ -192,9 +211,9 @@ std::vector<float> LateOnset(float peak_db, int from, int frame_index) {
 // A syllable starting late in a frame: its first 2.5 ms are over the line
 // although the whole frame's level is not. The gate opens from that block,
 // never a frame later.
-void LateOnsetOpens(bool enhance) {
-  auto* gated = Make(enhance);
-  auto* plain = Make(enhance);
+void LateOnsetOpens(bool chain) {
+  auto* gated = Make(chain);
+  auto* plain = Make(chain);
   gated->SetInputGate(true, -30.0f);
   for (int n = 0; n < 20; ++n) {
     auto g = Tone(-60.0f, n), r = g;
@@ -231,9 +250,9 @@ void LateOnsetOpens(bool enhance) {
 
 // Switched off while shut: the sound comes back over the open ramp, never
 // as a step (a click), and is untouched from the next frame on.
-void SwitchOffRamps(bool enhance) {
-  auto* gated = Make(enhance);
-  auto* plain = Make(enhance);
+void SwitchOffRamps(bool chain) {
+  auto* gated = Make(chain);
+  auto* plain = Make(chain);
   gated->SetInputGate(true, -40.0f);
   for (int n = 0; n < 20; ++n) {
     auto g = Tone(-60.0f, n), r = g;
@@ -273,9 +292,9 @@ void SwitchOffRamps(bool enhance) {
 
 // Switched on mid-stream over a quiet mic: the sound fades out over the
 // close fade, never cut to silence in one sample.
-void SwitchOnFades(bool enhance) {
-  auto* gated = Make(enhance);
-  auto* plain = Make(enhance);
+void SwitchOnFades(bool chain) {
+  auto* gated = Make(chain);
+  auto* plain = Make(chain);
   for (int n = 0; n < 20; ++n) {
     auto g = Tone(-20.0f, n), r = g;
     gated->Process(1, kFrame, kFrame, g.data());
@@ -302,10 +321,10 @@ void SwitchOnFades(bool enhance) {
 
 // A split-band frame: every band takes the same gain at the same moment
 // (one ramp per band, never one ramp run across the bands in a row).
-void BandsShareTheRamp(bool enhance) {
+void BandsShareTheRamp(bool chain) {
   constexpr int kBands = 3, kBand = kFrame / kBands;
-  auto* gated = Make(enhance);
-  auto* plain = Make(enhance);
+  auto* gated = Make(chain);
+  auto* plain = Make(chain);
   gated->SetInputGate(true, -40.0f);
   auto banded = [&](float peak_db, int n) {
     const auto t = Tone(peak_db, n);
@@ -337,17 +356,30 @@ void BandsShareTheRamp(bool enhance) {
   delete plain;
 }
 
+// No voice handle (still loading, or hollow_core without the chain): every
+// frame leaves exactly as it came, gate off.
+void NoHandleIsPassthrough() {
+  auto* p = Make(false);
+  for (int n = 0; n < 50; ++n) {
+    auto a = Tone((n / 5) % 2 == 0 ? -20.0f : -55.0f, n), b = a;
+    p->Process(1, kFrame, kFrame, a.data());
+    Expect(SameBits(a, b), "a frame without a voice handle was changed");
+  }
+  delete p;
+}
+
 }  // namespace
 
 int main() {
-  for (bool enhance : {false, true}) {
-    OffIsUntouched(enhance);
-    QuietIsSilence(enhance);
-    WordPassesWhole(enhance);
-    LateOnsetOpens(enhance);
-    SwitchOffRamps(enhance);
-    SwitchOnFades(enhance);
-    BandsShareTheRamp(enhance);
+  NoHandleIsPassthrough();
+  for (bool chain : {false, true}) {
+    OffIsUntouched(chain);
+    QuietIsSilence(chain);
+    WordPassesWhole(chain);
+    LateOnsetOpens(chain);
+    SwitchOffRamps(chain);
+    SwitchOnFades(chain);
+    BandsShareTheRamp(chain);
   }
   if (g_failures != 0) {
     std::fprintf(stderr, "input-gate: %d check(s) failed\n", g_failures);

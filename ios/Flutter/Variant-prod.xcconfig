@@ -14,3 +14,6 @@ HOLLOW_URL_SCHEME = hollow
 HOLLOW_APS_ENVIRONMENT = production
 // Empty: Copy Bundle Resources ships ios/GoogleService-Info.plist as it is.
 HOLLOW_FIREBASE_PLIST =
+// The extension holds Apple's notification filtering entitlement, so it may
+// show nothing for a wake with nothing behind it.
+HOLLOW_NSE_FILTERING = YES

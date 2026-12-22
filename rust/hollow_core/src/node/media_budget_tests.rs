@@ -684,6 +684,10 @@ fn s10_display_reads_stamp_and_plain_reads_do_not() {
     let _ = crate::api::network::convert_image_format(p.to_string_lossy().to_string(), "png".into());
     assert!(pending_views(&f.root).contains_key(&key), "saving in another format stamps it");
     forget_all();
+    // e16-catchup: an iPhone's save to Photos (0.15.3) is a save like any other.
+    let _ = crate::api::at_rest::export_at_rest_converted(p.to_string_lossy().to_string(), out.to_string_lossy().to_string(), "png".into());
+    assert!(pending_views(&f.root).contains_key(&key), "saving to Photos stamps it");
+    forget_all();
 }
 
 #[test]

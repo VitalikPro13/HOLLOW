@@ -1,0 +1,282 @@
+{
+ "_": [
+  "V2-H1: the plain-call case of v2h1_win_share_speaker alone (AUDIBLE, quiet room, lead's go):",
+  "a short real-speaker echo check, e.g. to show a DLL's bug on a 44.1 kHz speaker endpoint.",
+  "analyze.py far <dir> stim_far5.wav <dll> call. Fresh onboard first."
+ ],
+ "peers": [
+  "a",
+  "b"
+ ],
+ "steps": [
+  {
+   "peer": "all",
+   "op": "wait_for",
+   "provider": "connection",
+   "equals": "connected",
+   "timeout_ms": 120000
+  },
+  {
+   "peer": "a",
+   "op": "capture",
+   "from": "provider",
+   "key": "peerId",
+   "as": "PEER_A"
+  },
+  {
+   "peer": "b",
+   "op": "capture",
+   "from": "provider",
+   "key": "peerId",
+   "as": "PEER_B"
+  },
+  {
+   "peer": "all",
+   "op": "webrtc_log"
+  },
+  {
+   "peer": "a",
+   "op": "audio_device",
+   "kind": "input",
+   "name": "HD Pro Webcam C920"
+  },
+  {
+   "peer": "a",
+   "op": "audio_device",
+   "kind": "output",
+   "name": "Speakers (High Definition Audio"
+  },
+  {
+   "peer": "b",
+   "op": "audio_device",
+   "kind": "input",
+   "name": "CABLE Output"
+  },
+  {
+   "peer": "b",
+   "op": "audio_device",
+   "kind": "output",
+   "name": "MOTIV Mix Virtual Input"
+  },
+  {
+   "peer": "a",
+   "op": "voice_pref",
+   "key": "noise_ai",
+   "value": false
+  },
+  {
+   "peer": "a",
+   "op": "voice_pref",
+   "key": "enhance",
+   "value": false
+  },
+  {
+   "peer": "b",
+   "op": "voice_pref",
+   "key": "enhance",
+   "value": false
+  },
+  {
+   "peer": "b",
+   "op": "voice_pref",
+   "key": "mic_gain",
+   "value": 0.68
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "semantics:Add friend",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "type:_FriendsManager > text:Add friend",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "enter_text",
+   "target": "hint:Paste an ID, or type a nickname",
+   "value": "${PEER_A}"
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "text:Send request",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "text:Needs Attention",
+   "timeout_ms": 60000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:Accept",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "text:probe-a",
+   "timeout_ms": 60000
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "type:_FriendsManager > semantics:Close",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "gone": "type:_FriendsManager",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "semantics:probe-a"
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 1500
+  },
+  {
+   "peer": "b",
+   "op": "enter_text",
+   "target": "field",
+   "value": "capture check ${RUN}"
+  },
+  {
+   "peer": "b",
+   "op": "key",
+   "value": "enter"
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "semantics:probe-b",
+   "timeout_ms": 60000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:probe-b"
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "text:capture check ${RUN}",
+   "timeout_ms": 60000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Start voice call",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "text:Accept",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "text:Accept",
+   "index": 0
+  },
+  {
+   "peer": "all",
+   "op": "wait_for",
+   "provider": "callStatus",
+   "equals": "active",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 6000,
+   "why": "Media flows and the capture shape settles."
+  },
+  {
+   "peer": "all",
+   "op": "capture_status"
+  },
+  {
+   "peer": "a",
+   "op": "log",
+   "message": "SPEAKER 1: plain call, b's voice from hollow.exe on the speakers"
+  },
+  {
+   "peer": "a",
+   "op": "capture_record",
+   "action": "start",
+   "name": "tap_a_call.wav"
+  },
+  {
+   "peer": "a",
+   "op": "spawn",
+   "exe": "D:/dev/v2h1/venv/Scripts/python.exe",
+   "args": [
+    "D:/dev/v2h1/cable_play.py",
+    "D:/dev/v2h1/stim_far5.wav",
+    "raw_mic_call.wav",
+    "CABLE Input",
+    "C920"
+   ],
+   "wait": true,
+   "timeout_ms": 120000
+  },
+  {
+   "peer": "a",
+   "op": "capture_record",
+   "action": "stop",
+   "name": "tap_a_call.wav"
+  },
+  {
+   "peer": "all",
+   "op": "capture_status"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Leave the call",
+   "index": 0
+  },
+  {
+   "peer": "all",
+   "op": "wait_for",
+   "provider": "callStatus",
+   "equals": "idle",
+   "timeout_ms": 20000
+  }
+ ],
+ "cleanup": [
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Stop sharing",
+   "index": 0,
+   "soft": true
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Leave the call",
+   "index": 0,
+   "soft": true
+  },
+  {
+   "peer": "a",
+   "op": "spawn_stop",
+   "soft": true
+  }
+ ]
+}

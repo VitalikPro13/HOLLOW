@@ -16,6 +16,7 @@ class FlutterPeerConnectionObserver : public RTCPeerConnectionObserver {
                                 TaskRunner* task_runner,
                                 const std::string& channel_name,
                                 std::string& peerConnectionId);
+  ~FlutterPeerConnectionObserver() override;
 
   virtual void OnSignalingState(RTCSignalingState state) override;
   virtual void OnPeerConnectionState(RTCPeerConnectionState state) override;
@@ -40,11 +41,17 @@ class FlutterPeerConnectionObserver : public RTCPeerConnectionObserver {
 
   void RemoveStreamForId(const std::string& id);
 
+  // Tells Dart of a channel the peer opened. Platform thread.
+  void AnnounceDataChannel(const EncodableMap& params);
+
  private:
   std::unique_ptr<EventChannelProxy> event_channel_;
   scoped_refptr<RTCPeerConnection> peerconnection_;
+  // Guards the two maps below: WebRTC's signaling thread fills them, the
+  // platform thread looks them up and never calls into libwebrtc (or frees an
+  // entry) holding it: that can wait for the signaling thread.
+  std::mutex remote_mutex_;
   std::map<std::string, scoped_refptr<RTCMediaStream>> remote_streams_;
-  std::mutex remote_tracks_mutex_;
   std::map<std::string, scoped_refptr<RTCMediaTrack>> remote_tracks_;
   FlutterWebRTCBase* base_;
   std::string id_;

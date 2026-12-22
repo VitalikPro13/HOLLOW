@@ -84,8 +84,8 @@ void main() {
 
       final handle = tester.ensureSemantics();
       final id = tester.getSemantics(find.text('Tap me')).id;
-      tester.binding.pipelineOwner.semanticsOwner!
-          .performAction(id, SemanticsAction.tap);
+      tester.binding.performSemanticsAction(SemanticsActionEvent(
+          type: SemanticsAction.tap, nodeId: id, viewId: tester.view.viewId));
       await tester.pump();
       expect(taps, 1, reason: 'assistive-tech activation must invoke onPressed once');
       handle.dispose();
@@ -206,7 +206,7 @@ void main() {
         hasFocusAction: true,
         isFocusable: true,
       ));
-      expect(node.hasFlag(SemanticsFlag.isButton), isFalse,
+      expect(node.flagsCollection.isButton, isFalse,
           reason: 'row should NOT announce the button role');
     });
 

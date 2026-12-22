@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:audioplayers/audioplayers.dart';
+import 'package:hollow/src/ui/call/call_ringtone.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -72,9 +73,7 @@ Future<RingtoneWaveform> loadRingtoneWaveform(String path) async {
   }
   final probe = AudioPlayer();
   try {
-    await probe
-        .setSource(DeviceFileSource(path))
-        .timeout(const Duration(seconds: 5));
+    await setRingtoneSource(probe, path).timeout(const Duration(seconds: 5));
     final d = await probe.getDuration();
     return RingtoneWaveform(durationSecs: (d?.inMilliseconds ?? 0) / 1000.0);
   } catch (e) {
@@ -172,7 +171,7 @@ class _RingtoneClipEditorDialogState
       _player = player;
       final volume = await ref.read(ringtoneVolumeProvider.future);
       await player.setVolume(volume);
-      await player.play(DeviceFileSource(widget.filePath));
+      await playRingtoneFile(player, widget.filePath);
       await player.seek(Duration(milliseconds: (_start * 1000).round()));
       _posSub = player.onPositionChanged.listen((pos) {
         if (!mounted) return;

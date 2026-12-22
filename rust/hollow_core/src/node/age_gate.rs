@@ -335,6 +335,41 @@ pub(crate) fn server_hidden_in(store: &MessageStore, platform: Platform, server_
     state.is_none_or(|s| hidden_when_closed(store, server_id, &s))
 }
 
+/// [`server_hidden_in`] that tells a failed read apart: `None` when a read it needs
+/// failed. The push extension may show nothing only for `Some(true)`.
+pub(crate) fn server_hidden_verdict(store: &MessageStore, platform: Platform, server_id: &str) -> Option<bool> {
+    if allowed_here_read(store, platform)? {
+        return Some(false);
+    }
+    let Some(json) = store.load_server_state(server_id).ok()? else { return Some(true) };
+    let state = serde_json::from_str::<ServerState>(&json).ok()?;
+    Some(state.is_nsfw() || !(state.settings.contains_key("is_nsfw") || is_settled_read(store, server_id)?))
+}
+
+/// [`allowed_here`], `None` when a setting it needs could not be read.
+fn allowed_here_read(store: &MessageStore, platform: Platform) -> Option<bool> {
+    if platform == Platform::Desktop {
+        return Some(true);
+    }
+    let held = match store.load_setting(PHONES_KEY).ok()? {
+        Some(raw) => Some(serde_json::from_str::<AgeGateEntry>(&raw).ok()?),
+        None => None,
+    };
+    if held.is_some_and(|e| e.allow) {
+        return Some(true);
+    }
+    let flag = |key: &str| store.load_setting(key).ok().map(|v| v.as_deref() == Some("true"));
+    Some(platform == Platform::Android && !flag(STORE_INSTALL_KEY)? && flag(LOCAL_KEY)?)
+}
+
+/// [`is_settled`], `None` when a setting it needs could not be read.
+fn is_settled_read(store: &MessageStore, server_id: &str) -> Option<bool> {
+    Some(
+        store.load_setting(SETTLED_INIT_KEY).ok()?.is_none()
+            || store.load_setting(&format!("{SETTLED_PREFIX}{server_id}")).ok()?.is_some(),
+    )
+}
+
 /// Whether a wake for `server_id` whose posts were not read must name nothing, the gate
 /// open or not: flagged 18+, not yet known not to be, or not held.
 pub(crate) fn server_age_restricted_in(store: &MessageStore, server_id: &str) -> bool {
@@ -1057,5 +1092,35 @@ mod tests {
         assert_eq!(owner_word(&joinfix_state(None), "member"), None, "a member answering a join says nothing");
         let legacy = ServerState::new("s".repeat(32), "S".into(), "owner".into());
         assert_eq!(owner_word(&legacy, "owner"), None);
+    }
+
+    /// The push extension shows nothing only for a server it KNOWS this phone hides: the
+    /// verdict agrees with `server_hidden_in` wherever every read succeeds, and says
+    /// "unknown" where a read failed, while `server_hidden_in` still hides.
+    #[test]
+    fn agegate_hidden_verdict_tells_a_failed_read_from_hidden() {
+        let (_t, st) = store();
+        st.save_setting(SETTLED_INIT_KEY, "1").unwrap();
+        st.save_setting(&format!("{SETTLED_PREFIX}clean"), "1").unwrap();
+        for (sid, nsfw) in [("clean", Some(false)), ("adult", Some(true)), ("unsettled", None)] {
+            st.save_server_state(sid, &serde_json::to_string(&server(nsfw)).unwrap()).unwrap();
+        }
+        st.save_server_state("broken", "not a server").unwrap();
+        let both = |p: Platform, sid: &str| (server_hidden_verdict(&st, p, sid), server_hidden_in(&st, p, sid));
+        for p in [Platform::Ios, Platform::Android] {
+            assert_eq!(both(p, "clean"), (Some(false), false));
+            assert_eq!(both(p, "adult"), (Some(true), true));
+            assert_eq!(both(p, "unsettled"), (Some(true), true));
+            assert_eq!(both(p, "not-held"), (Some(true), true), "a server we do not hold");
+            assert_eq!(both(p, "broken"), (None, true), "a state this build cannot read");
+        }
+        assert_eq!(both(Platform::Desktop, "broken"), (Some(false), false));
+        save(&st, entry(true, NOW)).unwrap();
+        assert_eq!(both(Platform::Ios, "adult"), (Some(false), false), "the gate is open");
+        st.save_setting(PHONES_KEY, "{broken").unwrap();
+        assert_eq!(both(Platform::Ios, "clean"), (None, false), "an unreadable gate entry");
+        st.save_setting(PHONES_KEY, &serde_json::to_string(&entry(false, NOW)).unwrap()).unwrap();
+        st.conn_for_test().execute_batch("DROP TABLE app_settings").unwrap();
+        assert_eq!(both(Platform::Ios, "adult"), (None, true), "settings that will not read");
     }
 }

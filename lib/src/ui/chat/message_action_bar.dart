@@ -1,4 +1,5 @@
-﻿import 'dart:async';
+﻿import 'package:hollow/src/ui/chat/save_asset_action.dart';
+import 'dart:async';
 
 import 'package:hollow/src/ui/components/emoji_glyph.dart';
 import 'package:hollow/src/core/friendly_error.dart';
@@ -597,6 +598,8 @@ class _MessageHoverWrapperState extends ConsumerState<MessageHoverWrapper> {
     }
 
     final fileAction = _fileAction();
+    // A GIF or sticker someone sent can be kept in your own (#192 follow-up).
+    final savable = savableAssetIn(widget.currentText);
     final edit = <HollowMenuEntry>[
       if (widget.onCopy != null)
         HollowMenuItem(
@@ -609,6 +612,12 @@ class _MessageHoverWrapperState extends ConsumerState<MessageHoverWrapper> {
           icon: LucideIcons.image,
           label: 'Copy image',
           onTap: widget.onCopyImage,
+        ),
+      if (savable != null)
+        HollowMenuItem(
+          icon: LucideIcons.bookmarkPlus,
+          label: saveAssetLabel(savable),
+          onTap: () => saveAssetFromMessage(context, ref, savable),
         ),
       // Same rule as the hover bar: a row that re-asks for a file nobody can
       // serve is the button that does nothing, one layer down.

@@ -316,21 +316,35 @@ index be024c8..0f232c5 100644
    webrtc::VideoSourceInterface<webrtc::VideoFrame>* source() override {
      return static_cast<RTCDesktopCapturerImpl*>(capturer_.get());
 diff --git a/src/rtc_desktop_capturer_impl.cc b/src/rtc_desktop_capturer_impl.cc
-index 9ebf17e..d234635 100644
+index 9ebf17e..906f94b 100644
 --- a/src/rtc_desktop_capturer_impl.cc
 +++ b/src/rtc_desktop_capturer_impl.cc
-@@ -18,12 +18,108 @@
+@@ -16,15 +16,122 @@
  
+ #include "rtc_desktop_capturer_impl.h"
+ 
++#include "src/internal/hollow_frame_pacer.h"
++
  #include "api/sequence_checker.h"
  #include "rtc_base/checks.h"
 +#include "rtc_base/logging.h"
++#include "rtc_base/time_utils.h"
  #include "third_party/libyuv/include/libyuv.h"
++
+ #ifdef WEBRTC_WIN
+-#include "modules/desktop_capture/win/window_capture_utils.h"
++#include <windows.h>
++#include <timeapi.h>
++#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
++#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+ #endif
++#endif
 +
 +#include <algorithm>
 +#include <cstdint>
-+
-+namespace libwebrtc {
-+
+ 
+ namespace libwebrtc {
+ 
 +namespace {
 +
 +// HOLLOW: frames kept for reuse; past this, frames still held by encoders or
@@ -411,8 +425,7 @@ index 9ebf17e..d234635 100644
 +}
 +
 +bool DrawGuarded(const DrawJob& job) {
- #ifdef WEBRTC_WIN
--#include "modules/desktop_capture/win/window_capture_utils.h"
++#ifdef WEBRTC_WIN
 +  __try {
 +    Draw(job);
 +  } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -422,15 +435,22 @@ index 9ebf17e..d234635 100644
 +#else
 +  Draw(job);
 +  return true;
- #endif
++#endif
 +}
- 
--namespace libwebrtc {
++
 +}  // namespace
- 
++
  enum { kCaptureDelay = 33, kCaptureMessageId = 1000 };
  
-@@ -44,27 +140,55 @@ RTCDesktopCapturerImpl::RTCDesktopCapturerImpl(
+ RTCDesktopCapturerImpl::RTCDesktopCapturerImpl(
+@@ -40,33 +147,73 @@ RTCDesktopCapturerImpl::RTCDesktopCapturerImpl(
+   thread_->Start();
+   options_ = webrtc::DesktopCaptureOptions::CreateDefault();
+   options_.set_detect_updated_region(true);
++#ifdef WEBRTC_WIN
++  pace_wake_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
++#endif
+ #ifdef WEBRTC_WIN
    options_.set_allow_directx_capturer(true);
  #endif
  #ifdef WEBRTC_LINUX
@@ -493,25 +513,45 @@ index 9ebf17e..d234635 100644
  
  RTCDesktopCapturerImpl::~RTCDesktopCapturerImpl() {
 +  capture_state_ = CS_STOPPED;
++  if (!thread_->IsCurrent()) {
++    WakePacing();
++    thread_->BlockingCall([this] { EndPacing(); });
++  } else {
++    EndPacing();
++  }
    thread_->Stop();
    capturer_.reset();
++#ifdef WEBRTC_WIN
++  if (pace_wake_) CloseHandle(pace_wake_);
++#endif
  }
-@@ -99,6 +223,13 @@ RTCDesktopCapturerImpl::CaptureState RTCDesktopCapturerImpl::Start(
-     capture_delay_ = uint32_t(1000.0 / fps);
+ 
+ RTCDesktopCapturerImpl::CaptureState RTCDesktopCapturerImpl::Start(
+@@ -93,10 +240,11 @@ RTCDesktopCapturerImpl::CaptureState RTCDesktopCapturerImpl::Start(
+     return capture_state_;
    }
  
+-  if (fps >= 60) {
+-    capture_delay_ = uint32_t(1000.0 / 60.0);
+-  } else {
+-    capture_delay_ = uint32_t(1000.0 / fps);
 +  // HOLLOW: the constructor leaves this null when the session has no capturer
 +  // backend for this source type. Fail the start instead of crashing.
 +  if (!capturer_) {
 +    capture_state_ = CS_FAILED;
 +    return capture_state_;
-+  }
-+
+   }
+ 
    if (source_id_ != -1) {
-     if (!capturer_->SelectSource(source_id_)) {
-       capture_state_ = CS_FAILED;
-@@ -115,21 +246,28 @@ RTCDesktopCapturerImpl::CaptureState RTCDesktopCapturerImpl::Start(
-   thread_->BlockingCall([this] { capturer_->Start(this); });
+@@ -112,24 +260,37 @@ RTCDesktopCapturerImpl::CaptureState RTCDesktopCapturerImpl::Start(
+     }
+   }
+ 
+-  thread_->BlockingCall([this] { capturer_->Start(this); });
++  thread_->BlockingCall([this, fps] {
++    capturer_->Start(this);
++    BeginPacing(fps);
++  });
    capture_state_ = CS_RUNNING;
    thread_->PostTask([this] { CaptureFrame(); });
 -  if (observer_) {
@@ -530,7 +570,10 @@ index 9ebf17e..d234635 100644
 +  // what lets NotifyFromCapture take one.
 +  capture_state_ = CS_STOPPED;
 +  if (!thread_->IsCurrent()) {
-+    thread_->BlockingCall([] {});
++    WakePacing();
++    thread_->BlockingCall([this] { EndPacing(); });
++  } else {
++    EndPacing();
 +  }
 +  if (DesktopCapturerObserver* observer = observer_.load()) {
      if (!signaling_thread_->IsCurrent()) {
@@ -545,7 +588,7 @@ index 9ebf17e..d234635 100644
  }
  
  bool RTCDesktopCapturerImpl::IsRunning() {
-@@ -137,6 +275,7 @@ bool RTCDesktopCapturerImpl::IsRunning() {
+@@ -137,6 +298,7 @@ bool RTCDesktopCapturerImpl::IsRunning() {
  }
  
  #ifdef WEBRTC_WIN
@@ -553,7 +596,7 @@ index 9ebf17e..d234635 100644
  int filterException(int code, PEXCEPTION_POINTERS ex) {
    return EXCEPTION_EXECUTE_HANDLER;
  }
-@@ -147,73 +286,151 @@ void RTCDesktopCapturerImpl::OnCaptureResult(
+@@ -147,83 +309,245 @@ void RTCDesktopCapturerImpl::OnCaptureResult(
      std::unique_ptr<webrtc::DesktopFrame> frame) {
    if (result != result_) {
      if (result == webrtc::DesktopCapturer::Result::ERROR_PERMANENT) {
@@ -661,7 +704,7 @@ index 9ebf17e..d234635 100644
 +        scaled_argb_.resize(need);
 +      }
 +      job.scaled = scaled_argb_.data();
-     }
++    }
 +  }
 +  job.y = canvas->MutableDataY();
 +  job.stride_y = canvas->StrideY();
@@ -672,39 +715,24 @@ index 9ebf17e..d234635 100644
 +  if (!DrawGuarded(job)) {
 +    return;
 +  }
- 
--    libyuv::ConvertToI420(frame->data(), 0, i420_buffer_->MutableDataY(),
--                          i420_buffer_->StrideY(), i420_buffer_->MutableDataU(),
--                          i420_buffer_->StrideU(), i420_buffer_->MutableDataV(),
--                          i420_buffer_->StrideV(), x_, y_,
--#ifdef WEBRTC_WIN
--                          rect_.width(), rect_.height(),
--#else
--                          width, height,
--#endif
--                          width, height, libyuv::kRotate0, libyuv::FOURCC_ARGB);
++
 +  OnFrame(webrtc::VideoFrame(canvas, 0, webrtc::TimeMillis(),
 +                             webrtc::kVideoRotation_0));
 +}
- 
--    OnFrame(webrtc::VideoFrame(i420_buffer_, 0, webrtc::TimeMillis(),
--                               webrtc::kVideoRotation_0));
++
 +webrtc::scoped_refptr<RTCDesktopCapturerImpl::CanvasBuffer>
 +RTCDesktopCapturerImpl::FreeCanvas() {
 +  for (const auto& buffer : canvas_pool_) {
 +    if (buffer->HasOneRef()) {
 +      return buffer;
 +    }
-   }
--#ifdef WEBRTC_WIN
--  __except (filterException(GetExceptionCode(), GetExceptionInformation())) {
++  }
 +  webrtc::scoped_refptr<CanvasBuffer> buffer(
 +      new CanvasBuffer(canvas_w_, canvas_h_));
 +  if (canvas_pool_.size() < kMaxCanvasBuffers) {
 +    canvas_pool_.push_back(buffer);
 +    return buffer;
-   }
--#endif
++  }
 +  // Each watcher's encoder queue holds frames of its own; dropping here would
 +  // freeze the preview and every other watcher behind the slowest one.
 +  const int64_t now_ms = webrtc::TimeMillis();
@@ -742,13 +770,123 @@ index 9ebf17e..d234635 100644
 +      case CaptureEvent::kError:
 +        observer->OnError(self);
 +        break;
-+    }
+     }
 +  });
++}
+ 
+-    libyuv::ConvertToI420(frame->data(), 0, i420_buffer_->MutableDataY(),
+-                          i420_buffer_->StrideY(), i420_buffer_->MutableDataU(),
+-                          i420_buffer_->StrideU(), i420_buffer_->MutableDataV(),
+-                          i420_buffer_->StrideV(), x_, y_,
++// HOLLOW: "capture, then wait 1000/fps ms" ran at the process's timer
++// resolution: about 32 fps for a 60 fps share at Windows' default 15.6 ms,
++// near 55 once anything raised it, so the rate swung with other software.
++// Slots are absolute, read from a fine clock, and Windows waits on a
++// high-resolution timer at every rate.
++void RTCDesktopCapturerImpl::BeginPacing(uint32_t fps) {
++  RTC_DCHECK_RUN_ON(thread_.get());
++  EndPacing();
++  const uint32_t rate = std::min<uint32_t>(fps, 60);
++  pace_interval_us_ = 1000000 / rate;
++  pace_start_us_ = hollow::PaceNowUs();
++  pace_slot_ = 0;
+ #ifdef WEBRTC_WIN
+-                          rect_.width(), rect_.height(),
+-#else
+-                          width, height,
++  if (pace_wake_) ResetEvent(pace_wake_);
++#ifndef HOLLOW_PACE_FORCE_PERIOD  // pace_probe_period: before Windows 10 1803
++  pace_timer_ = CreateWaitableTimerExW(nullptr, nullptr,
++                                       CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
++                                       TIMER_ALL_ACCESS);
++#endif
++  if (!pace_timer_) CoarsePacing();
+ #endif
+-                          width, height, libyuv::kRotate0, libyuv::FOURCC_ARGB);
++}
+ 
+-    OnFrame(webrtc::VideoFrame(i420_buffer_, 0, webrtc::TimeMillis(),
+-                               webrtc::kVideoRotation_0));
++#ifdef WEBRTC_WIN
++// No high-resolution timer (before Windows 10 1803, or it failed): 30 fps and
++// below keep the coarse waits (right on average), above that the capture
++// holds 1 ms resolution while it runs.
++void RTCDesktopCapturerImpl::CoarsePacing() {
++  if (pace_timer_) {
++    CloseHandle(pace_timer_);
++    pace_timer_ = nullptr;
++  }
++  if (!pace_period_ && pace_interval_us_ < 1000000 / 30) {
++    pace_period_ = timeBeginPeriod(1) == TIMERR_NOERROR;
+   }
++}
++#endif
++
++void RTCDesktopCapturerImpl::WakePacing() {
++#ifdef WEBRTC_WIN
++  if (pace_wake_) SetEvent(pace_wake_);
++#endif
++}
++
++void RTCDesktopCapturerImpl::EndPacing() {
++  RTC_DCHECK_RUN_ON(thread_.get());
+ #ifdef WEBRTC_WIN
+-  __except (filterException(GetExceptionCode(), GetExceptionInformation())) {
++  if (pace_timer_) {
++    CloseHandle(pace_timer_);
++    pace_timer_ = nullptr;
++  }
++  if (pace_period_) {
++    timeEndPeriod(1);
++    pace_period_ = false;
+   }
+ #endif
  }
  
  void RTCDesktopCapturerImpl::CaptureFrame() {
+   RTC_DCHECK_RUN_ON(thread_.get());
+-  if (capture_state_ == CS_RUNNING) {
+-    capturer_->CaptureFrame();
+-    thread_->PostDelayedHighPrecisionTask(
+-        [this]() { CaptureFrame(); },
+-        webrtc::TimeDelta::Millis(capture_delay_));
++  if (capture_state_ != CS_RUNNING) {
++    EndPacing();
++    return;
++  }
++  capturer_->CaptureFrame();
++  const int64_t wait_us =
++      hollow::NextPaceWaitUs(pace_start_us_, pace_interval_us_, &pace_slot_);
++#ifdef WEBRTC_WIN
++  if (pace_timer_) {
++    // Waits here, at most one interval, then runs the next slot at once. Stop
++    // and the destructor wake it, so neither waits out the interval.
++    LARGE_INTEGER due;
++    due.QuadPart = -wait_us * 10;
++    const HANDLE waits[2] = {pace_timer_, pace_wake_};
++    if (wait_us == 0 ||
++        (SetWaitableTimer(pace_timer_, &due, 0, nullptr, nullptr, FALSE) &&
++         WaitForMultipleObjects(pace_wake_ ? 2 : 1, waits, FALSE,
++                                static_cast<DWORD>(wait_us / 1000 + 50)) !=
++             WAIT_FAILED)) {
++      thread_->PostTask([this]() { CaptureFrame(); });
++      return;
++    }
++    // A timer that cannot be set or waited on would post at once, every
++    // turn: the capture rate unbounded. Pace coarsely from here on.
++    const DWORD error = GetLastError();
++    RTC_LOG(LS_WARNING) << "RTCDesktopCapturerImpl: pacing timer failed ("
++                        << error << "), coarse waits from now";
++    CoarsePacing();
+   }
++#endif
++  thread_->PostDelayedHighPrecisionTask([this]() { CaptureFrame(); },
++                                        webrtc::TimeDelta::Micros(wait_us));
+ }
+ 
+ }  // namespace libwebrtc
 diff --git a/src/rtc_desktop_capturer_impl.h b/src/rtc_desktop_capturer_impl.h
-index 4343754..f5f39cb 100644
+index 4343754..fe375a8 100644
 --- a/src/rtc_desktop_capturer_impl.h
 +++ b/src/rtc_desktop_capturer_impl.h
 @@ -25,10 +25,14 @@
@@ -766,7 +904,7 @@ index 4343754..f5f39cb 100644
  namespace libwebrtc {
  
  class RTCDesktopCapturerImpl : public RTCDesktopCapturer,
-@@ -64,15 +68,33 @@ class RTCDesktopCapturerImpl : public RTCDesktopCapturer,
+@@ -64,16 +68,55 @@ class RTCDesktopCapturerImpl : public RTCDesktopCapturer,
        std::unique_ptr<webrtc::DesktopFrame> frame) override;
  
   private:
@@ -775,6 +913,15 @@ index 4343754..f5f39cb 100644
 +  enum class CaptureEvent { kStart, kPaused, kError };
 +
    void CaptureFrame();
++  // HOLLOW: the capture loop's pacing (absolute slots; on Windows a
++  // high-resolution wait at every rate), held exactly while a capture runs.
++  void BeginPacing(uint32_t fps);
++  void EndPacing();
++  // Wakes a capture waiting for its slot; any thread.
++  void WakePacing();
++#ifdef WEBRTC_WIN
++  void CoarsePacing();
++#endif
 +  // HOLLOW: tells the observer on the signaling thread without waiting for it.
 +  void NotifyFromCapture(CaptureEvent event);
 +  // HOLLOW: a canvas no queued frame still holds; a one-off buffer when every
@@ -799,10 +946,24 @@ index 4343754..f5f39cb 100644
    DesktopType type_;
    webrtc::DesktopCapturer::SourceId source_id_;
 -  DesktopCapturerObserver* observer_ = nullptr;
+-  uint32_t capture_delay_ = 1000;  // 1s
 +  std::atomic<DesktopCapturerObserver*> observer_{nullptr};
-   uint32_t capture_delay_ = 1000;  // 1s
++  int64_t pace_interval_us_ = 1000000;
++  int64_t pace_start_us_ = 0;
++  int64_t pace_slot_ = 0;
++#ifdef WEBRTC_WIN
++  // A high-resolution waitable timer at every rate; only where none can be
++  // made (before Windows 10 1803) or it fails, a timeBeginPeriod(1) held
++  // while a capture above 30 fps runs. Never both.
++  void* pace_timer_ = nullptr;
++  bool pace_period_ = false;
++  // Manual-reset; lives as long as the capturer, so Stop may set it from any
++  // thread.
++  void* pace_wake_ = nullptr;
++#endif
    webrtc::DesktopCapturer::Result result_ =
        webrtc::DesktopCapturer::Result::SUCCESS;
+   webrtc::Thread* signaling_thread_ = nullptr;
 diff --git a/src/rtc_desktop_device_impl.cc b/src/rtc_desktop_device_impl.cc
 index 2c512dc..2c38594 100644
 --- a/src/rtc_desktop_device_impl.cc
@@ -1037,3 +1198,126 @@ index 4b083e7..0325a7e 100644
   private:
    webrtc::scoped_refptr<webrtc::VideoTrackInterface> rtc_track_;
    scoped_refptr<RTCVideoSourceImpl> video_source_;
+diff --git a/src/rtc_audio_processing_impl.cc b/src/rtc_audio_processing_impl.cc
+--- a/src/rtc_audio_processing_impl.cc
++++ b/src/rtc_audio_processing_impl.cc
+@@ -1,5 +1,7 @@
+ #include "rtc_audio_processing_impl.h"
+ 
++#include <cstring>
++
+ #include "api/audio/builtin_audio_processing_builder.h"
+ #include "api/environment/environment_factory.h"
+ #include "modules/audio_processing/audio_buffer.h"
+@@ -11,7 +13,9 @@
+ 
+ class CustomProcessingAdapter : public webrtc::CustomProcessing {
+  public:
+-  CustomProcessingAdapter() = default;
++  // `capture`: the capture post-processor, whose channel 0 every channel
++  // takes; the render pre-processor keeps the playout's channels.
++  explicit CustomProcessingAdapter(bool capture) : capture_(capture) {}
+   ~CustomProcessingAdapter() override = default;
+ 
+   void SetExternalAudioProcessing(
+@@ -59,6 +63,14 @@
+     custom_processor_->Process(num_bands, num_frames,
+                                webrtc::kNsFrameSize * num_bands,
+                                audio->channels()[0]);
++    // Hollow: the processor (the voice chain) sees channel 0 only. A stereo
++    // send (stereo Opus from a stereo device) would carry the processed voice
++    // on one side and the unprocessed capture on the other, heard as a
++    // doubled voice, so every channel takes channel 0 as processed.
++    float* const* channels = audio->channels();
++    for (size_t ch = 1; capture_ && ch < audio->num_channels(); ++ch) {
++      std::memcpy(channels[ch], channels[0], num_frames * sizeof(float));
++    }
+   }
+ 
+   std::string ToString() const override { return "ExternalAudioProcessor"; }
+@@ -67,7 +79,8 @@
+ 
+  private:
+   mutable webrtc::Mutex mutex_;
+-  RTCAudioProcessing::CustomProcessing* custom_processor_;
++  RTCAudioProcessing::CustomProcessing* custom_processor_ = nullptr;
++  const bool capture_;
+   bool bypass_flag_ = false;
+   bool initialized_ = false;
+   int sample_rate_hz_ = 0;
+@@ -75,11 +88,11 @@
+ };
+ 
+ RTCAudioProcessingImpl::RTCAudioProcessingImpl() {
+-  capture_post_processor_ = new CustomProcessingAdapter();
++  capture_post_processor_ = new CustomProcessingAdapter(/*capture=*/true);
+   std::unique_ptr<webrtc::CustomProcessing> capture_post_processor(
+       capture_post_processor_);
+ 
+-  render_pre_processor_ = new CustomProcessingAdapter();
++  render_pre_processor_ = new CustomProcessingAdapter(/*capture=*/false);
+   std::unique_ptr<webrtc::CustomProcessing> render_pre_processor(
+       render_pre_processor_);
+ 
+diff --git a/src/internal/hollow_frame_pacer.h b/src/internal/hollow_frame_pacer.h
+new file mode 100644
+index 0000000..d9c57aa
+--- /dev/null
++++ b/src/internal/hollow_frame_pacer.h
+@@ -0,0 +1,56 @@
++#ifndef LIB_WEBRTC_HOLLOW_FRAME_PACER_H_
++#define LIB_WEBRTC_HOLLOW_FRAME_PACER_H_
++
++#include <chrono>
++#include <cstdint>
++
++namespace libwebrtc {
++namespace hollow {
++
++// HOLLOW: the pacing clock. Never webrtc::TimeMicros: on Windows that is
++// timeGetTime, which steps in 15.6 ms ticks unless some process holds a finer
++// one, and slots read from it land up to a tick off. steady_clock is QPC there.
++inline int64_t PaceNowUs() {
++  const int64_t t = std::chrono::duration_cast<std::chrono::microseconds>(
++                        std::chrono::steady_clock::now().time_since_epoch())
++                        .count();
++#ifdef HOLLOW_PACE_CLOCK_STEP_US  // pace_probe_coarse: a clock that steps
++  return t - t % HOLLOW_PACE_CLOCK_STEP_US;
++#else
++  return t;
++#endif
++}
++
++// HOLLOW: the share's capture slots, slot k due at start + k * interval. A
++// capture that ends late never bunches the next ones: a slot more than half an
++// interval past is skipped, a later one waits for its due time.
++struct PaceStep {
++  int64_t slot;
++  int64_t due_us;
++};
++
++inline PaceStep NextPaceSlot(int64_t start_us, int64_t interval_us,
++                             int64_t last_slot, int64_t now_us) {
++  int64_t k = last_slot + 1;
++  const int64_t floor_us = now_us - interval_us / 2;
++  if (start_us + k * interval_us < floor_us) {
++    k = (floor_us - start_us + interval_us - 1) / interval_us;
++    if (k <= last_slot) k = last_slot + 1;
++  }
++  return {k, start_us + k * interval_us};
++}
++
++// Advances `*slot` to the next one due and returns the wait until it, on
++// PaceNowUs: the loop reads no other clock.
++inline int64_t NextPaceWaitUs(int64_t start_us, int64_t interval_us,
++                              int64_t* slot) {
++  const int64_t now = PaceNowUs();
++  const PaceStep step = NextPaceSlot(start_us, interval_us, *slot, now);
++  *slot = step.slot;
++  return step.due_us > now ? step.due_us - now : 0;
++}
++
++}  // namespace hollow
++}  // namespace libwebrtc
++
++#endif  // LIB_WEBRTC_HOLLOW_FRAME_PACER_H_

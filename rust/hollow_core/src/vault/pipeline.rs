@@ -273,29 +273,22 @@ pub fn ext_from_filename(name: &str) -> String {
 
 // ── Download / reconstruction ────────────────────────────────
 
-/// Reconstruct a file from its manifest and collected shards.
-///
-/// For replication mode (k=0, m=0): `packed_shards` should have one `Some` entry
-/// containing the full ciphertext.
-///
-/// For erasure mode: `packed_shards` must have k+m entries (Some/None pattern),
-/// with at least k available. These are packed shards (with ShardMetadata headers).
+/// Rebuild `manifest`'s content from its shards and decrypt it.
 pub fn reconstruct_file(
     manifest: &VaultManifest,
     packed_shards: &[Option<Vec<u8>>],
 ) -> Result<Vec<u8>, String> {
-    let key_vec =
-        hex::decode(&manifest.encryption_key).map_err(|e| format!("Invalid AES key hex: {e}"))?;
-    let nonce_vec =
-        hex::decode(&manifest.nonce).map_err(|e| format!("Invalid nonce hex: {e}"))?;
+    let ciphertext = rebuild_ciphertext(manifest, packed_shards)?;
+    decrypt_content(manifest, &ciphertext)
+}
 
-    let key: [u8; 32] = key_vec
-        .try_into()
-        .map_err(|_| "AES key must be 32 bytes".to_string())?;
-    let nonce: [u8; 12] = nonce_vec
-        .try_into()
-        .map_err(|_| "AES nonce must be 12 bytes".to_string())?;
-
+/// The ciphertext `manifest`'s shards rebuild, `Err` unless it hashes to the content id:
+/// shards from any holder (or a member who knows the key) that do not rebuild exactly
+/// this file are refused. A failure here is the shards' or the geometry's, never the key's.
+pub fn rebuild_ciphertext(
+    manifest: &VaultManifest,
+    packed_shards: &[Option<Vec<u8>>],
+) -> Result<Vec<u8>, String> {
     let ciphertext = if manifest.k == 0 && manifest.m == 0 {
         // Replication mode — the shard IS the ciphertext (no erasure headers)
         packed_shards
@@ -308,13 +301,25 @@ pub fn reconstruct_file(
         // Erasure mode — decode from packed shards
         erasure::decode(packed_shards, manifest.k as usize, manifest.m as usize)?
     };
-
-    // The content id is the ciphertext's hash, so shards from any holder (or a
-    // member who knows the key) that do not rebuild exactly this file are refused.
     if content_id(&ciphertext) != manifest.content_id {
         return Err("reconstructed content does not match its id".to_string());
     }
-    aes_decrypt(&ciphertext, &key, &nonce)
+    Ok(ciphertext)
+}
+
+/// Decrypt content `ciphertext` (already matched to its id) with `manifest`'s key.
+pub fn decrypt_content(manifest: &VaultManifest, ciphertext: &[u8]) -> Result<Vec<u8>, String> {
+    let key_vec =
+        hex::decode(&manifest.encryption_key).map_err(|e| format!("Invalid AES key hex: {e}"))?;
+    let nonce_vec =
+        hex::decode(&manifest.nonce).map_err(|e| format!("Invalid nonce hex: {e}"))?;
+    let key: [u8; 32] = key_vec
+        .try_into()
+        .map_err(|_| "AES key must be 32 bytes".to_string())?;
+    let nonce: [u8; 12] = nonce_vec
+        .try_into()
+        .map_err(|_| "AES nonce must be 12 bytes".to_string())?;
+    aes_decrypt(ciphertext, &key, &nonce)
 }
 
 // ── Vault cache ──────────────────────────────────────────────

@@ -1,0 +1,329 @@
+{
+  "_": [
+    "Call delay meter, the DM half (call audio chain v2 section 7).",
+    "",
+    "a and b befriend, a calls, b accepts. Once the link watchdog has sampled",
+    "the leg, the call row and the stage bar carry a delay badge beside the",
+    "route badge (\"97+ ms\", coloured by its band, while the capture port does not report voice.delayMs,",
+    "a plain \"117 ms\" once it does). a hovers the badge for the breakdown.",
+    "",
+    "Needs FRESH Windows peers (DM calls need a microphone) on the test relay.",
+    "",
+    "run: FLEET_BACKEND=macos pwsh scripts/fleet.ps1 -Scenario v2_delay_meter_dm -Peers a=windows:<x>,b=windows:<y>"
+  ],
+  "peers": [
+    "a",
+    "b"
+  ],
+  "steps": [
+    {
+      "peer": "all",
+      "op": "wait_for",
+      "provider": "connection",
+      "equals": "connected",
+      "timeout_ms": 120000
+    },
+    {
+      "peer": "a",
+      "op": "capture",
+      "from": "provider",
+      "key": "peerId",
+      "as": "PEER_A"
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "semantics:Add friend",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "type:_FriendsManager > text:Add friend",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "enter_text",
+      "target": "hint:Paste an ID, or type a nickname",
+      "value": "${PEER_A}"
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "text:Send request",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "text:Needs Attention",
+      "timeout_ms": 60000
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "text:Accept",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "text:probe-a",
+      "timeout_ms": 60000
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "type:_FriendsManager > semantics:Close",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "gone": "type:_FriendsManager",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "semantics:probe-a"
+    },
+    {
+      "peer": "b",
+      "op": "wait",
+      "ms": 1500
+    },
+    {
+      "peer": "b",
+      "op": "enter_text",
+      "target": "field",
+      "value": "route check ${RUN}"
+    },
+    {
+      "peer": "b",
+      "op": "key",
+      "value": "enter"
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "semantics:probe-b",
+      "timeout_ms": 60000
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:probe-b"
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "text:route check ${RUN}",
+      "timeout_ms": 60000
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:Start voice call",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "text:Accept",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "text:Accept",
+      "index": 0
+    },
+    {
+      "peer": "all",
+      "op": "wait_for",
+      "provider": "callStatus",
+      "equals": "active",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "all",
+      "op": "wait_for",
+      "target": "type:DmCallRow > text:Direct",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "all",
+      "op": "wait_for",
+      "target": "type:DmCallRow > contains: ms",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "all",
+      "op": "wait",
+      "ms": 6000,
+      "why": "A few watchdog samples, so the jitter figure is a window change, not the first lifetime average."
+    },
+    {
+      "peer": "all",
+      "op": "hover_at",
+      "x": 5,
+      "y": 400
+    },
+    {
+      "peer": "all",
+      "op": "shot",
+      "name": "dl-01-call-row"
+    },
+    {
+      "peer": "all",
+      "op": "dump",
+      "name": "dl-01-call-row"
+    },
+    {
+      "peer": "a",
+      "op": "hover",
+      "target": "type:DmCallRow > contains: ms",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait",
+      "ms": 1200,
+      "why": "The tooltip opens after its hover delay."
+    },
+    {
+      "peer": "a",
+      "op": "shot",
+      "name": "dl-02-call-row-tooltip"
+    },
+    {
+      "peer": "a",
+      "op": "expect_text",
+      "value": "Opus packets"
+    },
+    {
+      "peer": "a",
+      "op": "expect_text",
+      "value": "26.5 ms"
+    },
+    {
+      "peer": "a",
+      "op": "expect_text",
+      "value": "Sound devices"
+    },
+    {
+      "peer": "a",
+      "op": "expect_text",
+      "value": "Total"
+    },
+    {
+      "peer": "a",
+      "op": "expect_no_text",
+      "value": "between"
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:Open the call",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "type:CallStageBar > contains: ms",
+      "timeout_ms": 15000
+    },
+    {
+      "peer": "a",
+      "op": "hover_at",
+      "x": 5,
+      "y": 400
+    },
+    {
+      "peer": "a",
+      "op": "shot",
+      "name": "dl-03-stage-bar"
+    },
+    {
+      "peer": "a",
+      "op": "hover",
+      "target": "type:CallStageBar > contains: ms",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait",
+      "ms": 1200,
+      "why": "The tooltip opens after its hover delay."
+    },
+    {
+      "peer": "a",
+      "op": "shot",
+      "name": "dl-04-stage-bar-tooltip"
+    },
+    {
+      "peer": "a",
+      "op": "expect_text",
+      "value": "Opus packets"
+    },
+    {
+      "peer": "a",
+      "op": "expect_text",
+      "value": "26.5 ms"
+    },
+    {
+      "peer": "a",
+      "op": "expect_text",
+      "value": "Sound devices"
+    },
+    {
+      "peer": "a",
+      "op": "expect_text",
+      "value": "Total"
+    },
+    {
+      "peer": "a",
+      "op": "expect_no_text",
+      "value": "between"
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:Leave the call",
+      "index": 0
+    },
+    {
+      "peer": "all",
+      "op": "wait_for",
+      "provider": "callStatus",
+      "equals": "idle",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "all",
+      "op": "wait_for",
+      "gone": "type:DmCallRow > contains: ms",
+      "timeout_ms": 10000
+    }
+  ],
+  "cleanup": [
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:Leave the call",
+      "index": 0,
+      "ifPresent": true,
+      "soft": true
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "semantics:Leave the call",
+      "index": 0,
+      "ifPresent": true,
+      "soft": true
+    }
+  ]
+}

@@ -6,7 +6,7 @@
 import '../frb_generated.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `bundle_manifest_refused`, `card_is_creators`, `channel_info_ffi`, `check_shard_bundle`, `held_server_state`
+// These functions are ignored because they are not marked as `pub`: `bundle_manifest_refused`, `card_is_creators`, `channel_info_ffi`, `check_shard_bundle`, `held_server_state`, `read_archive_file`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `CheckedBundle`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`
 
@@ -59,6 +59,11 @@ Future<BigInt> exportServerArchive({
 /// reports validity summary without loading full message data.
 Future<ArchiveVerifyResult> verifyArchive({required String archivePath}) =>
     RustLib.instance.api.crateApiArchiveVerifyArchive(archivePath: archivePath);
+
+/// Deletes the attachment copies one [`load_archive`] made, when its viewer closes. Any
+/// folder but such a one is refused.
+Future<void> closeArchiveView({required String filesDir}) =>
+    RustLib.instance.api.crateApiArchiveCloseArchiveView(filesDir: filesDir);
 
 /// Load a `.hollow-archive` file for the viewer: every message, edit, deletion, file
 /// and verification result.
@@ -151,7 +156,8 @@ class ArchiveData {
   final List<ArchiveFileFfi> files;
   final ArchiveVerifyResult verification;
 
-  /// Path to temp directory with extracted file bytes (if any).
+  /// This load's folder of sealed attachment copies (if any), read through `AtRest`;
+  /// [`close_archive_view`] deletes it.
   final String? filesDir;
 
   const ArchiveData({

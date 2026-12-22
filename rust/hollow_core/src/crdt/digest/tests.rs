@@ -493,20 +493,24 @@ fn review_follow_up_bounds_the_sub_ranges_it_compares() {
 /// unchanged log reuse it, and any change to the log or the kept ops builds it again.
 #[test]
 fn review_entries_cost() {
+    // Counted, never timed: a warm/cold time ratio failed on loaded CI runners.
+    let builds = |r: &ServerState| r.id_memo.0.lock().unwrap_or_else(|e| e.into_inner()).builds;
     let (mut r, sid, t) = big_log(10_000);
-    let t0 = std::time::Instant::now();
+    let b0 = builds(&r);
     let cold = entries(&r, &[], None).len();
-    let cold_cost = t0.elapsed();
-    let t1 = std::time::Instant::now();
+    assert_eq!(builds(&r), b0 + 1, "the first ask builds the set");
     for _ in 0..10 {
         assert_eq!(entries(&r, &[], None).len(), cold);
     }
-    let warm_cost = t1.elapsed() / 10;
-    assert!(warm_cost * 2 < cold_cost, "a burst rebuilds the set: cold {cold_cost:?}, warm {warm_cost:?}");
+    assert_eq!(builds(&r), b0 + 1, "a burst on an unchanged log rebuilt the set");
     r.ingest_remote(&[op_at(1, &sid, t + 50_000, 0, setting(99_999))]);
     assert_eq!(entries(&r, &[], None).len(), cold + 1, "a changed log reused the old set");
+    assert_eq!(builds(&r), b0 + 2);
     let kept: Kept = vec![unread_raw(1, &sid, t + 60_000)];
     assert_eq!(entries(&r, &refs(&kept), None).len(), cold + 2, "new kept ops reused the old set");
+    assert_eq!(builds(&r), b0 + 3);
+    assert_eq!(entries(&r, &refs(&kept), None).len(), cold + 2);
+    assert_eq!(builds(&r), b0 + 3, "the same kept ops rebuilt the set");
 }
 
 /// The cached set indexes into the log: the same ops in another order must not reuse it.

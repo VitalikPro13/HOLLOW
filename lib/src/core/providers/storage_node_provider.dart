@@ -1,10 +1,14 @@
+import 'dart:math' show max;
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/models/call_record.dart';
 import 'package:hollow/src/core/models/storage_node_view.dart';
+import 'package:hollow/src/core/file_send_limit.dart';
 import 'package:hollow/src/core/providers/blocked_users_provider.dart';
 import 'package:hollow/src/core/providers/call_records_provider.dart';
 import 'package:hollow/src/core/providers/friends_provider.dart';
+import 'package:hollow/src/core/providers/saved_messages_provider.dart';
 import 'package:hollow/src/rust/api/storage_node.dart' as node_api;
 
 /// Bumped by every storage node event and action, so each read below runs
@@ -84,6 +88,26 @@ final nodeForeignOfferProvider = Provider.family<bool, String>((ref, master) {
   return _read(() => node_api.storageNodeForeignOffer(friend: master)) ??
       false;
 });
+
+/// The most a phone's photo picker copies out for a DM with [master] (or Saved
+/// messages): the send limit, or what our storage node takes where it carries
+/// larger files. Only a bound on the copy: Rust still routes the staged file.
+final dmPickMaxBytesProvider = Provider.family<int, String>((ref, master) {
+  final own = ref.watch(ownNodeViewProvider);
+  if (own == null) return kMaxFileSendBytes;
+  if (ref.watch(savedMessagesPeerIdProvider) != master) {
+    if (ref.watch(peerBlockedProvider(master))) return kMaxFileSendBytes;
+    final link = ref.watch(nodeLinkViewProvider(master));
+    if (link == null || !link.weOffer || link.theyAccepted == false) {
+      return kMaxFileSendBytes;
+    }
+  }
+  return max(own.maxFileBytes ?? _kNodeFileMaxUnknown, kMaxFileSendBytes);
+});
+
+/// Stands in until the node has told its limit: the route refuses by the real
+/// one once the file is staged.
+const _kNodeFileMaxUnknown = 4 * 1024 * 1024 * 1024;
 
 /// Whether the choice of who may use our node keeps [master] out, so an Offer
 /// would let them in: left out under "All friends", not picked under "Picked

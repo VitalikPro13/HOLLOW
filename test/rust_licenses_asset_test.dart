@@ -18,12 +18,15 @@ void main() {
     expect(rust.length, greaterThan(500));
     // Only built with `--features forwarder`, which every app build passes.
     expect(rust, contains('str0m 0.21.0'));
-    expect(rust, contains('deep_filter 0.5.6'));
-    expect(rust, contains('libsqlite3-sys 0.38.2'));
+    expect(rust, contains('hollow_dpdf 0.1.0'));
+    expect(rust, contains('hollow_voice 0.1.0'));
+    expect(rust, contains('nnnoiseless 0.5.2'));
+    expect(rust, contains('libsqlite3-sys 0.40.0'));
+    expect(rust, isNot(contains('deep_filter 0.5.6')));
   });
 
-  test('the hand-kept credits name the natives, the fonts and the crates '
-      'cargo-about misses', () {
+  test('the hand-kept credits name the natives, the fonts and the model '
+      'notice cargo-about cannot carry', () {
     final extra = _packages('assets/extra_licenses.txt');
     for (final name in [
       'OpenSSL',
@@ -44,12 +47,7 @@ void main() {
       'Geist Mono',
       'Noto Color Emoji',
       'Simple Icons',
-      'rust-ini 0.19.0',
-      'ordered-multimap 0.6.0',
-      'dlv-list 0.5.2',
-      'hashbrown 0.13.2',
-      'const-random 0.1.18',
-      'const-random-macro 0.1.16',
+      'DPDFNet-2 speech enhancement model (Ceva, in hollow_dpdf)',
     ]) {
       expect(extra, contains(name));
     }
@@ -58,7 +56,7 @@ void main() {
   test('every hand-kept entry names its package and carries a text', () {
     final entries =
         parseLicenseFile(File('assets/extra_licenses.txt').readAsStringSync());
-    expect(entries.length, greaterThanOrEqualTo(70));
+    expect(entries.length, greaterThanOrEqualTo(66));
     for (final LicenseEntry e in entries) {
       expect(e.packages, isNotEmpty);
       expect(e.paragraphs.map((p) => p.text).join().trim(), isNotEmpty);

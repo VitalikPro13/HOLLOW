@@ -14,7 +14,7 @@ import 'viewport.dart';
 class UnboundedCustomScrollView extends CustomScrollView {
   final bool _shrinkWrap;
 
-  const UnboundedCustomScrollView({
+  UnboundedCustomScrollView({
     Key? key,
     Axis scrollDirection = Axis.vertical,
     bool reverse = false,
@@ -39,7 +39,8 @@ class UnboundedCustomScrollView extends CustomScrollView {
           physics: physics,
           shrinkWrap: false,
           center: center,
-          cacheExtent: cacheExtent,
+          scrollCacheExtent:
+              cacheExtent == null ? null : ScrollCacheExtent.pixels(cacheExtent),
           semanticChildCount: semanticChildCount,
           dragStartBehavior: dragStartBehavior,
           slivers: slivers,
@@ -66,7 +67,8 @@ class UnboundedCustomScrollView extends CustomScrollView {
         axisDirection: axisDirection,
         offset: offset,
         slivers: slivers,
-        cacheExtent: cacheExtent,
+        // Always pixels: the constructor above makes no other kind.
+        cacheExtent: scrollCacheExtent?.value,
         center: center,
         anchor: anchor,
       );
@@ -75,7 +77,7 @@ class UnboundedCustomScrollView extends CustomScrollView {
       axisDirection: axisDirection,
       offset: offset,
       slivers: slivers,
-      cacheExtent: cacheExtent,
+      scrollCacheExtent: scrollCacheExtent,
       center: center,
       anchor: anchor,
     );

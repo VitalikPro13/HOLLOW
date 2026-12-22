@@ -100,17 +100,31 @@ void main() {
     expect(source, isNot(contains('message.data[')),
         reason: 'raw FCM fields are never read');
     expect(source, isNot(contains('handlePushWake(message.data')));
-    for (final entry in [
-      'Future<void> _firebaseBackgroundHandler(',
-      'static Future<void> _deliverFromRemote(',
-    ]) {
+    // A top-level function ends at '\n}\n', a class member at '\n  }\n'.
+    String body(String entry, {bool member = false}) {
       final start = source.indexOf(entry);
       expect(start, isNonNegative, reason: entry);
-      final body = source.substring(start, start + 400);
-      expect(body, contains('openFirebaseWake('), reason: entry);
+      final end = source.indexOf(member ? '\n  }\n' : '\n}\n', start);
+      expect(end, greaterThan(start), reason: entry);
+      return source.substring(start, end);
     }
-    final tap = source.indexOf('static Future<void> _deliverFromRemote(');
-    expect(source.substring(tap, tap + 400), contains('tap: true'),
+
+    expect(body('Future<void> _firebaseBackgroundHandler('),
+        contains('firebaseWake(message.data)'));
+    // iOS acts on nothing; elsewhere the wake is opened before anything reads it.
+    final wake = body('Future<void> firebaseWake(');
+    expect(wake, isNot(contains('fields[')), reason: 'raw fields are never read');
+    final opened = wake.indexOf('openFirebaseWake(');
+    expect(opened, isNonNegative);
+    expect(opened, lessThan(wake.indexOf('handlePushWake(')));
+    // Both tap sources go through the one router, which only routes.
+    expect(body('static Future<void> _deliverFromRemote(', member: true),
+        contains('_deliverTap('));
+    expect(body('static Future<void> deliverHeldIosTaps(', member: true),
+        contains('_deliverTap('));
+    final route = body('static Future<void> _deliverTap(', member: true);
+    expect(route, contains('openFirebaseWake('));
+    expect(route, contains('tap: true'),
         reason: 'a tap must not spend the blob the handler acts on');
     expect(source, isNot(contains("data['cid']")),
         reason: 'sealed wakes carry no banner id');

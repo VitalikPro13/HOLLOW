@@ -165,7 +165,7 @@ fn dm_rig() -> DmRig {
 
 impl DmRig {
     async fn page(&mut self, from: &str, items: Vec<DmSyncItem>, has_more: Option<bool>) {
-        crate::node::dm_sync::receive_friend_batch(&self.event_tx, &self.ws_tx, &mut self.sent, &self.path, &self.pass, from, &me(), items, has_more, (None, None), None).await;
+        crate::node::dm_sync::receive_friend_batch(&self.event_tx, &self.ws_tx, &mut self.sent, &self.path, &self.pass, from, &me(), items, has_more, (None, None), None, Default::default()).await;
     }
 
     fn holds(&self, mid: &str) -> bool {

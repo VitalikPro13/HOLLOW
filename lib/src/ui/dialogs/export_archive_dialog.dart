@@ -16,6 +16,7 @@ import 'package:hollow/src/ui/components/hollow_toast.dart';
 import 'package:hollow/src/ui/archive/shared/archive_history_banner.dart';
 import 'package:hollow/src/ui/dialogs/export_to_file.dart';
 import 'package:hollow/src/ui/settings/settings_shared.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 /// How long the dialog waits for its history notice before it opens, so it
 /// opens at its final size; a slower read holds the notice's place with a line.
@@ -215,6 +216,7 @@ class _ExportArchiveDialogContentState
     int? size;
     final ok = await runDialogAction(
       () async => size = await exportToFile(
+        container: ProviderScope.containerOf(context, listen: false),
         fileName: '${exportFileStem(widget.name)}.hollow-archive',
         extension: 'hollow-archive',
         pickerTitle: 'Save archive',

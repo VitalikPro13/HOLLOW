@@ -80,7 +80,26 @@ class AtRest {
   static Future<void> write(String path, Uint8List bytes) =>
       _write(path, bytes);
 
-  static Future<void> remove(String path) => _remove(path);
+  /// Replaces the remove in tests.
+  @visibleForTesting
+  static Future<void> Function(String path)? debugRemove;
+
+  static Future<void> remove(String path) {
+    final override = debugRemove;
+    return override != null ? override(path) : _remove(path);
+  }
+
+  /// Replaces the seal in tests.
+  @visibleForTesting
+  static Future<void> Function(String src, String dest)? debugSealFrom;
+
+  /// A sealed copy of [src], a plaintext file outside the data root (a phone's
+  /// picker copy Hollow keeps), at [dest] under it. [src] stays.
+  static Future<void> sealFrom(String src, String dest) {
+    final override = debugSealFrom;
+    if (override != null) return override(src, dest);
+    return ffi.sealIntoAtRest(srcPath: src, destPath: dest);
+  }
 
   /// Tells the media budget a player or viewer has [path] open (`held: false`
   /// lets it go). Fire and forget; widget tests set [debugHold].
@@ -110,6 +129,15 @@ class AtRest {
   /// Replaces [nodeStreamUrl] in widget tests, where there is no FFI binding.
   @visibleForTesting
   static Future<String> Function(String fileId, String peerId)? debugNodeStreamUrl;
+
+  /// The picture at [srcPath] converted to [format] by the image gate and
+  /// written to [destPath], plaintext outside the data root; nothing is
+  /// written when the gate refuses it or the conversion fails.
+  static Future<int> exportConverted(
+          String srcPath, String destPath, String format) async =>
+      (await ffi.exportAtRestConverted(
+              srcPath: srcPath, destPath: destPath, targetFormat: format))
+          .toInt();
 
   /// A loopback URL for a player that takes a URL and not bytes. The port and
   /// token are new every launch, so the memo lasts only as long as the process.

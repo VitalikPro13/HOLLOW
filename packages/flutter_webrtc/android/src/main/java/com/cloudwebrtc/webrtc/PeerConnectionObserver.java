@@ -28,6 +28,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
 import org.webrtc.AudioTrack;
 import org.webrtc.CandidatePairChangeEvent;
@@ -49,7 +50,15 @@ import org.webrtc.VideoTrack;
 
 class PeerConnectionObserver implements PeerConnection.Observer, EventChannel.StreamHandler {
   private final static String TAG = FlutterWebRTCPlugin.TAG;
-  private final Map<String, DataChannel> dataChannels = new HashMap<>();
+  /** Hollow fork: each data channel is kept until Dart closes it or the connection
+   *  closes, and a peer can open and close them without end, so a connection holding
+   *  this many (ours included) refuses its peer's next one. Hollow uses one. */
+  static final int MAX_DATA_CHANNELS = 16;
+  /** Written on WebRTC's signaling thread (onDataChannel) and the platform thread. */
+  private final Map<String, DataChannel> dataChannels = new ConcurrentHashMap<>();
+  /** Every channel this connection registered, Dart-closed ones too, until dispose lets
+   *  them go: a closed connection must leave no handler, observer or channel behind. */
+  private final Map<String, DataChannelObserver> dataChannelObservers = new ConcurrentHashMap<>();
   private final BinaryMessenger messenger;
   private final String id;
   private PeerConnection peerConnection;
@@ -116,6 +125,11 @@ class PeerConnectionObserver implements PeerConnection.Observer, EventChannel.St
 
   void dispose() {
     this.close();
+    // After close: no channel callback can run, so none holds a channel's last reference.
+    for (DataChannelObserver observer : dataChannelObservers.values()) {
+      observer.release();
+    }
+    dataChannelObservers.clear();
     peerConnection.dispose();
     eventChannel.setStreamHandler(null);
   }
@@ -144,9 +158,12 @@ class PeerConnectionObserver implements PeerConnection.Observer, EventChannel.St
     // been deprecated in Chromium, and Google have decided (in 2015) to no
     // longer support them (in the face of multiple reported issues of
     // breakages).
-    String flutterId = getNextDataChannelUUID();
     if (dataChannel != null) {
-      dataChannels.put(flutterId, dataChannel);
+      String flutterId;
+      synchronized (dataChannels) {
+        flutterId = getNextDataChannelUUID();
+        dataChannels.put(flutterId, dataChannel);
+      }
       registerDataChannelObserver(flutterId, dataChannel);
 
       ConstraintsMap params = new ConstraintsMap();
@@ -164,6 +181,12 @@ class PeerConnectionObserver implements PeerConnection.Observer, EventChannel.St
     if (dataChannel != null) {
       dataChannel.close();
       dataChannels.remove(dataChannelId);
+      // Dart cancelled before asking; the channel itself goes at dispose, since WebRTC
+      // still calls its observer while it closes.
+      DataChannelObserver observer = dataChannelObservers.get(dataChannelId);
+      if (observer != null) {
+        observer.detach();
+      }
     } else {
       Log.d(TAG, "dataChannelClose() dataChannel is null");
     }
@@ -598,25 +621,36 @@ class PeerConnectionObserver implements PeerConnection.Observer, EventChannel.St
 
   @Override
   public void onDataChannel(DataChannel dataChannel) {
-    String flutterId = getNextDataChannelUUID();
+    String flutterId = null;
+    synchronized (dataChannels) {
+      if (dataChannels.size() < MAX_DATA_CHANNELS) {
+        flutterId = getNextDataChannelUUID();
+        dataChannels.put(flutterId, dataChannel);
+      }
+    }
+    if (flutterId == null) {
+      // Refused before Dart hears of it. No observer is registered, so no callback of
+      // the channel can be running while its reference goes.
+      Log.w(TAG, "Refused a data channel past " + MAX_DATA_CHANNELS + " on one connection");
+      dataChannel.close();
+      dataChannel.dispose();
+      return;
+    }
     ConstraintsMap params = new ConstraintsMap();
     params.putString("event", "didOpenDataChannel");
     params.putInt("id", dataChannel.id());
     params.putString("label", dataChannel.label());
     params.putString("flutterId", flutterId);
 
-    dataChannels.put(flutterId, dataChannel);
     registerDataChannelObserver(flutterId, dataChannel);
 
     sendEvent(params);
   }
 
   private void registerDataChannelObserver(String dcId, DataChannel dataChannel) {
-    // DataChannel.registerObserver implementation does not allow to
-    // unregister, so the observer is registered here and is never
-    // unregistered
-    dataChannel.registerObserver(
-        new DataChannelObserver(messenger, id, dcId, dataChannel));
+    DataChannelObserver observer = new DataChannelObserver(messenger, id, dcId, dataChannel);
+    dataChannelObservers.put(dcId, observer);
+    dataChannel.registerObserver(observer);
   }
 
   @Override

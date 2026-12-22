@@ -37,6 +37,19 @@ pub(crate) struct Budget {
 }
 
 impl Budget {
+    /// A file picked to become a sticker or an own GIF: what the transcoder may be
+    /// handed after this check (25 MB, 4096 per side, 300 frames).
+    pub(crate) const UPLOAD: Budget = Budget {
+        max_bytes: 25 * 1024 * 1024,
+        max_side: 4_096,
+        max_still_pixels: 4_096 * 4_096,
+        max_anim_side: 4_096,
+        max_frames: 300,
+        max_anim_pixels: 1 << 30,
+        max_time: Duration::from_secs(30),
+        max_alloc: 256 * 1024 * 1024,
+    };
+
     /// Covers a 48 MP phone photo and a long GIF; a hostile file costs at most this.
     pub(crate) const PEER: Budget = Budget {
         max_bytes: 128 * 1024 * 1024,

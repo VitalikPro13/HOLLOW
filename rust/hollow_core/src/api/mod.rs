@@ -9,6 +9,7 @@ pub mod emotes;
 pub mod gifs;
 pub mod identity;
 pub mod network;
+pub mod own_gifs;
 pub mod overlay;
 pub mod overlay_server;
 pub mod push;

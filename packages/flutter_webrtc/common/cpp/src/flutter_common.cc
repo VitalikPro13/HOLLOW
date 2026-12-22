@@ -119,6 +119,9 @@ class EventChannelProxyImpl : public EventChannelProxy {
              &flutter::StandardMethodCodec::GetInstance())),
          state_(std::make_shared<EventChannelState>()) {
      state_->task_runner = task_runner;
+   }
+
+   void Register() override {
      std::shared_ptr<EventChannelState> state = state_;
      auto handler = std::make_unique<
          flutter::StreamHandlerFunctions<EncodableValue>>(
@@ -152,6 +155,7 @@ class EventChannelProxyImpl : public EventChannelProxy {
          });
 
      channel_->SetStreamHandler(std::move(handler));
+     registered_ = true;
    }
 
    virtual ~EventChannelProxyImpl() {
@@ -163,7 +167,7 @@ class EventChannelProxyImpl : public EventChannelProxy {
      // at shutdown in EventChannel::SetStreamHandler's lambda, after the engine
      // view was removed -> "set message handler on FlBinaryMessenger without an
      // engine"). The shared_ptr state outlives any in-flight callback regardless.
-     if (channel_) {
+     if (registered_) {
        channel_->SetStreamHandler(nullptr);
      }
      channel_.reset();
@@ -191,9 +195,19 @@ class EventChannelProxyImpl : public EventChannelProxy {
   private:
    std::unique_ptr<EventChannel> channel_;
    std::shared_ptr<EventChannelState> state_;
+   bool registered_ = false;
  };
 
 std::unique_ptr<EventChannelProxy> EventChannelProxy::Create(
+    BinaryMessenger* messenger,
+    TaskRunner* task_runner,
+    const std::string& channelName) {
+  auto proxy = CreateUnregistered(messenger, task_runner, channelName);
+  proxy->Register();
+  return proxy;
+}
+
+std::unique_ptr<EventChannelProxy> EventChannelProxy::CreateUnregistered(
     BinaryMessenger* messenger,
     TaskRunner* task_runner,
     const std::string& channelName) {

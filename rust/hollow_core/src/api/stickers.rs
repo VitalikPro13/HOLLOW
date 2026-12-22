@@ -20,6 +20,7 @@ use super::network::{get_node, get_runtime};
 use super::storage::get_store;
 use crate::crdt::server_state::{MAX_SERVER_STICKERS, MAX_STICKER_LABEL, valid_sticker_label};
 use crate::node;
+use crate::node::upload_gate::{self, UploadKind};
 
 /// Max packs in the personal vault, and stickers in one pack. Generous enough for real
 /// multi-part packs while keeping the vault bounded: every row pins a blob against the
@@ -85,16 +86,80 @@ pub fn sticker_limits() -> Vec<u32> {
 /// Process a user-picked image into a sticker blob and cache it locally. Re-encoding
 /// here IS the sanitization step, the same argument emotes and GIFs make. The caller
 /// then registers it via [add_personal_sticker] or [add_server_sticker].
+///
+/// The bytes pass the upload gates first (size, header, the pure-Rust decode), so the
+/// transcoder's own decoders never parse a file nobody checked.
 #[frb]
 pub fn process_and_store_sticker(raw_bytes: Vec<u8>) -> Result<ProcessedSticker, String> {
-    let (bytes, w, h, animated) =
-        crate::node::image_convert::process_sticker_for_send(&raw_bytes)?;
+    store_sticker_source(&raw_bytes)
+}
+
+/// [process_and_store_sticker] for a picked file, refused by its size before it is read.
+#[frb]
+pub fn process_and_store_sticker_file(path: String) -> Result<ProcessedSticker, String> {
+    let raw = upload_gate::read_source(&path, UploadKind::Sticker)?;
+    store_sticker_source(&raw)
+}
+
+fn store_sticker_source(raw: &[u8]) -> Result<ProcessedSticker, String> {
+    upload_gate::judge_source(raw, UploadKind::Sticker)?;
+    let (bytes, w, h, animated) = crate::node::image_convert::process_sticker_for_send(raw)
+        .map_err(|e| upload_gate::transcode_failed(UploadKind::Sticker, &e))?;
     let hash = hex::encode(Sha256::digest(&bytes));
     let store = get_store();
     let guard = store.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
     let ms = guard.as_ref().ok_or("Message store is not open")?;
     ms.save_asset_blob(&hash, &bytes, animated, "sticker")?;
     Ok(ProcessedSticker { hash, animated, w, h })
+}
+
+/// Keeps a sticker someone sent in `pack`. No bytes move: the blob must already be
+/// stored here AND stored as kind `sticker` (pulled under the sticker cap, so a GIF's
+/// 2 MB blob never becomes a sticker others refuse), and its size and motion are read
+/// from the stored WebP, never from the message.
+///
+/// A sticker the vault already holds is not kept twice: nothing is written and the
+/// answer names a pack it is in (`""` = Ungrouped). `None` = kept in `pack` now.
+#[frb]
+pub fn save_sticker_from_message(hash: String, pack: String) -> Result<Option<String>, String> {
+    if !crate::crdt::valid_emote_hash(&hash) {
+        return Err("Hollow can't save that sticker.".into());
+    }
+    let (w, h, animated) = {
+        let store = get_store();
+        let guard = store.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
+        let ms = guard.as_ref().ok_or("Message store is not open")?;
+        let Some((bytes, kind)) = ms.load_asset_blob(&hash)? else {
+            return Err(
+                "That sticker isn't on this device yet. Wait for it to load and try again.".into(),
+            );
+        };
+        if kind != "sticker" {
+            return Err("Only a sticker can go in your stickers.".into());
+        }
+        if crate::node::image_gate::is_refused(ms, &hash) {
+            return Err("Hollow can't save that sticker.".into());
+        }
+        let Some((w, h)) = crate::node::image_convert::webp_header_dimensions(&bytes) else {
+            return Err("Hollow can't save that sticker.".into());
+        };
+        if let Some(kept) = ms.list_personal_stickers()?.into_iter().find(|r| r.hash == hash) {
+            return Ok(Some(kept.pack));
+        }
+        (w, h, crate::node::image_convert::is_animated_webp(&bytes))
+    };
+    add_personal_sticker(pack, hash, String::new(), animated, w, h, "saved".into())?;
+    Ok(None)
+}
+
+/// Puts `hashes` first in `pack`, in that order: the picker strip shows a pack by its
+/// first sticker, and a saved pack lists them in this order.
+#[frb]
+pub fn reorder_personal_sticker_pack(pack: String, hashes: Vec<String>) -> Result<(), String> {
+    let store = get_store();
+    let guard = store.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
+    let ms = guard.as_ref().ok_or("Message store is not open")?;
+    ms.reorder_personal_sticker_pack(pack.trim(), &hashes)
 }
 
 // ── Personal vault ────────────────────────────────────────────────────
@@ -128,12 +193,17 @@ pub fn add_personal_sticker(
     let store = get_store();
     let guard = store.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
     let ms = guard.as_ref().ok_or("Message store is not open")?;
-    if !ms.has_emote_blob(&hash)? {
+    let Some(kind) = ms.asset_blob_kind(&hash)? else {
         return Err("Sticker image is not cached locally".into());
-    }
+    };
     // Caps apply only to genuinely new rows: re-adding an existing (pack, hash) is a
     // metadata edit and must not be refused for a limit it did not push us past.
     let existing = ms.list_personal_stickers()?;
+    // A sticker enters the vault only as a sticker-kind blob (one already in it may
+    // join another pack): anything else was pulled under another kind's cap.
+    if kind != "sticker" && !existing.iter().any(|r| r.hash == hash) {
+        return Err("Only a sticker can go in your stickers.".into());
+    }
     let is_new = !existing
         .iter()
         .any(|r| r.pack == pack && r.hash == hash);
@@ -172,6 +242,18 @@ pub fn remove_personal_sticker(pack: String, hash: String) -> Result<(), String>
     let guard = store.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
     let ms = guard.as_ref().ok_or("Message store is not open")?;
     ms.remove_personal_sticker(pack.trim(), &hash)
+}
+
+/// Takes `hashes` out of `pack`. Out of a named pack, a sticker no other pack holds
+/// moves to Ungrouped instead of leaving your stickers; out of Ungrouped it leaves
+/// (the caller asks first). All or nothing: a full Ungrouped refuses the whole call.
+/// Answers how many moved to Ungrouped.
+#[frb]
+pub fn remove_from_personal_sticker_pack(pack: String, hashes: Vec<String>) -> Result<u32, String> {
+    let store = get_store();
+    let guard = store.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
+    let ms = guard.as_ref().ok_or("Message store is not open")?;
+    ms.remove_from_personal_sticker_pack(pack.trim(), &hashes, MAX_STICKERS_PER_PACK)
 }
 
 /// Delete a whole pack. The blobs stay cached, because they are content-addressed and
@@ -1106,5 +1188,254 @@ mod tests {
         if std::env::var("NEXTEST_EXECUTION_MODE").as_deref() == Ok("process-per-test") {
             assert!(after.saturating_sub(before) < 96, "previewing the refused pack raised peak RSS {before} -> {after} MiB");
         }
+    }
+
+    // a18-packs: picked files, stickers kept from a message, pack order
+
+    fn sticker_of(seed: u8) -> Vec<u8> {
+        let img = image::RgbaImage::from_pixel(40 + seed as u32, 40, image::Rgba([seed, 120, 220, 255]));
+        let mut png = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        crate::node::image_convert::process_sticker_for_send(&png).unwrap().0
+    }
+
+    fn store_blob(bytes: &[u8], kind: &str) -> String {
+        let hash = hex::encode(Sha256::digest(bytes));
+        let store = get_store();
+        let guard = store.lock().unwrap();
+        guard.as_ref().unwrap().save_asset_blob(&hash, bytes, false, kind).unwrap();
+        hash
+    }
+
+    fn vault() -> Vec<PersonalSticker> {
+        list_personal_stickers().unwrap()
+    }
+
+    #[test]
+    fn saving_a_sticker_from_a_message_needs_a_sticker_kind_blob() {
+        let _s = pack_store();
+        assert!(save_sticker_from_message("cd".repeat(32), String::new()).err().unwrap().contains("isn't on this device"));
+        let as_gif = store_blob(&sticker_of(1), "gif");
+        assert!(save_sticker_from_message(as_gif, String::new()).err().unwrap().contains("Only a sticker"));
+        assert!(vault().is_empty());
+        // A GIF-kind blob some older vault row already names still may not be kept from
+        // a message: the vault's own admission of known rows is not this gate.
+        let legacy = store_blob(&sticker_of(5), "gif");
+        {
+            let store = get_store();
+            let guard = store.lock().unwrap();
+            guard.as_ref().unwrap().add_personal_sticker(&crate::storage::PersonalStickerRow {
+                pack: "old".into(),
+                hash: legacy.clone(),
+                name: String::new(),
+                animated: false,
+                w: 45,
+                h: 40,
+                source: "upload".into(),
+                added_at: 0,
+            }).unwrap();
+        }
+        assert!(save_sticker_from_message(legacy, String::new()).err().unwrap().contains("Only a sticker"));
+        let bytes = sticker_of(2);
+        let hash = store_blob(&bytes, "sticker");
+        save_sticker_from_message(hash.clone(), String::new()).unwrap();
+        let (w, h) = crate::node::image_convert::webp_header_dimensions(&bytes).unwrap();
+        let row = &vault()[0];
+        assert_eq!((row.hash.as_str(), row.w, row.h, row.source.as_str()), (hash.as_str(), w, h, "saved"));
+    }
+
+    #[test]
+    fn a_blob_of_another_kind_never_enters_the_sticker_vault() {
+        let _s = pack_store();
+        let gif_kind = store_blob(&sticker_of(3), "gif");
+        let err = add_personal_sticker(String::new(), gif_kind, String::new(), false, 40, 40, "upload".into()).err().unwrap();
+        assert!(err.contains("Only a sticker"), "{err}");
+        // A sticker already in the vault may still join another pack.
+        let hash = store_blob(&sticker_of(4), "sticker");
+        add_personal_sticker(String::new(), hash.clone(), String::new(), false, 44, 40, "upload".into()).unwrap();
+        add_personal_sticker("Cats".into(), hash, String::new(), false, 44, 40, "upload".into()).unwrap();
+        assert_eq!(vault().len(), 2);
+    }
+
+    #[test]
+    fn a_sticker_file_over_25_mb_is_refused_before_it_is_read() {
+        let _s = pack_store();
+        let work = crate::test_tmp::tempdir().unwrap();
+        let path = work.path().join("huge.png");
+        std::fs::File::create(&path).unwrap().set_len(crate::node::upload_gate::MAX_SOURCE_BYTES + 1).unwrap();
+        let err = process_and_store_sticker_file(path.to_string_lossy().into_owned()).err().unwrap();
+        assert!(err.contains("over 25 MB"), "{err}");
+        let err = process_and_store_sticker(vec![0u8; (crate::node::upload_gate::MAX_SOURCE_BYTES + 1) as usize]).err().unwrap();
+        assert!(err.contains("over 25 MB"), "the bytes path holds the same cap: {err}");
+    }
+
+    #[test]
+    fn a_sticker_upload_over_300_frames_is_refused_by_the_check() {
+        let _s = pack_store();
+        let long = crate::api::own_gifs::tests::gif(301, 8);
+        let err = process_and_store_sticker(long).err().unwrap();
+        assert!(err.contains("more than 300 frames"), "{err}");
+        let work = crate::test_tmp::tempdir().unwrap();
+        let path = work.path().join("still.png");
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(64, 64, image::Rgba([1, 2, 3, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        std::fs::write(&path, &png).unwrap();
+        let kept = process_and_store_sticker_file(path.to_string_lossy().into_owned()).unwrap();
+        assert!(!kept.animated, "a still is a fine sticker");
+    }
+
+    #[test]
+    fn a_pack_keeps_the_order_it_is_given() {
+        let _s = pack_store();
+        let hashes: Vec<String> = (10..14).map(|i| store_blob(&sticker_of(i), "sticker")).collect();
+        for h in &hashes {
+            add_personal_sticker("Cats".into(), h.clone(), String::new(), false, 40, 40, "upload".into()).unwrap();
+        }
+        let order = || vault().into_iter().filter(|r| r.pack == "Cats").map(|r| r.hash).collect::<Vec<_>>();
+        assert_eq!(order(), hashes, "upload order is the first order");
+        reorder_personal_sticker_pack("Cats".into(), vec![hashes[3].clone(), hashes[1].clone()]).unwrap();
+        assert_eq!(order(), vec![hashes[3].clone(), hashes[1].clone(), hashes[0].clone(), hashes[2].clone()]);
+        // A new sticker lands after the arranged ones.
+        let late = store_blob(&sticker_of(20), "sticker");
+        add_personal_sticker("Cats".into(), late.clone(), String::new(), false, 40, 40, "upload".into()).unwrap();
+        assert_eq!(order().last(), Some(&late));
+    }
+
+    #[test]
+    fn an_imported_pack_keeps_its_manifest_order() {
+        let _s = pack_store();
+        let work = crate::test_tmp::tempdir().unwrap();
+        let entries: Vec<_> = (30..34).rev().map(|i| blob_entry(sticker_of(i))).collect();
+        let names: Vec<&str> = entries.iter().map(|(h, ..)| h.as_str()).collect();
+        let manifest = manifest_naming(&names);
+        let blobs: Vec<_> = entries.iter().map(|(_, n, b)| (n.clone(), b.clone())).collect();
+        let path = write_pack(work.path(), &pack_zip(&manifest, &blobs));
+        import_sticker_pack(path, String::new()).unwrap();
+        let got: Vec<String> = vault().into_iter().map(|r| r.hash).collect();
+        assert_eq!(got, names.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    }
+
+    /// A vault written before sticker order and own GIFs existed opens, keeps its rows
+    /// in upload order and gains both.
+    #[test]
+    fn an_older_vault_opens_and_gains_order_and_own_gifs() {
+        let work = crate::test_tmp::tempdir().unwrap();
+        let path = work.path().join("old.db").to_string_lossy().into_owned();
+        let key = "ab".repeat(32);
+        {
+            let ms = crate::storage::MessageStore::open(&path, &key).unwrap();
+            ms.conn_for_test()
+                .execute_batch(
+                    "DROP TABLE personal_gifs;
+                     ALTER TABLE personal_stickers DROP COLUMN position;
+                     INSERT INTO personal_stickers (pack, hash, name, animated, w, h, source, added_at)
+                       VALUES ('Cats', 'bb', 'b', 0, 8, 8, 'upload', 2),
+                              ('Cats', 'aa', 'a', 0, 8, 8, 'upload', 1);",
+                )
+                .unwrap();
+        }
+        // A copy under a new path, as the next launch of an updated app opens it: the
+        // schema step runs once per process per path.
+        let copy = work.path().join("copy.db").to_string_lossy().into_owned();
+        std::fs::copy(&path, &copy).unwrap();
+        let ms = crate::storage::MessageStore::open(&copy, &key).unwrap();
+        let rows = ms.list_personal_stickers().unwrap();
+        assert_eq!(rows.iter().map(|r| r.hash.as_str()).collect::<Vec<_>>(), vec!["aa", "bb"], "upload order survives");
+        assert!(ms.list_personal_gifs().unwrap().is_empty(), "the own-GIF table exists");
+        ms.reorder_personal_sticker_pack("Cats", &["bb".to_string()]).unwrap();
+        assert_eq!(ms.list_personal_stickers().unwrap()[0].hash, "bb");
+    }
+
+    // a18-packs fix round: removing keeps artwork, a rename onto a pack keeps its order,
+    // a kept sticker is not kept twice
+
+    fn row(pack: &str, hash: &str, name: &str) {
+        let store = get_store();
+        let guard = store.lock().unwrap();
+        guard.as_ref().unwrap().add_personal_sticker(&crate::storage::PersonalStickerRow {
+            pack: pack.into(),
+            hash: hash.into(),
+            name: name.into(),
+            animated: false,
+            w: 40,
+            h: 40,
+            source: "upload".into(),
+            added_at: 0,
+        }).unwrap();
+    }
+
+    fn in_pack(pack: &str) -> Vec<String> {
+        vault().into_iter().filter(|r| r.pack == pack).map(|r| r.hash).collect()
+    }
+
+    #[test]
+    fn removing_from_a_named_pack_moves_a_sticker_no_other_pack_holds_to_ungrouped() {
+        let _s = pack_store();
+        let (only, shared, gone) = ("a1".repeat(32), "b2".repeat(32), "c3".repeat(32));
+        row("Cats", &only, "");
+        row("Cats", &shared, "");
+        row("Dogs", &shared, "");
+        row("", &gone, "");
+        let moved = remove_from_personal_sticker_pack("Cats".into(), vec![only.clone(), shared.clone()]).unwrap();
+        assert_eq!(moved, 1);
+        assert!(in_pack("Cats").is_empty());
+        assert_eq!(in_pack(""), vec![gone.clone(), only.clone()], "kept, after what Ungrouped held");
+        assert_eq!(in_pack("Dogs"), vec![shared.clone()]);
+        // Out of Ungrouped a sticker no pack holds leaves the vault; Dart asks first.
+        let moved = remove_from_personal_sticker_pack(String::new(), vec![gone.clone()]).unwrap();
+        assert_eq!(moved, 0);
+        assert_eq!(in_pack(""), vec![only]);
+    }
+
+    #[test]
+    fn a_full_ungrouped_refuses_the_removal_and_changes_nothing() {
+        let _s = pack_store();
+        for i in 0..MAX_STICKERS_PER_PACK {
+            row("", &format!("{i:064x}"), "");
+        }
+        let (only, shared) = ("a1".repeat(32), "b2".repeat(32));
+        row("Cats", &only, "");
+        row("Cats", &shared, "");
+        row("Dogs", &shared, "");
+        let err = remove_from_personal_sticker_pack("Cats".into(), vec![shared.clone(), only.clone()]).err().unwrap();
+        assert!(err.contains("Ungrouped is full"), "{err}");
+        assert_eq!(in_pack("Cats"), vec![only.clone(), shared.clone()], "nothing moved, nothing lost");
+        // A sticker another pack holds needs no room there.
+        assert_eq!(remove_from_personal_sticker_pack("Cats".into(), vec![shared]).unwrap(), 0);
+        assert_eq!(in_pack("Cats"), vec![only]);
+    }
+
+    #[test]
+    fn renaming_onto_a_pack_keeps_its_stickers_first_and_its_copy_of_a_shared_one() {
+        let _s = pack_store();
+        let h = |c: char| c.to_string().repeat(64);
+        for (pack, hash, name) in [("Cats", 'a', ""), ("Cats", 'b', ""), ("Cats", 'e', "cats"), ("Dogs", 'c', ""), ("Dogs", 'e', "dogs")] {
+            row(pack, &h(hash), name);
+        }
+        rename_personal_sticker_pack("Cats".into(), "Dogs".into()).unwrap();
+        assert!(in_pack("Cats").is_empty());
+        assert_eq!(in_pack("Dogs"), vec![h('c'), h('e'), h('a'), h('b')]);
+        let shared = vault().into_iter().find(|r| r.hash == h('e')).unwrap();
+        assert_eq!(shared.name, "dogs", "the row already in the target wins");
+        // A rename onto a new name keeps the order as it was.
+        reorder_personal_sticker_pack("Dogs".into(), vec![h('b')]).unwrap();
+        rename_personal_sticker_pack("Dogs".into(), "Pets".into()).unwrap();
+        assert_eq!(in_pack("Pets"), vec![h('b'), h('c'), h('e'), h('a')]);
+    }
+
+    #[test]
+    fn saving_a_sticker_already_kept_writes_nothing_and_names_its_pack() {
+        let _s = pack_store();
+        let hash = store_blob(&sticker_of(6), "sticker");
+        add_personal_sticker("Cats".into(), hash.clone(), "mine".into(), false, 46, 40, "upload".into()).unwrap();
+        assert_eq!(save_sticker_from_message(hash.clone(), String::new()).unwrap(), Some("Cats".to_string()));
+        let rows = vault();
+        assert_eq!(rows.len(), 1, "no second copy in Ungrouped");
+        assert_eq!((rows[0].name.as_str(), rows[0].source.as_str()), ("mine", "upload"));
+        let fresh = store_blob(&sticker_of(7), "sticker");
+        assert_eq!(save_sticker_from_message(fresh.clone(), String::new()).unwrap(), None);
+        assert_eq!(save_sticker_from_message(fresh, String::new()).unwrap(), Some(String::new()));
     }
 }

@@ -50,8 +50,10 @@ import 'package:hollow/src/core/providers/profile_anim_provider.dart';
 import 'package:hollow/src/core/providers/profile_provider.dart';
 import 'package:hollow/src/core/providers/storage_placement_provider.dart';
 import 'package:hollow/src/core/services/keep_alive_controller.dart';
+import 'package:hollow/src/core/services/picked_copies.dart';
 import 'package:hollow/src/ui/chat/file_card_status.dart'
     show storageNodeSendFailureToast;
+import 'package:hollow/src/core/providers/dm_older_progress_provider.dart';
 import 'package:hollow/src/core/providers/sync_progress_provider.dart';
 import 'package:hollow/src/core/providers/storage_provider.dart';
 import 'package:hollow/src/core/providers/typing_provider.dart';
@@ -626,7 +628,7 @@ class EventStreamNotifier extends Notifier<bool> {
         }
 
       case NetworkEvent_ChannelMessageReceived(
-            :final serverId, :final channelId, :final fromPeer, :final text, :final timestamp, :final messageId, :final replyToMid, :final linkPreview, :final signature, :final publicKey, :final replyToOwn, :final duplicate, :final isOwn, :final albumId):
+            :final serverId, :final channelId, :final fromPeer, :final text, :final timestamp, :final messageId, :final replyToMid, :final linkPreview, :final signature, :final publicKey, :final mentionsMe, :final duplicate, :final isOwn, :final albumId):
         ref.read(channelChatProvider.notifier).receiveMessage(
               serverId, channelId, fromPeer, text, timestamp, messageId, replyToMid,
               linkPreview: linkPreview,
@@ -689,31 +691,22 @@ class EventStreamNotifier extends Notifier<bool> {
             notifSettings.effectiveUnreadLevel(serverId, channelId);
         final isChannelMuted =
             channelNotifLevel == NotificationLevel.nothing;
-        final localPeerId = ref.read(identityProvider).peerId ?? '';
-        final localName = displayNameFor(
-            ref.read(profileProvider), localPeerId);
-        final localNick =
-            ref.read(serverNicknamesProvider(serverId))[localPeerId];
-        // `replyToOwn` (Rust-computed), never `replyToMid`, which is non-nullable
-        // ('' when not a reply): the old `!= null` was a tautology that made EVERY
-        // message a mention, so "Mentions only" behaved like "All" (#42).
-        final isMentioned = text.contains('@everyone') ||
-            text.contains('@$localName') ||
-            (localNick != null && text.contains('@$localNick')) ||
-            replyToOwn;
-        final isMentionFiltered = channelNotifLevel == NotificationLevel.mentions && !isMentioned;
+        // Rust judges it, by the rule push uses (names, @everyone, a reply to us).
+        // Never re-read the text or `replyToMid` here: a second rule disagrees with
+        // push, and "is a reply" alone made every reply a mention (#42).
+        final isMentionFiltered = channelNotifLevel == NotificationLevel.mentions && !mentionsMe;
         // A server never set notifies on mentions only but counts every post.
         final unreadFiltered = unreadLevel == NotificationLevel.nothing ||
-            (unreadLevel == NotificationLevel.mentions && !isMentioned);
+            (unreadLevel == NotificationLevel.mentions && !mentionsMe);
         if (!unreadFiltered && !senderMasterBlocked) {
           if (!hintCounted) {
             ref.read(unreadProvider.notifier).onChannelMessage(
                 serverId, channelId, messageId, isViewingChannel,
-                isMention: isMentioned);
+                isMention: mentionsMe);
           }
           // The hint carries no text, so a live post records the preview even
           // when its hint already counted it.
-          if (isMentioned && !isViewingChannel) {
+          if (mentionsMe && !isViewingChannel) {
             ref.read(mentionPreviewProvider.notifier).record(MentionPreview(
                   serverId: serverId,
                   channelId: channelId,
@@ -744,7 +737,7 @@ class EventStreamNotifier extends Notifier<bool> {
                 if (m.albumId == albumId) m.fileAttachment,
             ]),
             fire: (body) => _notifyChannelWithName(
-                serverId, channelId, fromPeer, body, isMentioned, messageId),
+                serverId, channelId, fromPeer, body, mentionsMe, messageId),
           );
         } else if (isViewingChannel &&
             !Platform.isAndroid &&
@@ -1073,6 +1066,15 @@ class EventStreamNotifier extends Notifier<bool> {
         debugPrint('[HOLLOW] Role changed: $peerId is now $newRole in $serverId');
         _refreshServerState(serverId);
 
+      case NetworkEvent_DmHistoryProgress(
+            :final peerId,
+            :final loaded,
+            :final reached,
+            :final done):
+        ref
+            .read(dmOlderProgressProvider.notifier)
+            .update(peerId, loaded, reached, done: done);
+
       case NetworkEvent_DmSyncCompleted(:final peerId, :final newMessageCount):
         debugPrint('[HOLLOW] DM sync completed for $peerId: $newMessageCount new messages');
         final chatNotifier = ref.read(chatProvider.notifier);
@@ -1371,7 +1373,7 @@ class EventStreamNotifier extends Notifier<bool> {
       case NetworkEvent_ChannelNotificationHint(
             :final serverId, :final channelId, :final fromPeer,
             :final messageId,
-            :final hasEveryone, :final mentionedNames, :final isReplyToOwn):
+            :final mentionsMe):
         if (_ageHidden(serverId)) break;
         final localPeerId = ref.read(identityProvider).peerId ?? '';
         // The hint carries the sender DEVICE id; one from any of our own devices
@@ -1397,15 +1399,7 @@ class EventStreamNotifier extends Notifier<bool> {
             .read(notificationSettingsProvider.notifier)
             .effectiveUnreadLevel(serverId, channelId);
         if (unreadLevel == NotificationLevel.nothing) break;
-        final localName = displayNameFor(
-            ref.read(profileProvider), localPeerId);
-        final localNick =
-            ref.read(serverNicknamesProvider(serverId))[localPeerId];
-        final isMentioned = hasEveryone ||
-            mentionedNames.contains(localName) ||
-            (localNick != null && mentionedNames.contains(localNick)) ||
-            isReplyToOwn;
-        if (unreadLevel == NotificationLevel.mentions && !isMentioned) break;
+        if (unreadLevel == NotificationLevel.mentions && !mentionsMe) break;
         // Use the real message ID (not a synthetic hint- ID).
         final hintMid = messageId.isNotEmpty
             ? messageId
@@ -1419,7 +1413,7 @@ class EventStreamNotifier extends Notifier<bool> {
         }
         ref.read(unreadProvider.notifier).onChannelMessage(
             serverId, channelId, hintMid,
-            false, isMention: isMentioned);
+            false, isMention: mentionsMe);
 
       case NetworkEvent_TypingStarted(
             :final peerId, :final serverId, :final channelId):
@@ -1498,6 +1492,8 @@ class EventStreamNotifier extends Notifier<bool> {
           ref.read(fileTransferProvider.notifier).markDeclined(fileId);
         } else {
           ref.read(fileTransferProvider.notifier).onFileFailed(fileId, error);
+          // Named by its message id only when it is our own send that failed.
+          unawaited(PickedCopies.largeSendOver(fileId));
           // Our large path refused a send (S7): it was not sent, so say why.
           final toast = storageNodeSendFailureToast(error, () {
             final peer =
@@ -1525,6 +1521,7 @@ class EventStreamNotifier extends Notifier<bool> {
               nodeOnly: nodeOnly,
             );
         if (nodeOnly) {
+          if (PickedCopies.hasLargeSends) unawaited(_forgetLargePick(fileId));
           final name = ref.read(fileTransferProvider)[fileId]?.fileName;
           KeepAliveController.instance.onNodeOnlyPlacement(
               fileId: fileId,
@@ -1587,6 +1584,13 @@ class EventStreamNotifier extends Notifier<bool> {
             :final contentId, :final error):
         ref.read(vaultStatusProvider.notifier).onUploadFailed(
               serverId, contentId, error);
+        if (error == kVaultUploadLost) {
+          showEventToast(
+              vaultUploadLostText(
+                  ref.read(fileTransferProvider).values, contentId),
+              kind: 'vault_upload_lost',
+              type: HollowToastType.error);
+        }
       case NetworkEvent_VaultDownloadProgress(:final serverId,
             :final contentId, :final phase, :final progress):
         ref.read(vaultStatusProvider.notifier).onDownloadProgress(
@@ -1820,8 +1824,7 @@ class EventStreamNotifier extends Notifier<bool> {
       case NetworkEvent_GossipRelayFile(
             :final broadcastId, :final ttl, :final originPeerId,
             :final filePath, :final totalSize, :final kind,
-            :final shardIndex, :final excludePeerId,
-            :final serverId, :final channelId):
+            :final shardIndex, :final excludePeerId):
         ref.read(webRtcProvider.notifier).relayBroadcast(
           broadcastId: broadcastId,
           ttl: ttl,
@@ -2223,6 +2226,24 @@ class EventStreamNotifier extends Notifier<bool> {
     }).catchError((Object e) {
       debugPrint('[HOLLOW-STORAGE] enforceStorageCaps failed: $e');
     });
+  }
+
+  /// A post our storage node carries is stored and on its way there: once the
+  /// chat shows that stored copy, the picker's plain one behind it goes.
+  Future<void> _forgetLargePick(String fileId) async {
+    try {
+      final info = await storage_api.getFileMetadata(fileId: fileId);
+      final mid = info?.messageId;
+      if (info == null || mid == null || !PickedCopies.readsForLargeSend(mid)) {
+        return;
+      }
+      if (!await ref.read(chatProvider.notifier).loadHistory(info.contextId)) {
+        return;
+      }
+      await PickedCopies.largeSendOver(mid);
+    } catch (e) {
+      debugPrint('[HOLLOW] Failed to let a sent pick go: $e');
+    }
   }
 
   /// [_reloadChatForFile] for a batch, each conversation once.

@@ -183,6 +183,11 @@ pub fn roster_status() -> Result<RosterStatus, String> {
 /// Devices `f` stopped counting (`roster_book::lost_by_own_change`): the node drops
 /// their sessions and moves the join locks they could extend.
 fn changed(c: &Ctx, f: impl FnOnce(&Ctx) -> Result<(), String>) -> Result<(), String> {
+    changed_telling(c, true, f)
+}
+
+/// [`changed`], telling a running node only with `tell_node`.
+fn changed_telling(c: &Ctx, tell_node: bool, f: impl FnOnce(&Ctx) -> Result<(), String>) -> Result<(), String> {
     let master = c.master.peer_id();
     let store = MessageStore::open(&c.db_path, &c.db_passphrase)?;
     let held = crate::node::authority_view::hold_own(&store, &master);
@@ -199,7 +204,7 @@ fn changed(c: &Ctx, f: impl FnOnce(&Ctx) -> Result<(), String>) -> Result<(), St
     erase_stored_phrase(&c.db_path, &c.db_passphrase);
     let dropped = !newly_revoked.is_empty();
     // A node not started yet reads the roster at its start; nothing is lost.
-    let sent = super::network::send_node_command(NodeCommand::RosterChanged { newly_revoked }).is_ok();
+    let sent = tell_node && super::network::send_node_command(NodeCommand::RosterChanged { newly_revoked }).is_ok();
     // With devices dropped, the node lets the hold go once it has read what it held.
     if held && !(dropped && sent) {
         crate::node::authority_view::release_own(&store, &master);
@@ -228,7 +233,11 @@ pub(crate) fn sign_restore(
     db_passphrase: &str,
 ) -> Result<(), String> {
     let c = Ctx { master: master.clone(), device: device.clone(), db_path: db_path.to_string(), db_passphrase: db_passphrase.to_string() };
-    changed(&c, |c| match sign {
+    // Runs under `identity_landing_lock`, which a node start waits for while it holds the
+    // node lock: never asking for the node here keeps the two from waiting on each other.
+    // A node runs the identity from before the restore, and the next one reads the roster
+    // and the owed settling at its start.
+    changed_telling(&c, false, |c| match sign {
         RestoreSign::Admit => {
             crate::node::roster_book::admit_by_phrase(&c.master, recovery, &c.device, &c.db_path, &c.db_passphrase).map(|_| ())
         }

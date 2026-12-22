@@ -170,4 +170,21 @@ void main() {
       });
     }
   });
+
+  test('successSoft is a calmer green that reads on every surface and badge',
+      () {
+    for (final t in [HollowTheme.dark(), HollowTheme.light()]) {
+      for (final bg in _surfaces(t)) {
+        expectRatio('successSoft', t.successSoft, bg, bodyMin);
+        // The badge draws its word on a 14% wash of its own colour.
+        final wash = Color.alphaBlend(t.successSoft.withValues(alpha: 0.14), bg);
+        expectRatio('successSoft on its badge', t.successSoft, wash, uiMin);
+      }
+      final soft = HSLColor.fromColor(t.successSoft);
+      final full = HSLColor.fromColor(t.success);
+      // Green (amber sits near 40), and visibly calmer than success.
+      expect(soft.hue, inInclusiveRange(120, 170));
+      expect(soft.saturation, lessThan(full.saturation * 0.6));
+    }
+  });
 }

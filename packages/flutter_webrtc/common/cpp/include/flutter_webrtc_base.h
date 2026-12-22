@@ -76,6 +76,12 @@ class HollowAudioOpQueue {
   bool stop_ = false;
 };
 
+// HOLLOW: each data channel is kept until Dart closes it or the connection is
+// disposed, and a peer can open and close them without end, so a connection
+// holding this many (ours included) refuses its peer's next one, as darwin and
+// Android do. Hollow uses one.
+constexpr size_t kMaxDataChannelsPerConnection = 16;
+
 class FlutterWebRTCBase {
  public:
   friend class FlutterMediaStream;
@@ -139,6 +145,18 @@ class FlutterWebRTCBase {
       const std::string& id);
 
   void RemovePeerConnectionObserversForId(const std::string& id);
+
+  // Opens a channel the peer created to Dart (`announce` is the connection's
+  // event for it), or closes it unannounced when its connection is disposed or
+  // already holds kMaxDataChannelsPerConnection.
+  void AddRemoteDataChannel(
+      const std::string& uuid,
+      std::shared_ptr<FlutterRTCDataChannelObserver> observer,
+      const EncodableMap& announce);
+
+  // Frees the channels of a connection Dart never closed itself: a peer opens
+  // as many as it likes.
+  void RemoveDataChannelsOf(const std::string& peerConnectionId);
 
   scoped_refptr<RTCMediaStream> MediaStreamForId(
       const std::string& id,
@@ -204,6 +222,9 @@ class FlutterWebRTCBase {
 #endif
   RTCConfiguration configuration_;
 
+  // HOLLOW: these maps belong to the platform thread and have no lock. A
+  // WebRTC callback that must change one posts to task_runner_; a lock could
+  // deadlock, since freeing an entry waits for WebRTC's signaling thread.
   std::map<std::string, scoped_refptr<libwebrtc::KeyProvider>> key_providers_;
   std::map<std::string, scoped_refptr<RTCPeerConnection>> peerconnections_;
   std::map<std::string, scoped_refptr<RTCMediaStream>> local_streams_;
@@ -214,10 +235,6 @@ class FlutterWebRTCBase {
       data_channel_observers_;
   std::map<std::string, std::shared_ptr<FlutterPeerConnectionObserver>>
       peerconnection_observers_;
-  mutable std::mutex mutex_;
-
-  void lock() { mutex_.lock(); }
-  void unlock() { mutex_.unlock(); }
 
  protected:
   BinaryMessenger* messenger_;

@@ -282,13 +282,7 @@ class _Voice extends VoiceService {
   @override
   Future<void> endCall() async {}
   @override
-  Future<void> updateMicGain(double gain) async {}
-  @override
-  Future<void> updateVoiceEnhance(bool enabled) async {}
-  @override
-  Future<void> updateVoiceEnhanceStrength(double makeupDb) async {}
-  @override
-  Future<void> updateVoiceEnhanceDynamic(bool enabled) async {}
+  Future<bool> updateVoiceChain(VoiceChainSettings settings) async => false;
   @override
   Future<void> setAudioOutputDevice(String? deviceId) async {}
 }

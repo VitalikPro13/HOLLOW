@@ -1,4 +1,8 @@
-﻿import 'dart:async';
+﻿import 'package:hollow/src/ui/chat/attachment_actions.dart';
+import 'package:hollow/src/ui/chat/file_attachment_widget.dart';
+import 'package:hollow/src/ui/chat/save_asset_action.dart';
+import 'package:hollow/src/ui/chat/expression_manage.dart';
+import 'dart:async';
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
@@ -8,6 +12,7 @@ import 'package:hollow/src/core/providers/service_providers.dart';
 import 'package:hollow/src/core/providers/sibling_call_provider.dart';
 import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/message_limits.dart';
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -38,11 +43,14 @@ import 'package:hollow/src/core/providers/identity_provider.dart';
 import 'package:hollow/src/core/providers/connection_status_provider.dart';
 import 'package:hollow/src/core/providers/device_link_provider.dart';
 import 'package:hollow/src/ui/chat/channel_paging.dart';
+import 'package:hollow/src/ui/chat/dm_paging.dart';
+import 'package:hollow/src/core/providers/dm_older_progress_provider.dart';
 import 'package:hollow/src/ui/chat/channel_peek_section.dart';
 import 'package:hollow/src/ui/chat/relay_denied_notice.dart';
 import 'package:hollow/src/ui/dialogs/report_user_dialog.dart';
 import 'package:hollow/src/core/providers/blocked_users_provider.dart';
 import 'package:hollow/src/ui/chat/blocked_conversation_notice.dart';
+import 'package:hollow/src/core/providers/post_mentions_provider.dart';
 import 'package:hollow/src/core/providers/profile_provider.dart';
 import 'package:hollow/src/core/providers/saved_messages_provider.dart';
 import 'package:hollow/src/core/providers/storage_node_provider.dart';
@@ -105,6 +113,7 @@ import 'package:hollow/src/ui/components/hollow_list_row.dart';
 import 'package:hollow/src/ui/components/peer_id_text.dart';
 import 'package:hollow/src/ui/mobile/mobile_member_panel.dart';
 import 'package:hollow/src/ui/mobile/mobile_page_route.dart';
+import 'package:hollow/src/ui/mobile/phone_keyboard.dart';
 import 'package:hollow/src/ui/mobile/mobile_notification_banner.dart';
 import 'package:hollow/src/ui/mobile/mobile_minimised_call.dart';
 import 'package:hollow/src/ui/mobile/mobile_message_actions.dart';
@@ -120,8 +129,6 @@ import 'package:hollow/src/core/services/voice_message_recorder.dart';
 import 'package:hollow/src/rust/api/crdt.dart' as crdt_api;
 import 'package:hollow/src/rust/api/network.dart' as network_api;
 import 'package:hollow/src/rust/api/storage.dart' as storage_api;
-import 'package:hollow/src/core/services/at_rest.dart';
-import 'package:hollow/src/core/services/attachment_export.dart';
 import 'package:hollow/src/ui/components/hollow_sheet.dart';
 import 'package:hollow/src/ui/components/hollow_spinner.dart';
 import 'package:hollow/src/ui/chat/older_history_line.dart';
@@ -131,6 +138,7 @@ import 'package:hollow/src/core/color_utils.dart';
 import 'package:hollow/src/core/providers/name_color_provider.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:scrollable_positioned_list/scrollable_positioned_list.dart';
+import 'package:hollow/src/core/services/picked_copies.dart';
 
 /// Wire prefix marking a message whose text is a file token (no copyable text).
 const String _kFilePrefix = '[file:';
@@ -183,7 +191,7 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
 
   final _controller = EmoteComposerController();
   final _composerLink = LayerLink();
-  final _focusNode = FocusNode();
+  final _focusNode = OnTopFocusNode();
   final _scrollController = ItemScrollController();
   final _positionsListener = ItemPositionsListener.create();
 
@@ -192,7 +200,7 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
   String? _replyToSenderName;
   String? _editingMessageId;
   final _editController = TextEditingController();
-  final _editFocusNode = FocusNode();
+  final _editFocusNode = OnTopFocusNode();
   DateTime? _lastTypingSent;
   /// Slow mode: earliest time the next send is allowed (null = no cooldown).
   DateTime? _slowModeReadyAt;
@@ -220,7 +228,7 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
 
   String get _channelKey => '${widget.serverId}:${widget.channelId}';
   final _searchController = TextEditingController();
-  final _searchFocusNode = FocusNode();
+  final _searchFocusNode = OnTopFocusNode();
   final _search = ChatSearchResults<storage_api.StoredChannelMessage>();
   final _dmSearch = ChatSearchResults<storage_api.StoredMessage>();
   int? _highlightIndex;
@@ -275,6 +283,13 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
       if (!mounted) return;
       ref.read(systemNotificationProvider.notifier).dismissDm(widget.peerId!);
     });
+    _dmPager = DmPager(
+      peerId: widget.peerId!,
+      notifier: () => ref.read(chatProvider.notifier),
+      raw: () => ref.read(chatProvider)[widget.peerId!] ?? const [],
+      positions: _positionsListener,
+      alive: () => mounted && !_routeDeactivated,
+    );
     _loadDmHistory();
     // Re-request files whose bytes never arrived, from the friend or an online
     // sibling.
@@ -284,6 +299,9 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
 
   /// Scroll-up paging from this device's rows; none for RAM-only meeting chat.
   ChannelPager? _pager;
+
+  /// A DM's scroll-up paging.
+  DmPager? _dmPager;
   ChannelChatNotifier? _chats;
   String? _reader() => _pager?.readerRowId();
 
@@ -392,7 +410,9 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
 
   @override
   void dispose() {
+    unawaited(forgetPickedCopies(_staged));
     _pager?.dispose();
+    _dmPager?.dispose();
     _chats?.paneClosed(widget.serverId!, widget.channelId!, reader: _reader);
     _fileSweepDebounce?.cancel();
     _urlDebounce?.cancel();
@@ -417,6 +437,7 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
     if (positions.isEmpty) return;
     _requestViewportFiles();
     _pager?.onPositions();
+    _dmPager?.onPositions();
     final minIndex =
         positions.map((p) => p.index).reduce((a, b) => a < b ? a : b);
     final wasInZone = _isInAutoScrollZone;
@@ -730,6 +751,8 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
           candidates.add(_MobileMentionCandidate(
             peerId: m.peerId,
             displayName: displayName,
+            sentName: publicNameForPeer(profiles[m.peerId], m.peerId,
+                nickname: serverNick),
           ));
         }
       }
@@ -737,7 +760,8 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
 
     if (query.isEmpty || 'everyone'.startsWith(query)) {
       candidates.insert(0,
-          const _MobileMentionCandidate(peerId: '', displayName: 'everyone'));
+          const _MobileMentionCandidate(
+              peerId: '', displayName: 'everyone', sentName: 'everyone'));
     }
     return candidates;
   }
@@ -757,7 +781,7 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
       _dismissMention();
       return;
     }
-    final replacement = '@${candidate.displayName} ';
+    final replacement = '@${candidate.sentName} ';
     final newText = text.replaceRange(_mentionAtPosition, cursor, replacement);
     _controller.value = TextEditingValue(
       text: newText,
@@ -1147,6 +1171,7 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
         ? null
         : ref.read(serverMembersProvider(widget.serverId!)).valueOrNull;
     var unread = 0;
+    final readItems = <StagedAttachment>[];
     final outcome = await sendStagedAttachments(
       items: items,
       caption: caption,
@@ -1185,6 +1210,9 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
         _jumpToBottom();
       },
       send: (item, messageId, text, albumId) async {
+        if (item.viaNode && item.picked) {
+          PickedCopies.noteLargeSend(messageId, item.path);
+        }
         final read = await ref.read(fileTransferProvider.notifier).sendFile(
                 peerId: widget.isDm ? widget.peerId : null,
                 serverId: widget.isDm ? null : widget.serverId,
@@ -1200,8 +1228,11 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
                 viaNode: item.viaNode,
               );
         if (!read) unread++;
+        if (read) readItems.add(item);
       },
     );
+    // The node holds its own copy now; the bubble already points at it.
+    unawaited(forgetPickedCopies(readItems));
     if (outcome.failed > 0 && mounted && !_routeDeactivated) {
       final cause = outcome.firstError;
       HollowToast.show(context,
@@ -1210,24 +1241,37 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
     }    return outcome.failed == 0 && unread == 0;
   }
 
-  Future<void> _pickFile({bool imagesOnly = false}) async {
-    // Restrict the picker to what a media-only channel accepts.
-    final FileType pickerType;
-    if (imagesOnly) {
-      pickerType = FileType.image;
-    } else if (_channelMediaOnly) {
-      pickerType = FileType.custom;
-    } else {
-      pickerType = FileType.any;
+  Future<void> _pickFile({bool photosAndVideos = false}) async {
+    final filter = phonePickFilter(defaultTargetPlatform,
+        photosAndVideos: photosAndVideos, mediaOnly: _channelMediaOnly);
+    final room = kMaxAlbumItems - _staged.length;
+    var incoming = const <StagedAttachment>[];
+    var failed = 0;
+    try {
+      incoming = filter == null
+          ? await _pickFromMediaPicker(room, onFailed: (n) => failed = n)
+          : await _pickFromPlugin(filter);
+    } on PlatformException catch (e) {
+      // `busy`: a picker is already open, and its answer stages the pick.
+      if (e.code == 'busy') return;
+      if (e.code == 'no_picker') {
+        incoming = await _pickFromPlugin(
+            (type: FileType.media, extensions: null)).catchError((_) =>
+            const <StagedAttachment>[]);
+      } else if (mounted) {
+        HollowToast.show(context, "Couldn't open your photos and videos. Try again.",
+            type: HollowToastType.error);
+      }
     }
-    final result = await FilePicker.platform.pickFiles(
-      type: pickerType,
-      allowedExtensions: !imagesOnly && _channelMediaOnly
-          ? kMediaOnlyExtensions.toList()
-          : null,
-      allowMultiple: true,
-    );
-    if (result == null || result.files.isEmpty || !mounted) return;
+    if (failed > 0 && mounted) {
+      HollowToast.show(context, pickFailedNotice(failed),
+          type: HollowToastType.error);
+    }
+    if (incoming.isEmpty) return;
+    if (!mounted) {
+      unawaited(forgetPickedCopies(incoming));
+      return;
+    }
 
     // STAGED rather than auto-sent, so a caption can be added and more files
     // joined into an album; a file over the send limit is left out with a
@@ -1236,11 +1280,7 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
     final accepted = await admitStagedAttachments(
       context,
       current: _staged,
-      incoming: [
-        for (final f in result.files)
-          if (f.path != null)
-            StagedAttachment(path: f.path!, name: f.name, sizeBytes: f.size),
-      ],
+      incoming: incoming,
       mediaOnly: _channelMediaOnly,
       dmPeerId: widget.isDm ? widget.peerId : null,
       friendName: widget.isDm && widget.peerId != null
@@ -1253,12 +1293,52 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
           ? openNodeSettingFrom(ref, widget.peerId!, phone: true)
           : null,
     );
+    final staged = mounted ? appendStaged(_staged, accepted) : _staged;
+    unawaited(forgetPickedCopies(incoming, kept: staged));
     if (!mounted || accepted.isEmpty) return;
-    setState(() => _staged = appendStaged(_staged, accepted));
+    setState(() => _staged = staged);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _focusNode.requestFocus();
     });
   }
+  /// Android's photo picker, for at most [room] more items; an album with no
+  /// room left says so without opening it.
+  Future<List<StagedAttachment>> _pickFromMediaPicker(int room,
+      {void Function(int failed)? onFailed}) async {
+    if (room <= 0) {
+      if (mounted) {
+        HollowToast.show(
+            context, 'You can attach up to $kMaxAlbumItems files at a time',
+            type: HollowToastType.info);
+      }
+      return const [];
+    }
+    final picked = await pickPhotosAndVideos(
+        maxItems: room,
+        maxBytes: widget.isDm
+            ? ref.read(dmPickMaxBytesProvider(
+                ref.read(deviceLinkProvider).identityOf(widget.peerId!)))
+            : kMaxFileSendBytes);
+    if (picked == null) return const [];
+    if (picked.failed.isNotEmpty) onFailed?.call(picked.failed.length);
+    return picked.picks;
+  }
+
+  Future<List<StagedAttachment>> _pickFromPlugin(
+      ({FileType type, List<String>? extensions}) filter) async {
+    final result = await PickedCopies.pickFiles(
+      type: filter.type,
+      allowedExtensions: filter.extensions,
+      allowMultiple: true,
+    );
+    return [
+      for (final f in result?.files ?? const <PlatformFile>[])
+        if (f.path != null)
+          StagedAttachment(
+              path: f.path!, name: f.name, sizeBytes: f.size, picked: true),
+    ];
+  }
+
   /// The emoji, GIF and sticker picker as a tall sheet over the chat. Like the
   /// desktop popover, an emoji goes into the text and closes it, and a GIF or
   /// sticker sends (issue #36) and closes it.
@@ -1302,6 +1382,12 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
                 close();
                 await _shareFileToChat(path, name);
               },
+              // The page goes over the chat, so back returns to it.
+              onManage: (target) {
+                close();
+                openExpressionManagePhone(context, ref, target,
+                    _isConference ? null : widget.serverId);
+              },
             ),
           ),
         );
@@ -1317,6 +1403,16 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
     _focusNode.unfocus();
     _editFocusNode.unfocus();
     _searchFocusNode.unfocus();
+  }
+
+  /// A finger pulling the list back through older messages is done typing
+  /// (iOS onDrag). Toward the newest it is heading back to the composer, and
+  /// at the bottom that drag is only the overscroll, so the keyboard stays.
+  void _dismissOnDragToOlder(ScrollNotification n) {
+    if (n is! ScrollUpdateNotification || n.dragDetails == null) return;
+    if (n.depth != 0 || n.metrics.axis != Axis.vertical) return;
+    // Reversed list: older is the growing offset.
+    if ((n.scrollDelta ?? 0) > 0) _dismissKeyboard();
   }
 
   /// Inserts [text] at the composer's cursor, replacing any selection.
@@ -1371,7 +1467,7 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
           mainAxisSize: MainAxisSize.min,
           children: [
             row(LucideIcons.image, 'Photo or video',
-                () => _pickFile(imagesOnly: true)),
+                () => _pickFile(photosAndVideos: true)),
             row(LucideIcons.paperclip, 'File', _pickFile),
             const SizedBox(height: HollowSpacing.sm),
           ],
@@ -1413,63 +1509,6 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
       _replyToText = text;
     });
     _focusNode.requestFocus();
-  }
-
-  Future<void> _saveFile(FileAttachment attachment) async {
-    if (attachment.diskPath == null) return;
-
-    try {
-      Uint8List bytes;
-      String fileName = attachment.fileName;
-      if (attachment.isImage && attachment.fileExt == 'webp') {
-        bytes = await network_api.convertImageFormat(
-          sourcePath: attachment.diskPath!,
-          targetFormat: 'png',
-        );
-        final base = fileName.contains('.')
-            ? fileName.substring(0, fileName.lastIndexOf('.'))
-            : fileName;
-        fileName = '$base.png';
-      } else {
-        bytes = await AtRest.read(attachment.diskPath!);
-      }
-
-      final savePath = await saveBytesFromPhone(fileName, bytes);
-      if (savePath == null) return;
-
-      if (mounted) {
-        HollowToast.show(context, 'File saved', type: HollowToastType.success);
-      }
-    } catch (e) {
-      if (mounted) {
-        HollowToast.show(context, friendlyError(e, fallback: "Couldn't save the file. Try again."), type: HollowToastType.error);
-      }
-    }
-  }
-
-  Future<void> _requestFileFromPeer(FileAttachment attachment, String senderId) async {
-    if (senderId.isEmpty) {
-      if (mounted) {
-        HollowToast.show(context, 'Cannot download: unknown sender', type: HollowToastType.error);
-      }
-      return;
-    }
-    // Manual pull: lift the auto-download-gate pin so real progress renders.
-    ref.read(fileTransferProvider.notifier).clearDeclined(attachment.fileId);
-    try {
-      // No toast: the card itself answers the tap, saying "Requesting..." and
-      // then what came back. Failures still toast.
-      await network_api.requestFileFromPeer(
-        fileId: attachment.fileId,
-        peerId: senderId,
-        chunks: [],
-        explicit: true,
-      );
-    } catch (e) {
-      if (mounted) {
-        HollowToast.show(context, friendlyError(e, fallback: "Couldn't request the file. Try again."), type: HollowToastType.error);
-      }
-    }
   }
 
   void _detectUrl() {
@@ -1633,6 +1672,7 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
                           _buildSearchBar(HollowTheme.of(context))),
                 ),
               if (!widget.isDm) _buildSyncIndicator(hollow),
+              if (widget.isDm) _buildDmOlderIndicator(hollow),
               if (!widget.isDm && !_isConference)
                 ServerRecoveryNotices(serverId: widget.serverId!, touch: true),
               if (chatClosed)
@@ -1674,8 +1714,11 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
                       if (_staged.isNotEmpty)
                         StagedAttachmentStrip(
                           items: _staged,
-                          onRemove: (i) =>
-                              setState(() => _staged = [..._staged]..removeAt(i)),
+                          onRemove: (i) {
+                            final gone = _staged[i];
+                            setState(() => _staged = [..._staged]..removeAt(i));
+                            unawaited(forgetPickedCopies([gone], kept: _staged));
+                          },
                           onReorder: (from, to) => setState(
                               () => _staged = reorderStaged(_staged, from, to)),
                         ),
@@ -1873,10 +1916,15 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
             : MediaContext(contextType: 'channel', contextId: _channelKey),
         actions: _mediaActions(),
         // The whole area, empty space included, so a tap anywhere on the
-        // conversation counts; rows that take taps still win first.
+        // conversation counts; rows that take taps still win first. The drag
+        // only arrives when the list does not take it (a chat too short to
+        // scroll): the same pull down as `_dismissOnDragToOlder`.
         child: GestureDetector(
           behavior: HitTestBehavior.opaque,
           onTap: _dismissKeyboard,
+          onVerticalDragUpdate: (d) {
+            if (d.delta.dy > 0) _dismissKeyboard();
+          },
           child: SizedBox.expand(
             child: Stack(
               children: [
@@ -1904,7 +1952,7 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
           final msg = _channelMessageById(messageId);
           if (msg != null) await _toggleChannelReaction(msg, emoji);
         },
-        onSaveAs: _saveFile,
+        onSaveAs: (a) => saveFromViewer(context, ref, a),
       );
 
   ChatMessage? _dmMessageById(String messageId) {
@@ -2181,6 +2229,23 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
     }
   }
 
+  /// The DM twin of the channel's older-history line, while this
+  /// conversation's older messages arrive.
+  Widget _buildDmOlderIndicator(HollowTheme hollow) {
+    final all = ref.watch(dmOlderProgressProvider);
+    final p = all[widget.peerId!] ??
+        all[ref.watch(deviceLinkProvider).identityOf(widget.peerId!)];
+    if (p == null) return const SizedBox.shrink();
+    return Container(
+      padding: const EdgeInsets.symmetric(
+        horizontal: HollowSpacing.md,
+        vertical: HollowSpacing.xs,
+      ),
+      color: hollow.surface,
+      child: OlderHistoryLine(progress: p),
+    );
+  }
+
   Widget _buildSyncIndicator(HollowTheme hollow) {
     final status = ref.watch(serverSyncStatusProvider(widget.serverId!));
     final older =
@@ -2301,7 +2366,12 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
     );
 
     return NotificationListener<ScrollNotification>(
-      onNotification: (n) => _pager?.onScrollNotification(n) ?? false,
+      onNotification: (n) {
+        _dismissOnDragToOlder(n);
+        return _pager?.onScrollNotification(n) ??
+            _dmPager?.onScrollNotification(n) ??
+            false;
+      },
       child: reversedChatList(
       context: context,
       itemScrollController: _scrollController,
@@ -2345,6 +2415,7 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
     final allMessages =
         ref.watch(chatProvider.select((m) => m[widget.peerId!])) ?? [];
     final messages = _displayMessages(allMessages);
+    _dmPager?.shown = messages;
 
     // Following re-pins to the newest row; reading history freezes the display.
     ref.listen<Map<String, List<ChatMessage>>>(
@@ -2372,12 +2443,23 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
   void _onDmMessagesChanged(
       Map<String, List<ChatMessage>>? prev, Map<String, List<ChatMessage>> next) {
     if (!mounted || _routeDeactivated) return;
-    final prevLen = (prev?[widget.peerId!] ?? const []).length;
-    final nextLen = (next[widget.peerId!] ?? const []).length;
-    if (nextLen <= prevLen) return;
-    if (_frozenLen != null) return;
+    final before = prev?[widget.peerId!] ?? const <ChatMessage>[];
+    final after = next[widget.peerId!] ?? const <ChatMessage>[];
+    if (identical(before, after)) return;
+    // A reader at the top may read again: rows can land below the oldest one.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && !_routeDeactivated) _dmPager?.onPositions();
+    });
+    String? idOf(ChatMessage m) => m.messageId;
+    if (_frozenLen != null) {
+      // Older rows on top, the far ones let go, or a row deleted: the freeze
+      // keeps ending at the same row.
+      _frozenLen = frozenLenAfterBy(before, after, _frozenLen, idOf);
+      return;
+    }
+    if (after.length <= before.length) return;
     if (!_isInAutoScrollZone) {
-      _frozenLen = prevLen;
+      _frozenLen = frozenLenAfterBy(before, after, before.length, idOf);
       return;
     }
     // Not the bare jump: this also marks the arrival seen, which is right
@@ -2419,7 +2501,8 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
       isNewest: index == messages.length - 1,
       historyComplete:
           (ref.read(chatProvider)[widget.peerId!]?.length ?? 0) <
-              kCallRecordWindow,
+                  kCallRecordWindow ||
+              ref.read(chatProvider.notifier).olderDone(widget.peerId!),
     );
 
     // A call line between two messages breaks the run, like a new sender.
@@ -2652,12 +2735,19 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
       _pager?.revealPastHidden().catchError((_) {});
     });
 
+    ref
+        .read(postMentionsProvider(widget.serverId!).notifier)
+        .judge(messages);
+    final mentions = ref.watch(postMentionsProvider(widget.serverId!));
+
     return _buildMessageListShell<ChannelChatMessage>(
       messages: messages,
       messageIdOf: (m) => m.messageId,
       markerKey: channelMarkerKey(widget.serverId!, widget.channelId!),
       isMine: (m) => m.isMe,
-      rowBuilder: _buildChannelRow,
+      rowBuilder: (messages, revIndex, indexById, unreadIndex) =>
+          _buildChannelRow(
+              messages, revIndex, indexById, unreadIndex, mentions),
       conversationStart: () => channelConversationStart(
           widget.channelName ?? 'channel',
           serverId: widget.serverId!,
@@ -2704,7 +2794,8 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
   }
 
   Widget _buildChannelRow(List<ChannelChatMessage> messages, int revIndex,
-      Map<String, int> indexById, int? unreadIndex) {
+      Map<String, int> indexById, int? unreadIndex,
+      Map<PostWords, bool> mentions) {
     // Map the reversed builder index back to chronological order.
     final index = messages.length - 1 - revIndex;
     final msg = messages[index];
@@ -2797,6 +2888,7 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
             : channelAlbumItems(_channelAlbums.itemsFor(msg.messageId)!,
                 identityOf: links.identityOf),
         isHighlighted: _highlightIndex == index,
+        isMentioned: !msg.isMe && (mentions[postWords(msg)] ?? false),
         replyToSenderId: replySenderId,
         replyToSenderName: replySender,
         replyToText: replyText,
@@ -2840,6 +2932,7 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
     showMobileMessageActions(
       context: context,
       messageText: _dmPreview(msg),
+      saveAsset: _saveAssetFor(msg.text),
       senderName: senderName,
       timestamp: _formatTime(msg.timestamp),
       isMe: msg.isMe,
@@ -2849,7 +2942,7 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
       onDelete: _deleteActionFor(msg.messageId, msg.isMe,
           album == null ? null : [for (final m in album) m.messageId]),
       onCopy: _copyActionFor(msg.text),
-      onDownload: _downloadActionFor(file, widget.peerId!),
+      onDownload: _downloadActionFor(file),
       fileAction: _fileActionFor(file),
       onStopWaiting: _stopWaitingActionFor(file),
       onReaction: msg.messageId != null
@@ -2891,6 +2984,7 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
     showMobileMessageActions(
       context: context,
       messageText: _channelPreview(msg),
+      saveAsset: _saveAssetFor(msg.text),
       senderName: senderName,
       timestamp: _formatTime(msg.timestamp),
       isMe: msg.isMe,
@@ -2900,7 +2994,7 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
       onDelete: _deleteActionFor(msg.messageId, msg.isMe,
           album == null ? null : [for (final m in album) m.messageId]),
       onCopy: _copyActionFor(msg.text),
-      onDownload: _downloadActionFor(file, msg.senderId),
+      onDownload: _downloadActionFor(file),
       fileAction: _fileActionFor(file),
       onStopWaiting: _stopWaitingActionFor(file),
       onReaction: msg.messageId != null
@@ -2952,6 +3046,16 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
           ? () => _startEditing(messageId)
           : null;
 
+  /// "Save to my GIFs" / "Save to my stickers" for a message that shows one.
+  ({String label, VoidCallback onTap})? _saveAssetFor(String text) {
+    final asset = savableAssetIn(text);
+    if (asset == null) return null;
+    return (
+      label: saveAssetLabel(asset),
+      onTap: () => saveAssetFromMessage(context, ref, asset),
+    );
+  }
+
   VoidCallback? _copyActionFor(String text) =>
       text.isNotEmpty && !text.startsWith(_kFilePrefix)
           ? () {
@@ -2988,25 +3092,11 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
     };
   }
 
-  VoidCallback? _downloadActionFor(FileAttachment? attachment,
-      String senderId) {
+  VoidCallback? _downloadActionFor(FileAttachment? attachment) {
     if (attachment == null || !attachmentDownloadable(attachment)) {
       return null;
     }
-    return () {
-      final transfer = ref.read(fileTransferProvider)[attachment.fileId];
-      if (transfer != null && transfer.isDownloading) {
-        HollowToast.show(context, 'File is already downloading...',
-            type: HollowToastType.info);
-        return;
-      }
-      if (attachment.diskPath != null) {
-        _saveFile(attachment);
-      } else {
-        _requestFileFromPeer(
-            attachment, widget.isDm ? widget.peerId ?? senderId : senderId);
-      }
-    };
+    return () => saveOrDownloadAttachment(context, ref, attachment);
   }
 
   VoidCallback? _pinActionFor(String? messageId) {
@@ -3831,9 +3921,13 @@ class _TypingBar extends ConsumerWidget {
 class _MobileMentionCandidate {
   final String peerId; // empty for @everyone
   final String displayName;
+
+  /// What picking it writes: [displayName] may be our private nickname.
+  final String sentName;
   const _MobileMentionCandidate({
     required this.peerId,
     required this.displayName,
+    required this.sentName,
   });
 }
 

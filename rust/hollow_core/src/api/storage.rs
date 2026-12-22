@@ -161,25 +161,39 @@ pub fn load_messages(peer_id: String, limit: i32) -> Result<Vec<StoredMessage>, 
 
     let rows = ms.load_for_peer(&peer_id, limit)?;
     drop(guard);
-    Ok(rows
-        .into_iter()
-        .map(|r| StoredMessage {
-            id: r.id,
-            peer_id: r.peer_id,
-            text: r.text,
-            is_mine: r.is_mine,
-            timestamp: r.timestamp,
-            signature: r.signature,
-            public_key: r.public_key,
-            message_id: r.message_id,
-            edited_at: r.edited_at,
-            hidden_at: r.hidden_at,
-            reply_to_mid: r.reply_to_mid,
-            file_id: r.file_id,
-            link_preview: r.link_preview.map(Into::into),
-            album_id: r.album_id,
-        })
-        .collect())
+    Ok(rows.into_iter().map(dm_row_to_ffi).collect())
+}
+
+/// The `limit` DM messages just older than the row the pane shows at its top
+/// (`before_mid`, at `before_ts`), oldest-first, from this device only: the DM pane's
+/// scroll-up. Same rows and filter as [`load_messages`]; nothing leaves the device.
+#[frb]
+pub fn load_messages_before(peer_id: String, before_ts: i64, before_mid: Option<String>, limit: i32) -> Result<Vec<StoredMessage>, String> {
+    let store = get_store();
+    let guard = store.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
+    let ms = guard.as_ref().ok_or("Message store is not open")?;
+    let rows = ms.load_dm_messages_before(&peer_id, before_ts, before_mid.as_deref(), limit)?;
+    drop(guard);
+    Ok(rows.into_iter().map(dm_row_to_ffi).collect())
+}
+
+fn dm_row_to_ffi(r: crate::storage::messages::StoredMessage) -> StoredMessage {
+    StoredMessage {
+        id: r.id,
+        peer_id: r.peer_id,
+        text: r.text,
+        is_mine: r.is_mine,
+        timestamp: r.timestamp,
+        signature: r.signature,
+        public_key: r.public_key,
+        message_id: r.message_id,
+        edited_at: r.edited_at,
+        hidden_at: r.hidden_at,
+        reply_to_mid: r.reply_to_mid,
+        file_id: r.file_id,
+        link_preview: r.link_preview.map(Into::into),
+        album_id: r.album_id,
+    }
 }
 
 /// Load ALL DM messages for a peer including hidden ones, oldest-first and unlimited,
@@ -808,26 +822,71 @@ pub struct UnreadMentionCount {
     pub mentions: u32,
 }
 
-/// Count unread and mention-containing messages for a channel.
-/// `mention_patterns` should include `@everyone`, `@DisplayName`, `@Nickname`.
+/// A channel to count and where this device read it to (`None` = never opened).
+pub struct ChannelSeen {
+    pub channel_id: String,
+    pub last_seen_message_id: Option<String>,
+}
+
+/// Count unread posts and those that mention `local_master` for channels of one server,
+/// in the order given. The caller names itself: the first count runs before the node
+/// starts.
 #[frb]
-pub fn count_unread_channel_with_mentions(
+pub fn count_unread_channels_with_mentions(
     server_id: String,
-    channel_id: String,
-    last_seen_message_id: Option<String>,
-    mention_patterns: Vec<String>,
-) -> Result<UnreadMentionCount, String> {
+    local_master: String,
+    channels: Vec<ChannelSeen>,
+) -> Result<Vec<UnreadMentionCount>, String> {
     let store = get_store();
     let guard = store.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
     let ms = guard.as_ref().ok_or("Message store is not open")?;
-    let (total, mentions) = ms.count_unread_channel_with_mentions(
-        &server_id,
-        &channel_id,
-        last_seen_message_id.as_deref(),
-        &mention_patterns,
+    let judge = crate::node::mentions::StoredPostJudge::new(ms, &server_id, &local_master);
+    let counts = channels
+        .iter()
+        .map(|c| {
+            let (total, mentions) = ms.count_unread_channel_with_mentions(
+                &server_id,
+                &c.channel_id,
+                c.last_seen_message_id.as_deref(),
+                |text, reply_author| judge.mentions_me(text, reply_author),
+            )?;
+            Ok(UnreadMentionCount { total, mentions })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    hollow_log!(
+        "[HOLLOW-UNREAD] {server_id}: {} channels, total={} mentions={}",
+        counts.len(),
+        counts.iter().map(|c| c.total).sum::<u32>(),
+        counts.iter().map(|c| c.mentions).sum::<u32>(),
     );
-    hollow_log!("[HOLLOW-UNREAD] countWithMentions {channel_id} in {server_id}: total={total} mentions={mentions} lastSeen={last_seen_message_id:?} patterns={mention_patterns:?}");
-    Ok(UnreadMentionCount { total, mentions })
+    Ok(counts)
+}
+
+/// A post on screen to judge, by its words and what it answers.
+pub struct ShownPost {
+    pub text: String,
+    pub reply_to_mid: Option<String>,
+}
+
+/// Whether each of these posts of one server mentions `local_master`, in the order given:
+/// the highlight follows the rule the notifications do.
+#[frb]
+pub fn posts_mention_me(
+    server_id: String,
+    local_master: String,
+    posts: Vec<ShownPost>,
+) -> Result<Vec<bool>, String> {
+    let store = get_store();
+    let guard = store.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
+    let ms = guard.as_ref().ok_or("Message store is not open")?;
+    let judge = crate::node::mentions::StoredPostJudge::new(ms, &server_id, &local_master);
+    Ok(posts
+        .iter()
+        .map(|p| {
+            let reply_author = p.reply_to_mid.as_deref().and_then(|mid| ms.get_channel_message_sender(mid));
+            judge.mentions_me(&p.text, reply_author)
+        })
+        .collect())
 }
 
 /// Get all distinct peer IDs that have DM messages in the local database.
@@ -1240,14 +1299,65 @@ pub fn get_file_metadata(file_id: String) -> Result<Option<StoredFileInfo>, Stri
     Ok(row.map(stored_file_to_ffi))
 }
 
-/// Get the vault content_id linked to a file by its file_id.
-/// Returns None if no vault content_id is set (e.g. DM files, <6 member files).
+/// What Download does with a channel file card.
+pub enum VaultCardPress {
+    /// The card names its vault content: rebuild it (`vault_download_file`).
+    Linked { content_id: String },
+    /// The node already pulls this content by a manifest a member handed the card. Its
+    /// download events (`VaultDownloadComplete`/`VaultDownloadFailed`) land once a
+    /// rebuild proved the manifest and linked the card; never start it again.
+    Pulling { content_id: String },
+    /// The vault has nothing to pull it by: ask the file's holder.
+    NotVaulted,
+}
+
+/// How long a press waits for the node's word: a press whose card lacks its manifest
+/// waits for a member's answer (`vault_ops::PRESS_WAIT`).
+const PRESS_ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(12);
+
+/// A person pressed Download (or Save from the vault) on channel card `file_id`. A card
+/// that names no content yet is the node's to pull: by a manifest a member handed it, or
+/// by one a member hands it now in answer to an ask (`vault_ops::handle_card_pressed`),
+/// so one press downloads it. A handed manifest names the content only once a rebuild
+/// the card accepts proved it.
 #[frb]
-pub fn get_content_id_for_file(file_id: String) -> Result<Option<String>, String> {
-    let store = get_store();
-    let guard = store.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
-    let ms = guard.as_ref().ok_or("Message store is not open")?;
-    ms.get_content_id_for_file(&file_id)
+pub fn press_vault_card(file_id: String) -> Result<VaultCardPress, String> {
+    let linked = {
+        let store = get_store();
+        let guard = store.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
+        let ms = guard.as_ref().ok_or("Message store is not open")?;
+        ms.get_content_id_for_file(&file_id)?.filter(|cid| !cid.is_empty())
+    };
+    if let Some(content_id) = linked {
+        return Ok(VaultCardPress::Linked { content_id });
+    }
+    let cmd_tx = match super::network::get_node().lock() {
+        Ok(node) => node.as_ref().map(|state| state.cmd_tx.clone()),
+        Err(_) => None,
+    };
+    let Some(cmd_tx) = cmd_tx else { return Ok(VaultCardPress::NotVaulted) };
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    if cmd_tx.try_send(crate::node::NodeCommand::VaultCardPressed { file_id, reply: Some(reply) }).is_err() {
+        return Ok(VaultCardPress::NotVaulted);
+    }
+    Ok(match wait_press_answer(answer, PRESS_ANSWER_WAIT) {
+        Some(crate::node::VaultCardPress::Linked(content_id)) => VaultCardPress::Linked { content_id },
+        Some(crate::node::VaultCardPress::Pulling(content_id)) => VaultCardPress::Pulling { content_id },
+        Some(crate::node::VaultCardPress::NotVaulted) | None => VaultCardPress::NotVaulted,
+    })
+}
+
+/// The node's answer to a press, or None once `wait` passes or the node drops it. Called
+/// from FFI threads outside any runtime: the timer must be built INSIDE `block_on`
+/// (a `timeout` made outside panics with "there is no reactor running").
+fn wait_press_answer(
+    answer: tokio::sync::oneshot::Receiver<crate::node::VaultCardPress>,
+    wait: std::time::Duration,
+) -> Option<crate::node::VaultCardPress> {
+    super::network::get_runtime()
+        .block_on(async move { tokio::time::timeout(wait, answer).await })
+        .ok()
+        .and_then(Result::ok)
 }
 
 /// Get all files attached to a message.
@@ -1549,6 +1659,9 @@ pub fn set_media_budget(limit_mb: Option<u64>) -> Result<(), String> {
 /// and nothing is sent, so every other member keeps their copy.
 #[frb]
 pub fn clear_server_messages(server_id: Option<String>) -> Result<ClearedMessages, String> {
+    // Held across the whole clear, apart from the store's lock so reads still get in
+    // between its batches.
+    let _one_clear = SETTINGS_CLEAR.lock().unwrap_or_else(|p| p.into_inner());
     let db = crate::identity::data_dir()?.join("messages.db");
     let on_disk = || -> u64 {
         ["", "-wal"]
@@ -1572,8 +1685,10 @@ pub fn clear_server_messages(server_id: Option<String>) -> Result<ClearedMessage
         })
         .flatten()
         .collect();
-    let cleared = ms.clear_history_in(server_id.as_deref(), &channels, crate::node::frame_auth::now_ms())?;
+    ms.mark_cleared_history(server_id.as_deref(), &channels, crate::node::frame_auth::now_ms())?;
+    let clear = ms.start_clear_finish()?;
     drop(guard);
+    let cleared = finish_clear_between_calls(store, clear)?;
     if cleared.messages > 0 {
         release_pages_between_calls(store);
     }
@@ -1587,6 +1702,33 @@ pub fn clear_server_messages(server_id: Option<String>) -> Result<ClearedMessage
         messages: cleared.messages,
         bytes_freed: before.saturating_sub(on_disk()) + file_bytes,
     })
+}
+
+/// One Settings clear at a time: two at once take turns on the app store's connection,
+/// sharing its temp tables between their batches, and each reports only the rows its own
+/// batches took.
+static SETTINGS_CLEAR: Mutex<()> = Mutex::new(());
+
+/// Delete a marked clear's rows a batch at a time, taking the store's lock only for each
+/// batch: held across the batches and the writers' pauses, it would keep every read of
+/// the open chat and the lists waiting for the whole clear. A store closed meanwhile
+/// leaves the rest to the next start (`finish_interrupted_clear`).
+fn finish_clear_between_calls(
+    store: &Mutex<Option<MessageStore>>,
+    clear: Option<crate::storage::messages::ClearFinish>,
+) -> Result<crate::storage::messages::ClearedHistory, String> {
+    let Some(mut clear) = clear else { return Ok(Default::default()) };
+    let with_store = |f: &mut dyn FnMut(&MessageStore) -> Result<bool, String>| -> Result<bool, String> {
+        let guard = store.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
+        f(guard.as_ref().ok_or("Message store is not open")?)
+    };
+    while with_store(&mut |ms| ms.clear_finish_step(&mut clear))? {
+        if clear.turns.pause_due() {
+            std::thread::sleep(crate::storage::messages::WRITER_GAP);
+        }
+    }
+    let guard = store.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
+    guard.as_ref().ok_or("Message store is not open")?.end_clear_finish(clear)
 }
 
 /// Give a clear's pages back a step at a time, taking the store's lock only for each step:
@@ -1616,10 +1758,16 @@ pub(crate) fn others_write_at_start() -> bool {
 /// Finish a history clear a crash or kill cut short, at start before anything shows
 /// the rows it had still to delete, and unlink the downloads it had still to unlink.
 pub(crate) fn finish_interrupted_clear(store: &MessageStore) {
-    match store.finish_cleared_history() {
+    let paced = others_write_at_start();
+    let mut pause = |d: std::time::Duration| {
+        if paced {
+            std::thread::sleep(d);
+        }
+    };
+    match store.finish_cleared_history_paced(&mut pause) {
         Ok(rest) if rest.messages > 0 || !rest.files.is_empty() => {
             if rest.messages > 0 {
-                store.release_cleared_pages(others_write_at_start());
+                store.release_cleared_pages(paced);
             }
             let (_, settled) = unlink_cleared_files(&rest);
             let _ = store.forget_cleared_files(&settled);
@@ -1688,6 +1836,12 @@ fn referenced_asset_hashes(ms: &crate::storage::MessageStore) -> std::collection
     }
     if let Ok(stickers) = ms.list_personal_stickers() {
         for row in stickers {
+            keep.insert(row.hash);
+        }
+    }
+    // Own GIFs: an upload has no other holder until someone it was sent to pulls it.
+    if let Ok(gifs) = ms.list_personal_gifs() {
+        for row in gifs {
             keep.insert(row.hash);
         }
     }
@@ -3410,6 +3564,155 @@ mod tests {
     fn with_store<T>(body: impl FnOnce(&crate::storage::MessageStore) -> T) -> T {
         let guard = get_store().lock().unwrap_or_else(|e| e.into_inner());
         body(guard.as_ref().expect("store installed"))
+    }
+
+    /// A server "srv" of me ("Alex"), Alex Smith and Bo, as the store holds it: the state
+    /// names everyone by a short id, the names live in the profiles.
+    fn three_named(ms: &crate::storage::MessageStore) -> [String; 3] {
+        let ids = [1u8, 2, 3].map(|n| crate::identity::native_identity::NativeKeypair::from_secret_bytes(&[n; 32]).peer_id());
+        let mut state = crate::crdt::server_state::ServerState::new("srv".into(), "s".into(), ids[0].clone());
+        for (id, name) in ids.iter().zip(["Alex", "Alex Smith", "Bo"]) {
+            state.members.insert(id.clone(), crate::crdt::server_state::MemberInfo {
+                peer_id: id.clone(),
+                display_name: crate::node::join_verdict::admission_name(id),
+            });
+            ms.save_profile(id, name, "", "", 1, None, None, "", None, None, None, None, None, None, None).unwrap();
+        }
+        ms.save_server_state("srv", &serde_json::to_string(&state).unwrap()).unwrap();
+        ids
+    }
+
+    /// Posts by Bo in "srv": the text, what it answers, and whether it mentions Alex.
+    const TO_ALEX: [(&str, Option<&str>, bool); 10] = [
+        ("hey @Alex, look", None, true),
+        ("@ALEX", None, true),
+        ("@Alex Smith hi", None, false),
+        ("@Alexander hi", None, false),
+        ("mail@Alex", None, false),
+        ("@everyone", None, true),
+        ("plain", None, false),
+        ("yes", Some("mine"), true),
+        ("yes", Some("smiths"), false),
+        ("@Alex Smith yes", Some("mine"), true),
+    ];
+
+    fn post(ms: &crate::storage::MessageStore, channel: &str, from: &str, mine: bool, ts: i64, text: &str, mid: &str, reply: Option<&str>) {
+        ms.insert_channel_message("srv", channel, from, text, mine, ts, None, None, Some(mid), reply, None, None, None, crate::storage::messages::RowV4::NONE)
+            .unwrap();
+    }
+
+    /// The unread recount and the highlight follow the rule the notifications do
+    /// (`node/mentions.rs`): "@Alex Smith" is not Alex, and a reply counts only for the
+    /// person it answers.
+    #[test]
+    fn the_recount_and_the_highlight_judge_mentions_by_the_one_rule() {
+        let _lock = fresh_store();
+        let me = with_store(|ms| {
+            let [me, smith, bo] = three_named(ms);
+            post(ms, "old", &me, true, 1, "my post", "mine", None);
+            post(ms, "old", &smith, false, 2, "his post", "smiths", None);
+            for (i, (text, reply, _)) in TO_ALEX.iter().enumerate() {
+                post(ms, "busy", &bo, false, 100 + i as i64, text, &format!("b{i}"), *reply);
+                // One channel per post, so a wrong verdict cannot hide behind another.
+                post(ms, &format!("c{i}"), &bo, false, 100, text, &format!("c{i}"), *reply);
+            }
+            me
+        });
+        let seen = |channel: &str, mid: Option<&str>| ChannelSeen {
+            channel_id: channel.into(),
+            last_seen_message_id: mid.map(str::to_string),
+        };
+        let count = |channels: Vec<ChannelSeen>| -> Vec<(u32, u32)> {
+            count_unread_channels_with_mentions("srv".into(), me.clone(), channels)
+                .unwrap()
+                .iter()
+                .map(|c| (c.total, c.mentions))
+                .collect()
+        };
+        for (i, (text, reply, hit)) in TO_ALEX.iter().enumerate() {
+            assert_eq!(count(vec![seen(&format!("c{i}"), None)]), [(1, u32::from(*hit))], "{text:?} answering {reply:?}");
+        }
+        assert_eq!(
+            count(vec![seen("busy", None), seen("empty", None), seen("busy", Some("b5"))]),
+            [(10, 5), (0, 0), (4, 2)],
+            "each channel counts from where it was read to, in the order asked",
+        );
+
+        let shown = TO_ALEX
+            .iter()
+            .map(|(text, reply, _)| ShownPost { text: text.to_string(), reply_to_mid: reply.map(str::to_string) })
+            .collect();
+        let want: Vec<bool> = TO_ALEX.iter().map(|(.., hit)| *hit).collect();
+        assert_eq!(posts_mention_me("srv".into(), me.clone(), shown).unwrap(), want);
+    }
+
+    /// A meeting has no stored server: our own name still lights up there.
+    #[test]
+    fn a_post_in_a_meeting_mentions_us_by_our_profile_name() {
+        let _lock = fresh_store();
+        let [me, ..] = with_store(three_named);
+        let shown = |text: &str| ShownPost { text: text.into(), reply_to_mid: None };
+        assert_eq!(
+            posts_mention_me("conf:x".into(), me, vec![shown("@alex hi"), shown("@Bo hi"), shown("@everyone")]).unwrap(),
+            [true, false, true],
+        );
+    }
+
+    /// Coming back to a busy channel recounts thousands of posts: the names are read once,
+    /// not once per post or per channel.
+    #[test]
+    fn a_recount_of_thousands_of_posts_is_quick() {
+        let _lock = fresh_store();
+        let me = with_store(|ms| {
+            let [me, _, bo] = three_named(ms);
+            let mut state: crate::crdt::server_state::ServerState =
+                serde_json::from_str(&ms.load_server_state("srv").unwrap().unwrap()).unwrap();
+            for i in 0..1_000 {
+                let id = format!("12D3KooWmember{i:06}");
+                state.members.insert(id.clone(), crate::crdt::server_state::MemberInfo { peer_id: id, display_name: format!("Member {i}") });
+            }
+            ms.save_server_state("srv", &serde_json::to_string(&state).unwrap()).unwrap();
+            ms.conn_execute_for_test("BEGIN");
+            for i in 0..5_000 {
+                let text = if i % 2 == 0 { "@Alex Smith and @Member 7" } else { "so @Alex, then" };
+                post(ms, &format!("c{}", i % 20), &bo, false, i, text, &format!("m{i}"), None);
+            }
+            ms.conn_execute_for_test("COMMIT");
+            me
+        });
+        let channels = (0..20).map(|c| ChannelSeen { channel_id: format!("c{c}"), last_seen_message_id: None }).collect();
+        let started = std::time::Instant::now();
+        let counts = count_unread_channels_with_mentions("srv".into(), me, channels).unwrap();
+        let took = started.elapsed();
+        println!("5000 posts, 20 channels, 1003 members: {took:?}");
+        assert_eq!(counts.iter().map(|c| (c.total, c.mentions)).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1)), (5_000, 2_500));
+        assert!(took < std::time::Duration::from_secs(3), "{took:?}");
+    }
+
+    /// An own GIF has no other holder until someone it was sent to pulls it, so the
+    /// asset evictor keeps it.
+    #[test]
+    fn own_gifs_are_pinned_against_asset_eviction() {
+        let _lock = fresh_store();
+        let own = "cc".repeat(32);
+        let cached = "dd".repeat(32);
+        with_store(|ms| {
+            ms.save_asset_blob(&own, &vec![7u8; 4096], true, "gif").unwrap();
+            ms.save_asset_blob(&cached, &vec![9u8; 4096], true, "gif").unwrap();
+            ms.add_personal_gif(&crate::storage::PersonalGifRow {
+                hash: own.clone(),
+                name: "wave".into(),
+                w: 8,
+                h: 8,
+                source: "upload".into(),
+            })
+            .unwrap();
+        });
+        assert_eq!(clear_unreferenced_asset_blobs().expect("clear"), 4096);
+        with_store(|ms| {
+            assert!(ms.has_emote_blob(&own).unwrap(), "an own GIF must survive eviction");
+            assert!(!ms.has_emote_blob(&cached).unwrap());
+        });
     }
 
     /// Art bought from the artist shop is PINNED against the asset evictor: everything
@@ -6606,5 +6909,27 @@ mod boot_gate_tests {
             std::fs::write(dir.path().join(name), b"x").unwrap();
         }
         assert!(!boot_gates_pending_at(dir.path()));
+    }
+}
+
+#[cfg(test)]
+mod press_wait_tests {
+    use super::*;
+
+    #[test]
+    fn a_press_waiting_outside_the_runtime_times_out_instead_of_panicking() {
+        let (_reply, answer) = tokio::sync::oneshot::channel::<crate::node::VaultCardPress>();
+        let waited = std::thread::spawn(move || wait_press_answer(answer, std::time::Duration::from_millis(50)))
+            .join()
+            .expect("the wait panicked");
+        assert!(waited.is_none());
+    }
+
+    #[test]
+    fn a_press_answer_reaches_the_caller() {
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        reply.send(crate::node::VaultCardPress::Pulling("c1".into())).unwrap();
+        let got = std::thread::spawn(move || wait_press_answer(answer, std::time::Duration::from_secs(5))).join().unwrap();
+        assert!(matches!(got, Some(crate::node::VaultCardPress::Pulling(c)) if c == "c1"));
     }
 }

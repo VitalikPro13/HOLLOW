@@ -146,8 +146,8 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
 
   public AudioProcessingController audioProcessingController;
 
-  // Hollow fork: post-APM capture makeup gain + limiter, driven by
-  // setCaptureGain. Registered on the capture-post-processing chain.
+  // Hollow fork: post-APM voice chain glue, driven by setVoiceChain.
+  // Registered on the capture-post-processing chain.
   private com.cloudwebrtc.webrtc.audio.CaptureGainProcessor captureGainProcessor;
 
   // Hollow fork: native PCM player for received screen-share audio, driven by
@@ -465,9 +465,9 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
 
     factoryBuilder.setAudioProcessingFactory(audioProcessingController.externalAudioProcessingFactory);
 
-    // Hollow fork: install the post-APM makeup gain + limiter so calls aren't
-    // left at WebRTC's conservative AGC target. Process-global — covers DM
-    // calls and voice channels alike. Gain is driven live via setCaptureGain.
+    // Hollow fork: install the post-APM voice chain glue (hollow_core's Rust
+    // chain). Process-global: covers DM calls and voice channels alike.
+    // Driven via setVoiceChain.
     captureGainProcessor = new com.cloudwebrtc.webrtc.audio.CaptureGainProcessor();
     audioProcessingController.capturePostProcessing.addProcessor(captureGainProcessor);
 
@@ -940,33 +940,20 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
         }
         break;
       }
-      case "setCaptureGain": {
-        // Hollow fork: live makeup gain for the post-APM capture processor.
-        Number gain = call.argument("gain");
-        if (gain != null && captureGainProcessor != null) {
-          captureGainProcessor.setGain(gain.floatValue());
+      case "setVoiceChain": {
+        // Hollow fork: the whole voice chain's settings (one versioned JSON)
+        // for the capture post-processor; sent at every capture start and on
+        // every change. Answers false when Rust could not parse it.
+        String json = call.argument("json");
+        if (json == null || json.isEmpty()) {
+          resultError("setVoiceChain", "No json provided", result);
+          break;
         }
-        result.success(null);
-        break;
-      }
-      case "setVoiceEnhance": {
-        // Hollow fork: toggles the EQ+compressor+limiter voice chain in the
-        // post-APM capture processor (OFF = legacy flat gain + limiter).
-        // Optional "makeupDb" = the chain's compressor makeup (strength);
-        // "dynamic" = the auto-level servo (ignores gain/strength).
-        Boolean enabled = call.argument("enabled");
-        Number makeupDb = call.argument("makeupDb");
-        Boolean dynamic = call.argument("dynamic");
-        if (enabled != null && captureGainProcessor != null) {
-          captureGainProcessor.setEnhance(enabled);
+        boolean ok = false;
+        if (captureGainProcessor != null) {
+          ok = captureGainProcessor.setVoiceChain(json);
         }
-        if (makeupDb != null && captureGainProcessor != null) {
-          captureGainProcessor.setEnhanceMakeup(makeupDb.floatValue());
-        }
-        if (dynamic != null && captureGainProcessor != null) {
-          captureGainProcessor.setEnhanceDynamic(dynamic);
-        }
-        result.success(null);
+        result.success(ok);
         break;
       }
       case "setInputGate": {
@@ -982,8 +969,8 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
         break;
       }
       case "setCaptureMuted": {
-        // Hollow fork: mic mute state for the capture processor — freezes
-        // the dynamic servo so it can't adapt to non-call audio while muted.
+        // Hollow fork: mic mute state for the capture processor: the chain's
+        // leveler must not adapt to non-call audio while muted.
         Boolean muted = call.argument("muted");
         if (muted != null && captureGainProcessor != null) {
           captureGainProcessor.setMuted(muted);
@@ -992,8 +979,8 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
         break;
       }
       case "setCaptureServoHold": {
-        // Hollow fork: share audio active (sending or playing) — freeze the
-        // dynamic servo so continuous music bleed can't re-calibrate it.
+        // Hollow fork: share audio active (sending or playing): the chain's
+        // adaptation holds so continuous music bleed can't re-calibrate it.
         Boolean hold = call.argument("hold");
         if (hold != null && captureGainProcessor != null) {
           captureGainProcessor.setServoHold(hold);
@@ -1001,39 +988,13 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
         result.success(null);
         break;
       }
-      case "setNoiseSuppressAi": {
-        // Hollow fork: AI noise suppression (RNNoise default / DFN3 via
-        // `engine`) at the head of the capture chain (hollow_core JNI;
-        // background engine create).
-        Boolean enabled = call.argument("enabled");
-        Integer engine = call.argument("engine");
-        Double attenLim = call.argument("attenLimDb");
-        Double pfBeta = call.argument("postFilterBeta");
-        if (enabled != null && captureGainProcessor != null) {
-          captureGainProcessor.setNoiseSuppressAi(
-              enabled,
-              engine != null ? engine : 0,
-              attenLim != null ? attenLim.floatValue() : 100.0f,
-              pfBeta != null ? pfBeta.floatValue() : 0.0f);
-        }
-        result.success(null);
-        break;
-      }
       case "getCaptureLevel": {
-        // Hollow fork: live mic loudness for the speaking indicator (#37).
+        // Hollow fork: live mic readouts (speaking indicator, threshold bar,
+        // delay meter) and the voice chain's state and stats.
         if (captureGainProcessor != null) {
           result.success(captureGainProcessor.captureLevel());
         } else {
           result.success(new java.util.HashMap<String, Object>());
-        }
-        break;
-      }
-      case "getNoiseSuppressAiActive": {
-        // Hollow fork: DFN status snapshot for the Dart WebRTC-NS fallback.
-        if (captureGainProcessor != null) {
-          result.success(captureGainProcessor.noiseSuppressAiStatus());
-        } else {
-          result.success(new java.util.HashMap<String, Boolean>());
         }
         break;
       }

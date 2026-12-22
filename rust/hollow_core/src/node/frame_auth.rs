@@ -266,9 +266,9 @@ pub(crate) fn seal_command(keypair: &NativeKeypair, cmd: WsCommand) -> WsCommand
             let data = seal(keypair, &room_code, ROUTE_ROOM, &data);
             WsCommand::SendToRoomTopic { room_code, topic, data }
         }
-        WsCommand::SendDirect { room_code, target_peer, data } => {
+        WsCommand::SendDirect { room_code, target_peer, data, quiet } => {
             let data = seal(keypair, &room_code, &target_peer, &data);
-            WsCommand::SendDirect { room_code, target_peer, data }
+            WsCommand::SendDirect { room_code, target_peer, data, quiet }
         }
         WsCommand::SendDirectImage { room_code, target_peer, data } => {
             let data = seal(keypair, &room_code, &target_peer, &data);
@@ -753,7 +753,7 @@ mod tests {
         assert_eq!(opens(&data, Delivery::Room).unwrap(), body);
 
         for cmd in [
-            WsCommand::SendDirect { room_code: ROOM.into(), target_peer: bob_id.clone(), data: body.clone() },
+            WsCommand::SendDirect { room_code: ROOM.into(), target_peer: bob_id.clone(), data: body.clone(), quiet: false },
             WsCommand::SendDirectImage { room_code: ROOM.into(), target_peer: bob_id.clone(), data: body.clone() },
             WsCommand::SendChannelDirect {
                 room_code: ROOM.into(), target_peer: bob_id.clone(), channel_id: "c".into(), mention: false, data: body.clone(),

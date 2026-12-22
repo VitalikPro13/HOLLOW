@@ -250,7 +250,8 @@ void main() {
       kNodeFingerprintNew, kNodeKeyReading, kNodeOfferAccepted,
       kNodeOfferDeclined, kNodeLinkProblemLabel, kNodePickFilter,
       kNodePhoneNone, kNodePhoneManage, kNodeRemoveTitle, kNodeRemoveSubtitle,
-      kNodeLimitsNote, kNodeTrustTitle, kNodeTrustBody, kNodeTrustConfirm,
+      kNodeSetupLine, kNodeSetupInfo, kNodeLimitsNote, kNodeHomeWarning,
+      kNodeHomeInfo, kNodeWhoInfo, kNodeOffersInfo, kNodeTrustTitle, kNodeTrustBody, kNodeTrustConfirm,
       kNodeKeyChangedTitle, kNodeKeyChangedBody, kNodeKeyChangedConfirm,
       kNodeWhoTitle, kNodeWhoNoNode, kNodePickTitle, kNodePickBody,
       kNodeOffersTitle, kNodeOfferNotificationBody,
@@ -277,6 +278,42 @@ void main() {
       expect(s.contains('—'), isFalse, reason: s);
       expect(s.contains('–'), isFalse, reason: s);
       expect(RegExp(r':\s').hasMatch(s), isFalse, reason: s);
+    }
+  });
+
+  // The settings pattern of Dec 19: one short line, privacy costs in it.
+  test('every storage node setting line is short and carries its privacy cost',
+      () {
+    for (final s in [
+      kNodeSetupLine, kNodeReadFailedNote, kNodeRemoveSubtitle, kNodeWhoNoNode,
+      kNodeHomeWarning,
+      for (final m in ['none', 'all', 'picked']) nodeWhoSubtitle(m),
+      nodeWhoSubtitle('all', leftOut: 2),
+      for (final v in ['ask', 'always', 'never']) nodeOffersSubtitle(v),
+    ]) {
+      expect(s.length, lessThanOrEqualTo(120), reason: s);
+    }
+    expect(nodeOffersSubtitle('always'), contains('sees your IP address'));
+    for (final shared in [
+      nodeWhoSubtitle('all'),
+      nodeWhoSubtitle('all', leftOut: 1),
+      nodeWhoSubtitle('picked'),
+    ]) {
+      expect(shared, contains("shows them your node's address"));
+    }
+    expect(nodeWhoSubtitle('none'), isNot(contains('address')));
+  });
+
+  test('words behind a storage node "i" still find their row', () {
+    const cases = {
+      'ip address': 'Storage node offers from friends',
+      'big files': 'Who may use my storage node',
+      'home network': 'Test connection',
+      'photos videos': 'Server media limit',
+    };
+    for (final MapEntry(key: q, value: label) in cases.entries) {
+      expect(settingsSearchHits(q, AgeGateMode.desktop).map((h) => h.label),
+          contains(label), reason: q);
     }
   });
 

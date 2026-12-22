@@ -31,7 +31,7 @@ ShowcaseBlock _art() =>
 class _Profiles extends ProfileNotifier {
   @override
   Map<String, storage_api.UserProfile> build() => {
-    _peer: storage_api.UserProfile(
+    _peer: const storage_api.UserProfile(
       peerId: _peer,
       displayName: 'Mira',
       status: 'Painting frames tonight',
@@ -51,7 +51,7 @@ class _Profiles extends ProfileNotifier {
 class _Friends extends FriendsNotifier {
   @override
   Map<String, FriendInfo> build() => {
-    _peer: FriendInfo(
+    _peer: const FriendInfo(
       peerId: _peer,
       status: 'accepted',
       direction: '',

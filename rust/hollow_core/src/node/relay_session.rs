@@ -265,6 +265,9 @@ pub(crate) enum AuthReply {
         /// The oldest app the relay admits ([`client_floor`]); any shape, read strictly.
         #[serde(default)]
         client_floor: Option<serde_json::Value>,
+        /// The relay takes quiet directs (0x0B), which never park for an away device.
+        #[serde(default)]
+        quiet_direct: bool,
     },
     Resumed {
         h: u64,
@@ -278,6 +281,8 @@ pub(crate) enum AuthReply {
         roster_check: bool,
         #[serde(default)]
         client_floor: Option<serde_json::Value>,
+        #[serde(default)]
+        quiet_direct: bool,
     },
     AuthFailed {
         #[serde(default)]
@@ -312,6 +317,12 @@ impl AuthReply {
             }
             _ => None,
         }
+    }
+
+    /// Whether a login or resume says the relay takes quiet directs (0x0B); told on both
+    /// for the same reason as `roster_check`.
+    pub(crate) fn takes_quiet_directs(&self) -> bool {
+        matches!(self, Self::AuthOk { quiet_direct: true, .. } | Self::Resumed { quiet_direct: true, .. })
     }
 
     /// The relay's clock a challenge carries, absent from a relay older than 0.12.1.

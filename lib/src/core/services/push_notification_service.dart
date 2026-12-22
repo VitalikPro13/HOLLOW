@@ -4,6 +4,7 @@ import 'dart:math' show Random;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart' show AppLifecycleState, WidgetsBinding, WidgetsBindingObserver;
 import 'package:firebase_core/firebase_core.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
@@ -14,6 +15,7 @@ import 'package:hollow/src/core/hollow_data_dir.dart';
 import 'package:hollow/src/core/message_preview.dart';
 import 'package:hollow/src/core/models/file_attachment.dart';
 import 'package:hollow/src/core/peer_id_label.dart';
+import 'package:hollow/src/core/services/ios_launch_gate.dart';
 import 'package:hollow/src/core/services/relay_triggers.dart' show kPushNudge;
 import 'package:hollow/src/core/services/unified_push_service.dart';
 import 'package:hollow/src/rust/api/identity.dart' as identity_api;
@@ -410,7 +412,25 @@ Future<void> _firebaseBackgroundHandler(RemoteMessage message) async {
     debugPrint('[HOLLOW-PUSH] FCM data fields: '
         '${message.data.map((k, v) => MapEntry(k, '$v'.length))}');
   }
-  final data = await openFirebaseWake(message.data,
+  await firebaseWake(message.data);
+}
+
+/// One Firebase wake. On iOS the Notification Service Extension shows and
+/// stores every push, and this runs in the app's own process, whose full node
+/// refuses a fetch: the wake adds nothing there, and a database read in it is
+/// one more lock iOS could freeze the app holding (0xdead10cc). So iOS reads
+/// nothing beyond whether an identity is still here.
+@visibleForTesting
+Future<void> firebaseWake(Map<String, dynamic> fields) async {
+  if (_wakeOnIos) {
+    if (!await _identityPresent()) {
+      await forgetPushRegistration();
+      return;
+    }
+    await _pushLog('iOS: the extension shows and stores this push');
+    return;
+  }
+  final data = await openFirebaseWake(fields,
       rustReady: await _initRustForBackground());
   if (data == null) return;
   await handlePushWake(data);
@@ -483,6 +503,10 @@ Future<void> handlePushWake(Map<String, dynamic> data) async {
 
   final sender = data['sender'] as String?;
   if (sender == null || sender.isEmpty) {
+    if (_wakeOnIos) {
+      await _pushLog('No sender in payload, leaving the NSE banner as-is');
+      return;
+    }
     await _pushLog('No sender in payload, showing generic');
     await _showGenericNotification();
     return;
@@ -667,7 +691,8 @@ Future<void> _cancelIosDmApnsBanner(String sender, String personKey) async {
 }
 
 /// Tier 2 DM path: fetch, decrypt and post the ONE populated notification.
-/// True when real content was shown.
+/// True when real content was shown, or the relay answered with nothing this
+/// device does not already have (Rust drops what it held): no banner then.
 Future<bool> _fetchAndShowDmContent(String sender, String personKey,
     String displayName, Uint8List? avatarBytes) async {
   try {
@@ -680,46 +705,48 @@ Future<bool> _fetchAndShowDmContent(String sender, String personKey,
       timeoutSecs: 12,
     );
     await _pushLog('Fetch returned ${messages.length} messages');
-    if (messages.isNotEmpty) {
-      // FIFO, oldest first. Truncate each, then merge with the cached lines
-      // keyed by message_id so an edit replaces rather than stacks.
-      final batch = messages
-          .map((m) => MapEntry(m.messageId, _dmPreviewText(m)))
-          .toList();
-      final texts = await _accumulateLines(personKey, batch);
-
-      // iOS: swap the NSE banner for the populated one (see helper). The
-      // picture is written first, so the gap with no banner stays short.
-      final iosReplace = Platform.isIOS;
-      final picture = (path: await _prepareBannerPicture(avatarBytes));
-      if (iosReplace) {
-        await _cancelIosDmApnsBanner(sender, personKey);
-      }
-
-      // First and only post on the happy path, already populated. No
-      // imagePath: BigPicture is omitted for speed (see _dmPreviewText).
-      await _showNotification(
-        sender: personKey,
-        title: displayName,
-        body: texts.last,
-        lines: texts,
-        avatarBytes: avatarBytes,
-        // iOS content banner is silent (alert already sounded); Android alerts.
-        silent: iosReplace,
-        prepared: picture,
-      );
-      await _pushLog(
-          'Populated notification shown with ${texts.length} line(s)');
+    if (messages.isEmpty) {
+      await _pushLog('Nothing new behind the wake, no banner');
       return true;
     }
+    // FIFO, oldest first. Truncate each, then merge with the cached lines
+    // keyed by message_id so an edit replaces rather than stacks.
+    final batch = messages
+        .map((m) => MapEntry(m.messageId, _dmPreviewText(m)))
+        .toList();
+    final texts = await _accumulateLines(personKey, batch);
+
+    // iOS: swap the NSE banner for the populated one (see helper). The
+    // picture is written first, so the gap with no banner stays short.
+    final iosReplace = Platform.isIOS;
+    final picture = (path: await _prepareBannerPicture(avatarBytes));
+    if (iosReplace) {
+      await _cancelIosDmApnsBanner(sender, personKey);
+    }
+
+    // First and only post on the happy path, already populated. No
+    // imagePath: BigPicture is omitted for speed (see _dmPreviewText).
+    await _showNotification(
+      sender: personKey,
+      title: displayName,
+      body: texts.last,
+      lines: texts,
+      avatarBytes: avatarBytes,
+      // iOS content banner is silent (alert already sounded); Android alerts.
+      silent: iosReplace,
+      prepared: picture,
+    );
+    await _pushLog(
+        'Populated notification shown with ${texts.length} line(s)');
+    return true;
   } catch (e) {
     await _pushLog('Fetch FAILED: $e');
   }
   return false;
 }
 
-/// Fallback for when no real content could be shown: the fetch failed, was
-/// empty, timed out, or Rust never initialized.
+/// Fallback for when no real content could be shown: the fetch failed or
+/// Rust never initialized.
 ///
 /// iOS posts NOTHING. The NSE has already shown a name+avatar banner from the
 /// same push, and a second entry would break the single-banner guarantee; the
@@ -738,10 +765,10 @@ Future<void> _showDmFallbackIfNeeded(bool contentShown, String sender,
     return;
   }
   if (known == null) {
-    if (!Platform.isIOS) await _showGenericNotification();
+    if (!_wakeOnIos) await _showGenericNotification();
     return;
   }
-  if (!Platform.isIOS) {
+  if (!_wakeOnIos) {
     await _showNotification(
       sender: personKey,
       title: displayName,
@@ -767,6 +794,14 @@ Future<bool?> _pushSenderKnown(String sender, String? server) async {
   }
 }
 
+/// Where a push wake's isolate resolves its data root.
+@visibleForTesting
+Future<void> Function() pushWakeDataDirInit = initHollowDataDir;
+
+/// The wake runs on iOS, where the Notification Service Extension has already
+/// posted this push's banner: the app may only replace it with fetched content.
+bool get _wakeOnIos => defaultTargetPlatform == TargetPlatform.iOS;
+
 /// Logged only once the wake is known to be for a live identity.
 Object? _rustInitError;
 
@@ -777,7 +812,9 @@ Object? _rustInitError;
 /// aborting is why every push after the first degraded to a bare peer id.
 Future<bool> _initRustForBackground() async {
   try {
-    await initHollowDataDir();
+    // An iOS wake runs in the app's isolate, whose root is the App Group copy;
+    // resolving again would pick the private folder the extension cannot read.
+    if (!hollowDataDirResolved) await pushWakeDataDirInit();
 
     if (!_rustInitializedInIsolate) {
       try {
@@ -890,16 +927,14 @@ Future<bool> _waitForLiveChannelArrival(String serverId, String channelId) async
 }
 
 // Channel push payload: {type: channel_wake, sender, server, channel,
-// mention}. The relay already filtered against the registered push prefs; the
-// LOCAL effective level is re-checked because relay prefs can be stale, then
-// the buffered channel ciphertext is fetched and decrypted via the server
-// room.
+// mention}. The buffered channel ciphertext is fetched and decrypted via the
+// server room, which holds the posts of every channel: each channel with new ones
+// this phone's settings show gets a banner of its own.
 Future<void> _handleChannelWake(
     Map<String, dynamic> data, bool rustReady) async {
   final sender = data['sender'] as String? ?? '';
   final server = data['server'] as String? ?? '';
   final channel = data['channel'] as String? ?? '';
-  final mention = data['mention'] == '1';
   if (server.isEmpty) {
     await _pushLog('channel_wake: no server in payload — ignored');
     return;
@@ -917,16 +952,10 @@ Future<void> _handleChannelWake(
     }
     (serverName, channelName, notifLevel, ageRestricted) = meta;
   }
-  // The sender's mention flag may skip work (a mentions-only channel with no
-  // mention claimed), never add a banner: Rust judges mentions on the posts.
-  if (notifLevel == 'nothing' || (notifLevel == 'mentions' && !mention)) {
-    // Muted locally, so the relay-side prefs were stale. An Android data push
-    // is invisible unless we post, and the iOS NSE applies the same check on
-    // its side.
-    await _pushLog(
-        'channel_wake: muted locally (level=$notifLevel mention=$mention) — dropped');
-    return;
-  }
+  // A channel muted here (the relay's filters were stale) ends nothing: one push
+  // stands in for every post the relay held in this server, so the fetch still
+  // looks at the other channels. Rust drops the posts each channel's setting
+  // hides and judges mentions on the posts, never on the sender's flag.
 
   bool liveNodeHandled = false;
   if (rustReady && Platform.isAndroid) {
@@ -937,9 +966,10 @@ Future<void> _handleChannelWake(
     // the fetch node cannot run while the full node is registered.
   }
 
-  var byChannel = <String, List<network_api.FetchedMessage>>{};
+  // Null until a fetch answered.
+  ({Map<String, List<network_api.FetchedMessage>> byChannel, bool unread})? fetched;
   if (rustReady && !liveNodeHandled) {
-    byChannel = await _fetchChannelWakeMessages(sender, server);
+    fetched = await _fetchChannelWakeMessages(sender, server);
   }
 
   // One getPushProfile per sender for the whole wake, shared by the posting
@@ -947,7 +977,7 @@ Future<void> _handleChannelWake(
   final profileNames = <String, String>{};
 
   final posted = await _postChannelWakeBanners(
-    byChannel: byChannel,
+    byChannel: fetched?.byChannel ?? const {},
     server: server,
     channel: channel,
     serverName: serverName,
@@ -960,8 +990,26 @@ Future<void> _handleChannelWake(
   if (!posted && ageRestricted) {
     await _pushLog('channel_wake: nothing read of an age-restricted or unread server, no banner');
   }
+  if (fetched != null && fetched.unread) {
+    // Beside the banners that just sounded, so it makes no sound of its own.
+    if ((posted || !ageRestricted) && !_wakeOnIos) {
+      await _showChannelNotification(
+        server: server,
+        channel: _kNoChannel,
+        title: _channelWakeBannerTitle(serverName, ''),
+        body: 'New channel messages',
+        silent: posted,
+      );
+      await _pushLog('channel_wake: more posts this phone could not read');
+    }
+  } else if (fetched != null && fetched.byChannel.isEmpty) {
+    await _pushLog('channel_wake: nothing new behind the wake, no banner');
+  }
   if (channelWakeShowsFallback(
-      posted: posted, ageRestricted: ageRestricted, notifLevel: notifLevel)) {
+      fetched: fetched != null,
+      posted: posted,
+      ageRestricted: ageRestricted,
+      notifLevel: notifLevel)) {
     await _showChannelWakeFallback(
       sender: sender,
       server: server,
@@ -974,16 +1022,18 @@ Future<void> _handleChannelWake(
   await _pushLog('Handler complete');
 }
 
-/// Whether a channel wake ends in the generic banner: a mentions-only channel shows
-/// only mentions we read ourselves, an empty wake has nothing to read, and nothing
-/// read of an 18+ server shows nothing at all.
+/// Whether a channel wake ends in the generic banner: only when no fetch answered
+/// ([fetched]), since Rust fails a fetch that met anything it could not read and an
+/// empty answer is nothing new. A mentions-only channel shows only mentions we read
+/// ourselves, and nothing read of an 18+ server shows nothing at all.
 @visibleForTesting
 bool channelWakeShowsFallback({
+  required bool fetched,
   required bool posted,
   required bool ageRestricted,
   required String notifLevel,
 }) =>
-    !posted && !ageRestricted && notifLevel == 'all';
+    !fetched && !posted && !ageRestricted && notifLevel == 'all';
 
 /// A channel wake's meta when Rust is not up or cannot read it: counted as
 /// age-restricted, so no banner names a server this phone may hide (the NSE
@@ -1037,10 +1087,13 @@ Future<(bool, bool)> _tryLiveChannelNudge(String server, String channel) async {
 
 /// Tier 2: fetches and decrypts the buffered channel ciphertext. The relay
 /// replays the whole server-room buffer, so one wake often yields messages for
-/// SEVERAL channels, grouped here per channel id.
-Future<Map<String, List<network_api.FetchedMessage>>>
+/// SEVERAL channels, grouped here per channel id. Null when the fetch failed, which
+/// may hide a new post; empty when it found nothing new. `unread`: posts Rust could
+/// not read came beside the ones it did, its last entry, which names no channel.
+Future<({Map<String, List<network_api.FetchedMessage>> byChannel, bool unread})?>
     _fetchChannelWakeMessages(String sender, String server) async {
   final byChannel = <String, List<network_api.FetchedMessage>>{};
+  var unread = false;
   try {
     final messages = await network_api.startFetchNode(
       senderPeerId: sender.isEmpty ? server : sender,
@@ -1050,13 +1103,18 @@ Future<Map<String, List<network_api.FetchedMessage>>>
     await _pushLog('channel fetch returned ${messages.length} message(s)');
     for (final m in messages) {
       final cid = m.channelId;
-      if (cid == null || m.serverId != server) continue;
+      if (m.serverId != server) continue;
+      if (cid == null) {
+        unread = true;
+        continue;
+      }
       byChannel.putIfAbsent(cid, () => []).add(m);
     }
   } catch (e) {
     await _pushLog('channel fetch FAILED: $e');
+    return null;
   }
-  return byChannel;
+  return (byChannel: byChannel, unread: unread);
 }
 
 /// Display name for [peerId] with a per-wake [cache], falling back to the
@@ -1176,8 +1234,8 @@ Future<bool> _postChannelWakeBanners({
   return posted;
 }
 
-/// Fallback with no decrypted content (fetch failed, stale MLS epoch, an
-/// Olm-legacy server). iOS leaves the NSE banner standing; Android is the only
+/// Fallback with no decrypted content (fetch failed, stale MLS epoch, a post its
+/// sender had no group to encrypt with). iOS leaves the NSE banner standing; Android is the only
 /// banner source, so it posts a name-only line, and only for a sender who is a
 /// member of the server (K3). With nothing read it never claims a mention.
 Future<void> _showChannelWakeFallback({
@@ -1188,7 +1246,7 @@ Future<void> _showChannelWakeFallback({
   required String channelName,
   required Map<String, String> profileNames,
 }) async {
-  if (Platform.isIOS) {
+  if (_wakeOnIos) {
     await _pushLog('channel_wake: no content — leaving NSE banner as-is');
     return;
   }
@@ -1210,6 +1268,10 @@ Future<void> _showChannelWakeFallback({
   );
   await _pushLog('channel_wake: fallback notification shown');
 }
+
+/// The channel of a banner that says only that a server has new posts: its tap just
+/// opens the app.
+const _kNoChannel = '';
 
 /// Line-cache key for a channel's accumulated notification lines.
 String _channelLineKey(String server, String channel) => 'ch:$server:$channel';
@@ -1673,11 +1735,20 @@ Future<void> _showChannelNotification({
 }
 
 /// Dismisses the OS notification for a channel and clears its accumulated
-/// lines. Drops the channel group summary when no channel banners remain.
+/// lines, with the server's banner that names no channel. Drops the channel group
+/// summary when no channel banners remain.
 Future<void> dismissChannelNotification(String server, String channel) async {
   await clearNotificationLines(_channelLineKey(server, channel));
   final plugin = FlutterLocalNotificationsPlugin();
   await plugin.cancel(_channelNotifId(server, channel));
+  await plugin.cancel(_channelNotifId(server, _kNoChannel));
+  if (_wakeOnIos) {
+    // The extension's own: one that also told of another channel stays through later
+    // wakes, so reading the channel is what ends it.
+    try {
+      await removeIosThreadBanners({iosChannelThread(server, channel)});
+    } catch (_) {}
+  }
   if (!Platform.isAndroid) return;
   try {
     final android = plugin.resolvePlatformSpecificImplementation<
@@ -1802,20 +1873,103 @@ class PushNotificationService {
     }
   }
 
+  /// FCM message ids of the taps already routed: on iOS one tap can come both
+  /// from firebase and from the app's own copy ([deliverHeldIosTaps]).
+  static final _routedTaps = <String>{};
+  static const _routedTapsCap = 64;
+
   /// Routes an FCM tap (a banner tapped while backgrounded or at cold start)
   /// to the right chat, based on the push type.
   static Future<void> _deliverFromRemote(RemoteMessage? message) async {
     if (message == null) return;
+    await _deliverTap(message.messageId, message.data);
+  }
+
+  @visibleForTesting
+  static Future<void> debugDeliverRemoteTap(RemoteMessage message) =>
+      _deliverFromRemote(message);
+
+  /// iOS: the banner taps AppDelegate kept, routed through the same path.
+  /// firebase_messaging hands a tap to Dart through a one-slot buffer that a
+  /// foreground push displaces while the app is held behind the screen or
+  /// booting, and never reports a tap on the push that launched the process.
+  @visibleForTesting
+  static Future<void> deliverHeldIosTaps() async {
+    if (defaultTargetPlatform != TargetPlatform.iOS) return;
+    List<Object?>? taps;
+    try {
+      taps = await const MethodChannel(
+        IosLaunchGate.channelName,
+      ).invokeListMethod<Object?>('takeTaps');
+    } catch (_) {
+      return;
+    }
+    for (final tap in taps ?? const <Object?>[]) {
+      if (tap is! Map) continue;
+      // A banner the app posted itself carries the route it was given: no
+      // wake to open, nothing firebase saw. AppDelegate sends exactly these
+      // keys for one; anything more is a remote push wearing the marker.
+      if (tap['local'] == '1' &&
+          tap.keys.every((k) => k == 'local' || k == 'payload')) {
+        final payload = tap['payload'];
+        _deliverOpenChat(payload is String ? payload : null);
+        continue;
+      }
+      String? id;
+      final fields = <String, dynamic>{};
+      for (final e in tap.entries) {
+        final key = e.key, value = e.value;
+        if (key is! String || value is! String) continue;
+        if (key == 'gcm.message_id') {
+          id = value;
+        } else if (!key.startsWith('gcm.') && !key.startsWith('google.')) {
+          fields[key] = value;
+        }
+      }
+      await _deliverTap(id, fields);
+    }
+  }
+
+  /// iOS: AppDelegate says a tap is waiting when it keeps one. With scenes iOS
+  /// reports a tap after the scene is active, past the resume-time ask.
+  @visibleForTesting
+  static void listenForIosTapNudges() {
+    const MethodChannel(IosLaunchGate.channelName).setMethodCallHandler((
+      call,
+    ) async {
+      if (call.method == 'tapsWaiting') await deliverHeldIosTaps();
+      return null;
+    });
+  }
+
+  static Future<void> _deliverTap(
+      String? messageId, Map<String, dynamic> fields) async {
+    if (messageId != null && messageId.isNotEmpty) {
+      if (!_routedTaps.add(messageId)) return;
+      if (_routedTaps.length > _routedTapsCap) {
+        _routedTaps.remove(_routedTaps.first);
+      }
+    }
     // A sealed wake is opened here too; one we cannot open just opens the app.
-    final data =
-        await openFirebaseWake(message.data, rustReady: true, tap: true);
+    final data = await openFirebaseWake(fields, rustReady: true, tap: true);
     if (data == null) return;
     if (data['type'] == 'channel_wake') {
       _deliverOpenChannel(data['server'] as String? ?? '',
-          data['channel'] as String? ?? '');
+          _bannerChannel(fields) ?? data['channel'] as String? ?? '');
       return;
     }
     _deliverOpenChat(data['sender'] as String?);
+  }
+
+  /// iOS: the channel the extension's banner led with, when it was not the one
+  /// the wake names (a mention in another channel of that server). The extension
+  /// strips the key from every push it does not set it on; one pushed so that the
+  /// extension never ran can still carry it, and picks among the channels of that
+  /// server this person may see, no more (`_openChannelFromPush`).
+  static String? _bannerChannel(Map<String, dynamic> fields) {
+    if (defaultTargetPlatform != TargetPlatform.iOS) return null;
+    final channel = fields['banner_channel'];
+    return channel is String && channel.isNotEmpty ? channel : null;
   }
 
   Future<void> initialize() async {
@@ -1841,15 +1995,16 @@ class PushNotificationService {
     }
 
     try {
+      // A banner tapped while the app was away opens its chat. Listened first:
+      // the next line delivers what iOS queued while the app waited behind the
+      // screen (main.dart), a tap included, and a stream drops unheard events.
+      FirebaseMessaging.onMessageOpenedApp.listen(_deliverFromRemote);
+
       FirebaseMessaging.onBackgroundMessage(_firebaseBackgroundHandler);
 
       await _requestPermissionAndToken();
 
       FirebaseMessaging.onMessage.listen(_handleForegroundMessage);
-
-      // A banner tapped while the app was in the background: bring the user
-      // straight to the sender's chat or channel.
-      FirebaseMessaging.onMessageOpenedApp.listen(_deliverFromRemote);
 
       _messaging.onTokenRefresh.listen((newToken) {
         _currentToken = newToken;
@@ -1860,6 +2015,11 @@ class PushNotificationService {
       await requestMobileNotificationPermission();
     }
     await _deliverColdStartTaps();
+    if (Platform.isIOS) {
+      listenForIosTapNudges();
+      await deliverHeldIosTaps();
+      WidgetsBinding.instance.addObserver(_HeldTapsOnResume());
+    }
 
     debugPrint('[HOLLOW-PUSH] Push notification service initialized');
   }
@@ -1994,6 +2154,16 @@ class PushNotificationService {
   Future<void> reregisterToken() async {
     if (_currentToken != null) {
       _registerTokenWithRelay(_currentToken!);
+    }
+  }
+}
+
+/// Every return to the screen routes the taps iOS reported while away.
+class _HeldTapsOnResume with WidgetsBindingObserver {
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      PushNotificationService.deliverHeldIosTaps().catchError((_) {});
     }
   }
 }

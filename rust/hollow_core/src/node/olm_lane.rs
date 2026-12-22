@@ -19,6 +19,9 @@ pub(crate) enum NoSession {
     Queue,
     /// Lose it: a live signal that means nothing once late.
     Drop,
+    /// As `Drop`, for a note its device may miss without harm (`NodeHealth`): it leaves
+    /// quiet, so a device that went away since we saw it is not woken for it.
+    DropQuiet,
     /// Park it without encrypting it now: an Olm frame held back because the save of
     /// the session that encrypted it did not land. A live signal is lost instead.
     Park,
@@ -31,6 +34,13 @@ pub(crate) enum NoSession {
 
 /// Between two key requests a [`NoSession::Reach`] carry sends through its pinned room.
 pub(crate) const PINNED_KEY_REQUEST_GAP: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Where a quiet pinned key request stamps its gap: apart from the device's own stamp,
+/// since the relay drops a quiet one for an away device and a durable carry's request
+/// right after must still go. Never a peer id (those are hex).
+fn quiet_key_request(device: &str) -> String {
+    format!("~quiet:{device}")
+}
 
 /// How long the sealing stage waits for the session save an Olm frame needs before it
 /// keeps the frame back.
@@ -288,8 +298,44 @@ pub(crate) fn carried_json(msg: &HavenMessage) -> Option<String> {
 }
 
 /// Most envelopes parked for one device: a device that never answers a key exchange
-/// must not grow the queue forever.
-const QUEUE_CAP: usize = 256;
+/// must not grow the queue forever. Our own DM copies for a friend away ride this queue
+/// too, so it holds a real backlog (256 dropped copies of a 300-DM absence); the total
+/// caps below are what bound memory.
+pub(crate) const QUEUE_CAP: usize = 2048;
+
+/// Most envelopes the whole resend queue keeps, and their bytes; past either the
+/// identity holding the most gives up its oldest (`bound_queue`).
+const QUEUE_TOTAL_CAP: usize = 8192;
+const QUEUE_BYTES_CAP: usize = 32 * 1024 * 1024;
+
+/// Keep the resend queue bounded after `device`'s entry grew: its own cap first, then
+/// the whole queue's, so no one identity's backlog (devices are free) pushes out
+/// another's.
+pub(crate) fn bound_queue(pending_messages: &mut HashMap<String, Vec<String>>, device: &str) {
+    if let Some(queue) = pending_messages.get_mut(device)
+        && queue.len() > QUEUE_CAP
+    {
+        let over = queue.len() - QUEUE_CAP;
+        queue.drain(..over);
+        hollow_log!("[HOLLOW-CRYPTO] The resend queue for {device} is full: {over} oldest lost");
+    }
+    let mut count: usize = pending_messages.values().map(Vec::len).sum();
+    let mut bytes: usize = pending_messages.values().flatten().map(String::len).sum();
+    while count > QUEUE_TOTAL_CAP || bytes > QUEUE_BYTES_CAP {
+        let weights = pending_messages.iter().map(|(d, q)| (d, q.iter().map(String::len).sum()));
+        let Some(heavy) = heaviest(weights) else { break };
+        let Some(queue) = pending_messages.get_mut(&heavy) else { break };
+        if !queue.is_empty() {
+            let gone = queue.remove(0);
+            count -= 1;
+            bytes -= gone.len();
+            hollow_log!("[HOLLOW-CRYPTO] The resend queue is full: one frame for {heavy} is lost");
+        }
+        if queue.is_empty() {
+            pending_messages.remove(&heavy);
+        }
+    }
+}
 
 tokio::task_local! {
     /// The node's carried frames that hold a wire slot and have not been delivered.
@@ -332,9 +378,150 @@ impl Waiting {
     }
 }
 
-/// Run a node loop with its own book of waiting carried frames ([`encrypt_in_turn`]).
+/// Run a node loop with its own book of waiting carried frames ([`encrypt_in_turn`])
+/// and of routes for frames that wait in its resend queue ([`RouteBook`]).
 pub(crate) fn with_carry_book<F: std::future::Future>(loop_: F) -> impl std::future::Future<Output = F::Output> {
-    WAITING.scope(RefCell::new(Waiting::default()), loop_)
+    WAITING.scope(RefCell::new(Waiting::default()), ROUTES.scope(RefCell::new(RouteBook::default()), loop_))
+}
+
+tokio::task_local! {
+    /// The node's frames that wait for a route: pinned rooms of parked carries, and
+    /// frames that found no room to the device when they were due.
+    static ROUTES: RefCell<RouteBook>;
+}
+
+/// Most entries of each kind a [`RouteBook`] keeps; past it the device with the most
+/// gives up its oldest, so no one peer's backlog pushes out another's.
+const ROUTE_ENTRIES_CAP: usize = 4096;
+
+/// Most bytes of held frames a [`RouteBook`] keeps, evicted the same way.
+const HELD_BYTES_CAP: usize = 16 * 1024 * 1024;
+
+/// What a node keeps so a frame waiting in its resend queue is never lost for want of
+/// a room: the room a carry pinned (a hidden peer's server room, an offline device's
+/// inbox) is lost when the carry parks for a key exchange, and a frame due for a device
+/// we share no room with yet (a key bundle that beat the room's presence) has nowhere
+/// to go. Pins go out with the frame; held frames go back into the queue drain.
+#[derive(Default)]
+struct RouteBook {
+    /// Per device: the frame's digest, its room, and whether it leaves quiet there.
+    pins: HashMap<String, VecDeque<([u8; 32], String, bool)>>,
+    pin_count: usize,
+    held: HashMap<String, VecDeque<String>>,
+    held_count: usize,
+    held_bytes: usize,
+}
+
+fn frame_digest(json: &str) -> [u8; 32] {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(json.as_bytes()).into()
+}
+
+/// Of `(device, weight)`, the heaviest device of the IDENTITY whose devices weigh the
+/// most (fair eviction: devices are free, so a share is an identity's).
+fn heaviest<'a>(weights: impl Iterator<Item = (&'a String, usize)>) -> Option<String> {
+    let weights: Vec<(&String, String, usize)> = weights.map(|(d, w)| (d, super::resolver::resolve(d), w)).collect();
+    let mut by_identity: HashMap<&str, usize> = HashMap::new();
+    for (_, identity, w) in &weights {
+        *by_identity.entry(identity.as_str()).or_default() += w;
+    }
+    let identity = by_identity.into_iter().max_by_key(|(id, w)| (*w, std::cmp::Reverse(*id)))?.0;
+    weights
+        .iter()
+        .filter(|(_, id, _)| id == identity)
+        .max_by_key(|(d, _, w)| (*w, std::cmp::Reverse(*d)))
+        .map(|(d, _, _)| (*d).clone())
+}
+
+impl RouteBook {
+    fn pin(&mut self, device: &str, json: &str, room: &str, quiet: bool) {
+        let digest = frame_digest(json);
+        let queue = self.pins.entry(device.to_string()).or_default();
+        if queue.iter().any(|(d, r, _)| *d == digest && r == room) {
+            return;
+        }
+        queue.push_back((digest, room.to_string(), quiet));
+        self.pin_count += 1;
+        while self.pin_count > ROUTE_ENTRIES_CAP {
+            let Some(device) = heaviest(self.pins.iter().map(|(d, q)| (d, q.len()))) else { break };
+            self.take_pin_at(&device, 0);
+        }
+    }
+
+    fn pinned(&self, device: &str, json: &str) -> Option<usize> {
+        let digest = frame_digest(json);
+        self.pins.get(device)?.iter().position(|(d, _, _)| *d == digest)
+    }
+
+    fn take_pin_at(&mut self, device: &str, at: usize) -> Option<(String, bool)> {
+        let queue = self.pins.get_mut(device)?;
+        let (_, room, quiet) = queue.remove(at)?;
+        self.pin_count -= 1;
+        if queue.is_empty() {
+            self.pins.remove(device);
+        }
+        Some((room, quiet))
+    }
+
+    fn hold(&mut self, device: &str, json: &str) {
+        self.held.entry(device.to_string()).or_default().push_back(json.to_string());
+        self.held_count += 1;
+        self.held_bytes += json.len();
+        while self.held_count > ROUTE_ENTRIES_CAP || self.held_bytes > HELD_BYTES_CAP {
+            let Some(device) = heaviest(self.held.iter().map(|(d, q)| (d, q.iter().map(String::len).sum()))) else { break };
+            let Some(queue) = self.held.get_mut(&device) else { break };
+            if let Some(gone) = queue.pop_front() {
+                self.held_count -= 1;
+                self.held_bytes -= gone.len();
+                hollow_log!("[HOLLOW-CRYPTO] The frames waiting for a route are full: one for {device} is lost");
+            }
+            if queue.is_empty() {
+                self.held.remove(&device);
+            }
+        }
+    }
+
+    fn take_held(&mut self, device: &str) -> Vec<String> {
+        let Some(queue) = self.held.remove(device) else { return Vec::new() };
+        self.held_count -= queue.len();
+        self.held_bytes -= queue.iter().map(String::len).sum::<usize>();
+        queue.into()
+    }
+}
+
+/// Remember that the carry `json` to `device`, parked for want of a session, was pinned
+/// to `room`, and whether it leaves there quiet (`OlmFrame::direct_as`).
+pub(crate) fn pin_parked(device: &str, json: &str, room: &str, quiet: bool) {
+    let _ = ROUTES.try_with(|book| book.borrow_mut().pin(device, json, room, quiet));
+}
+
+/// Whether a parked frame to `device` carries a pinned room.
+pub(crate) fn has_pin(device: &str, json: &str) -> bool {
+    ROUTES.try_with(|book| book.borrow().pinned(device, json).is_some()).unwrap_or(false)
+}
+
+/// The room a parked frame to `device` was pinned to and whether it leaves there quiet,
+/// given up as it is sent.
+pub(crate) fn take_pin(device: &str, json: &str) -> Option<(String, bool)> {
+    ROUTES
+        .try_with(|book| {
+            let mut book = book.borrow_mut();
+            let at = book.pinned(device, json)?;
+            book.take_pin_at(device, at)
+        })
+        .ok()
+        .flatten()
+}
+
+/// Keep a frame due for `device` with no room to send it in, unencrypted, for the next
+/// drain of its resend queue. False when no book runs here (the frame is lost).
+pub(crate) fn hold_unrouted(device: &str, json: &str) -> bool {
+    ROUTES.try_with(|book| book.borrow_mut().hold(device, json)).is_ok()
+}
+
+/// The frames held for `device` by [`hold_unrouted`], oldest first, taken out.
+pub(crate) fn take_held(device: &str) -> Vec<String> {
+    ROUTES.try_with(|book| book.borrow_mut().take_held(device)).unwrap_or_default()
 }
 
 /// Olm-encrypt a direct frame to `device` after the carried frames queued for it
@@ -420,6 +607,9 @@ impl<'a> OlmLane<'a> {
             let live = serde_json::from_str::<MessageEnvelope>(json).is_ok_and(|env| env.live_only());
             if !live && !self.pending_messages.get(device).is_some_and(|queue| queue.iter().any(|q| q == json)) {
                 self.park(device, json);
+                if let Some(room) = room {
+                    pin_parked(device, json, room, false);
+                }
             }
             return Vec::new();
         }
@@ -430,36 +620,53 @@ impl<'a> OlmLane<'a> {
         let online = super::crypto_handler::send_room_for_peer(self.ws_room_peers, device);
         let pinned = room.map(str::to_string);
         let room = pinned.clone().or(online.clone());
+        // A reach into a pinned room may find the device away; a live-only carry parked
+        // there would be dropped unread when it comes back, and its deposit would wake a
+        // phone for nothing.
+        let quiet = matches!(no_session, NoSession::Reach | NoSession::DropQuiet)
+            && serde_json::from_str::<MessageEnvelope>(json).is_ok_and(|env| env.live_only());
         if self.olm.has_session(device)
             && let Some(room) = room
         {
             match sealed.map_or_else(|| self.olm.encrypt(device, json.as_bytes()), Ok) {
                 Ok((msg_type, ciphertext)) => {
                     let frame = super::crypto_handler::olm_frame(self.olm, self.crypto_store, device, msg_type, &ciphertext, json);
-                    return vec![frame.direct(room)];
+                    return vec![frame.direct_as(room, quiet)];
                 }
                 Err(e) => hollow_log!("[HOLLOW-CRYPTO] Olm lane encrypt to {device} failed: {e}"),
             }
         }
-        if no_session == NoSession::Drop {
+        // A parked carry keeps its pinned room for its drain (a device the relay hides
+        // from us has no other route).
+        let drops = matches!(no_session, NoSession::Drop | NoSession::DropQuiet);
+        if !drops
+            && let Some(pin) = &pinned
+        {
+            pin_parked(device, json, pin, quiet);
+        }
+        if drops {
             return Vec::new();
         }
         self.park(device, json);
         let since = self.key_request_in_flight.get(device).map(|t| t.elapsed());
         let fresh = since.is_some_and(|t| t < std::time::Duration::from_secs(10));
+        let in_gap = |since: Option<std::time::Duration>| since.is_some_and(|t| t < PINNED_KEY_REQUEST_GAP);
+        let gapped = in_gap(since) || (quiet && in_gap(self.key_request_in_flight.get(&quiet_key_request(device)).map(|t| t.elapsed())));
         let key_room = match (online, pinned) {
-            (Some(room), _) => Some(room),
-            (None, Some(room)) if no_session == NoSession::Reach && since.is_none_or(|t| t >= PINNED_KEY_REQUEST_GAP) => Some(room),
+            (Some(room), _) => Some((room, false)),
+            (None, Some(room)) if no_session == NoSession::Reach && !gapped => Some((room, quiet)),
             _ => None,
         };
         match key_room {
-            Some(room) if !fresh && !self.olm.has_session(device) => {
-                self.key_request_in_flight.insert(device.to_string(), Instant::now());
+            Some((room, quiet)) if !fresh && !self.olm.has_session(device) => {
+                let stamp = if quiet { quiet_key_request(device) } else { device.to_string() };
+                self.key_request_in_flight.insert(stamp, Instant::now());
                 let request = super::crypto_handler::signed_key_request(self.device_keypair, self.device_peer_id, device);
                 vec![WsCommand::SendDirect {
                     room_code: room,
                     target_peer: device.to_string(),
                     data: serde_json::to_vec(&request).unwrap_or_default(),
+                    quiet,
                 }]
             }
             _ => Vec::new(),
@@ -467,11 +674,8 @@ impl<'a> OlmLane<'a> {
     }
 
     fn park(&mut self, device: &str, json: &str) {
-        let queue = self.pending_messages.entry(device.to_string()).or_default();
-        queue.push(json.to_string());
-        if queue.len() > QUEUE_CAP {
-            queue.remove(0);
-        }
+        self.pending_messages.entry(device.to_string()).or_default().push(json.to_string());
+        bound_queue(self.pending_messages, device);
     }
 }
 
@@ -544,16 +748,77 @@ mod tests {
         let (mut pending, mut in_flight) = (HashMap::new(), HashMap::new());
         let kp = NativeKeypair::from_secret_bytes(&[7u8; 32]);
         let me = kp.peer_id();
-        let json = carried_json(&HavenMessage::StatusUpdate { status: "x".into() }).unwrap();
+        let live = carried_json(&HavenMessage::StatusUpdate { status: "x".into() }).unwrap();
+        let durable = carried_json(&HavenMessage::CrdtOpBroadcast { server_id: "srv".into(), op_json: "{}".into() }).unwrap();
         let mut lane = OlmLane::new(&mut olm, &store, &peers, &mut pending, &mut in_flight, &kp, &me);
         let key_requests = |out: &[WsCommand]| out.iter().filter(|c| matches!(c, WsCommand::SendDirect { room_code, target_peer, .. } if room_code == "srv" && target_peer == "bob")).count();
-        assert_eq!(key_requests(&lane.deliver("bob", Some("srv"), &json, NoSession::Queue, None)), 0, "a queued carry with no route asks nobody");
-        assert_eq!(key_requests(&lane.deliver("bob", Some("srv"), &json, NoSession::Reach, None)), 1, "a reach carry asks through its pinned room");
-        lane.key_request_in_flight.insert("bob".into(), Instant::now() - std::time::Duration::from_secs(60));
-        assert_eq!(key_requests(&lane.deliver("bob", Some("srv"), &json, NoSession::Reach, None)), 0, "not again within the gap");
-        lane.key_request_in_flight.insert("bob".into(), Instant::now() - PINNED_KEY_REQUEST_GAP - std::time::Duration::from_secs(1));
-        assert_eq!(key_requests(&lane.deliver("bob", Some("srv"), &json, NoSession::Reach, None)), 1, "again once the gap passed");
-        assert_eq!(key_requests(&lane.deliver("carol", None, &json, NoSession::Reach, None)), 0, "nothing pinned, nothing reached");
+        // A quiet (live-only) request keeps its gap under its own stamp.
+        for (json, stamp) in [(&live, quiet_key_request("bob")), (&durable, "bob".to_string())] {
+            lane.key_request_in_flight.clear();
+            assert_eq!(key_requests(&lane.deliver("bob", Some("srv"), json, NoSession::Queue, None)), 0, "a queued carry with no route asks nobody");
+            assert_eq!(key_requests(&lane.deliver("bob", Some("srv"), json, NoSession::Reach, None)), 1, "a reach carry asks through its pinned room");
+            lane.key_request_in_flight.insert(stamp.clone(), Instant::now() - std::time::Duration::from_secs(60));
+            assert_eq!(key_requests(&lane.deliver("bob", Some("srv"), json, NoSession::Reach, None)), 0, "not again within the gap");
+            lane.key_request_in_flight.insert(stamp, Instant::now() - PINNED_KEY_REQUEST_GAP - std::time::Duration::from_secs(1));
+            assert_eq!(key_requests(&lane.deliver("bob", Some("srv"), json, NoSession::Reach, None)), 1, "again once the gap passed");
+            assert_eq!(key_requests(&lane.deliver("carol", None, json, NoSession::Reach, None)), 0, "nothing pinned, nothing reached");
+        }
+    }
+
+    /// x2-wakes: a live-only carry reaching through a pinned room (the HOL-SEC-286 ask)
+    /// goes quiet, frame and key request alike: a parked copy is dropped unread and its
+    /// deposit only wakes a phone. A durable reach (the owner's notice) and an ordinary
+    /// carry stay ordinary directs.
+    #[tokio::test]
+    async fn only_a_live_only_reach_carry_goes_quiet() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let path = tmp.path().join("lane.db").to_string_lossy().into_owned();
+        let store = CryptoStore::open(path, "6e".repeat(32)).unwrap();
+        let peers = WsRoomPeers::default();
+        let (mut pending, mut in_flight) = (HashMap::new(), HashMap::new());
+        let kp = NativeKeypair::from_secret_bytes(&[8u8; 32]);
+        let me = kp.peer_id();
+        let live = carried_json(&HavenMessage::StatusUpdate { status: "x".into() }).unwrap();
+        let durable = carried_json(&HavenMessage::CrdtOpBroadcast { server_id: "srv".into(), op_json: "{}".into() }).unwrap();
+        assert!(serde_json::from_str::<MessageEnvelope>(&live).unwrap().live_only());
+        assert!(!serde_json::from_str::<MessageEnvelope>(&durable).unwrap().live_only());
+        let quiet_of = |out: &[WsCommand]| -> Vec<bool> {
+            out.iter()
+                .filter_map(|c| match c {
+                    WsCommand::SendDirect { quiet, .. } => Some(*quiet),
+                    WsCommand::AfterSave { frame, .. } => match frame.as_ref() {
+                        WsCommand::SendDirect { quiet, .. } => Some(*quiet),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect()
+        };
+        // No session: the key request through the pinned room.
+        let mut olm = OlmManager::new();
+        {
+            let mut lane = OlmLane::new(&mut olm, &store, &peers, &mut pending, &mut in_flight, &kp, &me);
+            assert_eq!(quiet_of(&lane.deliver("bob", Some("srv"), &live, NoSession::Reach, None)), vec![true], "the ask's key request");
+            assert!(quiet_of(&lane.deliver("bob", Some("srv"), &live, NoSession::Reach, None)).is_empty(), "a second ask inside the gap");
+            // The quiet request may have been dropped for an away device: the notice still asks.
+            assert_eq!(quiet_of(&lane.deliver("bob", Some("srv"), &durable, NoSession::Reach, None)), vec![false], "the notice's key request");
+            assert!(quiet_of(&lane.deliver("bob", Some("srv"), &durable, NoSession::Reach, None)).is_empty(), "a second notice inside the gap");
+            assert!(quiet_of(&lane.deliver("bob", Some("srv"), &live, NoSession::Reach, None)).is_empty(), "an ask behind a durable request");
+        }
+        // A session: the carried frame itself.
+        let (mut alice, _bob) = established();
+        let mut lane = OlmLane::new(&mut alice, &store, &peers, &mut pending, &mut in_flight, &kp, &me);
+        assert_eq!(quiet_of(&lane.deliver("bob", Some("srv"), &live, NoSession::Reach, None)), vec![true], "the ask");
+        assert_eq!(quiet_of(&lane.deliver("bob", Some("srv"), &durable, NoSession::Reach, None)), vec![false], "the notice");
+        assert_eq!(quiet_of(&lane.deliver("bob", Some("srv"), &live, NoSession::Queue, None)), vec![false], "an ordinary carry");
+        // e16-catchup: a storage node health note never wakes a phone that just went away.
+        let health = carried_json(&HavenMessage::NodeHealth {
+            note: Box::new(crate::node::node_offer::NodeHealthNote { addr: "ad".repeat(32), side: "owner".into(), ok: true, age_ms: 0 }),
+        })
+        .unwrap();
+        assert_eq!(quiet_of(&lane.deliver("bob", Some("dm"), &health, NoSession::DropQuiet, None)), vec![true], "a health note");
+        assert!(lane.deliver("carol", Some("dm"), &health, NoSession::DropQuiet, None).is_empty(), "no session: lost, no key request");
+        assert!(!lane.pending_messages.contains_key("carol"), "and not parked");
     }
 
     const REFUSED: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -743,7 +1008,7 @@ mod tests {
     fn after_save(saved: crate::crypto::SessionSaved, plaintext: &str) -> WsCommand {
         WsCommand::AfterSave {
             saved,
-            frame: Box::new(WsCommand::SendDirect { room_code: "r".into(), target_peer: "bob".into(), data: b"olm".to_vec() }),
+            frame: Box::new(WsCommand::SendDirect { room_code: "r".into(), target_peer: "bob".into(), data: b"olm".to_vec(), quiet: false }),
             device: "bob".into(),
             plaintext: plaintext.into(),
         }
@@ -1152,7 +1417,7 @@ mod g13_mls_save_retry {
         sealer.send(WsCommand::AfterMlsSave { saved, frame: Box::new(copy) }).unwrap();
         sealer.send(WsCommand::AfterSave {
             saved: crate::crypto::SessionSaved::stored_for_test(),
-            frame: Box::new(WsCommand::SendDirect { room_code: "dm".into(), target_peer: "x".into(), data: vec![2] }),
+            frame: Box::new(WsCommand::SendDirect { room_code: "dm".into(), target_peer: "x".into(), data: vec![2], quiet: false }),
             device: "x".into(),
             plaintext: "twin".into(),
         })
@@ -1171,5 +1436,326 @@ mod g13_mls_save_retry {
             });
         }
         assert_eq!(order, ["room", "copy", "twin", "room"]);
+    }
+}
+
+/// x2-hs286: frames that wait in the resend queue keep a way to their device.
+#[cfg(test)]
+mod route_book {
+    use super::*;
+
+    /// Alice and Bob with a session both have read on.
+    fn established() -> (OlmManager, OlmManager) {
+        let (mut alice, mut bob) = (OlmManager::new(), OlmManager::new());
+        let key = bob.generate_one_time_key();
+        alice.create_outbound_session("bob", &bob.identity_key_base64(), &key).unwrap();
+        let (_, hello) = alice.encrypt("bob", b"hello").unwrap();
+        bob.open_prekey("alice", &alice.identity_key_base64(), &hello, "bob").unwrap();
+        let (kind, reply) = bob.encrypt("alice", b"reply").unwrap();
+        alice.decrypt("bob", kind, &reply).unwrap();
+        (alice, bob)
+    }
+
+    /// The rooms of the frames `rx` got, in order (each Olm frame waits on its save).
+    fn direct_rooms(rx: &mut tokio::sync::mpsc::UnboundedReceiver<WsCommand>) -> Vec<String> {
+        let mut rooms = Vec::new();
+        while let Ok(cmd) = rx.try_recv() {
+            let cmd = match cmd {
+                WsCommand::AfterSave { frame, .. } => *frame,
+                other => other,
+            };
+            if let WsCommand::SendDirect { room_code, .. } = cmd {
+                rooms.push(room_code);
+            }
+        }
+        rooms
+    }
+
+    fn lane_store(name: &str) -> (crate::test_tmp::TestDir, CryptoStore) {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let path = tmp.path().join(name).to_string_lossy().into_owned();
+        let store = CryptoStore::open(path, "6e".repeat(32)).unwrap();
+        (tmp, store)
+    }
+
+    /// A carry pinned to a room that parked for a key exchange goes to that room once the
+    /// session exists, though no room shows the device: the HOL-SEC-286 notice to a member
+    /// the relay hides from the owner device lost it and waited forever.
+    #[tokio::test]
+    async fn a_parked_carry_goes_to_its_pinned_room_when_drained() {
+        with_carry_book(async {
+            let (_tmp, store) = lane_store("pin.db");
+            // We are in the server room; the relay shows us no one there.
+            let peers = WsRoomPeers::from([("srv".to_string(), Default::default())]);
+            let (mut pending, mut in_flight) = (HashMap::new(), HashMap::new());
+            let kp = NativeKeypair::from_secret_bytes(&[10u8; 32]);
+            let me = kp.peer_id();
+            let durable = carried_json(&HavenMessage::CrdtOpBroadcast { server_id: "srv".into(), op_json: "{}".into() }).unwrap();
+            let mut none = OlmManager::new();
+            let mut lane = OlmLane::new(&mut none, &store, &peers, &mut pending, &mut in_flight, &kp, &me);
+            lane.deliver("bob", Some("srv"), &durable, NoSession::Queue, None);
+            let queued = super::super::message_ops::take_queued(&mut pending, "bob").expect("the carry parked");
+            assert_eq!(queued, vec![durable.clone()]);
+            let (mut alice, _bob) = established();
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let (event_tx, _events) = tokio::sync::mpsc::channel(8);
+            assert!(super::super::crypto_handler::send_encrypted_message(&mut alice, &store, "bob", &durable, &event_tx, &tx, &peers).await);
+            assert_eq!(direct_rooms(&mut rx), vec!["srv".to_string()], "the drained carry left for its pinned room");
+            assert!(!has_pin("bob", &durable), "a pin is spent with its frame");
+        })
+        .await;
+    }
+
+    /// A frame due for a device no room reaches is not encrypted and not lost: it waits for
+    /// the device's next queue drain and goes once a room shows the device. A live-only one
+    /// is not kept.
+    #[tokio::test]
+    async fn a_frame_with_no_room_waits_for_the_next_drain() {
+        with_carry_book(async {
+            let (_tmp, store) = lane_store("held.db");
+            let (mut alice, _bob) = established();
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let (event_tx, _events) = tokio::sync::mpsc::channel(8);
+            let durable = carried_json(&HavenMessage::CrdtOpBroadcast { server_id: "srv".into(), op_json: "{}".into() }).unwrap();
+            let live = carried_json(&HavenMessage::StatusUpdate { status: "x".into() }).unwrap();
+            let mut peers = WsRoomPeers::default();
+            let send = super::super::crypto_handler::send_encrypted_message;
+            assert!(!send(&mut alice, &store, "bob", &durable, &event_tx, &tx, &peers).await);
+            assert!(!send(&mut alice, &store, "bob", &live, &event_tx, &tx, &peers).await);
+            assert!(direct_rooms(&mut rx).is_empty(), "nothing went with no room");
+            let mut pending = HashMap::new();
+            let queued = super::super::message_ops::take_queued(&mut pending, "bob").expect("the frame waits");
+            assert_eq!(queued, vec![durable.clone()], "the durable frame waits, the live one does not");
+            peers.insert("room".to_string(), std::iter::once("bob".to_string()).collect());
+            for text in queued {
+                assert!(send(&mut alice, &store, "bob", &text, &event_tx, &tx, &peers).await);
+            }
+            assert_eq!(direct_rooms(&mut rx), vec!["room".to_string()], "it went once a room showed the device");
+            assert!(super::super::message_ops::take_queued(&mut pending, "bob").is_none());
+        })
+        .await;
+    }
+
+    /// The route book is bounded, and a full one evicts from the device holding the most,
+    /// never another device's frames.
+    #[test]
+    fn the_route_book_is_bounded_and_fair() {
+        let mut book = RouteBook::default();
+        for i in 0..ROUTE_ENTRIES_CAP {
+            book.pin("heavy", &format!("frame {i}"), "srv", false);
+        }
+        book.pin("light", "mine", "srv", false);
+        assert_eq!(book.pin_count, ROUTE_ENTRIES_CAP);
+        assert!(book.pinned("light", "mine").is_some(), "the light device kept its pin");
+        assert!(book.pinned("heavy", "frame 0").is_none() && book.pinned("heavy", "frame 1").is_some(), "the heavy one lost its oldest");
+        let big = "x".repeat(HELD_BYTES_CAP / 4);
+        for _ in 0..4 {
+            book.hold("heavy", &big);
+        }
+        book.hold("light", "mine");
+        assert!(book.held_bytes <= HELD_BYTES_CAP);
+        assert_eq!(book.take_held("light"), vec!["mine".to_string()], "the light device kept its frame");
+        assert_eq!(book.take_held("heavy").len(), 3, "the heavy one lost its oldest");
+        assert_eq!((book.held_count, book.held_bytes), (0, 0));
+    }
+}
+
+/// x2-hs286 review round: the route book's routes, its fairness and what it keeps.
+#[cfg(test)]
+mod rr_review {
+    use super::*;
+
+    fn established() -> (OlmManager, OlmManager) {
+        let (mut alice, mut bob) = (OlmManager::new(), OlmManager::new());
+        let key = bob.generate_one_time_key();
+        alice.create_outbound_session("bob", &bob.identity_key_base64(), &key).unwrap();
+        let (_, hello) = alice.encrypt("bob", b"hello").unwrap();
+        bob.open_prekey("alice", &alice.identity_key_base64(), &hello, "bob").unwrap();
+        let (kind, reply) = bob.encrypt("alice", b"reply").unwrap();
+        alice.decrypt("bob", kind, &reply).unwrap();
+        (alice, bob)
+    }
+
+    fn store(name: &str) -> (crate::test_tmp::TestDir, CryptoStore) {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let path = tmp.path().join(name).to_string_lossy().into_owned();
+        let store = CryptoStore::open(path, "6e".repeat(32)).unwrap();
+        (tmp, store)
+    }
+
+    fn directs(rx: &mut tokio::sync::mpsc::UnboundedReceiver<WsCommand>) -> Vec<(String, bool)> {
+        let mut out = Vec::new();
+        while let Ok(cmd) = rx.try_recv() {
+            let cmd = match cmd {
+                WsCommand::AfterSave { frame, .. } => *frame,
+                other => other,
+            };
+            if let WsCommand::SendDirect { room_code, quiet, .. } = cmd {
+                out.push((room_code, quiet));
+            }
+        }
+        out
+    }
+
+    /// Merge with x2-wakes: a live-only reach carry (the HOL-SEC-286 ask) goes quiet when
+    /// it leaves at once; parked for keys and drained into its pinned room it must stay quiet.
+    #[tokio::test]
+    async fn rr_a_drained_live_only_reach_carry_stays_quiet() {
+        with_carry_book(async {
+            let (_tmp, store) = store("rrq.db");
+            let peers = WsRoomPeers::from([("srv".to_string(), Default::default())]);
+            let (mut pending, mut in_flight) = (HashMap::new(), HashMap::new());
+            let kp = NativeKeypair::from_secret_bytes(&[11u8; 32]);
+            let me = kp.peer_id();
+            let live = carried_json(&HavenMessage::StatusUpdate { status: "x".into() }).unwrap();
+            let mut none = OlmManager::new();
+            let mut lane = OlmLane::new(&mut none, &store, &peers, &mut pending, &mut in_flight, &kp, &me);
+            lane.deliver("bob", Some("srv"), &live, NoSession::Reach, None);
+            let queued = super::super::message_ops::take_queued(&mut pending, "bob").expect("the live reach carry parked");
+            let (mut alice, _bob) = established();
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let (event_tx, _events) = tokio::sync::mpsc::channel(8);
+            for text in queued {
+                super::super::crypto_handler::send_encrypted_message(&mut alice, &store, "bob", &text, &event_tx, &tx, &peers).await;
+            }
+            assert_eq!(directs(&mut rx), vec![("srv".to_string(), true)], "the drained live-only reach carry left its pinned room loud");
+        })
+        .await;
+    }
+
+    /// A frame for an id we hold no Olm session with (a MASTER id: vault placements are
+    /// master-keyed, `ShardMigrate.to_peer`) is held in plaintext; no drain ever takes it.
+    #[tokio::test]
+    async fn rr_a_frame_for_an_id_without_a_session_is_not_held() {
+        with_carry_book(async {
+            let (_tmp, store) = store("rrm.db");
+            let mut olm = OlmManager::new();
+            let peers = WsRoomPeers::default();
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let (event_tx, _events) = tokio::sync::mpsc::channel(8);
+            let migrate = serde_json::to_string(&MessageEnvelope::ShardMigrate {
+                sid: "srv".into(), cid: "c".into(), si: 0, sk: "k".into(), data: "A".repeat(1 << 20), target: None,
+            })
+            .unwrap();
+            assert!(!super::super::crypto_handler::send_encrypted_message(&mut olm, &store, "master", &migrate, &event_tx, &tx, &peers).await);
+            assert!(take_held("master").is_empty(), "a 1 MiB shard was held for an id no session reaches");
+        })
+        .await;
+    }
+
+    /// One identity's many offline devices (one frame each) push out a friend's two frames:
+    /// the weight is the device, and devices are free.
+    #[test]
+    fn rr_many_light_devices_never_push_out_a_friends_frames() {
+        let _l = super::super::resolver::test_lock();
+        let sybils: Vec<String> = (0..ROUTE_ENTRIES_CAP).map(|i| format!("sybil{i}")).collect();
+        for device in &sybils {
+            super::super::resolver::update(device, "sybil-master");
+        }
+        let mut book = RouteBook::default();
+        book.hold("friend", "a");
+        book.hold("friend", "b");
+        for device in &sybils {
+            book.hold(device, "c");
+        }
+        let mut pins = RouteBook::default();
+        pins.pin("friend", "a", "srv", false);
+        pins.pin("friend", "b", "srv", false);
+        for device in &sybils {
+            pins.pin(device, "c", "srv", false);
+        }
+        let mut queue: HashMap<String, Vec<String>> = HashMap::from([("friend".to_string(), vec!["a".to_string(), "b".to_string()])]);
+        for device in &sybils {
+            queue.entry(device.clone()).or_default().extend(std::iter::repeat_n("c".to_string(), 2));
+            bound_queue(&mut queue, device);
+        }
+        for device in &sybils {
+            super::super::resolver::forget_for_test(device);
+        }
+        assert_eq!(book.take_held("friend").len(), 2, "the friend lost its frames to one identity's many devices");
+        assert!(pins.pinned("friend", "a").is_some() && pins.pinned("friend", "b").is_some(), "the friend lost its pins");
+        assert_eq!(queue["friend"].len(), 2, "the friend lost its queued frames");
+        assert!(queue.values().map(Vec::len).sum::<usize>() <= QUEUE_TOTAL_CAP, "the resend queue is bounded");
+    }
+
+    /// A frame for a bare MASTER id (G1: never a device, never drained) is not held,
+    /// even with a session.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // the resolver is process-global
+    async fn a_frame_for_a_bare_master_is_not_held() {
+        let _l = super::super::resolver::test_lock();
+        with_carry_book(async {
+            let (_tmp, store) = store("rrb.db");
+            let (mut alice, _bob) = established();
+            let peers = WsRoomPeers::default();
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let (event_tx, _events) = tokio::sync::mpsc::channel(8);
+            let durable = carried_json(&HavenMessage::CrdtOpBroadcast { server_id: "srv".into(), op_json: "{}".into() }).unwrap();
+            super::super::resolver::note_roster("bob");
+            let bare = super::super::resolver::is_bare_master("bob");
+            assert!(!super::super::crypto_handler::send_encrypted_message(&mut alice, &store, "bob", &durable, &event_tx, &tx, &peers).await);
+            super::super::resolver::forget_for_test("bob");
+            assert!(bare, "precondition: bob is a bare master");
+            assert!(take_held("bob").is_empty(), "a frame was held for a bare master");
+        })
+        .await;
+    }
+
+    /// An answer to the device's own ask (a sync page, a shard) is never held: the device
+    /// asks again on its return. A durable frame beside it is.
+    #[tokio::test]
+    async fn an_answer_with_no_room_is_not_held() {
+        with_carry_book(async {
+            let (_tmp, store) = store("rra.db");
+            let (mut alice, _bob) = established();
+            let peers = WsRoomPeers::default();
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let (event_tx, _events) = tokio::sync::mpsc::channel(8);
+            let page = serde_json::to_string(&MessageEnvelope::ShardResponse {
+                sid: "srv".into(), cid: "c".into(), si: 0, data: "A".repeat(1 << 16), chunks: 0, found: true, target: None,
+            })
+            .unwrap();
+            let sync = carried_json(&HavenMessage::SyncResponse {
+                server_id: "srv".into(), ops_json: "[]".into(), nonce: None, page: None, digest: None, x: None,
+            })
+            .unwrap();
+            let durable = carried_json(&HavenMessage::CrdtOpBroadcast { server_id: "srv".into(), op_json: "{}".into() }).unwrap();
+            for text in [&page, &sync, &durable] {
+                assert!(!super::super::crypto_handler::send_encrypted_message(&mut alice, &store, "bob", text, &event_tx, &tx, &peers).await);
+            }
+            assert_eq!(take_held("bob"), vec![durable], "only the durable frame waits");
+        })
+        .await;
+    }
+
+    /// One device's resend queue keeps at most its cap, the oldest going first.
+    #[test]
+    fn a_devices_resend_queue_is_capped() {
+        let mut queue: HashMap<String, Vec<String>> = HashMap::new();
+        for i in 0..QUEUE_CAP + 3 {
+            queue.entry("d".into()).or_default().push(format!("f{i}"));
+            bound_queue(&mut queue, "d");
+        }
+        assert_eq!(queue["d"].len(), QUEUE_CAP);
+        assert_eq!(queue["d"][0], "f3", "the oldest went first");
+    }
+
+    /// A pin to a room we are no longer in (we left it) wins over a room that shows the
+    /// device: the relay refuses a sender outside the room, so the frame is lost.
+    #[tokio::test]
+    async fn rr_a_pin_to_a_room_we_left_loses_to_a_live_room() {
+        with_carry_book(async {
+            let (_tmp, store) = store("rrp.db");
+            let (mut alice, _bob) = established();
+            let durable = carried_json(&HavenMessage::CrdtOpBroadcast { server_id: "srv".into(), op_json: "{}".into() }).unwrap();
+            pin_parked("bob", &durable, "left-room", false);
+            let mut peers = WsRoomPeers::default();
+            peers.insert("dm".to_string(), std::iter::once("bob".to_string()).collect());
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let (event_tx, _events) = tokio::sync::mpsc::channel(8);
+            super::super::crypto_handler::send_encrypted_message(&mut alice, &store, "bob", &durable, &event_tx, &tx, &peers).await;
+            assert_eq!(directs(&mut rx), vec![("dm".to_string(), false)], "the frame went to a room we are not in");
+        })
+        .await;
     }
 }

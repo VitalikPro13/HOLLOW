@@ -1,0 +1,399 @@
+{
+ "_": [
+  "a18-share (Dec 12), DM half: Windows false 'suspect-fast ... declaring the leg dead' over TURN, and the watcher's Recv stats line.",
+  "Two FRESH Windows friends, Always relay calls on at both, DM voice call, a shares Screen 1, b watches 60 s:",
+  "b's hollow_debug.log must hold NO suspect-fast line and '[HOLLOW-SCREEN] Recv stats:' about every 5 s with pair=relay/relay.",
+  "Then a is frozen (pause = NtSuspendProcess) for 12 s: b must log suspect-fast within about 4 s. a resumes; cleanup hangs up.",
+  "A voice ROOM share rides the relay's forwarder (zero ICE servers, exempt from Always relay), so the TURN leg is tested here.",
+  "run (mini): pwsh -NoProfile -File scripts/fleet.ps1 -Scenario a18_share_liveness_dm -Peers a=windows:<x>,b=windows:<y> -Relay <test relay>"
+ ],
+ "peers": [
+  "a",
+  "b"
+ ],
+ "steps": [
+  {
+   "peer": "all",
+   "op": "wait_for",
+   "provider": "connection",
+   "equals": "connected",
+   "timeout_ms": 120000
+  },
+  {
+   "peer": "a",
+   "op": "capture",
+   "from": "provider",
+   "key": "peerId",
+   "as": "PEER_A"
+  },
+  {
+   "peer": "b",
+   "op": "capture",
+   "from": "provider",
+   "key": "peerId",
+   "as": "PEER_B"
+  },
+  {
+   "peer": "all",
+   "op": "log",
+   "message": "a18-share DM: both peers turn on Always relay calls before the call"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Settings",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "type:SettingsPlace",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "type:SettingsPlace > text:Security",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "reveal",
+   "target": "semantics:Always relay calls",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Always relay calls",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "dm_always_relay_on"
+  },
+  {
+   "peer": "a",
+   "op": "key",
+   "value": "escape"
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "semantics:Settings",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "type:SettingsPlace",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "type:SettingsPlace > text:Security",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "reveal",
+   "target": "semantics:Always relay calls",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "semantics:Always relay calls",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "shot",
+   "name": "dm_always_relay_on"
+  },
+  {
+   "peer": "b",
+   "op": "key",
+   "value": "escape"
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "semantics:Add friend",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "type:_FriendsManager > text:Add friend",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "enter_text",
+   "target": "hint:Paste an ID, or type a nickname",
+   "value": "${PEER_A}"
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "text:Send request",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "text:Needs Attention",
+   "timeout_ms": 60000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:Accept",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "text:probe-a",
+   "timeout_ms": 60000
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "type:_FriendsManager > semantics:Close",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "gone": "type:_FriendsManager",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "semantics:probe-a"
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 1500
+  },
+  {
+   "peer": "b",
+   "op": "enter_text",
+   "target": "field",
+   "value": "route check ${RUN}"
+  },
+  {
+   "peer": "b",
+   "op": "key",
+   "value": "enter"
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "semantics:probe-b",
+   "timeout_ms": 60000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:probe-b"
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "text:route check ${RUN}",
+   "timeout_ms": 60000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Start voice call",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "text:Accept",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "text:Accept",
+   "index": 0
+  },
+  {
+   "peer": "all",
+   "op": "wait_for",
+   "provider": "callStatus",
+   "equals": "active",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "a",
+   "op": "log",
+   "message": "leg 1: a shares Screen 1, b watches"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Share your screen",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "text:Screen 1",
+   "timeout_ms": 15000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:Screen 1",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:Share",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "text:Watch",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "text:Watch",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "type:ShareTile",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 5000,
+   "why": "Frames decrypt and the cryptor reports its state."
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "provider": "dmShareSeal",
+   "matches": "in=screen:\\S+/\\d+:screen_video tx=\\S+ rx=FrameCryptorStateOk",
+   "timeout_ms": 20000,
+   "why": "This leg is opened with SFrame and its frames decrypt."
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "provider": "dmShareSeal",
+   "matches": "out=screen:\\S+/\\d+:screen_video in=\\S+ tx=FrameCryptorStateOk",
+   "timeout_ms": 20000,
+   "why": "This leg is sealed with SFrame and its frames encrypt."
+  },
+  {
+   "peer": "a",
+   "op": "log",
+   "message": "PROOF 1 (DM): b watches a's share over TURN for 60 s; b's log must show no suspect-fast and a Recv stats line every 5 s with pair=relay/relay"
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 30000,
+   "why": "Watching, first half."
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "provider": "dmShareSeal",
+   "matches": "in=screen:\\S+/\\d+:screen_video tx=\\S+ rx=FrameCryptorStateOk",
+   "timeout_ms": 20000,
+   "why": "Still the first leg, still decrypting at 30 s."
+  },
+  {
+   "peer": "b",
+   "op": "hover_at",
+   "x": 5,
+   "y": 400
+  },
+  {
+   "peer": "b",
+   "op": "shot",
+   "name": "dm_watching_30s"
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 30000,
+   "why": "Watching, second half (60 s in all)."
+  },
+  {
+   "peer": "b",
+   "op": "shot",
+   "name": "dm_watching_60s"
+  },
+  {
+   "peer": "a",
+   "op": "log",
+   "message": "PROOF 2 (DM): the sharer a is frozen (NtSuspendProcess); b's share leg must log suspect-fast within a few seconds"
+  },
+  {
+   "peer": "a",
+   "op": "pause"
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 12000,
+   "why": "a is frozen: nothing reaches b on any pair."
+  },
+  {
+   "peer": "b",
+   "op": "shot",
+   "name": "dm_sharer_frozen"
+  },
+  {
+   "peer": "a",
+   "op": "resume"
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 8000,
+   "why": "a thaws."
+  }
+ ],
+ "cleanup": [
+  {
+   "peer": "a",
+   "op": "resume"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Leave the call",
+   "index": 0,
+   "soft": true
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "semantics:Leave the call",
+   "index": 0,
+   "soft": true
+  }
+ ]
+}

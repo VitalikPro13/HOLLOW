@@ -248,6 +248,13 @@ a device that deferred to a sibling and is still unbound asks its catch-up respo
 sibling re-add. Leaf-aware on purpose: a presence-only choice deferred to a
 sibling with no copy of the group, which never acts. Every KeyPackage goes to every online device
 of the target's identity (`send_key_package_to_identity_of`), so the committing one holds it.
+Not always (x2-hs286): a sibling re-added moments ago got the joiner's KeyPackage while it held no
+copy of the group yet and dropped it ("not founding"), while the higher device took it, acked
+"Commit" to the joiner, and on its next batch tick found the lower sibling seated and online and
+deferred to it, dropping its queue: the joiner waited on an answer nobody honoured (pr_f5 setup,
+3 of 10 runs on the Linux VM). Now the batch tick that defers hands every add it took to that sibling
+as an `MlsKeyPackageForward` (`crypto_handler::lower_committing_sibling`, carried like any package);
+the sibling unwraps it as the joiner's own KeyPackage and commits it. A leaf bound to another master never stands in, whatever the resolver says (R-RB-08; `lower_sibling` unit, harness `x2hs_a_deferring_owner_device_hands_the_joiners_key_package_to_its_sibling`, which holds the joiner's frames to the lower sibling so only the hand-over can seat it).
 Fork heal: `epoch_catchup_responder` falls back to the lowest online master OTHER than the one
 behind; `MlsManager::epoch_auth_digest_at` keeps the digest of recent epochs (as deep as the commit
 cache), so a probe from an epoch we passed with a different digest is a fork, not a catch-up; of

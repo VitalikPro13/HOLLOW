@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/providers/call_provider.dart';
@@ -102,6 +104,17 @@ class AppLockedNotifier extends Notifier<bool> {
     HollowToast.dismissCurrent();
     OverlayHosts.dismissAll();
   }
+}
+
+/// Completes once the lock cover is down, at once when it is not up.
+Future<void> untilUnlocked(ProviderContainer container) async {
+  if (!container.read(appLockedProvider)) return;
+  final unlocked = Completer<void>();
+  final sub = container.listen<bool>(appLockedProvider, (_, locked) {
+    if (!locked && !unlocked.isCompleted) unlocked.complete();
+  });
+  await unlocked.future;
+  sub.close();
 }
 
 /// True while the Argon2id derivation behind an unlock attempt is running. The

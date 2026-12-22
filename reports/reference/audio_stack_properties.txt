@@ -3,6 +3,13 @@ HOLLOW - COMPLETE VOICE / AUDIO STACK PARAMETER EXTRACT
 Generated 2026-07-21 directly from source code (not from docs or memory).
 Purpose: hand to a sound engineer for review of the whole voice chain.
 
+SUPERSEDED IN 0.15.1 for the capture post-chain: the three native ports
+below were replaced by ONE Rust crate, rust/hollow_voice (design
+reports/planned/CALL_AUDIO_CHAIN_V2.md section 3), and DFN3 (hollow_dfn)
+was removed. Noise suppression is now DPDFNet-2 (rust/hollow_dpdf) by
+default with RNNoise as the light engine (section 2 below is updated);
+sections 3+ still describe the 0.15 chain the design replaced.
+
 Convention: ALL dBFS figures are relative to int16 full scale (32768.0).
 The whole capture chain works on float PCM at int16 scale, 10 ms frames.
 ================================================================================
@@ -18,7 +25,7 @@ The whole capture chain works on float PCM at int16 scale, 10 ms frames.
       APM high-pass filter OFF
    -> custom capture post-processor ("the chain", runs in the APM's
       SetCapturePostProcessing slot, realtime audio thread, allocation-free):
-        1. AI noise suppression (RNNoise default / DFN3 optional) - head slot
+        1. AI noise suppression (0.15: RNNoise; 0.15.1: DPDFNet-2) - head slot
         2. input trim (manual gain, or auto-level servo in dynamic mode)
         3. EQ - 7 fixed RBJ biquads (100 Hz HPF 24 dB/oct, shelf, 4 peaks)
         4. gate + upward compression (fused stage, dynamic mode only)
@@ -77,30 +84,25 @@ offers the four booleans above.
 2. AI NOISE SUPPRESSION (head of the chain, the "Krisp slot": post-AEC)
 --------------------------------------------------------------------------------
 
-User toggle: default OFF (feature maturing). Engine selector:
-  RNNoise (default, engine id 0)  - nnnoiseless 0.5.2 (pure-Rust RNNoise port),
-                                    ~1 MB, instant init, trivial CPU
-  DeepFilterNet3 (engine id 1)    - deep_filter git tag v0.5.6 + tract 0.19,
-                                    model load 100-500 ms desktop / ~15 s on a
-                                    Pixel (pre-warmed at app start), ~10x CPU
+0.15.1 (rust/hollow_voice/src/ns.rs). Engine setting: auto | dpdfnet | rnnoise.
+  DPDFNet-2 48 kHz HR (Ceva, Apache-2.0) - hand-written Rust inference in
+      rust/hollow_dpdf, f16 weights embedded (include_bytes!), F16 or F16Math
+      picked per CPU by timing; 50 ms algorithmic delay (STFT framing + the
+      model's 40 ms look-ahead)
+  RNNoise - nnnoiseless 0.5.2 (pure-Rust port), 10 ms delay, trivial CPU;
+      also the speech-probability probe on DPDFNet's output
+  auto = RNNoise when the capture rate is <= 16 kHz, when calibration found
+      the CPU too slow (once per process), or for a retry wait after a live
+      "too slow" verdict (two bad 5 s timing windows in a row; waits 30 s,
+      doubling to 8 min, back to 30 s after a clean minute or a new stream);
+      DPDFNet otherwise. Three non-finite DPDFNet outputs within 500 frames
+      retire it for the handle.
+  strength 0..1: mixes the delayed original back (attenuation limit 60 dB x s).
 
-Frame contract (engine core): 480 samples = 10 ms @ 48 kHz mono, float at
-int16 scale. RNNoise natively int16-scale; DFN3 scaled to +-1.0 internally.
-
-Format adapter (Rust, hollow_dfn), accepts the raw APM shape:
-  - 48 kHz fullband mono/stereo: direct (stereo = denoise ch0, copy to ch1)
-  - 16 kHz mono/stereo: 1:3 polyphase upsample -> denoise -> 3:1 downsample
-      polyphase pair: 145-tap Kaiser sinc, beta 6.0, -6 dB cutoff 7.6 kHz,
-      round trip delay 48 samples @16k = 3 ms, null tests SNR > 40 dB
-  - 48 kHz 3-band split (3x160): WebRTC ThreeBandFilterBank port
-      (line-verified vs C++ to 1e-7) - DORMANT in practice, see note
-  - anything else (e.g. 32 kHz) -> unsupported -> automatic WebRTC NS fallback
-  NOTE: in practice every wrapper hands over live fullband mono channel 0;
-  num_bands metadata is the APM's internal split count, not the buffer layout.
-
-DFN3-only tuning knobs (RNNoise ignores both):
-  attenLimDb      default 100.0  (max suppression cap, dB; effectively uncapped)
-  postFilterBeta  default 0.0    (off)
+Frame contract: one 10 ms mono frame at the capture rate (8/16/24/32/44.1/
+48 kHz), resampled to 48 kHz inside the chain and back. The C ABI
+(rust/hollow_core/src/voice_ffi.rs) takes int16-scale floats; the chain
+works at +-1.0.
 
 RNNoise byproduct: per-frame voice probability (VAD) exported to the chain
 (ABI v3) - used to gate the upward-compression boost, see 3.3.
@@ -467,10 +469,11 @@ macOS
     still get breath lift in the upward stage.
   - No lookahead in the limiter (latency budget); loud transients rely on
     the 1 ms attack + tanh net.
-  - DFN3 on iOS runs post-VPIO (Apple NS can't be disabled) - potential
-    double-suppression artifacts; default OFF there.
+  - AI-NS on iOS runs post-VPIO (Apple NS can't be disabled) - potential
+    double-suppression artifacts.
   - The g++ chain tuning harness lives in session scratchpads, not the repo
-    (the Rust DFN harness dfn_offline.rs IS committed).
+    (the Rust offline render rust/hollow_voice/examples/voice_render.rs IS
+    committed).
 
 --------------------------------------------------------------------------------
 14. QUESTIONS WORTH ASKING A SOUND ENGINEER
@@ -494,7 +497,7 @@ macOS
      the share audio -6 dB default, -10 dB while speaking)?
   7. Servo dynamics: 2 s meter, +3/-9 dB/s slew, prime-snap on first speech.
      Would you tune convergence differently for very quiet talkers?
-  8. Noise suppression placement: RNNoise/DFN3 post-AEC pre-chain (Krisp
+  8. Noise suppression placement: RNNoise/DPDFNet post-AEC pre-chain (Krisp
      slot). Any reason to prefer pre-AEC or dual-stage?
   9. 16 kHz capture reality: many Windows headsets run the whole chain at
      16 kHz. Anything in the chain you would change for narrowband devices?
@@ -511,9 +514,9 @@ macOS
     packages/flutter_webrtc/common/darwin/Classes/CaptureGainProcessor.m
   APM options / constraints: common/cpp/src/flutter_media_stream.cc,
     lib/src/core/services/voice_service.dart + voice_channel_service.dart
-  AI-NS engine: rust/hollow_dfn/ (lib.rs, resample.rs, split_band.rs),
-    rust/hollow_core/src/dfn_ffi.rs,
-    common/cpp/src/hollow_dfn_binding.cc, android .../audio/DfnBridge.java
+  Chain (0.15.1, replaces the 3 ports): rust/hollow_voice/ (lib.rs, ns.rs,
+    dynamics.rs, biquad.rs, resample.rs, settings.rs), DPDFNet in
+    rust/hollow_dpdf/, C ABI + JNI rust/hollow_core/src/voice_ffi.rs
   Settings/defaults: lib/src/core/providers/settings_provider.dart
   SDP munge: voice_service.dart / voice_channel_service.dart (_mungeOpusParams)
   Share audio: rust/hollow_core/src/api/screen_audio.rs,

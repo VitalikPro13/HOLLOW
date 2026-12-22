@@ -1,41 +1,37 @@
 import 'dart:async';
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:audioplayers/audioplayers.dart';
-import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart' as webrtc;
 import 'package:hollow/src/core/friendly_error.dart';
-import 'package:hollow/src/core/hollow_data_dir.dart';
 import 'package:hollow/src/core/providers/audio_route_provider.dart';
 import 'package:hollow/src/core/providers/call_provider.dart';
 import 'package:hollow/src/core/providers/settings_place_provider.dart';
 import 'package:hollow/src/core/providers/settings_provider.dart';
 import 'package:hollow/src/core/providers/voice_channel_provider.dart';
-import 'package:hollow/src/core/services/input_gate.dart';
-import 'package:hollow/src/core/services/mic_level_capture.dart';
-import 'package:hollow/src/core/services/overlay_mic.dart';
 import 'package:hollow/src/core/services/sound_service.dart';
-import 'package:hollow/src/rust/api/network.dart' as network_api;
 import 'package:hollow/src/theme/hollow_spacing.dart';
 import 'package:hollow/src/theme/hollow_theme.dart';
 import 'package:hollow/src/theme/hollow_typography.dart';
 import 'package:hollow/src/ui/components/hollow_button.dart';
 import 'package:hollow/src/ui/components/hollow_icon_button.dart';
 import 'package:hollow/src/ui/components/hollow_slider.dart';
-import 'package:hollow/src/ui/components/hollow_spinner.dart';
 import 'package:hollow/src/ui/components/hollow_text_link.dart';
 import 'package:hollow/src/ui/components/hollow_toast.dart';
 import 'package:hollow/src/ui/components/hollow_toggle.dart';
+import 'package:hollow/src/ui/call/call_ringtone.dart';
 import 'package:hollow/src/ui/dialogs/ringtone_clip_editor_dialog.dart';
 import 'package:hollow/src/ui/settings/input_threshold_rows.dart';
 import 'package:hollow/src/ui/settings/keybind_capture_field.dart';
 import 'package:hollow/src/ui/settings/settings_kit.dart';
+import 'package:hollow/src/ui/settings/voice_mic_test.dart';
+import 'package:hollow/src/ui/settings/voice_processing_editor.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:win32audio/win32audio.dart' as win32audio;
+import 'package:hollow/src/core/services/picked_copies.dart';
 
 /// Settings > Audio & Video: devices, the voice chain, the microphone test,
 /// push to talk and sounds.
@@ -48,8 +44,10 @@ class VoiceSwitchPromptRow extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     return SettingsSwitchRow(
       title: 'Ask before switching voice rooms',
-      subtitle: 'Asks first when joining another voice room would leave '
-          'people behind in the one you are in.',
+      subtitle: 'Asks first when switching would leave people behind in your '
+          'voice room.',
+      info: 'It also asks whenever you move between a voice room and a '
+          'meeting, or from one meeting to another.',
       value: ref.watch(askBeforeVoiceSwitchProvider).valueOrNull ??
           kAskBeforeVoiceSwitchDefault,
       onChanged: (v) => ref
@@ -95,9 +93,9 @@ class _StartCallsOnSpeakerRowState
     final stored = ref.watch(startCallsOnSpeakerProvider);
     return SettingsSwitchRow(
       title: 'Start calls on the speaker',
-      subtitle: 'When this is off, voice calls start on the earpiece. Video '
-          'calls and voice rooms use the speaker either way, and a connected '
-          'headset comes first.',
+      subtitle: 'Off, voice calls start on the earpiece.',
+      info: 'Video calls and voice rooms use the speaker either way, and a '
+          'connected headset always comes first.',
       value: stored.valueOrNull ?? kStartCallsOnSpeakerDefault,
       onChanged: !stored.hasValue ? null : (v) => ref
           .read(startCallsOnSpeakerProvider.notifier)
@@ -146,29 +144,23 @@ class _AudioVideoSettingsViewState
   /// An enumerator threw: "No microphone found" would then be a guess.
   bool _audioListFailed = false;
   bool _cameraListFailed = false;
-  bool _micTesting = false;
   AudioPlayer? _ringtonePreview;
-  MicLevelCapture? _micCapture;
-  BytesBuilder? _micPcmBuf;
-  static const int _micRecRate = MicLevelCapture.sampleRate;
-  String? _micTestRawPath;
-  String? _micTestRecPath;
-  bool _micRendering = false;
-  bool _micTestReviewing = false;
-  bool _micProcessedOk = false;
-  AudioPlayer? _micTestPlayer;
-  String? _micPlayingPath;
-  Timer? _micTestCapTimer;
-  // Highest capture level seen while recording (dBFS; -100 = never), the one
-  // number that separates "the mic delivered nothing" from a recorder bug.
-  double _micTestPeakDb = -100.0;
-
-  /// Mic-test diagnostics MUST reach hollow_debug.log: debugPrint alone is
-  /// invisible in installed and release builds.
-  void _micLog(String msg) {
-    debugPrint('[MIC-TEST] $msg');
-    network_api.logFromDart(message: '[MIC-TEST] $msg').catchError((_) {});
-  }
+  late final MicTestController _micTest = MicTestController(
+    inCall: () =>
+        ref.read(callProvider).status != CallStatus.idle ||
+        ref.read(voiceChannelProvider).currentChannelId != null,
+    inputDeviceId: () => ref.read(audioInputDeviceProvider).valueOrNull,
+    deviceName: (id) {
+      final matches = _audioInputs.where((d) => d.id == id);
+      return matches.isEmpty ? null : '"${matches.first.name}"';
+    },
+    settings: () =>
+        ref.read(voiceChainSettingsProvider).valueOrNull ??
+        VoiceChainSettings.defaults,
+    notify: (message, type) {
+      if (mounted) HollowToast.show(context, message, type: type);
+    },
+  );
 
   @override
   void initState() {
@@ -194,23 +186,9 @@ class _AudioVideoSettingsViewState
 
   @override
   void dispose() {
-    _stopMicCapture();
-    _stopMicTestPlayback();
-    _deleteMicTestFiles();
+    _micTest.dispose();
     _stopRingtonePreview();
     super.dispose();
-  }
-
-  void _deleteMicTestFiles() {
-    for (final path in [_micTestRawPath, _micTestRecPath]) {
-      if (path != null) {
-        try {
-          File(path).deleteSync();
-        } catch (_) {}
-      }
-    }
-    _micTestRawPath = null;
-    _micTestRecPath = null;
   }
 
   Future<void> _startRingtonePreview(double volume) async {
@@ -221,9 +199,11 @@ class _AudioVideoSettingsViewState
     _ringtonePreview = AudioPlayer();
     await _ringtonePreview!.setReleaseMode(ReleaseMode.loop);
     await _ringtonePreview!.setVolume(volume);
-    await _ringtonePreview!.play(hasCustom
-        ? DeviceFileSource(path)
-        : AssetSource('sounds/default_ringtone.wav'));
+    if (hasCustom) {
+      await playRingtoneFile(_ringtonePreview!, path);
+    } else {
+      await _ringtonePreview!.play(AssetSource('sounds/default_ringtone.wav'));
+    }
   }
 
   void _stopRingtonePreview() {
@@ -416,241 +396,6 @@ class _AudioVideoSettingsViewState
   /// session-dependent shapes that never matched a real call. The raw 48 kHz
   /// mono take is rendered through a fresh instance of the same native chain
   /// calls use (`hollowRenderVoiceWav`).
-  Future<void> _startMicTest() async {
-    if (_micTesting || _micRendering || !mounted) return;
-
-    await _stopMicTestPlayback();
-    _discardMicTestRecording();
-    if (!mounted) return;
-
-    // The test claims the mic and the process-global capture chain, so it
-    // refuses while a call or voice channel is live rather than fight for both.
-    final inCall = ref.read(callProvider).status != CallStatus.idle;
-    final inVoiceChannel =
-        ref.read(voiceChannelProvider).currentChannelId != null;
-    if (inCall || inVoiceChannel) {
-      HollowToast.show(
-          context, 'Leave the call before running the microphone test.',
-          type: HollowToastType.info);
-      return;
-    }
-
-    final selectedInput = ref.read(audioInputDeviceProvider).valueOrNull;
-    final aiNs = ref.read(noiseSuppressAiProvider).valueOrNull ?? kNoiseSuppressAiDefault;
-    final enhance = ref.read(voiceEnhanceProvider).valueOrNull ?? true;
-    final dynMode = ref.read(voiceEnhanceDynamicProvider).valueOrNull ?? true;
-
-    try {
-      final buf = BytesBuilder(copy: false);
-      _micPcmBuf = buf;
-      _micTestPeakDb = -100.0;
-
-      // Listening for the overlay pauses while the test holds the mic.
-      await overlayMic.yieldToCall(OverlayMicHold.micTest);
-      final capture = MicLevelCapture();
-      _micCapture = capture;
-      await capture.start(
-        deviceId: selectedInput,
-        log: _micLog,
-        onChunk: (chunk, db) {
-          buf.add(chunk);
-          // Peak feeds the log line only; there is no on-screen meter, because
-          // it never tracked the record-package chunks reliably.
-          if (db > _micTestPeakDb) _micTestPeakDb = db;
-        },
-      );
-
-      _micLog('start: input=${selectedInput ?? "default"} aiNs=$aiNs '
-          'enhance=$enhance dyn=$dynMode rawRate=$_micRecRate');
-
-      if (!mounted) {
-        await _stopMicCapture();
-        return;
-      }
-      setState(() => _micTesting = true);
-
-      // The dynamic servo needs a few seconds of speech to settle, and the cap
-      // stops an abandoned test recording forever.
-      _micTestCapTimer = Timer(const Duration(seconds: 10), () {
-        _finishMicRecording();
-      });
-    } catch (e) {
-      await _stopMicCapture();
-      if (!mounted) return;
-      HollowToast.show(context, friendlyError(e,
-              fallback: "Couldn't use the microphone. Check it and try again."),
-          type: HollowToastType.error);
-    }
-  }
-
-  /// Canonical 44-byte-header mono 16-bit WAV wrapper around raw PCM16LE.
-  static Uint8List _wavFromPcm16(Uint8List pcm, int rate) {
-    final header = ByteData(44);
-    void ascii(int off, String s) {
-      for (var i = 0; i < s.length; i++) {
-        header.setUint8(off + i, s.codeUnitAt(i));
-      }
-    }
-
-    ascii(0, 'RIFF');
-    header.setUint32(4, 36 + pcm.length, Endian.little);
-    ascii(8, 'WAVE');
-    ascii(12, 'fmt ');
-    header.setUint32(16, 16, Endian.little);
-    header.setUint16(20, 1, Endian.little); // PCM
-    header.setUint16(22, 1, Endian.little); // mono
-    header.setUint32(24, rate, Endian.little);
-    header.setUint32(28, rate * 2, Endian.little);
-    header.setUint16(32, 2, Endian.little);
-    header.setUint16(34, 16, Endian.little);
-    ascii(36, 'data');
-    header.setUint32(40, pcm.length, Endian.little);
-    return (BytesBuilder(copy: false)
-          ..add(header.buffer.asUint8List())
-          ..add(pcm))
-        .takeBytes();
-  }
-
-  /// Stops capture, writes the raw WAV and renders it, then surfaces both takes
-  /// for A/B playback.
-  Future<void> _finishMicRecording() async {
-    if (!_micTesting) return;
-    await _stopMicCapture();
-    if (!mounted) return;
-
-    final pcm = _micPcmBuf?.takeBytes() ?? Uint8List(0);
-    _micPcmBuf = null;
-    _micLog('finish: rawBytes=${pcm.length} '
-        'peakDb=${_micTestPeakDb.toStringAsFixed(1)}');
-
-    // Name the device we actually recorded from: a stale Settings pick is the
-    // failure a user cannot see otherwise.
-    final inputId = ref.read(audioInputDeviceProvider).valueOrNull;
-    final matches = _audioInputs.where((d) => d.id == inputId).toList();
-    final deviceLabel = matches.isEmpty
-        ? 'the selected microphone'
-        : '"${matches.first.name}"';
-    if (pcm.length < _micRecRate ~/ 5) {
-      // Under ~100 ms of audio: the capture never really ran.
-      HollowToast.show(
-          context,
-          'No audio arrived from $deviceLabel. Check the microphone '
-          'selected above.',
-          type: HollowToastType.error);
-      return;
-    }
-
-    final tempDir = Directory('$hollowDataDir${Platform.pathSeparator}temp');
-    if (!tempDir.existsSync()) tempDir.createSync(recursive: true);
-    final stamp = DateTime.now().millisecondsSinceEpoch;
-    final rawPath = '${tempDir.path}${Platform.pathSeparator}'
-        'mic_test_${stamp}_raw.wav';
-    final outPath =
-        '${tempDir.path}${Platform.pathSeparator}mic_test_$stamp.wav';
-    File(rawPath).writeAsBytesSync(_wavFromPcm16(pcm, _micRecRate));
-    _micTestRawPath = rawPath;
-    _micTestRecPath = outPath;
-
-    // Offline-render through the real chain with the CURRENT knobs.
-    final aiNs = ref.read(noiseSuppressAiProvider).valueOrNull ?? kNoiseSuppressAiDefault;
-    final engine = noiseSuppressEngineToNative(
-        ref.read(noiseSuppressEngineProvider).valueOrNull ??
-            kNoiseSuppressEngineRnnoise);
-    final micGain = ref.read(micGainProvider).valueOrNull ?? kMicGainDefault;
-    final enhance = ref.read(voiceEnhanceProvider).valueOrNull ?? true;
-    final dynMode = ref.read(voiceEnhanceDynamicProvider).valueOrNull ?? true;
-    final strength = ref.read(voiceEnhanceStrengthProvider).valueOrNull ??
-        kEnhanceStrengthDefault;
-    setState(() => _micRendering = true);
-    var ok = false;
-    try {
-      ok = await webrtc.Helper.renderVoiceWav(
-        inPath: rawPath,
-        outPath: outPath,
-        gain: micGain,
-        enhance: enhance,
-        makeupDb: enhanceStrengthToMakeupDb(strength),
-        dynamicMode: dynMode,
-        aiNs: aiNs,
-        engine: engine,
-        // "Play processed" is what others hear, the input threshold too.
-        inputGate: InputGate.enabled,
-        inputGateDb: InputGate.thresholdDb,
-      );
-    } catch (e) {
-      _micLog('render failed: $e');
-    }
-    _micProcessedOk =
-        ok && File(outPath).existsSync() && File(outPath).lengthSync() > 44;
-    _micLog('render: ok=$_micProcessedOk aiNs=$aiNs enhance=$enhance '
-        'dyn=$dynMode');
-    if (!mounted) return;
-    setState(() {
-      _micRendering = false;
-      _micTestReviewing = true;
-    });
-    if (!_micProcessedOk) {
-      HollowToast.show(
-          context,
-          'Voice processing failed. Only the raw recording is available.',
-          type: HollowToastType.error);
-    }
-  }
-
-  Future<void> _playMicTest(String path) async {
-    await _stopMicTestPlayback();
-    final player = AudioPlayer();
-    _micTestPlayer = player;
-    player.onPlayerComplete.listen((_) {
-      if (mounted) setState(() => _micPlayingPath = null);
-    });
-    await player.play(DeviceFileSource(path));
-    if (mounted) setState(() => _micPlayingPath = path);
-  }
-
-  Future<void> _stopMicTestPlayback() async {
-    final player = _micTestPlayer;
-    _micTestPlayer = null;
-    if (player != null) {
-      try {
-        await player.stop();
-      } catch (_) {}
-      try {
-        await player.dispose();
-      } catch (_) {}
-    }
-    if (mounted && _micPlayingPath != null) {
-      setState(() => _micPlayingPath = null);
-    } else {
-      _micPlayingPath = null;
-    }
-  }
-
-  void _discardMicTestRecording() {
-    _deleteMicTestFiles();
-    _micProcessedOk = false;
-    if (mounted && _micTestReviewing) {
-      setState(() => _micTestReviewing = false);
-    } else {
-      _micTestReviewing = false;
-    }
-  }
-
-  /// Stop the raw capture and release the device (any platform backend).
-  Future<void> _stopMicCapture() async {
-    _micTestCapTimer?.cancel();
-    _micTestCapTimer = null;
-    final capture = _micCapture;
-    _micCapture = null;
-    await capture?.stop();
-    overlayMic.release(OverlayMicHold.micTest);
-    if (mounted) {
-      setState(() => _micTesting = false);
-    } else {
-      _micTesting = false;
-    }
-  }
-
   void _reloadDevices() {
     setState(() => _loading = true);
     _loadDevices();
@@ -660,16 +405,23 @@ class _AudioVideoSettingsViewState
   Widget build(BuildContext context) {
     final touch = SettingsDensity.touchOf(context);
 
-    final aiNs = ref.watch(noiseSuppressAiProvider).valueOrNull ?? kNoiseSuppressAiDefault;
-    final enhance = ref.watch(voiceEnhanceProvider).valueOrNull ?? true;
-    final dynMode = ref.watch(voiceEnhanceDynamicProvider).valueOrNull ?? true;
-    final autoLevel = enhance && dynMode;
-    final gain = ref.watch(micGainProvider).valueOrNull ?? kMicGainDefault;
-
-    final engineState = ref.watch(noiseSuppressEngineProvider);
-    final engine = engineState.valueOrNull ?? kNoiseSuppressEngineRnnoise;
-    final strengthState = ref.watch(voiceEnhanceStrengthProvider);
-    final strength = strengthState.valueOrNull ?? kEnhanceStrengthDefault;
+    // A call takes the mic: a running microphone test stops at once.
+    ref.listen(callProvider.select((c) => c.status != CallStatus.idle),
+        (_, inCall) {
+      if (inCall) _micTest.cancelForCall();
+    });
+    ref.listen(voiceChannelProvider.select((v) => v.currentChannelId != null),
+        (_, inRoom) {
+      if (inRoom) _micTest.cancelForCall();
+    });
+    // A held mic-test take is rendered again with the new settings, from
+    // this page or from Customize.
+    ref.listen(voiceChainSettingsProvider, (prev, next) {
+      if (prev?.valueOrNull != next.valueOrNull) _micTest.settingsChanged();
+    });
+    final chainState = ref.watch(voiceChainSettingsProvider);
+    final inputDeviceId = ref.watch(audioInputDeviceProvider).valueOrNull;
+    final chain = chainState.valueOrNull ?? VoiceChainSettings.defaults;
     final releaseState = _isDesktop ? ref.watch(pttReleaseDelayProvider) : null;
     final releaseMs = releaseState?.valueOrNull ?? kPttReleaseDefaultMs;
     final isPtt = _isDesktop &&
@@ -679,11 +431,9 @@ class _AudioVideoSettingsViewState
 
     // Keyed on the load so a fold built from the placeholder defaults is
     // rebuilt once the stored values arrive.
-    final advancedLoaded = engineState.hasValue &&
-        strengthState.hasValue &&
-        (releaseState?.hasValue ?? true);
-    final advancedChanged = (_isDesktop && engine != kNoiseSuppressEngineRnnoise) ||
-        strength != kEnhanceStrengthDefault ||
+    final advancedLoaded =
+        chainState.hasValue && (releaseState?.hasValue ?? true);
+    final advancedChanged = chain.preset != VoicePreset.defaults ||
         releaseMs != kPttReleaseDefaultMs;
 
     return SettingsPage(
@@ -694,9 +444,8 @@ class _AudioVideoSettingsViewState
             title: 'Microphone',
             children: [
               _buildMicrophoneRow(touch),
-              _buildMicTestRow(),
-              if (_micTesting || _micRendering || _micTestReviewing)
-                _buildMicTestPanel(),
+              MicTestRow(controller: _micTest),
+              MicTestPanel(controller: _micTest),
             ],
           ),
         SettingsSection(
@@ -704,50 +453,44 @@ class _AudioVideoSettingsViewState
           children: [
             SettingsSwitchRow(
               title: 'Noise suppression',
-              subtitle: 'Removes keyboard, fan and background noise from your '
-                  'mic. Switches on instantly, even mid-call.',
-              value: aiNs,
-              onChanged: (v) =>
-                  ref.read(noiseSuppressAiProvider.notifier).setEnabled(v),
+              subtitle: 'Removes keyboard, fan and room noise from your mic.',
+              value: chain.ns.on,
+              onChanged: (v) => _editChain(
+                  (s) => s.copyWith(ns: s.ns.copyWith(on: v))),
             ),
             SettingsSwitchRow(
               title: 'Voice enhancement',
-              subtitle: 'Studio EQ and a compressor for a fuller, louder '
-                  'voice. Switches live mid-call.',
-              value: enhance,
-              onChanged: (v) =>
-                  ref.read(voiceEnhanceProvider.notifier).setEnabled(v),
+              subtitle: 'Gentle compression for a clear, even voice.',
+              value: chain.enhancementOn,
+              onChanged: (v) => _editChain((s) => s.withEnhancement(v)),
             ),
             SettingsSwitchRow(
               title: 'Automatic level',
-              subtitle: 'Keeps balancing your mic level, so any microphone '
-                  'lands at the same natural loudness.',
-              value: autoLevel,
-              onChanged: enhance
-                  ? (v) => ref
-                      .read(voiceEnhanceDynamicProvider.notifier)
-                      .setEnabled(v)
-                  : null,
+              subtitle: 'Keeps your level steady, whatever mic you use.',
+              value: chain.leveler.on,
+              onChanged: (v) => _editChain(
+                  (s) => s.copyWith(leveler: s.leveler.copyWith(on: v))),
             ),
-            SettingsSliderRow(
-              title: 'Gain',
-              subtitle: autoLevel
-                  ? 'Set by Automatic level'
-                  : 'Boosts your voice. A limiter stops clipping.',
-              value: gain,
-              min: kMicGainMin,
-              max: kMicGainMax,
-              divisions: 83,
-              valueLabel: autoLevel
-                  ? 'Auto'
-                  : '${(gain / kMicGainDisplayUnit * 100).round()}%',
-              onChanged: autoLevel
-                  ? null
-                  : (v) => ref.read(micGainProvider.notifier).setGain(v),
-            ),
-            InputThresholdRows(
-              micBusy: _micTesting || _micRendering,
-              inputDeviceId: ref.watch(audioInputDeviceProvider).valueOrNull,
+            if (!chain.leveler.on)
+              SettingsSliderRow(
+                title: 'Gain',
+                subtitle: 'Turns your mic up or down before processing.',
+                value: chain.gainDb,
+                min: VoiceRanges.gainDb.min,
+                max: VoiceRanges.gainDb.max,
+                divisions: 80,
+                valueLabel: _gainLabel(chain.gainDb),
+                onChanged: (v) =>
+                    _editChain((s) => s.copyWith(gainDb: v), persist: false),
+                onChangeEnd: (v) => _editChain((s) => s.copyWith(gainDb: v)),
+              ),
+            // Only the bar follows the test; the page never rebuilds for it.
+            ListenableBuilder(
+              listenable: _micTest,
+              builder: (context, _) => InputThresholdRows(
+                micBusy: _micTest.busy,
+                inputDeviceId: inputDeviceId,
+              ),
             ),
           ],
         ),
@@ -788,38 +531,16 @@ class _AudioVideoSettingsViewState
           key: ValueKey('audio-advanced-$advancedLoaded'),
           initiallyOpen: advancedChanged,
           children: [
-            // RNNoise runs everywhere; DeepFilterNet3 costs a slow first load
-            // and roughly 10x the CPU. Switching mid-call needs no
-            // renegotiation.
-            if (aiNs && _isDesktop)
-              SettingsChoiceRow<String>(
-                title: 'Noise suppression engine',
-                subtitle: 'DeepFilterNet3 is stronger and heavier',
-                value: engine,
-                options: const [
-                  (kNoiseSuppressEngineRnnoise, 'RNNoise'),
-                  (kNoiseSuppressEngineDfn3, 'DeepFilterNet3'),
-                ],
-                onChanged: (v) =>
-                    ref.read(noiseSuppressEngineProvider.notifier).setEngine(v),
+            SettingsRow(
+              title: 'Voice processing',
+              subtitle: voicePresetLine(chain.preset),
+              trailing: HollowButton.outline(
+                compact: !touch,
+                touch: touch,
+                onPressed: () => openVoiceProcessing(context,
+                    micTest: _isDesktop ? _micTest : null),
+                child: const Text('Customize'),
               ),
-            SettingsSliderRow(
-              title: 'Enhancement strength',
-              subtitle: !enhance
-                  ? 'Needs voice enhancement'
-                  : dynMode
-                      ? 'Set by Automatic level'
-                      : 'How much the enhancement lifts your voice',
-              value: strength,
-              min: kEnhanceStrengthMin,
-              max: kEnhanceStrengthMax,
-              divisions: 30,
-              valueLabel: autoLevel ? 'Auto' : '${strength.round()}%',
-              onChanged: (!enhance || dynMode)
-                  ? null
-                  : (v) => ref
-                      .read(voiceEnhanceStrengthProvider.notifier)
-                      .setStrength(v),
             ),
             if (_isDesktop)
               SettingsSliderRow(
@@ -842,6 +563,23 @@ class _AudioVideoSettingsViewState
         ),
       ],
     );
+  }
+
+  void _editChain(VoiceChainSettings Function(VoiceChainSettings) change,
+      {bool persist = true}) {
+    final f = ref
+        .read(voiceChainSettingsProvider.notifier)
+        .edit(change, persist: persist);
+    f.catchError((_) {
+      if (!mounted || !persist) return;
+      HollowToast.show(context, "Couldn't save the voice settings.",
+          type: HollowToastType.error);
+    });
+  }
+
+  static String _gainLabel(double db) {
+    final r = double.parse(db.toStringAsFixed(1));
+    return r == 0 ? '0 dB' : '${r > 0 ? '+' : ''}${r.toStringAsFixed(1)} dB';
   }
 
   Widget _buildTalkingSection(bool isPtt) {
@@ -1043,102 +781,6 @@ class _AudioVideoSettingsViewState
   }
 
   /// The row stays put; the later steps of the test open under it.
-  Widget _buildMicTestRow() {
-    final idle = !_micTesting && !_micRendering && !_micTestReviewing;
-    return SettingsRow(
-      title: 'Hear yourself',
-      subtitle: 'Record a sentence and play back exactly what others hear',
-      trailing: idle
-          ? HollowButton.outline(
-              onPressed: _startMicTest,
-              compact: true,
-              child: const Text('Test microphone'),
-            )
-          : null,
-    );
-  }
-
-  Widget _buildMicTestPanel() {
-    final hollow = HollowTheme.of(context);
-    final lineStyle =
-        HollowTypography.bodySmall.copyWith(color: hollow.textSecondary);
-
-    if (_micRendering) {
-      return Padding(
-        padding: const EdgeInsets.only(bottom: HollowSpacing.sm),
-        child: Row(
-          children: [
-            const HollowSpinner(),
-            const SizedBox(width: HollowSpacing.sm),
-            Text('Applying voice processing', style: lineStyle),
-          ],
-        ),
-      );
-    }
-
-    final String line;
-    final List<Widget> actions;
-    if (_micTesting) {
-      line = 'Recording. Speak a sentence, then stop (10 seconds at most).';
-      actions = [
-        HollowButton.outline(
-          onPressed: _finishMicRecording,
-          compact: true,
-          child: const Text('Stop and review'),
-        ),
-      ];
-    } else {
-      Widget playButton(String label, String? path) {
-        final active = path != null && _micPlayingPath == path;
-        return HollowButton.ghost(
-          onPressed: path == null
-              ? null
-              : active
-                  ? _stopMicTestPlayback
-                  : () => _playMicTest(path),
-          compact: true,
-          child: Text(active ? 'Stop' : label),
-        );
-      }
-
-      line = 'Processed is what others hear in a call.';
-      actions = [
-        playButton('Play processed', _micProcessedOk ? _micTestRecPath : null),
-        playButton('Play raw', _micTestRawPath),
-        HollowButton.ghost(
-          onPressed: _startMicTest,
-          compact: true,
-          child: const Text('Re-record'),
-        ),
-        HollowButton.ghost(
-          onPressed: () async {
-            await _stopMicTestPlayback();
-            _discardMicTestRecording();
-          },
-          compact: true,
-          child: const Text('Done'),
-        ),
-      ];
-    }
-
-    return Padding(
-      padding: const EdgeInsets.only(bottom: HollowSpacing.sm),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Text(line, style: lineStyle),
-          const SizedBox(height: HollowSpacing.sm),
-          Wrap(
-            spacing: HollowSpacing.sm,
-            runSpacing: HollowSpacing.sm,
-            children: actions,
-          ),
-        ],
-      ),
-    );
-  }
-
   /// A small volume slider and its readout, for a row whose main control is
   /// something else.
   Widget _compactVolume({
@@ -1293,19 +935,33 @@ class _AudioVideoSettingsViewState
   }
 
   Future<void> _pickRingtoneFile() async {
-    final result = await FilePicker.platform.pickFiles(
-      type: FileType.custom,
-      allowedExtensions: ['mp3', 'wav', 'ogg', 'flac', 'm4a'],
-      dialogTitle: 'Select ringtone',
-    );
-    if (result != null && result.files.single.path != null) {
-      final path = result.files.single.path!;
+    final pick = await PickedCopies.pickImport(ImportKind.ringtone,
+        dialogTitle: 'Select ringtone');
+    if (pick != null && pick.wrongKind) {
+      if (mounted) {
+        HollowToast.show(context, ImportKind.ringtone.wrongFile,
+            type: HollowToastType.error);
+      }
+      return;
+    }
+    if (pick != null && pick.path != null) {
+      // A phone's pick is the picker's copy, which the next launch would sweep.
+      final path = await PickedCopies.keepRingtone(pick.file!);
+      if (path == null) {
+        if (mounted) {
+          HollowToast.show(context,
+              'That file is too big for a ringtone. Pick one under 50 MB.',
+              type: HollowToastType.error);
+        }
+        return;
+      }
+      if (!mounted) return unawaited(PickedCopies.forget([path]));
       ref.read(ringtonePathProvider.notifier).setPath(path);
       ref.read(ringtoneStartProvider.notifier).setStart(0.0);
       ref.read(ringtoneEndProvider.notifier).setEnd(30.0);
       // Cached now so the trim dialog opens instantly.
       final probe = AudioPlayer();
-      probe.setSource(DeviceFileSource(path)).then((_) async {
+      setRingtoneSource(probe, path).then((_) async {
         final dur = await probe.getDuration();
         await probe.dispose();
         if (dur != null && dur.inMilliseconds > 0) {

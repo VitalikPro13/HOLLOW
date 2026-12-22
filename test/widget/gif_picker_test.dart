@@ -1,11 +1,16 @@
 import 'dart:async';
+import 'dart:typed_data';
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hollow/src/core/providers/gif_library_provider.dart';
+import 'package:hollow/src/core/providers/emote_provider.dart';
 import 'package:hollow/src/core/providers/gif_provider.dart';
+import 'package:hollow/src/core/providers/own_gif_provider.dart';
+import 'package:hollow/src/rust/api/own_gifs.dart' as own_gifs_api;
+import 'package:hollow/src/ui/chat/expression_manage.dart';
 import 'package:hollow/src/rust/api/gifs.dart' as gifs_api;
 import 'package:hollow/src/theme/hollow_theme_data.dart';
 import 'package:hollow/src/ui/chat/gif_picker.dart';
@@ -88,14 +93,17 @@ Widget _host({required void Function(BuildContext) onOpen}) {
 
 /// Opens the picker over a caller-owned container, so a test can seed the GIF
 /// library (recents/favourites) before the first frame.
-Future<void> _openWith(WidgetTester tester, ProviderContainer container) async {
+Future<void> _openWith(WidgetTester tester, ProviderContainer container,
+    {void Function(String token)? onSelect,
+    ExpressionManage? onManage}) async {
   await tester.pumpWidget(UncontrolledProviderScope(
     container: container,
     child: _host(
       onOpen: (ctx) => showGifPicker(
         context: ctx,
         anchorPosition: const Offset(300, 300),
-        onSelect: (_) {},
+        onSelect: onSelect ?? (_) {},
+        onManage: onManage,
       ),
     ),
   ));
@@ -103,12 +111,28 @@ Future<void> _openWith(WidgetTester tester, ProviderContainer container) async {
   await tester.pump();
 }
 
-ProviderContainer _container(GifCatalog catalog) {
-  final c = ProviderContainer(
-      overrides: [gifCatalogProvider.overrideWithValue(catalog)]);
+ProviderContainer _container(GifCatalog catalog,
+    {List<own_gifs_api.PersonalGif> mine = const []}) {
+  final c = ProviderContainer(overrides: [
+    gifCatalogProvider.overrideWithValue(catalog),
+    personalGifsProvider.overrideWith((ref) async => mine),
+    emoteBytesProvider.overrideWith((ref, hash) async => Uint8List(0)),
+  ]);
   addTearDown(c.dispose);
   return c;
 }
+
+/// The tab row scrolls, and the test font is wider than any real one.
+Future<void> _tapTab(WidgetTester tester, String label) async {
+  final chip = find.bySemanticsLabel('$label GIFs tab');
+  await tester.ensureVisible(chip);
+  await tester.tap(chip);
+}
+
+String _hash(int i) => i.toRadixString(16) * 64;
+
+own_gifs_api.PersonalGif _own(int i, String name) => own_gifs_api.PersonalGif(
+    hash: _hash(i), name: name, w: 480, h: 270, source: 'upload');
 
 /// Desktop reveals the star on hover, so a test has to actually hover.
 Future<void> _hover(WidgetTester tester, Finder target) async {
@@ -315,7 +339,7 @@ void main() {
     // Now it stays visible without hover, as the "saved" marker.
     expect(find.bySemanticsLabel('Remove GIF from favourites'), findsOneWidget);
 
-    await tester.tap(find.text('Favourites'));
+    await _tapTab(tester, 'Favourites');
     await tester.pump();
     expect(find.bySemanticsLabel('Insert GIF trending one'), findsOneWidget);
     // The favourite renders straight from the library — no proxy hit.
@@ -327,7 +351,7 @@ void main() {
     final catalog = _FakeCatalog();
     await _openWith(tester, _container(catalog));
 
-    await tester.tap(find.text('Favourites'));
+    await _tapTab(tester, 'Favourites');
     await tester.pump();
     expect(find.textContaining('No favourites yet'), findsOneWidget);
     // The list dropdown is there even when empty.
@@ -335,7 +359,7 @@ void main() {
 
     // The tab row scrolls, and the test font is wider than any real one.
     await tester.ensureVisible(find.text('Recent'));
-    await tester.tap(find.text('Recent'));
+    await _tapTab(tester, 'Recent');
     await tester.pump();
     expect(find.textContaining('No recent GIFs'), findsOneWidget);
   });
@@ -347,7 +371,7 @@ void main() {
     container.read(gifLibraryProvider.notifier).noteUsed(_item('r2', 'newer'));
     await _openWith(tester, container);
 
-    await tester.tap(find.text('Recent'));
+    await _tapTab(tester, 'Recent');
     await tester.pump();
     expect(find.bySemanticsLabel('Insert GIF newer'), findsOneWidget);
     expect(find.bySemanticsLabel('Insert GIF older'), findsOneWidget);
@@ -361,7 +385,7 @@ void main() {
     await _openWith(tester, container);
 
     // Leave Popular while its request is still pending, then answer it late.
-    await tester.tap(find.text('Recent'));
+    await _tapTab(tester, 'Recent');
     await tester.pump();
     catalog.pending['|1']!.complete(_page([_item('t1', 'trending one')]));
     await tester.pump();
@@ -379,7 +403,7 @@ void main() {
     lib.toggleFavorite(_item('f2', 'not in the list'));
     await _openWith(tester, container);
 
-    await tester.tap(find.text('Favourites'));
+    await _tapTab(tester, 'Favourites');
     await tester.pump();
     expect(find.bySemanticsLabel('Insert GIF in the list'), findsOneWidget);
     expect(find.bySemanticsLabel('Insert GIF not in the list'), findsOneWidget);
@@ -428,5 +452,95 @@ void main() {
     // The picker plays a scale+fade exit before its overlay entry is
     // removed, so dismissal is no longer a single-frame affair.
     await tester.pump(const Duration(milliseconds: 200));
+  });
+
+  // ── Your own GIFs (a18-packs) ─────────────────────────────────────────
+
+  testWidgets('Mine sends an own GIF as the same token a KLIPY GIF sends',
+      (tester) async {
+    final tokens = <String>[];
+    final container = _container(_FakeCatalog(),
+        mine: [_own(1, 'wave'), _own(2, 'dance')]);
+    await _openWith(tester, container, onSelect: tokens.add);
+    await _tapTab(tester, 'Mine');
+    await tester.pumpAndSettle();
+    expect(find.text('Powered by KLIPY'), findsNothing,
+        reason: 'Mine is not a KLIPY view');
+    expect(find.text('Search your GIFs'), findsOneWidget);
+
+    await tester.tap(find.bySemanticsLabel('Insert GIF dance'));
+    await tester.pump();
+    expect(tokens, ['[a:g:${_hash(2)}:480:270]']);
+    final recent = container.read(gifLibraryProvider).recents.first;
+    expect((recent.isOwn, recent.hash), (true, _hash(2)));
+
+    // Recent draws it from the local blob too.
+    await _tapTab(tester, 'Recent');
+    await tester.pumpAndSettle();
+    expect(find.bySemanticsLabel('Insert GIF'), findsOneWidget);
+  });
+
+  testWidgets('Mine search filters your GIFs by name, never KLIPY',
+      (tester) async {
+    final catalog = _FakeCatalog();
+    final container = _container(catalog,
+        mine: [_own(1, 'wave'), _own(2, 'dance')]);
+    await _openWith(tester, container);
+    await _tapTab(tester, 'Mine');
+    await tester.pumpAndSettle();
+    final before = catalog.queries.length;
+    await tester.enterText(find.byType(TextField), 'wav');
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(find.bySemanticsLabel('Insert GIF wave'), findsOneWidget);
+    expect(find.bySemanticsLabel('Insert GIF dance'), findsNothing);
+    expect(catalog.queries.length, before, reason: 'no request to KLIPY');
+  });
+
+  testWidgets('Mine explains itself when empty and shows a converting upload',
+      (tester) async {
+    final container = _container(_FakeCatalog());
+    await _openWith(tester, container);
+    await _tapTab(tester, 'Mine');
+    await tester.pumpAndSettle();
+    expect(find.text('No GIFs of your own yet'), findsOneWidget);
+    expect(find.text('Upload a GIF'), findsOneWidget);
+
+    container.read(ownGifUploadsProvider.notifier).started();
+    await tester.pump();
+    expect(find.text('Converting'), findsOneWidget);
+    container.read(ownGifUploadsProvider.notifier).finished();
+    await tester.pump();
+    expect(find.text('Converting'), findsNothing);
+  });
+
+  testWidgets('Manage GIFs opens Settings from the Mine footer',
+      (tester) async {
+    ExpressionManageTarget? opened;
+    final container = _container(_FakeCatalog(), mine: [_own(1, 'wave')]);
+    await _openWith(tester, container, onManage: (t) => opened = t);
+    await _tapTab(tester, 'Mine');
+    await tester.pumpAndSettle();
+    await tester.tap(find.bySemanticsLabel('Manage GIFs'));
+    await tester.pumpAndSettle();
+    expect(opened, ExpressionManageTarget.gifs);
+    expect(find.byType(GifPickerBody), findsNothing, reason: 'the picker closed');
+  });
+
+  testWidgets('Favourites keeps choosing a list but no longer renames one',
+      (tester) async {
+    final container = _container(_FakeCatalog());
+    final lib = container.read(gifLibraryProvider.notifier);
+    lib.toggleFavorite(_item('f1', 'a favourite'));
+    final id = lib.createCollection('Reactions')!;
+    lib.setInCollection(id, 'f1', true);
+    await _openWith(tester, container);
+    await _tapTab(tester, 'Favourites');
+    await tester.pumpAndSettle();
+    expect(find.bySemanticsLabel('List options'), findsNothing);
+    await tester.tap(find.text('All lists'));
+    await tester.pumpAndSettle();
+    expect(find.text('Reactions'), findsOneWidget);
+    expect(find.text('New list'), findsOneWidget);
+    expect(find.text('Rename list'), findsNothing);
   });
 }

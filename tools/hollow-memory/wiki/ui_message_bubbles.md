@@ -282,7 +282,7 @@ Small rounded container with black at 65% alpha background, white text at 11px w
 2. If `_isVideoAttachment()` -- delegates to `VideoMessageBubble`.
 3. If `_isAudioAttachment()` -- delegates to `AudioMessageBubble`.
 
-A manual download (placeholder tap, album chip) goes through the top-level `startManualAttachmentDownload(context, ref, attachment)` in the same file: a FileRequest to the file's holder (the DM peer, or a channel file's sender).
+A manual download (placeholder tap, album chip) goes through the top-level `startManualAttachmentDownload(context, ref, attachment)` in the same file (see Manual Download below).
 4. If `attachment.isImage` -- renders inline image preview.
 5. Otherwise -- renders generic file card.
 
@@ -317,10 +317,11 @@ Watches `fileTransferProvider.select((s) => s[attachment.fileId])` for live down
 
 ### Manual Download (issue #41)
 
-`_startManualDownload(context, ref)` — the pressable-placeholder twin of the hover-bar Download button. Self-contained: resolves the conversation from the file's own metadata row (`getFileMetadata`), calls `clearDeclined` first, then routes:
-- channel where we're NOT a member (guest public channel) → `crdt_api.requestPublicFile(peerHint: senderId)`;
+`startManualAttachmentDownload(context, ref, attachment, {fromVault})` is the ONE manual download: the card and the album chip call it, the channel pane's hover bar and menu and the phone's message sheet through `saveOrDownloadAttachment`, which saves instead when the file is here or is a vaulted video (`test/attachment_download_test.dart` guards the last two). It resolves the conversation from the file's own metadata row (`getFileMetadata`), calls `clearDeclined` first, then routes:
+- a channel file with a vault content id (`getContentIdForFile`) that is not a picture → `fetchVaultFile` + `saveAttachment` (`ui/chat/attachment_actions.dart`). Nobody holds such a file whole, its SENDER included (`use_vault_only`, six members and up), so a FileRequest for it is always answered "gone". Until 0.15.2 the card and the phone sheet asked anyway: the button vanished behind "no longer has this file", and a phone had no way to the file at all. A vaulted picture is held whole too, so it is asked of a holder, which fills the bubble; `fromVault: true` (the desktop hover bar and menu) takes its shards and saves;
 - otherwise → `requestFileFromPeer` (DM: contextId master; channel: senderId — Rust reroutes to another holder when offline).
-Toasts: info on request, error on failure.
+
+While shards are fetched the card reads `Requesting...` (`onFileAvailability`), and "Stop waiting for this file" ends the fetch. A rebuilt file lives in the vault cache, never in the message row, so its card keeps Download: the next press is instant.
 
 ### Image Preview
 
@@ -330,7 +331,7 @@ Toasts: info on request, error on failure.
 - **Complete with file on disk (2026-09-14):** tap opens the media viewer. `open()` calls `openMediaViewer(context, _mediaItem().withDiskPath(diskPath))` (`lib/src/ui/media/media_viewer_route.dart`), where `_mediaItem()` builds a `MediaItem` from `attachment` plus the widget's `messageId`/`senderId`/`timestampMs`/`isMine`. `.withDiskPath(diskPath)` matters because the stored row may not carry a disk path yet, so the bubble opens on the path it just resolved. Wrapped in `HollowFocusRing` + `GestureDetector` + `MouseRegion(cursor: click)` around a `ConstrainedBox` > `ClipRRect(radiusMd)` > `AttachmentImage`.
 - **Downloading:** Placeholder with `HollowSpinner.large(value:)` (determinate if progress > 0), status text below.
 - **Partial progress (not downloading):** Placeholder with 80px `LinearProgressIndicator` and percentage text.
-- **Idle / not downloaded (issue #41):** PRESSABLE placeholder — sized box with a circular download button (44px, `download` icon), plus a media-type icon (`image`/`video`, 12px) next to formattedSize. Tap = `_startManualDownload`. Falls back to the static icon-only box when no download hook (error-builder path).
+- **Idle / not downloaded (issue #41):** PRESSABLE placeholder — sized box with a circular download button (44px, `download` icon), plus a media-type icon (`image`/`video`, 12px) next to formattedSize. Tap = `startManualAttachmentDownload`. Falls back to the static icon-only box when no download hook (error-builder path).
 
 ### Fullscreen image dialog: gone
 
@@ -340,7 +341,8 @@ Toasts: info on request, error on failure.
 
 `_buildFileCard(...)`:
 - `maxWidth: 280`, surface background, border, `radiusMd` corners.
-- Row: file-type icon (28px, accent) + Column: fileName (body 13px w500, ellipsized) + status text (caption 11px, secondary) + trailing download icon button (18px `HollowPressable`) when not complete/downloading (issue #41).
+- Row: file-type icon (28px, accent) + Column: fileName (body 13px w500, ellipsized) + status text (caption 11px, secondary) + one trailing icon button (18px `HollowPressable`): `download` when not complete/downloading (issue #41), `fileDown` labelled `Save <name>` once the bytes are here (#206, `saveAttachment`). On a phone the button is a 44 px target that takes the extra from the card's own padding, so card and glyph stay where they are on a desktop.
+- **Why the card itself carries Save (#206):** a landed file is ciphertext under `files/{file_id}.{ext}`, so it cannot be found on disk by name, and the Downloads list names only files SAVED out of Hollow. With Save only in the hover bar and the long-press sheet, a pressed Download ended in a bare card and read as a lost file.
 - Status text priority: vault phase > downloading with bytes > downloading > `"{formattedSize} · .{ext}"` (extension repeated because the name column ellipsizes).
 - 3px `LinearProgressIndicator` at bottom when downloading or partial progress.
 
@@ -414,7 +416,7 @@ Parameters:
 - `text` — raw message text
 - `baseStyle` — optional override for base text style (defaults to `HollowTypography.body` with `textPrimary`)
 - `suffixSpans` — optional list of `InlineSpan` appended after parsed content (used for "(edited)" suffix)
-- `memberNames` — optional `Set<String>` for @mention highlighting
+- `memberNames` — optional `MemberNames` (`lib/src/core/mention_names.dart`), the names an `@` may tag
 
 ### Top-Level Builder
 
@@ -439,7 +441,7 @@ Processing order (each character is checked against these patterns):
 
 2. **Custom emote token:** If character is `[`, tries `emoteTokenRegex.matchAsPrefix()` (`\[e:([a-z0-9_]{2,24}):([0-9a-f]{64})\]` from `emote_image.dart`). Produces `_TokenKind.customEmote` (text = name, `extra` = hash), rendered as a middle-aligned `WidgetSpan` `EmoteImage` sized `fontSize * 1.45` (scaled) with a `:name:` text fallback while bytes load. 1.45 keeps the emote as tall as the 1.4 text line; a bigger inline emote would open uneven gaps between the lines of a paragraph, so #82 grew only the reaction chips (`emote_size_test` pins both). Unknown hashes trigger a network pull via the surrounding `EmoteScope` (serverId/peerHint).
 
-3. **@mention detection:** If character is `@`, checks for `@everyone` first, then longest-match against `memberNames`. Renders as `WidgetSpan` containing a `Container` with accent at 15% alpha background, 3px radius, 4px horizontal / 1px vertical padding. Text in accent color at w600 weight. **Also uses WidgetSpan + GestureDetector pattern.**
+3. **@mention detection:** If character is `@`, checks for `@everyone` first (as Rust does, wherever it stands), then `MemberNames.mentionEnd`: the rule of `node/mentions.rs` in Dart, whole names, any case, the longest member name wins (a held prefix search, no store or FFI call; the token cache keeps the answer per text and name list). `test/mention_vectors.json` is read by BOTH `mention_names_test.dart` and the Rust `the_shared_vectors_name_the_same_people`: a changed rule changes both sides and that file. The tag shows the name as the sender wrote it. Names come from `serverMemberNamesProvider`: profile name, server nickname, the server state's name and the short id, as Rust's `names_of`, and NEVER our local nickname for someone (nobody is notified by it). Bold, strikethrough, `*italic*` and the text beside a code block carry the names too; `_italic_` does not, since `_` is part of a word to the rule. Renders as `WidgetSpan` containing a `Container` with accent at 15% alpha background, 3px radius, 4px horizontal / 1px vertical padding. Text in accent color at w600 weight. **Also uses WidgetSpan + GestureDetector pattern.**
 
 3. **Bold:** `**text**` -- recursively parses inner content with `fontWeight: w700`.
 
@@ -633,6 +635,7 @@ Creates an `OverlayEntry` (360x440, anchor-clamped) with a dismiss barrier hosti
 - The preview is ONE `OverlayEntry` on the overlay the picker sits in (above it: the desktop picker is itself a raw entry above every route), a peek ignores the pointer so the held gesture stays with the cell. Peek and kept preview both register with `OverlayHosts`, so the app lock clears them in the same frame (no exit animation over the cover). It closes when its picker goes away, and a PEEK also when its held cell, or the cell it slid onto, is disposed (GIF results landing, a wheel scroll in the lazy grid): no end arrives then, and the peek stayed for good before (review of #159).
 - **A kept preview owns the keyboard on desktop.** It takes focus (a `FocusScope` with an autofocus `Focus` in the entry) and handles Escape there, then hands focus back at once to whatever had it (not after the exit animation). On a phone it leaves focus alone: there is no Escape to catch, and focus handed back to the composer would raise the keyboard over the sheet. Never a `HardwareKeyboard` handler: Flutter runs every such handler beside focus, so the Escape also cancelled an edit box and closed the media viewer under it. It registers with `holdsKeys: true`, and every screen-level `HardwareKeyboard` handler (media viewer, call stage full screen) returns false while `OverlayHosts.keysHeld`. Its barrier carries a screen-reader dismiss ("Close preview").
 - Media reuse the cells' own paths, larger: `ChatAssetImage` for vault stickers (asset rail, image_gate), `EmoteImage` for emotes, the cell's `GifThumbCache` bytes for catalog GIFs and stickers (the animated variant, loading it if only the still had loaded; a cell that rebuilds with new bytes refreshes the preview a frame later, never during its own build). Nothing new is fetched or decoded outside those paths. A unicode emoji is the glyph scaled up in a `FittedBox`.
+- **`ExpressionPreviewTarget.onTap`** (#204) is the same kept preview on a TAP, with no "Send" and no actions, for a page where nothing is sent and a hold already drags or opens a sheet: the sticker tiles of Settings > Stickers, GIFs & emotes (wiki `emotes`).
 - The cell menus are `showGifMenu` (its rows are `GifMenuRow`, shared with the kept preview); the emoji tab's old one-item `_showEmoteContextMenu` is gone.
 - Tests `test/widget/expression_preview_test.dart` (incl. `a held cell that leaves the grid takes its peek with it`, `Escape on a kept preview does not also reach the focused widget`), `media_viewer_test` / `own_share_fullscreen_test` `escape stays with a host that holds the keyboard`; fleet `ui158_desktop.json`, `ui158_mobile.json` (the probe's `hold` op shoots while the press is still down).
 
@@ -730,6 +733,6 @@ Both bubbles take two more flags from the pane, decided the same way `showHeader
 
 - **fileTransferProvider** — reactive download progress for all file types (audio, video, image, generic). Drives progress bars, phase text, and download-complete state transitions.
 - **currentlyPlayingAudioProvider / currentlyPlayingVideoProvider** — global playback coordination. Starting one type stops the other. Only one audio and one video can play at a time.
-- **profileProvider + serverNicknamesProvider** — name resolution for sender display names, @mention matching.
-- **serverMembersProvider** — member list for @mention name set construction in channel messages.
+- **profileProvider + serverNicknamesProvider** — name resolution for sender display names.
+- **serverMemberNamesProvider** — the names an `@` in a channel message may tag (equal lists compare equal, so a refresh that changes no name rebuilds no row).
 - **MessageActionBarScope** — inherited controller ensuring only one message's action bar is visible at a time. No dismissal on scroll: the bar follows its row through a LayerLink.

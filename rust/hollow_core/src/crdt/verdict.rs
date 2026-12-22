@@ -1141,16 +1141,19 @@ pub(crate) mod tests {
         r.ingest_remote(&[nick.clone(), dr.clone()]);
         assert!(folded(&r, &nick) && r.verdict(&nick) == Verdict::Counted, "precondition: the retire endorses nick");
         // The retired phone signs another op at nick's clock, with a lower content id.
-        let variant = (0..64)
+        // nick's id moves with the wall clock, so a search of N candidates misses with
+        // chance 1/(N+1): 64 failed about one run in 65. The id leaves out the
+        // signatures, so only the one found is signed.
+        let mut variant = (0..1u32 << 20)
             .map(|i| {
                 let mut v = nick.clone();
                 v.payload = P::NicknameChanged { peer_id: keys(MEMBER).1, nickname: format!("v{i}") };
-                v.sign(&keys(MEMBER).0, &keys(MEMBER).2);
-                v.sign_device(&keys(MEMBER_PHONE).0);
                 v
             })
             .find(|v| v.content_hash() < nick.content_hash())
             .expect("a variant with a lower content id");
+        variant.sign(&keys(MEMBER).0, &keys(MEMBER).2);
+        variant.sign_device(&keys(MEMBER_PHONE).0);
         assert_eq!(variant.proven_device(), Some(keys(MEMBER_PHONE).1.as_str()), "precondition: the phone's proof verifies");
         r.ingest_remote(std::slice::from_ref(&variant));
         let kept = r.op_log.iter().find(|o| o.author == nick.author && o.hlc == nick.hlc).expect("an op folds at the key");

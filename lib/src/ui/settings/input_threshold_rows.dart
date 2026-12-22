@@ -294,8 +294,8 @@ class _InputThresholdRowsState extends ConsumerState<InputThresholdRows>
       children: [
         SettingsSwitchRow(
           title: 'Input threshold',
-          subtitle: "Sends your mic only when it's louder than a level "
-              'you set. Off, it sends everything it hears.',
+          subtitle: "Sends your mic only when it's louder than the level "
+              'you set.',
           value: on,
           onChanged: (v) =>
               ref.read(inputThresholdEnabledProvider.notifier).setEnabled(v),
@@ -312,11 +312,12 @@ class _InputThresholdRowsState extends ConsumerState<InputThresholdRows>
                         ? "Couldn't open your microphone to show its level."
                         // Outside a call the bar reads the raw device, which
                         // skips the call's echo canceller.
-                        : 'Talk as you normally do, then set the line just '
-                            "above where the bar rests when you're quiet. "
-                            'During a call the bar can read a little '
-                            'differently, and the threshold goes by that '
-                            'reading.',
+                        : "Set it just above where the bar rests while "
+                            "you're quiet.",
+            info: phoneIdle || inCall || _failed
+                ? null
+                : 'During a call the bar can read a little differently, and '
+                    'the threshold goes by that reading.',
             value: db,
             min: kInputThresholdMinDb,
             max: kInputThresholdMaxDb,

@@ -10,13 +10,11 @@ import 'package:flutter_test/flutter_test.dart';
 /// `../Library/...` reached our own data with one tap on Save. The files listed
 /// here suggest names built from constants or scrubbed on the spot.
 void main() {
+  // Every other Save goes through pickSavePathFor, saveBytesFromPhone or
+  // saveFileFromPhone: they keep the App Lock rule (HOL-SEC-297), and on iOS
+  // the picker's own Save left each copy in Documents for good.
   const ownNames = {
     'lib/src/core/services/attachment_export.dart',
-    'lib/src/ui/settings/about_section.dart',
-    'lib/src/ui/settings/backup_section.dart',
-    'lib/src/ui/settings/server_template.dart',
-    'lib/src/ui/dialogs/export_to_file.dart',
-    'lib/src/ui/chat/sticker_picker.dart',
   };
 
   bool callsPicker(File f) => f
@@ -37,6 +35,36 @@ void main() {
     expect(offenders, isEmpty,
         reason: 'a Save dialog seeded with a sender\'s name goes through '
             'pickSavePathFor or saveBytesFromPhone');
+  });
+
+  // It copies whatever name it is handed, so the name is scrubbed before it.
+  test('only attachment_export.dart opens our own phone save sheet', () {
+    final callers = [
+      for (final f in Directory('lib').listSync(recursive: true).whereType<File>())
+        if (f.path.endsWith('.dart') &&
+            f.readAsStringSync().contains("'hollow/save_sheet'"))
+          f.path.replaceAll(r'\', '/'),
+    ];
+    expect(callers, ['lib/src/core/services/attachment_export.dart']);
+  });
+
+  // A gallery plugin would write a decrypted copy past the lock and stage
+  // rules our sheet keeps; Photos saves go through its `photos` method.
+  test('no gallery plugin saves around our own sheet', () {
+    final deps = File('pubspec.yaml').readAsStringSync();
+    for (final plugin in [
+      'gal',
+      'image_gallery_saver',
+      'image_gallery_saver_plus',
+      'saver_gallery',
+      'gallery_saver',
+      'gallery_saver_plus',
+      'photo_manager',
+      'media_store_plus',
+    ]) {
+      expect(deps, isNot(contains(RegExp('^\\s+$plugin:', multiLine: true))),
+          reason: plugin);
+    }
   });
 
   test('every listed file still calls the picker', () {

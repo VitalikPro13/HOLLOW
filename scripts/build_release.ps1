@@ -1,13 +1,12 @@
 <#
 .SYNOPSIS
-    One-shot Hollow Windows release pipeline:
-    build, sign binaries, build installer, sign installer, zip portable.
+    Hollow's Windows + Android release build: build, sign binaries, build and sign
+    the installer, zip the portable folder, build (and with -SignAndroid sign) the APK.
 
 .DESCRIPTION
-    The release ORCHESTRATOR. Builds + signs the Windows artifacts and the
-    Android APK locally, then scp-pulls the macOS and Linux artifacts (built on
-    their own machines by build_macos_release.sh / build_linux_release.sh) into
-    installer\Output\ so every platform's release files land in one folder.
+    Everything lands in installer\Output\. macOS, iOS and Linux build on their own
+    machines (build_macos_release.sh, build_ios.sh, build_linux_release.sh); this
+    script never touches them.
 
     Steps (each can be skipped via switches):
       1. flutter build windows --release
@@ -15,18 +14,17 @@
       3. Inno Setup compile installer\hollow.iss into setup.exe
       4. scripts\sign_file.ps1      (sign the setup.exe)
       5. Compress the Release folder into hollow-<ver>-win64.zip (portable)
-      6. flutter build apk --release -> rename -> installer\Output\
-      7. scp-pull macOS dmg + zip from the Mac     (MAC_SSH)
-      8. scp-pull Linux flatpak + tarball from VM  (LINUX_SSH)
-
-    Run the Mac + Linux scripts FIRST (they finish before you run this); steps
-    7-8 just fetch their finished artifacts. A missing remote artifact is a
-    WARNING, not a failure.
+      6. flutter build apk --release (unsigned). With only the old pin in the
+         committed android\signing_pins.txt, android_signing.ps1 signs it with the
+         old key and verifies it -> installer\Output\hollow-<tag>-android.apk.
+         Once a release key is pinned it leaves hollow-<tag>-android-unsigned.apk:
+         Vitalik signs it in his own terminal with scripts\android_sign_release.ps1
+         (the release keystore password is never typed into this script).
 
     You will be prompted for the card PIN (typically once, cached for the session).
 
     No secrets in this script (key stays on card, PIN typed live, thumbprint
-    public, paths/SSH targets come from the gitignored scripts\release.local.env),
+    public, paths come from the gitignored scripts\release.local.env),
     so it is safe to commit.
 
 .PARAMETER Version
@@ -35,11 +33,20 @@
     output hollow-<Version>-bN-*, so it never overwrites the release's files in
     installer\Output and release_provenance.py --build N finds it there.
 
+.PARAMETER SkipWindows
+    Skip every Windows step (1-5): build only the APK.
+
 .PARAMETER SkipBuild
     Skip 'flutter build windows' (use the existing Release folder as-is).
 
 .PARAMETER SkipSign
-    Skip both signing steps (an unsigned candidate build for testing; never a release).
+    Skip every signing step (an unsigned candidate build for testing; never a release).
+    The APK is then left unsigned as hollow-<ver>-android-unsigned.apk.
+
+.PARAMETER SignAndroid
+    Sign the APK at the end of step 6 with scripts\android_sign_release.ps1, which asks
+    for the release keystore password in this window. Only for Vitalik's own terminal:
+    a run without a console (an agent's, a scheduled task's) stops before building.
 
 .PARAMETER SkipInstaller
     Skip Inno Setup + installer signing (produce only the signed ZIP).
@@ -50,34 +57,25 @@
 .PARAMETER SkipAndroid
     Skip the Android APK build.
 
-.PARAMETER SkipMacPull
-    Skip pulling the macOS dmg + zip from the Mac.
-
-.PARAMETER SkipLinuxPull
-    Skip pulling the Linux flatpak + tarball from the VM.
-
-.PARAMETER OnlyPull
-    Do ONLY the remote pulls (skip all Windows + Android building). Equivalent to
-    -SkipBuild -SkipInstaller -SkipZip -SkipAndroid. Combine with -SkipMacPull /
-    -SkipLinuxPull to pull just one (e.g. "-OnlyPull -SkipMacPull" = Linux only).
-
 .EXAMPLE
-    .\scripts\build_release.ps1                       # everything
-    .\scripts\build_release.ps1 -SkipMacPull          # mac not built yet
-    .\scripts\build_release.ps1 -OnlyPull -SkipMacPull  # just pull Linux
+    .\scripts\build_release.ps1 -SignAndroid          # Windows + signed APK (your own terminal)
+    .\scripts\build_release.ps1                       # Windows + unsigned APK
+    .\scripts\build_release.ps1 -SkipAndroid          # Windows only
+    .\scripts\build_release.ps1 -SkipWindows -SignAndroid  # the APK only
     .\scripts\build_release.ps1 -Version 0.5.1
 #>
 
+# Strict: an old flag (-OnlyPull, -SkipMacPull) fails instead of being ignored.
+[CmdletBinding()]
 param(
     [string]$Version,
+    [switch]$SkipWindows,
     [switch]$SkipBuild,
     [switch]$SkipSign,
+    [switch]$SignAndroid,
     [switch]$SkipInstaller,
     [switch]$SkipZip,
-    [switch]$SkipAndroid,
-    [switch]$SkipMacPull,
-    [switch]$SkipLinuxPull,
-    [switch]$OnlyPull
+    [switch]$SkipAndroid
 )
 
 $ErrorActionPreference = 'Stop'
@@ -85,8 +83,17 @@ $repo = Split-Path $PSScriptRoot -Parent
 $releaseDir = Join-Path $repo 'build\windows\x64\runner\Release'
 $outDir = Join-Path $repo 'installer\Output'
 
-# -OnlyPull is shorthand for skipping every local build step.
-if ($OnlyPull) { $SkipBuild = $true; $SkipInstaller = $true; $SkipZip = $true; $SkipAndroid = $true }
+if ($SkipWindows) { $SkipBuild = $true; $SkipInstaller = $true; $SkipZip = $true }
+if ($SkipWindows -and $SkipAndroid) { throw '-SkipWindows and -SkipAndroid leave nothing to build.' }
+
+# Checked before any build: the password prompt comes after about 25 minutes of work.
+if ($SignAndroid) {
+    if ($SkipSign) { throw '-SignAndroid and -SkipSign contradict each other.' }
+    if ($SkipAndroid) { throw '-SignAndroid needs the Android step; drop -SkipAndroid.' }
+    if ([Console]::IsInputRedirected -or -not [Environment]::UserInteractive) {
+        throw '-SignAndroid asks for the Android release keystore password: run it in your own terminal.'
+    }
+}
 
 function Step($n, $msg) { Write-Host "`n==== [$n] $msg ====" -ForegroundColor Cyan }
 
@@ -114,23 +121,6 @@ function Read-EnvFile($path) {
 }
 $cfg = Read-EnvFile (Join-Path $PSScriptRoot 'release.local.env')
 
-# Pull one or more remote files into installer\Output via scp. Missing = warn.
-# The remote builds name their files hollow-<Version>-*; each lands as hollow-<Tag>-*.
-function Pull-Remote($label, $sshTarget, $remoteFiles) {
-    if (-not $sshTarget) {
-        Write-Host "[WARN] $label - no SSH target in release.local.env, skipping" -ForegroundColor Yellow
-        return
-    }
-    foreach ($rf in $remoteFiles) {
-        $leaf = (Split-Path $rf -Leaf).Replace("hollow-$Version", "hollow-$Tag")
-        Write-Host "  pulling $label : $leaf" -ForegroundColor Gray
-        & scp "${sshTarget}:`"$rf`"" (Join-Path $outDir $leaf)
-        if ($LASTEXITCODE -ne 0) {
-            Write-Host "[WARN] $label - not found / scp failed: $rf (skipped)" -ForegroundColor Yellow
-        }
-    }
-}
-
 # --- Resolve version from pubspec if not given ---
 if (-not $Version) {
     $line = Get-Content (Join-Path $repo 'pubspec.yaml') | Where-Object { $_ -match '^version:' } | Select-Object -First 1
@@ -146,6 +136,10 @@ Write-Host "Hollow release pipeline - version $Version$(if ($AppBuild -gt 0) { "
 
 # Release builds never use the shared debug Rust build (cargokit ignores it too).
 Remove-Item Env:HOLLOW_CARGOKIT_SHARED_DIR -ErrorAction SilentlyContinue
+# The Android release key's password belongs to android_sign_release.ps1 alone: from here
+# it would reach every child (flutter, the Gradle daemon that outlives the run, cargo,
+# Inno, signtool, scp).
+Remove-Item Env:HOLLOW_ANDROID_RELEASE_KS_PASS -ErrorAction SilentlyContinue
 
 # --- 1. Build ---
 if (-not $SkipBuild) {
@@ -164,19 +158,22 @@ if (-not $SkipBuild) {
     } finally { Pop-Location }
 } else { Step 1 'flutter build (SKIPPED)' }
 
-if (-not (Test-Path $releaseDir)) { throw "Release folder not found: $releaseDir" }
+if (-not $SkipWindows) {
+    if (-not (Test-Path $releaseDir)) { throw "Release folder not found: $releaseDir" }
 
-# Profile data or a portable marker in the Release folder ships to every user and
-# moves their copy onto it (#155). Checked before anything is signed or packed.
-. (Join-Path $PSScriptRoot 'release_payload_guard.ps1')
-Assert-ReleasePayloadClean $releaseDir
-# The ffmpeg and libcrypto that get signed and packed are the pinned ones.
-. (Join-Path $PSScriptRoot 'release_pins_guard.ps1')
-Assert-ReleasePins $releaseDir $repo
-Assert-CapturerCurrent $releaseDir $repo
+    # Profile data or a portable marker in the Release folder ships to every user and
+    # moves their copy onto it (#155). Checked before anything is signed or packed.
+    . (Join-Path $PSScriptRoot 'release_payload_guard.ps1')
+    Assert-ReleasePayloadClean $releaseDir
+    # The ffmpeg and libcrypto that get signed and packed are the pinned ones.
+    . (Join-Path $PSScriptRoot 'release_pins_guard.ps1')
+    Assert-ReleasePins $releaseDir $repo
+    Assert-CapturerCurrent $releaseDir $repo
+}
 
 # --- 2. Sign payload binaries ---
-if (-not $SkipSign) {
+if ($SkipWindows) { Step 2 'Sign Release binaries (SKIPPED)' }
+elseif (-not $SkipSign) {
     Step 2 'Sign Release binaries'
     & (Join-Path $PSScriptRoot 'sign_release.ps1') -Path $releaseDir
 } else { Step 2 'Sign Release binaries (SKIPPED: unsigned candidate, never a release)' }
@@ -277,6 +274,11 @@ if (-not $SkipZip) {
 $apkPath = $null
 if (-not $SkipAndroid) {
     Step 6 'flutter build apk --release'
+    # Before the build: a failed or interrupted run never leaves an earlier APK under this
+    # release's name, and an edited pin file stops the run before 20 minutes of Gradle.
+    . (Join-Path $PSScriptRoot 'android_signing.ps1')
+    $null = Remove-AndroidReleaseOutputs $outDir $Tag
+    $androidPins = Read-CommittedAndroidPins $repo
     Push-Location $repo
     try {
         # Run through cmd so the native tools' stderr merges into stdout: under
@@ -298,33 +300,28 @@ if (-not $SkipAndroid) {
             throw "flutter build apk reported native (cargokit) build errors; the APK may carry a STALE libhollow_core.so. Full log: $apkLog"
         }
     } finally { Pop-Location }
-    $builtApk = Join-Path $repo 'build\app\outputs\flutter-apk\app-release.apk'
-    if (Test-Path $builtApk) {
-        $apkPath = Join-Path $outDir "hollow-$Tag-android.apk"
-        Copy-Item $builtApk $apkPath -Force
-    } else {
-        Write-Host "[WARN] APK not found at $builtApk (skipped)" -ForegroundColor Yellow
+    # Gradle leaves the release APK unsigned; the committed pins decide what happens to it.
+    $android = Invoke-AndroidReleaseStep -Repo $repo -OutDir $outDir -Tag $Tag `
+        -BuiltApk (Join-Path $repo 'build\app\outputs\flutter-apk\app-release.apk') `
+        -Pins $androidPins -Config $cfg -SkipSign:$SkipSign
+    $apkPath = $android.Apk
+    switch ($android.Mode) {
+        'awaiting-release-key' {
+            Write-Host "  APK built UNSIGNED: $apkPath" -ForegroundColor Yellow
+            if ($SignAndroid) {
+                # The signing script asks for the password itself, so it never reaches this
+                # process's environment or its children; a refusal stops the run here.
+                & (Join-Path $PSScriptRoot 'android_sign_release.ps1') $apkPath -Repo $repo
+                $apkPath = Join-Path $outDir "hollow-$Tag-android.apk"
+            } else {
+                Write-Host "  Vitalik signs it in his own terminal (it asks for the release keystore password):" -ForegroundColor Yellow
+                Write-Host "    .\scripts\android_sign_release.ps1 $apkPath" -ForegroundColor Yellow
+            }
+        }
+        'unsigned' { Write-Host "  APK left unsigned (-SkipSign): $apkPath" -ForegroundColor Yellow }
+        default { Write-Host "  APK signed and verified ($($android.Mode))" -ForegroundColor Green }
     }
 } else { Step 6 'Android (SKIPPED)' }
-
-# --- 7. Pull macOS artifacts (built by build_macos_release.sh on the Mac) ---
-if (-not $SkipMacPull) {
-    Step 7 'Pull macOS artifacts (scp)'
-    $macRel = "$($cfg['MAC_REPO'])/build/macos/Build/Products/Release"
-    Pull-Remote 'macOS' $cfg['MAC_SSH'] @(
-        "$macRel/hollow-$Version.dmg",
-        "$macRel/hollow-$Version-macos.zip"
-    )
-} else { Step 7 'macOS pull (SKIPPED)' }
-
-# --- 8. Pull Linux artifacts (built by build_linux_release.sh on the VM) ---
-if (-not $SkipLinuxPull) {
-    Step 8 'Pull Linux artifacts (scp)'
-    Pull-Remote 'Linux' $cfg['LINUX_SSH'] @(
-        "$($cfg['LINUX_REPO'])/flatpak/hollow-$Version-linux-x86_64.flatpak",
-        "$($cfg['LINUX_REPO'])/build/linux/x64/release/hollow-$Version-linux.tar.gz"
-    )
-} else { Step 8 'Linux pull (SKIPPED)' }
 
 # --- Summary ---
 Write-Host "`n==== DONE - version $Version (files hollow-$Tag-*) ====" -ForegroundColor Green

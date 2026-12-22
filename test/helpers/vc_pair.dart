@@ -49,6 +49,17 @@ class WireApi implements RustLibApi {
 
 const webrtcChannel = MethodChannel('FlutterWebRTC.Method');
 
+/// getCaptureLevel's `voice` map of a chain that runs (the real plugin
+/// always sends one; a missing one reads as no chain, WebRTC NS on).
+const kRunningVoiceChain = <String, Object>{
+  'state': 'ready',
+  'engine': 'dpdfnet',
+  'fallback': 'none',
+  'rc': 0,
+  'frames': 500,
+  'seen': 500,
+};
+
 /// Runs before each native capture answers (a test holds one there).
 Future<void> Function()? beforeCapture;
 
@@ -106,9 +117,10 @@ void mockNativeMic({String? cameraTrackId}) {
       case 'createVideoRenderer':
         return {'textureId': 1};
       case 'getCaptureLevel':
-        return {'levelDb': -100.0};
-      case 'getNoiseSuppressAiActive':
-        return {'available': true, 'bailed': false, 'formatOk': true};
+        // The plugin always reports its chain; this one runs.
+        return {'levelDb': -100.0, 'voice': kRunningVoiceChain};
+      case 'setVoiceChain':
+        return true;
     }
     return null;
   });

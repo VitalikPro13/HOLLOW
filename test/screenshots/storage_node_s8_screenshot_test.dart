@@ -31,6 +31,7 @@ import 'package:hollow/src/theme/hollow_spacing.dart';
 import 'package:hollow/src/theme/hollow_theme_data.dart';
 import 'package:hollow/src/ui/chat/chat_pane.dart';
 import 'package:hollow/src/ui/chat/message_text_parser.dart' show debugTouchFormOverride;
+import 'package:hollow/src/ui/components/hollow_info_button.dart';
 import 'package:hollow/src/ui/components/hollow_toast.dart';
 import 'package:hollow/src/ui/mobile/mobile_chat_route.dart';
 import 'package:hollow/src/ui/mobile/mobile_page_route.dart';
@@ -405,6 +406,10 @@ List<Override> _nodeOverrides({
           .overrideWithValue(_Actions(unreachable: unreachable)),
     ]);
 
+/// The "i" of the setting named [title].
+Finder _infoOf(String title) => find.byWidgetPredicate(
+    (w) => w is HollowInfoButton && w.setting == title);
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   const shotKey = Key('screenshot-boundary');
@@ -653,6 +658,10 @@ void main() {
           light: light);
       await toPrivacy(t);
       await capture(t, 'privacy_desktop_${theme(light)}');
+      await t.tap(_infoOf(kNodeWhoTitle));
+      await settle(t);
+      expect(find.text(kNodeWhoInfo), findsOneWidget);
+      await capture(t, 'privacy_desktop_info_${theme(light)}');
       await finish(t);
     }, variant: _desktop);
 
@@ -667,6 +676,10 @@ void main() {
                   mode: 'all', leftOut: [_jonas], offerDefault: 'always')));
       await toPrivacy(t);
       await capture(t, 'privacy_phone_${theme(light)}');
+      await t.tap(_infoOf(kNodeOffersTitle));
+      await settle(t);
+      expect(find.text(kNodeOffersInfo), findsOneWidget);
+      await capture(t, 'privacy_phone_info_${theme(light)}');
       await finish(t);
     }, variant: _phone);
   }

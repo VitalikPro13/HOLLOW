@@ -14,7 +14,13 @@ import 'package:hollow/src/ui/components/hollow_pressable.dart';
 
 /// The app locks itself to portrait, so only the platforms that lock need any
 /// of the SystemChrome work below.
-bool get isMobileMediaPlatform => Platform.isAndroid || Platform.isIOS;
+bool get isMobileMediaPlatform =>
+    debugMobileMediaPlatform ?? (Platform.isAndroid || Platform.isIOS);
+
+/// Stands in for the host platform in widget tests, which always run on a
+/// desktop host whatever `defaultTargetPlatform` says.
+@visibleForTesting
+bool? debugMobileMediaPlatform;
 
 /// Restores the app-wide portrait lock and the normal system UI.
 ///

@@ -33,6 +33,9 @@ class ShareTile extends ConsumerWidget {
   /// [CallTileSize.large] or [CallTileSize.strip].
   final CallTileSize size;
   final VoidCallback? onTap;
+
+  /// What [onTap] does, for a screen reader, when it is not the usual focus.
+  final String? tapHint;
   final VoidCallback? onWatch;
   final VoidCallback? onStopWatching;
 
@@ -44,11 +47,16 @@ class ShareTile extends ConsumerWidget {
   /// with the rest of its chrome.
   final bool chromeVisible;
 
+  /// How far a large tile's top row (title, Stop watching) sits in from its
+  /// edges; the fullscreen stage's strip toggle lines up on it.
+  static const double chromeInset = HollowSpacing.md;
+
   const ShareTile({
     super.key,
     required this.share,
     required this.size,
     this.onTap,
+    this.tapHint,
     this.onWatch,
     this.onStopWatching,
     this.onRetryWatch,
@@ -85,6 +93,7 @@ class ShareTile extends ConsumerWidget {
               ? '${share.name} is sharing their screen'
               : "${share.name}'s screen",
       button: !share.isOffer && onTap != null,
+      hint: onTap == null ? null : tapHint,
       child: tile,
     );
   }
@@ -239,9 +248,9 @@ class ShareTile extends ConsumerWidget {
               onTap: onStopWatching,
             );
       children.add(Positioned(
-        left: HollowSpacing.md,
-        right: HollowSpacing.md,
-        top: HollowSpacing.md,
+        left: chromeInset,
+        right: chromeInset,
+        top: chromeInset,
         child: chrome(LayoutBuilder(builder: (context, box) {
           final showTitle = box.maxWidth >= _kTitleWidth;
           final showWatchers = share.isMine &&

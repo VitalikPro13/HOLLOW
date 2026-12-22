@@ -14,6 +14,7 @@ import 'package:hollow/src/ui/archive/shared/archive_file_actions.dart';
 import 'package:hollow/src/ui/archive/shared/archive_history_banner.dart';
 import 'package:hollow/src/ui/archive/shared/archive_message_list.dart';
 import 'package:hollow/src/ui/archive/shared/archive_toolbar.dart';
+import 'package:hollow/src/ui/chat/attachment_actions.dart';
 import 'package:hollow/src/ui/components/hollow_avatar.dart';
 import 'package:hollow/src/ui/components/hollow_button.dart';
 import 'package:hollow/src/ui/components/hollow_empty_state.dart';
@@ -160,7 +161,7 @@ class _DmMessageList extends ConsumerWidget {
     return MediaViewerScope(
       // Read-only: an archived file can be saved and nothing else.
       actions: MediaViewerActions(
-          onSaveAs: (a) => saveArchivedAttachment(context, ref, a)),
+          onSaveAs: (a) => saveAttachment(context, ref, a)),
       child: ArchiveDmMessageList(
         messages: messages,
         peerId: peerId,
@@ -332,7 +333,7 @@ class _ChannelMessageList extends ConsumerWidget {
     return MediaViewerScope(
       // Read-only: an archived file can be saved and nothing else.
       actions: MediaViewerActions(
-          onSaveAs: (a) => saveArchivedAttachment(context, ref, a)),
+          onSaveAs: (a) => saveAttachment(context, ref, a)),
       child: ArchiveChannelMessageList(
         messages: messages,
         allMessages: allMessages,

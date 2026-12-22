@@ -10,7 +10,7 @@ use openmls_traits::OpenMlsProvider;
 use sha2::{Digest, Sha256};
 
 use super::mls_past::PastEpochs;
-use super::mls_storage::{parse_past_scope, MlsProvider, MlsSave, LIVE_SCOPE};
+use super::mls_storage::{live_row_group, parse_past_scope, MlsProvider, MlsSave, LIVE_SCOPE};
 use super::wiped::SecretBytes;
 use crate::hollow_log;
 use crate::identity::native_identity::NativeKeypair;
@@ -521,6 +521,13 @@ pub(crate) struct MlsManager {
     past: PastEpochs,
     /// The next save writes every row: the store came from a pre-0.13 blob, or a save failed.
     whole_save_due: std::sync::atomic::AtomicBool,
+    /// Loaded with some groups' rows only ([`Self::load_groups`], a push fetch): a whole
+    /// save would erase every other group, so it is refused. A failed save therefore ENDS
+    /// this copy's saving (the whole save it asks for errs, and every save after it): the
+    /// store keeps the snapshot it was loaded from, where a later delta would mix two
+    /// generations of a group. So it never sends ([`Self::encrypt`] refuses): an
+    /// unsaved ratchet step must not leave (AR-30). Drop it after one save.
+    partial: bool,
     signer: SignatureKeyPair,
     credential_with_key: CredentialWithKey,
     /// server_id → MlsGroup
@@ -625,6 +632,7 @@ impl MlsManager {
             provider,
             past: PastEpochs::default(),
             whole_save_due: std::sync::atomic::AtomicBool::new(false),
+            partial: false,
             signer,
             credential_with_key,
             groups,
@@ -749,6 +757,54 @@ impl MlsManager {
         Self::from_stored(&signer, &credential, blob.as_ref().map(|b| b.as_slice()), rows, unread, server_ids).map(Some)
     }
 
+    /// [`Self::load_from`] for a push fetch: of the live store, only the rows of
+    /// `group_keys` and the rows of no group, so no other server's tree reaches a process
+    /// iOS caps at about 24 MB. Its saves write only what changed.
+    pub fn load_groups(store: &crate::storage::MessageStore, group_keys: &[String]) -> Result<Option<Self>, String> {
+        let Some((signer, credential, blob)) = store.load_mls_identity()? else { return Ok(None) };
+        let wanted: HashSet<&[u8]> = group_keys.iter().map(|g| g.as_bytes()).collect();
+        let (rows, unread) = store.load_mls_rows_lean(|scope, key| match scope {
+            LIVE_SCOPE => live_row_group(key).is_none_or(|group| wanted.contains(group.as_slice())),
+            _ => scope_wanted(scope, group_keys),
+        })?;
+        let mut mgr = Self::from_stored(&signer, &credential, blob.as_ref().map(|b| b.as_slice()), rows, unread, group_keys)?;
+        // A pre-0.13 blob holds every group and is loaded whole.
+        mgr.partial = blob.is_none();
+        Ok(Some(mgr))
+    }
+
+    /// The stored bytes of each of `group_keys`, its past epochs included; a group
+    /// stored nowhere is left out. No value is read.
+    pub fn stored_group_bytes(
+        store: &crate::storage::MessageStore,
+        group_keys: &[String],
+    ) -> Result<HashMap<String, usize>, String> {
+        let by_id: HashMap<&[u8], &String> = group_keys.iter().map(|g| (g.as_bytes(), g)).collect();
+        let mut bytes: HashMap<String, usize> = HashMap::new();
+        for (scope, key, len) in store.mls_row_sizes()? {
+            let group = match scope.as_str() {
+                LIVE_SCOPE => live_row_group(&key).and_then(|id| by_id.get(id.as_slice()).map(|g| (*g).clone())),
+                _ => parse_past_scope(&scope).map(|(group, _)| group).filter(|g| by_id.contains_key(g.as_bytes())),
+            };
+            if let Some(group) = group {
+                *bytes.entry(group).or_default() += key.len() + len;
+            }
+        }
+        Ok(bytes)
+    }
+
+    /// TEST-ONLY: the bytes of this copy's live store.
+    #[cfg(test)]
+    pub(crate) fn store_bytes_for_test(&self) -> usize {
+        self.provider.storage().byte_len()
+    }
+
+    /// TEST-ONLY: whether any live row of `group_key` is in this copy's store.
+    #[cfg(test)]
+    pub(crate) fn holds_rows_of(&self, group_key: &str) -> bool {
+        self.provider.storage().keys_with_prefix(b"").iter().any(|k| live_row_group(k).as_deref() == Some(group_key.as_bytes()))
+    }
+
     /// Make this device's key our signer and our credential the bound one. A restored
     /// signer that is a different key (from before leaves were bound) is dropped: a leaf
     /// it signed is unbound, and a bound member repairs it.
@@ -817,6 +873,9 @@ impl MlsManager {
     }
 
     fn take(&self, whole: bool) -> Result<MlsSave, String> {
+        if whole && self.partial {
+            return Err("a load of some groups never rewrites the whole store, and saves nothing after a failed save".to_string());
+        }
         let take = TAKES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let mut save = MlsSave {
             take,
@@ -1721,6 +1780,9 @@ impl MlsManager {
         server_id: &str,
         plaintext: &[u8],
     ) -> Result<Vec<u8>, String> {
+        if self.partial {
+            return Err("a load of some groups only reads".to_string());
+        }
         let group = self.groups.get_mut(server_id)
             .ok_or_else(|| format!("No MLS group for server {server_id}"))?;
         if !own_leaf_bound(group, self.signer.public(), &self.leaf_cache) {
@@ -2545,6 +2607,12 @@ pub(crate) mod test_keys {
         let kp = joiner.generate_key_package_for(group_key, false).unwrap();
         mgr.commit_membership(group_key, &[], &[(device, kp)]).unwrap();
         mgr.merge_pending_commit(group_key).unwrap();
+    }
+
+    /// A KeyPackage of no group, for a member that never joins (node/ test fixtures, whose
+    /// source a guard keeps free of raw mints).
+    pub(crate) fn filler_key_package(device: &NativeKeypair, master: &NativeKeypair) -> Vec<u8> {
+        MlsManager::new(device, master).unwrap().generate_key_package().unwrap()
     }
 
     /// Seat `joiner` (device id `joiner_id`) in `owner`'s `group` from a KeyPackage it mints,
@@ -4188,6 +4256,219 @@ mod g13_past_epochs_and_row_saves {
         store.save_mls_state(&node.take_save().unwrap()).unwrap();
         assert_eq!(b_rows(&store), 0, "a forgotten group's past epochs outlived it");
         assert!(!store.load_mls_rows().unwrap().iter().any(|(s, _, _)| *s == stray), "a stray past epoch outlived its forget");
+    }
+
+    /// x2-push: every live row a group writes names that group, or no group at all (a
+    /// KeyPackage, a key pair), so a push fetch loading some groups gets all of their rows.
+    #[test]
+    fn x2push_every_live_row_names_its_group_or_none() {
+        use super::super::mls_storage::label;
+        let (mut owner, _) = bound(1, 2);
+        let groups = ["srv-a", "srv-a#chan", "conf:meet"];
+        for (i, group) in groups.iter().enumerate() {
+            owner.create_group(group).unwrap();
+            owner_moves_on(&mut owner, group, 50 + 2 * i as u8);
+        }
+        owner.generate_key_package().unwrap();
+        let global = [label::KEY_PACKAGE, label::ENCRYPTION_KEY_PAIR, label::SIGNATURE_KEY_PAIR, label::PSK];
+        let mut seen = HashSet::new();
+        for (scope, key, _) in owner.take_whole_save().unwrap().rows {
+            if scope != LIVE_SCOPE {
+                continue;
+            }
+            match live_row_group(&key) {
+                Some(group) => {
+                    let group = String::from_utf8(group).unwrap();
+                    assert!(groups.contains(&group.as_str()), "a row of {group}");
+                    seen.insert(group);
+                }
+                None => assert!(global.iter().any(|l| key.starts_with(l)), "a row of no known shape: {}", String::from_utf8_lossy(&key)),
+            }
+        }
+        assert_eq!(seen.len(), groups.len(), "{seen:?}");
+    }
+
+    /// x2-push: a push fetch holds only the groups it loads, saves only what it changed,
+    /// and never rewrites the whole store over the other groups' rows.
+    #[test]
+    fn x2push_a_load_of_some_groups_holds_and_saves_only_theirs() {
+        let (mut owner, _) = bound(1, 2);
+        let (mut member, member_dev) = bound(3, 4);
+        for group in ["srv-a", "srv-b"] {
+            owner.create_group(group).unwrap();
+            let kp = member.generate_key_package().unwrap();
+            let (_, welcome, _) = owner.add_members_batch(group, &[(member_dev.clone(), kp)]).unwrap();
+            owner.merge_pending_commit(group).unwrap();
+            member.join_from_welcome(group, &welcome).unwrap();
+        }
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let path = tmp.path().join("m.db").to_string_lossy().into_owned();
+        let store = crate::storage::MessageStore::open(&path, &"ab".repeat(32)).unwrap();
+        store.save_mls_state(&member.take_whole_save().unwrap()).unwrap();
+        let b_rows = |store: &crate::storage::MessageStore| {
+            let mut rows: Vec<(Vec<u8>, Vec<u8>)> = store
+                .load_mls_rows()
+                .unwrap()
+                .into_iter()
+                .filter(|(scope, key, _)| scope == LIVE_SCOPE && live_row_group(key).as_deref() == Some(b"srv-b".as_slice()))
+                .map(|(_, k, v)| (k, v.to_vec()))
+                .collect();
+            rows.sort();
+            rows
+        };
+        let stored_b = b_rows(&store);
+        assert!(!stored_b.is_empty());
+
+        // Inside a transaction the caller holds, too.
+        store.conn_execute_for_test("BEGIN;");
+        let mut fetch = MlsManager::load_groups(&store, &["srv-a".to_string()]).unwrap().unwrap();
+        store.conn_execute_for_test("COMMIT;");
+        assert!(fetch.has_group("srv-a") && fetch.holds_rows_of("srv-a"));
+        assert!(!fetch.has_group("srv-b") && !fetch.holds_rows_of("srv-b"), "a fetch loaded another server's group");
+        let ct = owner.encrypt("srv-a", b"hi").unwrap();
+        assert_eq!(opens(&mut fetch, "srv-a", &ct), Some(b"hi".to_vec()));
+        store.save_mls_state(&fetch.take_save().unwrap()).unwrap();
+        assert!(fetch.take_whole_save().is_err(), "a load of one group rewrote the whole store");
+        assert_eq!(b_rows(&store), stored_b, "a fetch's save touched another server's group");
+
+        // The app loads everything again, and both groups read on.
+        let mut node = MlsManager::load_from(&store, &["srv-a".to_string(), "srv-b".to_string()]).unwrap().unwrap();
+        for group in ["srv-a", "srv-b"] {
+            let ct = owner.encrypt(group, b"next").unwrap();
+            assert_eq!(opens(&mut node, group, &ct), Some(b"next".to_vec()), "{group}");
+        }
+    }
+
+    /// x2-push: a pre-0.13 blob holds every group and is loaded whole, so the whole save
+    /// that replaces it still goes through when a push fetch loads one group.
+    #[test]
+    fn x2push_a_blob_loaded_for_one_group_still_moves_to_rows() {
+        let (mut owner, _) = bound(1, 2);
+        let (mut member, member_dev) = bound(3, 4);
+        for group in ["srv-a", "srv-b"] {
+            owner.create_group(group).unwrap();
+            let kp = member.generate_key_package().unwrap();
+            let (_, welcome, _) = owner.add_members_batch(group, &[(member_dev.clone(), kp)]).unwrap();
+            owner.merge_pending_commit(group).unwrap();
+            member.join_from_welcome(group, &welcome).unwrap();
+        }
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let path = tmp.path().join("blob.db").to_string_lossy().into_owned();
+        let store = crate::storage::MessageStore::open(&path, &"ab".repeat(32)).unwrap();
+        store
+            .save_mls_identity(&member.signer_bytes().unwrap(), &member.credential_bytes().unwrap(), &member.serialize_storage().unwrap())
+            .unwrap();
+        let fetch = MlsManager::load_groups(&store, &["srv-a".to_string()]).unwrap().unwrap();
+        let save = fetch.take_save().expect("the blob's whole save was refused");
+        assert!(save.drop_blob);
+        store.save_mls_state(&save).unwrap();
+        let mut node = MlsManager::load_from(&store, &["srv-a".to_string(), "srv-b".to_string()]).unwrap().unwrap();
+        let ct = owner.encrypt("srv-b", b"kept").unwrap();
+        assert!(node.decrypt("srv-b", &ct).is_ok(), "the move to rows lost the group the fetch did not load");
+    }
+
+    /// rr2: a push fetch's partial load opens a late frame in a subgroup's past epoch,
+    /// saves, and the app's full load afterwards still holds every other group and its
+    /// past epochs, and never opens the consumed frame again.
+    #[test]
+    fn rr2_a_partial_load_saves_a_past_epoch_read_and_spares_the_rest() {
+        let (mut owner, _) = bound(1, 2);
+        let (mut member, member_dev) = bound(3, 4);
+        let groups = ["srv-a", "srv-a#chan", "srv-b"];
+        for group in groups {
+            owner.create_group(group).unwrap();
+            let kp = member.generate_key_package().unwrap();
+            let (_, welcome, _) = owner.add_members_batch(group, &[(member_dev.clone(), kp)]).unwrap();
+            owner.merge_pending_commit(group).unwrap();
+            member.join_from_welcome(group, &welcome).unwrap();
+        }
+        let mut late = std::collections::HashMap::new();
+        for (i, group) in groups.iter().enumerate() {
+            late.insert(*group, owner.encrypt(group, format!("late {group}").as_bytes()).unwrap());
+            let commit = owner_moves_on(&mut owner, group, 60 + 2 * i as u8);
+            member.process_commit(group, &commit).unwrap();
+            assert_eq!(member.past_epochs(group).len(), 1, "{group}");
+        }
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let path = tmp.path().join("rr2.db").to_string_lossy().into_owned();
+        let store = crate::storage::MessageStore::open(&path, &"ab".repeat(32)).unwrap();
+        store.save_mls_state(&member.take_whole_save().unwrap()).unwrap();
+        let b_rows = |store: &crate::storage::MessageStore| {
+            let mut rows: Vec<(String, Vec<u8>, Vec<u8>)> = store
+                .load_mls_rows()
+                .unwrap()
+                .into_iter()
+                .filter(|(scope, key, _)| {
+                    parse_past_scope(scope).is_some_and(|(g, _)| g == "srv-b")
+                        || (scope == LIVE_SCOPE && live_row_group(key).as_deref() == Some(b"srv-b".as_slice()))
+                })
+                .map(|(s, k, v)| (s, k, v.to_vec()))
+                .collect();
+            rows.sort();
+            rows
+        };
+        let stored_b = b_rows(&store);
+        assert!(stored_b.iter().any(|(s, _, _)| s != LIVE_SCOPE), "srv-b has a stored past epoch");
+
+        let mut fetch = MlsManager::load_groups(&store, &["srv-a".to_string(), "srv-a#chan".to_string()]).unwrap().unwrap();
+        assert_eq!(fetch.past_epochs("srv-a#chan").len(), 1);
+        assert_eq!(opens(&mut fetch, "srv-a#chan", &late["srv-a#chan"]), Some(b"late srv-a#chan".to_vec()));
+        let now = owner.encrypt("srv-a", b"now a").unwrap();
+        assert_eq!(opens(&mut fetch, "srv-a", &now), Some(b"now a".to_vec()));
+        store.save_mls_state(&fetch.take_save().unwrap()).unwrap();
+        assert_eq!(b_rows(&store), stored_b, "a partial save touched srv-b or its past epochs");
+
+        let keys: Vec<String> = groups.iter().map(|g| g.to_string()).collect();
+        let mut app = MlsManager::load_from(&store, &keys).unwrap().unwrap();
+        assert!(matches!(app.decrypt_fresh("srv-a#chan", &late["srv-a#chan"]), Ok(Decrypted::Replay)), "the consumed late frame opened again");
+        assert!(matches!(app.decrypt_fresh("srv-a", &now), Ok(Decrypted::Replay)), "the consumed live frame opened again");
+        assert_eq!(opens(&mut app, "srv-b", &late["srv-b"]), Some(b"late srv-b".to_vec()), "srv-b's past epoch was lost");
+        for group in groups {
+            let ct = owner.encrypt(group, b"next").unwrap();
+            assert_eq!(opens(&mut app, group, &ct), Some(b"next".to_vec()), "{group}");
+        }
+        // A whole save from the app afterwards keeps every group.
+        store.save_mls_state(&app.take_whole_save().unwrap()).unwrap();
+        let mut again = MlsManager::load_from(&store, &keys).unwrap().unwrap();
+        for group in groups {
+            let ct = owner.encrypt(group, b"after").unwrap();
+            assert_eq!(opens(&mut again, group, &ct), Some(b"after".to_vec()), "{group}");
+        }
+    }
+
+    /// rr2 (R2-4): once a partial copy's save fails and a whole save is asked for, it
+    /// saves nothing more (a later delta would mix two generations of the group), the
+    /// store keeps the snapshot it loaded and the app reads on from it; and it never
+    /// sends, so no ratchet step it could not save leaves.
+    #[test]
+    fn rr2_a_partial_copy_after_a_failed_save() {
+        let (mut owner, _) = bound(1, 2);
+        let (mut member, member_dev) = bound(3, 4);
+        owner.create_group("srv-a").unwrap();
+        let kp = member.generate_key_package().unwrap();
+        let (_, welcome, _) = owner.add_members_batch("srv-a", &[(member_dev, kp)]).unwrap();
+        owner.merge_pending_commit("srv-a").unwrap();
+        member.join_from_welcome("srv-a", &welcome).unwrap();
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let path = tmp.path().join("rr2b.db").to_string_lossy().into_owned();
+        let store = crate::storage::MessageStore::open(&path, &"ab".repeat(32)).unwrap();
+        store.save_mls_state(&member.take_whole_save().unwrap()).unwrap();
+        let mut fetch = MlsManager::load_groups(&store, &["srv-a".to_string()]).unwrap().unwrap();
+        let ct = owner.encrypt("srv-a", b"x").unwrap();
+        assert!(opens(&mut fetch, "srv-a", &ct).is_some());
+        assert!(fetch.encrypt("srv-a", b"out").is_err(), "a partial copy sent a frame");
+        // The delta save "failed": nothing of it reached the store.
+        let _lost = fetch.take_save().unwrap();
+        assert!(fetch.take_whole_save().is_err());
+        let ct2 = owner.encrypt("srv-a", b"y").unwrap();
+        assert!(opens(&mut fetch, "srv-a", &ct2).is_some());
+        assert!(fetch.take_save().is_err(), "a partial copy saved a delta over a failed one");
+        assert!(fetch.take_save().is_err(), "the refusal did not stick");
+        let mut app = MlsManager::load_from(&store, &["srv-a".to_string()]).unwrap().unwrap();
+        assert_eq!(opens(&mut app, "srv-a", &ct), Some(b"x".to_vec()), "the stored snapshot moved");
+        assert_eq!(opens(&mut app, "srv-a", &ct2), Some(b"y".to_vec()));
+        let ct3 = app.encrypt("srv-a", b"z").unwrap();
+        assert_eq!(opens(&mut owner, "srv-a", &ct3), Some(b"z".to_vec()));
     }
 
     /// A group's past epochs go with it: removed, or replaced by a Welcome.

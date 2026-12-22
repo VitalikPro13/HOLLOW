@@ -48,7 +48,7 @@ Desktop: `ArchiveFilterButton` = a `HollowIconButton` (selected while filtering)
 `archiveVerdictBadge(...)`, `ArchiveVerificationBanner` (see Imported above; no `dense`, no `quietWhenValid`), `ArchiveChannelSelector`.
 
 ### archive_file_actions.dart (2026-09-25)
-`saveArchivedAttachment(context, ref, attachment)` (ONE desktop save routine, was four copies: OS save dialog, WebP conversion, download-manager record, one pick at a time), `pickArchiveDate` (date picker themed from the CURRENT theme; the old ones forced `ThemeData.dark()`), `archiveHoverActions(...)` (the read-only `MessageHoverWrapper`: save, copy text or image, signature details). The phone keeps `saveArchivedAttachmentMobile` (bytes-based save sheet).
+`pickArchiveDate` (date picker themed from the CURRENT theme; the old ones forced `ThemeData.dark()`), `archiveHoverActions(...)` (the read-only `MessageHoverWrapper`: save, copy text or image, signature details). Saving is the chat's own `saveAttachment` on desktop and phone, with the archive's `serverId` where it was imported: a vaulted video behind a preview picture is fetched, or the person is told it can't be.
 
 ### imported_archive_prep.dart
 Pure helper `prepareImportedArchive({data, localPeerId, filterSender, selectedChannelId, displayNameOf, avatarOf})` — no Flutter/Riverpod imports; callers pass display-name closures. Converts + filters an FFI `ArchiveData` into everything the imported viewers render: dm/channel messages (sender-filtered), `unfilteredChannelMessages` (for reply lookups), `uniqueSenders`, `senderNames`/`senderAvatars`, `editsMap`, `proofContext`/`proofMsgType`, `headerTitle`/`headerSubtitle` (channel subtitle uses `serverName` on both form factors), and banner data (one wording on both form factors; dates via `calendarDateLabel`).
@@ -101,7 +101,7 @@ Additional providers from other files:
 | `archiveChannelEditsProvider` | `archive_api.getChannelEdits()` | Fetch channel edit history |
 | `loadImportedArchive` | `archive_api.verifyArchive()` | Verify imported archive |
 | `importedArchiveDataProvider` | `archive_api.readArchiveData()` | Load full archive data |
-| `saveArchivedAttachment` | `network_api.convertImageFormat()` | WebP to PNG/JPG conversion |
+| `saveAttachment` | `network_api.convertImageFormat()` | WebP to PNG/JPG conversion |
 | `RecoveryPoolDashboard._stop` | `crdt_api.stopRecoveryPool()` | Stop (confirm) / leave recovery pool |
 | `showExportArchiveDialog` | (dialog-internal) | Export conversation to .hollow-archive |
 
@@ -111,6 +111,6 @@ Additional providers from other files:
 
 Since 2026-07-14 these are no longer copy-paste patterns — the rendering stack, bubble composition chain, search, jump-to-date, and scroll-highlight logic are LITERAL shared code in `lib/src/ui/archive/shared/` (see the Shared Viewer Core section). What each viewer still owns:
 
-**Per-viewer:** data acquisition (live providers vs `importedArchiveDataProvider`), proof callbacks; saving is shared (`saveArchivedAttachment` desktop, `saveArchivedAttachmentMobile` phone), and proof-context computation (direction/source-dependent — never centralize).
+**Per-viewer:** data acquisition (live providers vs `importedArchiveDataProvider`), proof callbacks; saving is shared (`saveAttachment`), and proof-context computation (direction/source-dependent — never centralize).
 
 **Desktop vs mobile:** desktop passes `desktopChrome: true` (SelectionArea, hover actions, inline search bar); mobile uses `ArchiveListSearchBar` + `ArchiveMessageListController` outside the list, long-press actions, ReduceMotionController-aware scroll durations, and `ArchiveMobileToolbar`/`showArchiveFilterSheet` instead of the desktop toolbar/menu. Phone page (`mobile_archive_page.dart`, `MobileArchivePage`): the same one chip row and one list at touch size (`HollowListRow(touch: true)`), long press for row actions.

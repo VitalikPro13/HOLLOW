@@ -217,6 +217,21 @@ String serverDisplayNameFor(
   return displayNameForPeer(profiles[peerId], peerId);
 }
 
+/// The name [peerId] goes by for everyone: server nickname, then profile display
+/// name, then short peer ID. Any text or frame that leaves this device uses this,
+/// never the display functions above: a local nickname is for our eyes only.
+String publicNameForPeer(
+  storage_api.UserProfile? profile,
+  String peerId, {
+  String nickname = '',
+}) {
+  if (nickname.isNotEmpty) return nickname;
+  if (profile != null && profile.displayName.isNotEmpty) {
+    return profile.displayName;
+  }
+  return shortPeerLabel(peerId);
+}
+
 /// Same as [serverDisplayNameFor] but takes a single [UserProfile?].
 String serverDisplayNameForPeer(
   storage_api.UserProfile? profile,

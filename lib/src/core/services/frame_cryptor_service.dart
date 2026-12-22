@@ -29,6 +29,20 @@ enum SframeBind {
   failed,
 }
 
+/// The senders or receivers in [listed] a cryptor may be made on: those with
+/// a track, one per native id. A connection may list one more than once (a
+/// cryptor sits on the object it was made on), and Windows lists a trackless
+/// sender beside a share's own. A trackless one sends nothing, and native
+/// crashes making a cryptor on it (it reads the track's kind).
+List<T> cryptorTargets<T>(List<T> listed, String Function(T) id,
+    MediaStreamTrack? Function(T) track) {
+  final seen = <String>{};
+  return [
+    for (final x in listed)
+      if (track(x) != null && seen.add(id(x))) x
+  ];
+}
+
 /// Reusable service managing SFrame encryption for WebRTC audio and video,
 /// wrapping flutter_webrtc's FrameCryptor and KeyProvider. One instance per
 /// call session or voice channel session.
@@ -39,6 +53,9 @@ class FrameCryptorService {
   }) : _factory = factory ?? frameCryptorFactory;
 
   final FrameCryptorFactory _factory;
+
+  /// The native side its cryptors come from.
+  FrameCryptorFactory get factory => _factory;
 
   /// How long an earlier epoch's key keeps decrypting after a rotation: frames in
   /// flight, and members whose commit lands a moment later. After it, a device the
@@ -449,14 +466,38 @@ class FrameCryptorService {
   /// Disables and cleans up every cryptor for one peer: audio, video, screen
   /// share and the audio it forwards for others.
   Future<void> disableForPeer(String peerId) => _serialize(() async {
-        bool mine(String key) => key.startsWith('$peerId:');
-        for (final key in _senderCryptors.keys.where(mine).toList()) {
-          await _disableSenderUnlocked(peerId, kind: key.substring(peerId.length + 1));
-        }
-        for (final key in _receiverCryptors.keys.where(mine).toList()) {
-          await _disableReceiverUnlocked(peerId, kind: key.substring(peerId.length + 1));
-        }
+        await _disableSendersUnlocked(peerId);
+        await _disableReceiversUnlocked(peerId);
       });
+
+  /// Disables every SENDER cryptor for [peerId], any kind; its receivers stay.
+  /// A share leg going one way names the peer the same as one coming back
+  /// (`screen:<peer>`), so closing one must never touch the other (#194).
+  Future<void> disableSendersFor(String peerId) =>
+      _serialize(() => _disableSendersUnlocked(peerId));
+
+  /// The receiving mirror of [disableSendersFor].
+  Future<void> disableReceiversFor(String peerId) =>
+      _serialize(() => _disableReceiversUnlocked(peerId));
+
+  Future<void> _disableSendersUnlocked(String peerId) async {
+    final prefix = '$peerId:';
+    for (final key in _senderCryptors.keys
+        .where((k) => k.startsWith(prefix))
+        .toList()) {
+      await _disableSenderUnlocked(peerId, kind: key.substring(prefix.length));
+    }
+  }
+
+  Future<void> _disableReceiversUnlocked(String peerId) async {
+    final prefix = '$peerId:';
+    for (final key in _receiverCryptors.keys
+        .where((k) => k.startsWith(prefix))
+        .toList()) {
+      await _disableReceiverUnlocked(peerId,
+          kind: key.substring(prefix.length));
+    }
+  }
 
   /// Drops the (peerId, kind) cryptors in both directions.
   Future<void> disableKind(String peerId, String kind) => _serialize(() async {

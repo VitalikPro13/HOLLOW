@@ -51,11 +51,11 @@ class ScreenAudioCapturer {
       '$appDir${sep}screen_audio_test$ext',
       // Dev fallback (Windows builds under Release/, Linux at the build root)
       if (Platform.isWindows)
-        '$appDir$sep..${sep}..${sep}..${sep}..${sep}..${sep}packages'
+        '$appDir$sep..$sep..$sep..$sep..$sep..${sep}packages'
         '${sep}flutter_webrtc${sep}test_apps${sep}screen_audio_test'
         '${sep}build${sep}Release${sep}screen_audio_test.exe'
       else
-        '$appDir$sep..${sep}..${sep}..${sep}..${sep}..${sep}packages'
+        '$appDir$sep..$sep..$sep..$sep..$sep..${sep}packages'
         '${sep}flutter_webrtc${sep}test_apps${sep}screen_audio_test'
         '${sep}build${sep}screen_audio_test',
     ];

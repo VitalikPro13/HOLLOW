@@ -356,7 +356,7 @@ async fn mfix_diag_loop_cost_of_a_change_ask_at_the_scan_cap() {
     let HavenMessage::ChannelSyncRequest { since_timestamp, sender_timestamps, gap, partial_ok, until, changes, ask: nonce, .. } = ask else { unreachable!() };
     let shape = PageShape { changes: changes.map(|c| *c), ask: nonce, ..PageShape::default() };
     let started = Instant::now();
-    let fut = crate::node::sync_handler::build_channel_sync_batch_off_loop(&path, &pass, SID.into(), CID.into(), since_timestamp, sender_timestamps, gap, partial_ok, until, shape);
+    let fut = crate::node::sync_handler::build_channel_sync_batch_off_loop(&path, &pass, SID.into(), CID.into(), since_timestamp, sender_timestamps, gap, partial_ok, until, shape, false);
     let handed = started.elapsed();
     let built = fut.await;
     let responder_total = started.elapsed();
@@ -446,7 +446,7 @@ fn dm_rig() -> DmRig {
 
 impl DmRig {
     async fn page(&mut self, items: Vec<DmSyncItem>, has_more: Option<bool>) {
-        crate::node::dm_sync::receive_friend_batch(&self.event_tx, &self.ws_tx, &mut self.sent, &self.path, &self.pass, "bob-dev", &me(), items, has_more, (None, None), None).await;
+        crate::node::dm_sync::receive_friend_batch(&self.event_tx, &self.ws_tx, &mut self.sent, &self.path, &self.pass, "bob-dev", &me(), items, has_more, (None, None), None, Default::default()).await;
     }
 
     fn holds(&self, mid: &str) -> bool {
@@ -686,7 +686,7 @@ fn sibling_item(ts: i64, mid: &str) -> DmSyncItem {
 }
 
 async fn sibling_page(rig: &mut DmRig, items: Vec<DmSyncItem>) {
-    crate::node::dm_sync::receive_sibling_batch(&rig.event_tx, &rig.ws_tx, &mut rig.sent, &rig.path, &rig.pass, "sib-dev", &me(), bob().peer_id(), items, None, (None, None), None).await;
+    crate::node::dm_sync::receive_sibling_batch(&rig.event_tx, &rig.ws_tx, &mut rig.sent, &rig.path, &rig.pass, "sib-dev", &me(), bob().peer_id(), items, None, (None, None), None, Default::default()).await;
 }
 
 /// Lead leftover 7: a sibling's DM page we never asked for lands nothing; one answering

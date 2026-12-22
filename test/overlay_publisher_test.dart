@@ -7,6 +7,7 @@ import 'package:hollow/src/core/providers/call_provider.dart';
 import 'package:hollow/src/core/providers/identity_provider.dart';
 import 'package:hollow/src/core/providers/overlay_runtime_provider.dart';
 import 'package:hollow/src/core/providers/overlay_settings_provider.dart';
+import 'package:hollow/src/core/providers/profile_provider.dart';
 import 'package:hollow/src/core/providers/speaking_provider.dart';
 import 'package:hollow/src/core/providers/voice_channel_provider.dart';
 import 'package:hollow/src/core/providers/voice_level_provider.dart';
@@ -358,6 +359,23 @@ void main() {
       c.read(overlayLayoutProvider.notifier).update(OverlayLayout(gap: 39));
       await wait(tester, 200);
       expect(snaps, hasLength(n));
+    });
+
+    testWidgets('a nickname only we see never reaches the stream',
+        (tester) async {
+      setLocalNicknamesRef(const {'bobM': 'Boss'});
+      addTearDown(() => setLocalNicknamesRef(const {}));
+      final c = container(tester);
+      final p = OverlayPublisher(c)..start();
+      addTearDown(p.dispose);
+      c.read(overlayServerRunningProvider.notifier).state = true;
+      c.read(roomState.notifier).state = const OverlayRoom(
+          kind: OverlayRoomKind.voiceChannel,
+          members: [
+            OverlayRoomEntry('bobM', ['bDev'])
+          ]);
+      await wait(tester, 200);
+      expect(_people(snaps.last.$2).last['name'], 'bobM');
     });
 
     testWidgets('live only while a page streams, throttled, following the room',

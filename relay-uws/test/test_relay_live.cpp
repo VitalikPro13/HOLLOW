@@ -25,6 +25,7 @@
 #include "ring_auth.h"
 #include "roster.h"
 #include "session.h"
+#include "unread.h"
 #include "validate.h"
 
 #include <arpa/inet.h>
@@ -53,6 +54,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 using json = nlohmann::json;
@@ -157,6 +159,8 @@ static uint64_t counts_as(const Frame& f) {
 class Socket {
   public:
     std::deque<Frame> inbox;
+    // The pongs read, each with how many frames the inbox held when it came.
+    std::vector<std::pair<std::string, size_t>> pongs;
     // Stream frames read off the wire so far, as a session client counts them.
     uint64_t counted = 0;
     // The relay's close frame, once one arrived.
@@ -420,7 +424,9 @@ class Socket {
             }
         } else if (op == 0x9) {
             send_frame(0xA, payload);
-        } else if (op != 0xA) {
+        } else if (op == 0xA) {
+            pongs.push_back({payload, inbox.size()});
+        } else {
             if (op != 0x0) {
                 partial_.clear();
                 partial_text_ = op == 0x1;
@@ -1337,6 +1343,7 @@ static void test_guests() {
     Ident t_g, t_n;
     g->send_bin(frame(0x04, {room, m->id.peer}, "g-direct"));
     g->send_bin(frame(0x08, {room, m->id.peer}, "g-image"));
+    g->send_bin(frame(0x0B, {room, m->id.peer}, "g-quiet"));
     g->send_bin(frame(0x07, {room, "t"}, "g-topic"));
     g->send_bin(channel_frame(room, t_g.peer, "c", "g-chan"));
     g->send({{"type", "direct"}, {"room", room}, {"target", m->id.peer}, {"data", "g-json"}});
@@ -1351,6 +1358,7 @@ static void test_guests() {
     settle({g.get(), n.get(), m.get()});
     check("a guest's direct (0x04) is dropped", !got(*m, bin(frame(0x06, {room, g->id.peer}, "g-direct"))));
     check("its image direct (0x08) too", !got(*m, bin(frame(0x06, {room, g->id.peer}, "g-image"))));
+    check("its quiet direct (0x0B) too", !got(*m, bin(frame(0x06, {room, g->id.peer}, "g-quiet"))));
     check("its topic frame (0x07) too", !got(*m, bin(frame(0x08, {room, "t", g->id.peer}, "g-topic"))));
     check("its JSON direct too", !got(*m, json_where([](const json& j) { return j.value("data", "") == "g-json"; })));
     auto tg = login(t_g);
@@ -1496,6 +1504,86 @@ static void test_guests() {
     check("a guest's socket closes cleanly", g->ws.close_clean());
     settle({m.get()});
     check("and no member is told it left", !got(*m, about("peer_left", room, g->id.peer)));
+}
+
+// Where the pong to `payload` came in `p`'s inbox (frames before it), once it came.
+static std::optional<size_t> pong_at(Peer& p, const std::string& payload) {
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(WAIT_MS);
+    for (;;) {
+        for (const auto& [got_payload, at] : p.ws.pongs) {
+            if (got_payload == payload) return at;
+        }
+        // A pong adds nothing to the inbox, so pump in short steps and look again.
+        if (left_ms(deadline) <= 0 || p.ws.closed()) return std::nullopt;
+        p.ws.pump(std::min(left_ms(deadline), 100));
+    }
+}
+
+// A fetch socket is told nothing about the room it joins (no `members`), so the push
+// fetch asks with a Ping right behind its join (fetch.rs JoinAnswer): the relay handles
+// the join, its replay written, before it reads the Ping, so the Pong comes after every
+// frame it held for the device, whether the two came in one write or two, from the
+// offline buffer or a session's grace ring, and behind a frame that fills the socket.
+static void test_fetch_pong_after_replay() {
+    printf("fetch: the pong to a ping behind the join comes after everything the join replayed\n");
+    const std::string room = room_name("fetch-pong");
+    auto m = login(Ident());
+    join(*m, room);
+    settle({m.get()});
+    const json join_frame = {{"type", "join"}, {"room", room}, {"pv", 2}};
+    // Where each of `held` sits in the inbox, or past its end when it never came.
+    auto positions = [](Peer& p, const std::vector<std::string>& held) {
+        std::vector<size_t> at;
+        for (const auto& h : held) {
+            size_t i = 0;
+            while (i < p.ws.inbox.size() && !bin(h)(p.ws.inbox[i])) i++;
+            at.push_back(i);
+        }
+        return at;
+    };
+    const std::string big(512 * 1024, 'b');
+
+    for (int one_write = 0; one_write < 2; one_write++) {
+        Ident d;
+        login(d)->ws.abort();
+        std::vector<std::string> held;
+        for (const std::string& body : {std::string("pong-1"), big, std::string("pong-3")}) {
+            m->send_bin(frame(0x04, {room, d.peer}, body));
+            held.push_back(frame(0x06, {room, m->id.peer}, body));
+        }
+        settle({m.get()});
+        auto x = login(d, "fetch");
+        const std::string ask = "fetch-pong-" + std::to_string(one_write);
+        if (one_write) {
+            x->ws.send_frames({{0x1, join_frame.dump()}, {0x9, ask}});
+        } else {
+            x->send(join_frame);
+            x->ws.send_frame(0x9, ask);
+        }
+        auto at = pong_at(*x, ask);
+        const std::string how = one_write ? " (join and ping in one write)" : " (in two writes)";
+        check("the relay answers the ping behind a fetch join" + how, at.has_value());
+        const auto where = positions(*x, held);
+        check("after every frame the offline buffer held for the device" + how,
+              at && std::all_of(where.begin(), where.end(), [&](size_t i) { return i < *at; }));
+        check("with no roster" + how, !got(*x, typed("members", room)));
+    }
+
+    // A device in grace: its fetch reads the DMs its ring holds before the pong.
+    Ident g;
+    auto gs = login3(g, "new", 0);
+    join(*gs, room);
+    gs->ws.abort();
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    m->send_bin(frame(0x04, {room, g.peer}, "ring-1"));
+    m->send_bin(frame(0x04, {room, g.peer}, "ring-2"));
+    settle({m.get()});
+    auto y = login(g, "fetch");
+    y->ws.send_frames({{0x1, join_frame.dump()}, {0x9, "fetch-pong-grace"}});
+    auto at = pong_at(*y, "fetch-pong-grace");
+    const auto where = positions(*y, {frame(0x06, {room, m->id.peer}, "ring-1"), frame(0x06, {room, m->id.peer}, "ring-2")});
+    check("a device in grace: the pong comes after the DMs its ring holds",
+          at && std::all_of(where.begin(), where.end(), [&](size_t i) { return i < *at; }));
 }
 
 static void test_fetch() {
@@ -3986,6 +4074,69 @@ static void t14_restart_after();
 // The push default's part of the restart case (live_push_default.inc).
 static void pd_restart_before();
 static void pd_restart_after();
+// The quiet direct's part of the restart case (live_push_pace.inc).
+static void qd_restart_before(Peer& sender);
+static void qd_restart_after();
+
+// The held wake's part of the restart case: a DM wake held inside a phone's debounce, and a
+// channel push held inside its server's gap, when the relay stops go out as it stops, since
+// no snapshot keeps them (wake_pace.h, chan_pace.h). The push port stays held across the
+// restart, so the posts the stopping relay made wait there.
+struct WakeRestart {
+    int lfd = -1;
+    std::string token;
+    std::string channel_token;
+    std::chrono::steady_clock::time_point first;
+};
+static std::vector<json> push_bodies(int lfd, const std::string& token, int ms, const std::string& status = "200 OK");
+static WakeRestart& wk_restart() {
+    static WakeRestart r;
+    return r;
+}
+
+static void wk_restart_before(Peer& sender, const std::string& room) {
+    WakeRestart& r = wk_restart();
+    r.lfd = hold_push_port();
+    if (r.lfd < 0) return;
+    r.token = "wk-restart-" + g_tag;
+    r.channel_token = "wk-chan-" + g_tag;
+    Ident phone, member;
+    for (const auto& [id, token] : {std::make_pair(&phone, r.token), std::make_pair(&member, r.channel_token)}) {
+        auto p = login(*id);
+        p->send({{"type", "register_push_token"}, {"token", token}, {"platform", "android"}});
+        check("(the phone registers a token)", next(*p, typed("push_token_registered")).has_value());
+        p->ws.abort();
+    }
+    const std::string server = random_hex(16);
+    join(sender, server);
+    settle({&sender});
+    sender.send_bin(channel_frame(server, member.peer, "c", "wk-chan-1"));
+    check("(the first post wakes the member)", pushed(r.lfd, r.channel_token, 2000));
+    sender.send_bin(channel_frame(server, member.peer, "c", "wk-chan-2"));
+    settle({&sender});
+    sender.send_bin(frame(0x04, {room, phone.peer}, "wk-restart-1"));
+    check("(the first DM wakes the phone)", pushed(r.lfd, r.token, 2000));
+    r.first = std::chrono::steady_clock::now();
+    sender.send_bin(frame(0x04, {room, phone.peer}, "wk-restart-2"));
+    settle({&sender});
+}
+
+static void wk_restart_after() {
+    printf("push: a wake held when the relay stops goes out as it stops\n");
+    WakeRestart& r = wk_restart();
+    if (r.lfd < 0) return;
+    check("(the relay stopped inside the phone's debounce)",
+          std::chrono::steady_clock::now() - r.first < std::chrono::seconds(9));
+    size_t dm = 0, channel = 0;
+    for (const auto& b : push_bodies(r.lfd, g_tag, 1500)) {
+        dm += b.value("token", "") == r.token;
+        channel += b.value("token", "") == r.channel_token && b.value("channel", "") == "c";
+    }
+    check("the held wake went out before the relay stopped", dm == 1);
+    check("and so did the held channel push", channel == 1);
+    close(r.lfd);
+    r.lfd = -1;
+}
 
 static void hs_restart(const std::string& dir) {
     printf("handshake review: a session restored from a snapshot proves its doors again\n");
@@ -4027,6 +4178,8 @@ static void hs_restart(const std::string& dir) {
     deny_restart_before(dir);
     t14_restart_before();
     pd_restart_before();
+    wk_restart_before(*b, plain);
+    qd_restart_before(*b);
 
     if (FILE* f = fopen((dir + "/ready").c_str(), "w")) {
         fputs("1", f);
@@ -4039,6 +4192,7 @@ static void hs_restart(const std::string& dir) {
     }
     g_port = atoi(port.c_str());
     deny_restart_first();
+    wk_restart_after();
     t14_restart_after();
     pd_restart_after();
 
@@ -4111,6 +4265,8 @@ static void hs_restart(const std::string& dir) {
     e2->send({{"type", "active"}});
     check("until it says active", next(*b2, about("peer_joined", plain, ide.peer)).has_value());
     deny_restart_after(dir);
+    // Last: its quiet check waits, and the sessions above must resume inside their grace.
+    qd_restart_after();
 }
 
 // ---------------------------------------------------------------------------
@@ -4780,6 +4936,221 @@ static void test_bounds_push_debounce() {
     check("and every frame still arrives on resume", resumed(*a2) && got_all == 6);
     a2->send({{"type", "unregister_push_token"}});
     sync(*a2);
+    close(lfd);
+}
+
+// A DM wake asked for inside a device's debounce goes when the debounce ends, once,
+// never dropped: the wake that spent it may have had nothing new behind it (a phone files
+// that one quietly) and this one may be a real message (wake_pace.h).
+static void test_push_debounce_holds() {
+    printf("push: a wake inside the debounce is held to its end, once\n");
+    int lfd = hold_push_port();
+    if (lfd < 0) return;
+    // The pushes naming `token` within `ms`, every post answered so the relay's worker
+    // moves on: another relay on the machine may post here too.
+    auto pushes = [lfd](const std::string& token, int ms) {
+        int n = 0;
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+        for (;;) {
+            pollfd p{lfd, POLLIN, 0};
+            if (poll(&p, 1, left_ms(deadline)) <= 0) return n;
+            int c = accept(lfd, nullptr, nullptr);
+            if (c < 0) return n;
+            std::string req;
+            char buf[4096];
+            for (int i = 0; i < 4; i++) {
+                pollfd q{c, POLLIN, 0};
+                if (poll(&q, 1, 300) <= 0) break;
+                ssize_t got_n = read(c, buf, sizeof(buf));
+                if (got_n <= 0) break;
+                req.append(buf, static_cast<size_t>(got_n));
+            }
+            const std::string ok = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            (void)!write(c, ok.data(), ok.size());
+            close(c);
+            if (req.find(token) != std::string::npos) n++;
+        }
+    };
+    auto phone_away = [](const Ident& id, const std::string& token) {
+        auto p = login(id);
+        p->send({{"type", "register_push_token"}, {"token", token}, {"platform", "android"}});
+        check("(the phone registers a token)", next(*p, typed("push_token_registered")).has_value());
+        p->ws.abort();
+    };
+    const std::string room = room_name("push-held");
+    auto b = login(Ident());
+    join(*b, room);
+    {
+        Ident ida;
+        const std::string token = "held-" + g_tag;
+        phone_away(ida, token);
+        settle({b.get()});
+        b->send_bin(frame(0x04, {room, ida.peer}, "held-1"));
+        check("the first frame wakes the phone", pushes(token, 2000) == 1);
+        b->send_bin(frame(0x04, {room, ida.peer}, "held-2"));
+        b->send_bin(frame(0x04, {room, ida.peer}, "held-3"));
+        check("inside the debounce nothing more goes at once", pushes(token, 3000) == 0);
+        check("the held wake goes at the debounce's end, once", pushes(token, 9000) == 1);
+        auto back = login(ida);
+        back->send({{"type", "unregister_push_token"}});
+        sync(*back);
+    }
+    {
+        Ident idc;
+        const std::string token = "held-back-" + g_tag;
+        phone_away(idc, token);
+        settle({b.get()});
+        b->send_bin(frame(0x04, {room, idc.peer}, "back-1"));
+        check("(the first frame wakes the phone)", pushes(token, 2000) == 1);
+        b->send_bin(frame(0x04, {room, idc.peer}, "back-2"));
+        auto back = login(idc);
+        sync(*back);
+        check("a phone back online before the debounce ends is not woken", pushes(token, 11000) == 0);
+        back->send({{"type", "unregister_push_token"}});
+        sync(*back);
+    }
+    close(lfd);
+}
+
+// The bodies of the pushes naming `token` the relay posts within `ms`, every post answered
+// `status` so the relay's worker moves on: another relay on the machine may post here too.
+static std::vector<json> push_bodies(int lfd, const std::string& token, int ms, const std::string& status) {
+    std::vector<json> out;
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+    for (;;) {
+        pollfd p{lfd, POLLIN, 0};
+        if (poll(&p, 1, left_ms(deadline)) <= 0) return out;
+        int c = accept(lfd, nullptr, nullptr);
+        if (c < 0) return out;
+        std::string req;
+        char buf[4096];
+        for (int i = 0; i < 4; i++) {
+            pollfd q{c, POLLIN, 0};
+            if (poll(&q, 1, 300) <= 0) break;
+            ssize_t got_n = read(c, buf, sizeof(buf));
+            if (got_n <= 0) break;
+            req.append(buf, static_cast<size_t>(got_n));
+        }
+        const std::string ok = "HTTP/1.1 " + status + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        (void)!write(c, ok.data(), ok.size());
+        close(c);
+        const size_t at = req.find("\r\n\r\n");
+        if (req.find(token) == std::string::npos || at == std::string::npos) continue;
+        auto body = json::parse(req.substr(at + 4), nullptr, false);
+        if (!body.is_discarded()) out.push_back(std::move(body));
+    }
+}
+
+// Push pacing slows down and never drops (wake_pace.h, chan_pace.h): every sender waiting
+// at a debounce's end gets its own wake, and a channel post inside the five-second gap
+// between pushes is held, mentions first, never dropped.
+static void test_push_paced() {
+    printf("push: every waiting conversation gets its own wake; a held channel post is never dropped\n");
+    int lfd = hold_push_port();
+    if (lfd < 0) return;
+    auto phone_away = [](const Ident& id, const std::string& token) {
+        auto p = login(id);
+        p->send({{"type", "register_push_token"}, {"token", token}, {"platform", "android"}});
+        check("(the phone registers a token)", next(*p, typed("push_token_registered")).has_value());
+        p->ws.abort();
+    };
+    auto senders_of = [](const std::vector<json>& bodies) {
+        std::multiset<std::string> out;
+        for (const auto& b : bodies) out.insert(b.value("sender", ""));
+        return out;
+    };
+    {
+        Ident phone;
+        const std::string token = "paced-dm-" + g_tag, room = room_name("paced-dm");
+        phone_away(phone, token);
+        auto x = login(Ident());
+        auto y = login(Ident());
+        auto z = login(Ident());
+        for (auto* p : {x.get(), y.get(), z.get()}) join(*p, room);
+        settle({x.get(), y.get(), z.get()});
+        x->send_bin(frame(0x04, {room, phone.peer}, "paced-x"));
+        check("(the first DM wakes the phone)", senders_of(push_bodies(lfd, token, 2000)) ==
+                                                    std::multiset<std::string>{x->id.peer});
+        y->send_bin(frame(0x04, {room, phone.peer}, "paced-y"));
+        z->send_bin(frame(0x04, {room, phone.peer}, "paced-z"));
+        y->send_bin(frame(0x04, {room, phone.peer}, "paced-y2"));
+        check("two more senders inside the debounce wake nothing at once", push_bodies(lfd, token, 3000).empty());
+        check("at its end each gets a wake of its own, once", senders_of(push_bodies(lfd, token, 9000)) ==
+                                                                 std::multiset<std::string>{y->id.peer, z->id.peer});
+        auto back = login(phone);
+        back->send({{"type", "unregister_push_token"}});
+        sync(*back);
+    }
+    {
+        Ident phone;
+        const std::string token = "paced-ch-" + g_tag;
+        const std::string a = random_hex(16), b = random_hex(16), c = random_hex(16);
+        phone_away(phone, token);
+        auto s = login(Ident());
+        for (const auto& srv : {a, b, c}) join(*s, srv);
+        settle({s.get()});
+        s->send_bin(channel_frame(a, phone.peer, "c", "paced-a"));
+        auto first = push_bodies(lfd, token, 2000);
+        check("(a post wakes the phone)", first.size() == 1 && first[0].value("server", "") == a);
+        s->send_bin(channel_frame(b, phone.peer, "c", "paced-b"));
+        s->send_bin(frame(0x09, {c, phone.peer, "c"}, std::string(1, '\x01') + "paced-c"));
+        check("posts in two more servers inside the five seconds push nothing at once",
+              push_bodies(lfd, token, 2500).empty());
+        auto held = push_bodies(lfd, token, 4000);
+        check("the held mention goes when the gap ends, first",
+              held.size() == 1 && held[0].value("server", "") == c && held[0].value("mention", false));
+        held = push_bodies(lfd, token, 6500);
+        check("and the held post five seconds after it, never dropped",
+              held.size() == 1 && held[0].value("server", "") == b && !held[0].value("mention", true));
+        auto back = login(phone);
+        back->send({{"type", "unregister_push_token"}});
+        sync(*back);
+    }
+    {
+        // A held post is judged again at its turn: a phone back online by then is not woken.
+        Ident phone;
+        const std::string token = "paced-on-" + g_tag;
+        const std::string a = random_hex(16), b = random_hex(16);
+        phone_away(phone, token);
+        auto s = login(Ident());
+        for (const auto& srv : {a, b}) join(*s, srv);
+        settle({s.get()});
+        s->send_bin(channel_frame(a, phone.peer, "c", "paced-on-a"));
+        check("(a post wakes the phone)", push_bodies(lfd, token, 1500).size() == 1);
+        s->send_bin(channel_frame(b, phone.peer, "c", "paced-on-b"));
+        settle({s.get()});
+        auto back = login(phone);
+        sync(*back);
+        check("a phone back online before the gap ends gets no held push", push_bodies(lfd, token, 7000).empty());
+        back->send({{"type", "unregister_push_token"}});
+        sync(*back);
+    }
+    {
+        // The app joining a server room starts that server over: the next post pushes at once.
+        Ident phone;
+        const std::string token = "paced-rejoin-" + g_tag;
+        const std::string a = random_hex(16);
+        phone_away(phone, token);
+        auto s = login(Ident());
+        join(*s, a);
+        settle({s.get()});
+        s->send_bin(channel_frame(a, phone.peer, "c", "paced-rj-1"));
+        check("(a post wakes the phone)", push_bodies(lfd, token, 1500).size() == 1);
+        {
+            auto app = login(phone);
+            join(*app, a);
+            sync(*app);
+            app->ws.abort();
+        }
+        settle({s.get()});
+        s->send_bin(channel_frame(a, phone.peer, "c", "paced-rj-2"));
+        auto w = push_bodies(lfd, token, 7000);
+        check("after the app joined the server, its next post pushes at once, not two minutes on",
+              w.size() == 1 && w[0].value("server", "") == a);
+        auto back = login(phone);
+        back->send({{"type", "unregister_push_token"}});
+        sync(*back);
+    }
     close(lfd);
 }
 
@@ -6983,6 +7354,8 @@ static void deny_restart_after(const std::string& dir) {
     }());
 }
 
+static void deny_identity_waiting_wakes();
+
 static void test_denylist() {
     deny_join_refused_for_member_guest_fetch();
     deny_add_clears_the_room();
@@ -6994,6 +7367,7 @@ static void test_denylist() {
     deny_learns_no_unconsented_pending();
     deny_identity_add_purges();
     deny_identity_frames_in_a_held_ring_stay_gone();
+    deny_identity_waiting_wakes();
     deny_network();
     deny_reload();
     deny_stats_private();
@@ -7004,6 +7378,8 @@ static void test_denylist() {
 #include "live_rostercheck.inc"
 #include "live_sib_mute.inc"
 #include "live_push_default.inc"
+#include "live_push_pace.inc"
+#include "live_fetch_fuzz.inc"
 #include "live_old_clients.inc"
 #include "live_client_floor.inc"
 #include "live_people.inc"
@@ -7064,6 +7440,44 @@ int main(int argc, char** argv) {
     // =push_default: the `~default` push pref cases alone (the mutation pass).
     if (only && std::string(only) == "push_default") {
         test_push_default();
+        SSL_CTX_free(g_ctx);
+        if (failures) printf("%d FAILED\n", failures);
+        return failures ? 1 : 0;
+    }
+    // =push_fetch: what a push fetch ends, alone (the mutation pass).
+    if (only && std::string(only) == "push_fetch") {
+        const int lfd = hold_push_port();
+        if (lfd >= 0) pace_fetch_reads(lfd);
+        if (lfd >= 0) pace_live_to_a_fetch(lfd);
+        if (lfd >= 0) pace_fetch_loses_nothing(lfd);
+        pace_fetch_costs();
+        if (lfd >= 0) close(lfd);
+        SSL_CTX_free(g_ctx);
+        if (failures) printf("%d FAILED\n", failures);
+        return failures ? 1 : 0;
+    }
+    // =fetch_fuzz: random lives of push fetches beside the app, seeded (live_fetch_fuzz.inc).
+    if (only && std::string(only) == "fetch_fuzz") {
+        fetch_fuzz::run();
+        SSL_CTX_free(g_ctx);
+        if (failures) printf("%d FAILED\n", failures);
+        return failures ? 1 : 0;
+    }
+    // =quiet: the quiet direct (0x0B) cases alone (the mutation pass).
+    if (only && std::string(only) == "quiet") {
+        const int lfd = hold_push_port();
+        if (lfd >= 0) pace_quiet_direct(lfd);
+        if (lfd >= 0) close(lfd);
+        test_guests();
+        SSL_CTX_free(g_ctx);
+        if (failures) printf("%d FAILED\n", failures);
+        return failures ? 1 : 0;
+    }
+    // =push: the push pacing cases, which sit out real gaps, against a relay of their own.
+    if (only && std::string(only) == "push") {
+        test_push_debounce_holds();
+        test_push_paced();
+        test_push_pace_ends();
         SSL_CTX_free(g_ctx);
         if (failures) printf("%d FAILED\n", failures);
         return failures ? 1 : 0;
@@ -7355,6 +7769,7 @@ int main(int argc, char** argv) {
         test_guests();
         test_guest_text_msg_counts_against_the_minute();
         test_fetch();
+        test_fetch_pong_after_replay();
         test_fetch_hears_no_presence();
         test_door_rooms();
         test_hidden_sender_reach();

@@ -232,6 +232,8 @@ void main() {
     expect(row.onChanged, isNull);
     expect(row.value, isFalse);
     expect(find.text(kPeerForwardingOffUnderRelay), findsOneWidget);
+    expect(row.info, isNull,
+        reason: 'no details about carrying while nothing is carried');
   });
 
   testWidgets('the privacy rows fit a 320 px phone', (tester) async {

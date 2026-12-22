@@ -972,15 +972,16 @@ static void drain_tests() {
             log.push_back("send");
             got[ws] = text;
         },
-        [](uint32_t m) { return m / 2; }, [&] { log.push_back("snapshot"); }, [&] { log.push_back("close"); });
+        [](uint32_t m) { return m / 2; }, [&] { log.push_back("wakes"); }, [&] { log.push_back("snapshot"); },
+        [&] { log.push_back("close"); });
     check("every live session's socket gets the hint", got.size() == 3 && got.count(sock(1)) && got.count(sock(2)) &&
                                                            got.count(sock(3)));
     check("a socket without a session does not", !got.count(sock(9)));
     check("nor does a socket whose session is in grace", !got.count(sock(8)));
     check("nor a session whose socket is not its own", !got.count(sock(7)));
     check("the hint carries the drawn wait", got[sock(1)] == drain::hint(6000));
-    check("hints, then the snapshot, then the close, nothing after",
-          log == std::vector<std::string>{"send", "send", "send", "snapshot", "close"});
+    check("hints, then the held wakes, then the snapshot, then the close, nothing after",
+          log == std::vector<std::string>{"send", "send", "send", "wakes", "snapshot", "close"});
 
     printf("\n");
 }

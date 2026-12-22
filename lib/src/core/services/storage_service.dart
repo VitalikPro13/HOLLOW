@@ -1,4 +1,3 @@
-import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'package:hollow/src/rust/api/storage.dart' as ffi;
 
 /// Thin wrapper around the FFI storage layer for testability.
@@ -13,6 +12,19 @@ class StorageService {
     required String peerId,
     required int limit,
   }) => ffi.loadMessages(peerId: peerId, limit: limit);
+
+  /// The page of this device's DM rows just older than the cursor row, oldest-first.
+  Future<List<ffi.StoredMessage>> loadMessagesBefore({
+    required String peerId,
+    required int beforeTs,
+    String? beforeMid,
+    required int limit,
+  }) => ffi.loadMessagesBefore(
+    peerId: peerId,
+    beforeTs: beforeTs,
+    beforeMid: beforeMid,
+    limit: limit,
+  );
 
   Future<List<ffi.StoredChannelMessage>> loadChannelMessages({
     required String serverId,

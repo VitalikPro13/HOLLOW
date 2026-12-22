@@ -185,6 +185,8 @@ debuggable.
 
 **`cleanup` runs whatever happened**, and never stops on its own failures. Leaving a fleet server
 alive is worse than a noisy log.
+A cleanup tap for something a passing run already closed (leave the call or room) carries
+`"ifPresent": true` with `"soft": true`: nothing to tap is then a pass, not a FAIL line in a green run. Cleanup only: fleet.ps1 refuses a scenario whose `steps` use it, and the probe refuses it without `soft`.
 
 ## Three ops the fleet needed
 
@@ -231,6 +233,10 @@ is NOT frameless (see `view` above), so it keeps a real caption and ~20px side m
 fullscreen; the frameless restore is checked by hand. `media_fullscreen.json` needs
 `UI_PROBE_FIXTURES` = a folder with a plaintext `probe_video.mp4` and `probe_image.png`: the probe
 data's own files are at-rest ciphertext, and `build/ui_probe` is wiped per run.
+
+Deep link op (Dec 12, a18-confvoice): **`deep_link`** (`value` = a link, a `${CAPTURED}` meeting link
+too) feeds it to `DeepLinkService.handleUrl` as if the OS had delivered it, after attaching the
+probe's container (the probe never ran `main()`); its confirm dialogs then show as in the app.
 
 Tray op (2026-10-31): **`tray`** (`value` = a menu key, e.g. `leave`) runs the tray's own
 `onTrayMenuItemClick`, since the native menu is out of input injection's reach. It attaches the
@@ -1349,7 +1355,10 @@ release". New journeys and scenarios, and what each needs:
   `regress_busy_join` (a, b, c), `regress_two_device_file` (attach to
   `fleet_device_link.ps1 -KeepUp`), and on the phones `mobile_call`, `mobile_voice_kick`.
 - The forwarder lane: `HOLLOW_FORCE_RELAY_ROUTE=1` in the environment of
-  `fleet.ps1 -Scenario regress_voice3` makes the viewer report `route=relay`.
+  `fleet.ps1 -Scenario regress_voice3` makes the viewer report `route=relay`. `windows:` peers get it
+  through the PC agent (`fleet_remote.ps1` sets it on the attach line, `fleet_agent_attach.ps1` puts it
+  in `env.txt`). Never drive a SHARE fleet by running fleet.ps1 inside an ssh session on the PC: its
+  peers land outside the desktop session and the picker shows "No screens found" (#202, Dec 14).
 - A 0.11.1 fleet: `git worktree add --detach D:/dev/wt/s36-legacy v0.11.1-beta`, then run
   that tree's own `fleet.ps1 -Build` and `fleet_device_link.ps1 -KeepUp` with `TEMP` and
   `TMP` set to a scratch folder: fixtures and run dirs follow `$env:TEMP` and Stop-Fleet
@@ -1373,6 +1382,19 @@ Traps, each of which cost a rerun:
 - `Reset-PeerMailbox` only AFTER the last command a dying peer is sent; resetting before
   the Destroy tap hid the tap from the peer.
 - `powershell -File x.ps1 -Only a,b` passes "a,b" as one string: split it in the script.
+- Mini with Xcode 27 (Dec 11): `axe` taps and hardware buttons report success but land
+  nowhere (not even Settings rows), so a system sheet ("Open in “Hollow”?" that every
+  `simctl openurl hollow://...` raises, the notification permission ask) cannot be
+  answered with them (`axe touch -x .. -y .. --down --up --delay 0.15` does land: Dec 17, it
+  closed the notification ask and pressed Save on the Files sheet; `axe swipe` too), and `simctl privacy grant notifications` fails (TCC). XCUITest still drives
+  SpringBoard: a scratch project made with `xcodegen` (a dummy host app plus a UI-test
+  target, ad-hoc `CODE_SIGN_IDENTITY=-`, `xcodebuild test-without-building`) answers
+  "Allow", presses home and taps banners via `XCUIApplication(bundleIdentifier:
+  "com.apple.springboard")` (a17-uiscene `.team/taptest`, Dec 11). Flutter widgets are not in
+  its tree, so the probe drives the app and XCUITest only the system. A stacked
+  notification in the centre does not open on tap; tap the live banner instead. `xcodebuild -downloadPlatform iOS
+  -buildVersion 27.2` installed an iOS 27.2 runtime that runs ONLY the "iPhone Duo" device
+  type (two displays: `simctl io ... screenshot --display=1`).
 - `simctl push` delivers an alert without running the notification extension, so the
   NSE cannot be proven on a Simulator. The app switcher snapshot can: SplashBoard keeps it
   as KTX under the app's data container, and `sips -s format png` decodes it.
@@ -1485,6 +1507,7 @@ may cut a real network; `t7_dm_call_direct`).
   builder's "the fix does not work" verdict came from a stale staged build).
 - `fleet.ps1 -Build` builds through `scripts\flutter_win.ps1` (plain `flutter build` picks Strawberry's
   cmake in a fresh worktree and the webcrypto hook fails).
+- `fleet.ps1 -Build` does not ship a Mac worktree to the PC, so run `scripts/pc_sync.sh <name> <worktree>` first.
 - A freshly linked device shows the AR-34 "Set a lock on this device" offer; `Close-LockOffer` in
   `fleet_lib.ps1` waits for it (bounded) and taps "Not now"; every linking script calls it.
 - `scripts\fleet_t1_sibling_server.ps1` (g,h,i): server created while the sibling device is away,
@@ -1776,6 +1799,12 @@ operator's denylist (`relay-uws/src/deny_list.h`) on real peers. They need a THR
 
 ## Keeping fleets off the production relay (the production relay guard, 2026-11-14)
 
+**Dec 14 2026, Vitalik: fleets now run on the OFFICIAL relay by default** (`-AllowProduction`,
+throwaway identities only, no floods or stress loops), because that is what users feel; a local
+test relay behaves more perfectly than production. Use a test relay (hollowsrv) ONLY when the
+change needs a relay build that is not deployed yet. The guard below stays: it makes reaching
+production a stated choice, never an accident.
+
 Fleet and probe peers live on a TEST relay (hollowsrv, `hollowtest.duckdns.org`, memory
 `reference_test_relay_vm_hollowsrv`). Twice on 11-12 throwaway identities reached production
 (rostercheck try 3 onboarded r, s, u without `-Relay`; another try's proxy defaulted its upstream
@@ -1902,9 +1931,71 @@ relay without TURN leaves strangers with no leg at all.
   `inAudioBytes` = inbound audio bytes so far, rising = the peer's voice still arrives). Native growth
   = RSS minus the Dart heap.
 - **`voice_pref`** sets a voice setting through the same notifier the Settings page writes:
-  `key` = `noise_ai` | `noise_engine` (`rnnoise`/`dfn3`) | `enhance_strength` (percent) |
-  `mic_gain` | `enhance` | `enhance_dynamic`.
+  `key` = `noise_ai` | `noise_engine` (`auto`/`dpdfnet`/`rnnoise`) | `ns_strength` (0..1) |
+  `enhance` | `enhance_dynamic` (automatic level) | `gain_db` | `preset`
+  (`default`/`natural`/`broadcast`) | `chain` (the whole chain v2 settings JSON) |
+  `input_threshold` | `input_threshold_db`. `enhance_strength` and `mic_gain` went with chain v2
+  and fail the step.
 - Several fleets in ONE worktree share its peer registry: letters registered as `windows:a..c`
   route a bare `a` to the PC even under `FLEET_BACKEND=macos`. Give each concurrent fleet its own
   letters, or run them one after another.
 
+
+## Vaulted files in a real server of six (`vault_download_mixed.json`, w2-files, Dec 17)
+
+Six peers (five desktops, one Android phone) are the fewest that put a file in the vault alone.
+`python3 scripts/make_vault_fixtures.py` writes the PDF and the 25 MB video. The scenario covers
+the desktop; `scripts/fleet_vault_phone.sh <out dir>` goes on from a `-Keep` run and taps the
+phone's system save sheet through adb, then compares what it wrote.
+
+- A composer that lost the probe's focus ignores `key enter` and the next `wait_for text:` still
+  passes, because the typed text sits in the field: the scenario sends with the Send button.
+- `adb shell find /sdcard -name ...` finds nothing: `/sdcard` is a link, write `/sdcard/`.
+- A release-version APK left on an emulator refuses a debug one (`INSTALL_FAILED_VERSION_DOWNGRADE`):
+  uninstall it first. A Mac at load 300 kills the emulator's system server mid-run; look at `uptime`
+  before blaming the app.
+- A vault download asks exactly as many holders as it needs, so one that went silent costs the
+  whole 60 s wait; the next press asks another.
+
+## Regression gate (`scripts/gate/`, LG wave, Dec 16)
+
+The fleet journeys above prove the app does the thing; the gate judges HOW WELL basic media
+works and fails a build whose numbers got worse (plan `reports/planned/REGRESSION_GATE_AND_BETA.md`
+Part 1, how to run and read it: `scripts/gate/README.md`). From the mini:
+`bash scripts/lease.sh run pc-build --who gate --slots all -- bash scripts/lease.sh run pc-fleet --who gate -- pwsh -NoProfile -File scripts/gate/run_gate.ps1`
+(`-Only G1,G3`, `-SkipBuild`, `-WriteBaseline <version>`). Journeys `journeys/gN_*.ps1` write
+`<ID>.json` (numbers only); `gate_verdict.py` judges them against `checks/<ID>.json` floors and the
+newest `reports/reference/gate_baselines/<version>.json`, a failing metric reruns its journey once.
+
+- **Share journeys (G1-G3) read only lines the app already logs**: the viewer's 5 s
+  `[HOLLOW-SCREEN] Recv stats:` windows, the sharer's 10 s `Send stats:` and the Rust
+  `Send signal screen_watch` (the anchor for G2's time to first frame); `parse_share.py`.
+- **The PC's desktop must be UNLOCKED.** A share of a locked console films the lock screen: the
+  plumbing run at 19:05 read 30 fps at 30 kbps on the FIXED build, i.e. a 0.15.1-looking number
+  from a still picture. `Invoke-GateScenario` checks for `LogonUI` before and after the run and
+  refuses (journey exit 3, the verdict says COULD NOT MEASURE); `recv_kbps_median` has a floor for
+  the same reason (a still screen sends almost nothing).
+- **A motion window** (`scripts/gate/anim.ps1`, 1280x720 top left, topmost, 64 Hz) is spawned on
+  the sharer so every captured frame differs; it closes with the app that spawned it. It is copied
+  to `D:\dev\gate\share` each run: the first 0.15.1 catch-proof runs looked for it inside the old
+  release's tree, filmed a STILL desktop and read 28.7 fps, which looked like #201 but is what a
+  still screen gives on any build. The window now counts its frames; under 600 the run is void
+  (rc 91, COULD NOT MEASURE).
+- **Measurement runs need the PC alone**: hold `pc-fleet` AND both `pc-build` slots for each run.
+  Take `pc-build` first, `pc-fleet` second (the opposite order deadlocked two tracks).
+  A build or nextest on the PC during a share run cut the sharer's capture rate and made the first
+  watch through the infra forwarder time out (the viewer's 20 s `watchNoShow`; see residuals in the
+  LG report).
+- **Non-friends in a voice room ride the relay forwarder**: fresh fixtures joined by invite send
+  `route=relay`, the sharer logs `assigned to infra forwarder` and sends simulcast VP8 f+q; G3's DM
+  call (friends) is direct VP9.
+- **G4 (stereo voice per audio mode, lg-audio)**: a DM call, `gate_audio.exe` plays a seeded
+  synthetic speech clip into CABLE Input (a's mic) and records b's far end from the loopback of
+  MOTIV Mix Virtual Input; one call per Call quality (Music, then Voice) x noise suppression (off,
+  rnnoise, dpdfnet), switched BETWEEN calls (a mid-call switch re-captures the mic and came out
+  identical in both ears even on 0.15.1). `analyze_voice.py` (numpy) gives L/R correlation, lag,
+  difference and balance (#205 = one ear unprocessed), `identical_pct` (100 in Music = the stereo
+  path never ran), level, correlation with the reference and `engine_ok`.
+- Peer letters: G1/G3 use a,b, G2 a,b,c and G4 d,e. From a Mac driver the PC run dirs
+  (`%TEMP%\hollow_fleet\run\<letter>`) are shared by every PC tree in lane 0: concurrent fleets keep
+  to their own letters.

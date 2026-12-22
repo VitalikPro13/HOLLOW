@@ -236,7 +236,33 @@ void main() {
   // N7: the only way past the limit is a "node" route.
   test('a refused route is never admitted', () {
     final src = File('lib/src/ui/chat/staged_attachments.dart').readAsStringSync();
-    expect(src, contains("if (routes[i].friend == 'node') large[i]"));
+    expect(src, contains("if (routes[i].friend == 'node' && "));
+  });
+
+  // Merge with 0.15.2: Android's photo picker hands over a pick it did not keep
+  // as a size with no path, and the phone picker's copies are deleted once used.
+  testWidgets('a pick with no bytes on this phone never goes to the node',
+      (tester) async {
+    await pumpHost(tester);
+    api.answer = [_route('node')];
+    final out = await settle(tester, const [
+      StagedAttachment(path: '', name: 'long.mp4', sizeBytes: 200 * _mb),
+    ]);
+    expect(out, isEmpty, reason: 'there is nothing on disk to send');
+    expect(find.textContaining('"long.mp4" is too big to send'), findsOneWidget);
+    await clearToast(tester);
+  });
+
+  testWidgets('a picked file sent through the node stays a picker copy',
+      (tester) async {
+    await pumpHost(tester);
+    api.answer = [_route('node')];
+    final out = await settle(tester, const [
+      StagedAttachment(
+          path: '/tmp/a.mov', name: 'a.mov', sizeBytes: 200 * _mb, picked: true),
+    ]);
+    expect(out.single.viaNode, isTrue);
+    expect(out.single.picked, isTrue, reason: 'or its plain copy is never deleted');
   });
 
   // S9 FINDING C: the not-offered toast carries Offer when the composer can

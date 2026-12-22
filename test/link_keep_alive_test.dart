@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hollow/src/core/providers/device_link_sync_provider.dart';
@@ -95,6 +96,38 @@ void main() {
     c.dispose();
     await Future<void>.delayed(Duration.zero);
     expect(calls, ['start', 'stop', 'start', 'stop']);
+  });
+
+  // Under the app's ProviderScope a derived provider recomputes on a frame, and
+  // a phone behind the screen draws none: the link that ends there still lets go.
+  testWidgets('a link that ends in the background stops the service', (tester) async {
+    const channel = MethodChannel(LinkKeepAlive.channelName);
+    final calls = <String>[];
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call.method);
+      return null;
+    });
+    addTearDown(() => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(channel, null));
+    final c = ProviderContainer(overrides: [
+      deviceLinkSyncProvider.overrideWith(_Phase.new),
+      linkKeepAliveSupportedProvider.overrideWithValue(true),
+    ]);
+    addTearDown(c.dispose);
+    await tester.pumpWidget(UncontrolledProviderScope(container: c, child: const SizedBox()));
+    c.read(linkKeepAliveProvider);
+    final phase = c.read(deviceLinkSyncProvider.notifier) as _Phase;
+    phase.go(LinkPhase.showingCode);
+    await tester.pump();
+    await tester.pump();
+    expect(calls, ['start']);
+
+    for (final s in [AppLifecycleState.inactive, AppLifecycleState.hidden, AppLifecycleState.paused]) {
+      tester.binding.handleAppLifecycleStateChanged(s);
+    }
+    addTearDown(() => tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed));
+    phase.go(LinkPhase.idle);
+    await tester.pump(const Duration(seconds: 1));
+    expect(calls, ['start', 'stop']);
   });
 
   test('a platform without the service is never asked', () {

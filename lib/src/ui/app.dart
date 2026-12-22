@@ -19,6 +19,7 @@ import 'package:hollow/src/ui/components/ui_scale.dart';
 import 'package:hollow/src/ui/mobile/channel_on_screen_route.dart';
 import 'package:hollow/src/ui/mobile/mobile_incoming_call.dart';
 import 'package:hollow/src/ui/mobile/call_proximity_controller.dart';
+import 'package:hollow/src/ui/mobile/phone_keyboard.dart';
 import 'package:hollow/src/ui/shell/hollow_shell.dart';
 import 'package:hollow/src/ui/shell/window_title_bar.dart';
 import 'package:window_manager/window_manager.dart';
@@ -53,7 +54,11 @@ class HollowApp extends ConsumerWidget {
       scrollBehavior: const HollowScrollBehavior(),
       actions: hollowAppActions(),
       home: const HollowHome(),
-      navigatorObservers: [routesAboveHome, pageRouteObserver],
+      navigatorObservers: [
+        routesAboveHome,
+        pageRouteObserver,
+        phoneKeyboardObserver,
+      ],
       builder: (context, child) {
         final Widget body =
             _PointerFocusDismisser(child: child ?? const SizedBox.shrink());

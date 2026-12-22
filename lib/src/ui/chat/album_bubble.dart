@@ -278,6 +278,15 @@ class _DownloadAllButton extends ConsumerWidget {
             i.attachment,
       ];
 
+  /// One after another: a file from the vault ends in a save dialog, and only
+  /// one of those can be up.
+  Future<void> _downloadAll(BuildContext context, WidgetRef ref) async {
+    for (final a in _waiting(ref.read(fileTransferProvider))) {
+      if (!context.mounted) return;
+      await startManualAttachmentDownload(context, ref, a);
+    }
+  }
+
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     // A count, not the list: the transfer map is replaced on every chunk.
@@ -291,11 +300,7 @@ class _DownloadAllButton extends ConsumerWidget {
         compact: true,
         semanticLabel: 'Download all $count files',
         icon: const Icon(LucideIcons.download),
-        onPressed: () {
-          for (final a in _waiting(ref.read(fileTransferProvider))) {
-            unawaited(startManualAttachmentDownload(context, ref, a));
-          }
-        },
+        onPressed: () => unawaited(_downloadAll(context, ref)),
         child: Text('Download all ($count)'),
       ),
     );

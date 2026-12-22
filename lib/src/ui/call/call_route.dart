@@ -1,7 +1,10 @@
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/providers/media_route_provider.dart';
+import 'package:hollow/src/theme/hollow_spacing.dart';
+import 'package:hollow/src/ui/call/call_delay_readout.dart';
 import 'package:hollow/src/ui/call/call_stage_data.dart';
+import 'package:hollow/src/ui/components/drop_when_tight.dart';
 import 'package:hollow/src/ui/components/hollow_badge.dart';
 import 'package:hollow/src/ui/components/hollow_tooltip.dart';
 
@@ -144,16 +147,9 @@ RoomCallRoute roomRouteOf(CallStageData data) => RoomCallRoute(
       selfMaster: data.people.where((p) => p.isSelf).firstOrNull?.master,
     );
 
-/// How the call's media flows, as a badge with the reason in its tooltip.
-/// Nothing until the first leg has settled on a route.
-class CallRouteIndicator extends ConsumerWidget {
-  final CallRouteSubject subject;
-
-  const CallRouteIndicator(this.subject, {super.key});
-
-  @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final words = switch (subject) {
+/// The route words for [subject], null until a leg has settled on a route.
+RouteWords? routeWordsOf(WidgetRef ref, CallRouteSubject subject) =>
+    switch (subject) {
       DmCallRoute(:final peerName) => switch (
             ref.watch(callMediaRouteProvider)) {
           null => null,
@@ -163,15 +159,43 @@ class CallRouteIndicator extends ConsumerWidget {
           ref.watch(vcMediaRouteProvider), peers,
           selfMaster: selfMaster),
     };
-    if (words == null) return const SizedBox.shrink();
-    return HollowTooltip(
-      message: words.tip,
-      child: Semantics(
-        container: true,
-        label: '${words.label}. ${words.tip}',
-        excludeSemantics: true,
-        child: HollowBadge(words.label),
-      ),
-    );
+
+/// How the call's media flows, as a badge with the reason in its tooltip, and
+/// beside it how late we hear the other end ([CallDelayReadout]). Nothing
+/// until the first leg has settled on a route or measured a round trip.
+///
+/// With [lead] (a timer, a title) the three share one line that sheds the
+/// delay first, then the route, and keeps [lead]: nesting the indicator in a
+/// drop of its own would shed route and delay together.
+class CallRouteIndicator extends ConsumerWidget {
+  final CallRouteSubject subject;
+  final Widget? lead;
+
+  const CallRouteIndicator(this.subject, {super.key, this.lead});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final words = routeWordsOf(ref, subject);
+    final delay = callDelayOf(ref, subject);
+    final route = words == null
+        ? null
+        : HollowTooltip(
+            message: words.tip,
+            child: Semantics(
+              container: true,
+              label: '${words.label}. ${words.tip}',
+              excludeSemantics: true,
+              child: HollowBadge(words.label),
+            ),
+          );
+    final readout = delay == null ? null : CallDelayReadout(delay);
+    Widget? line = lead;
+    for (final part in [route, readout]) {
+      if (part == null) continue;
+      line = line == null
+          ? part
+          : DropWhenTight(lead: line, extra: part, gap: HollowSpacing.sm);
+    }
+    return line ?? const SizedBox.shrink();
   }
 }

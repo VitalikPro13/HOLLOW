@@ -55,6 +55,7 @@ class StorageNodePrivacyRows extends ConsumerWidget {
                 ? nodeWhoSubtitle(sharing.mode,
                     leftOut: sharing.mode == 'all' ? sharing.leftOut.length : 0)
                 : kNodeWhoNoNode,
+            info: hasNode ? kNodeWhoInfo : null,
             value: sharing.mode,
             options: kNodeWhoOptions,
             // Each list belongs to its own choice: switching back finds it.
@@ -95,6 +96,7 @@ class StorageNodePrivacyRows extends ConsumerWidget {
         SettingsChoiceRow<String>(
           title: kNodeOffersTitle,
           subtitle: nodeOffersSubtitle(sharing.offerDefault),
+          info: kNodeOffersInfo,
           value: sharing.offerDefault,
           options: kNodeOffersOptions,
           onChanged: (v) => _run(context, () => actions.setOfferDefault(v)),

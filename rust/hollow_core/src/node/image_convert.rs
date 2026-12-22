@@ -401,7 +401,39 @@ pub fn decode_animation_frames(data: &[u8]) -> Result<Vec<(image::RgbaImage, i32
 }
 
 fn decode_animation_frames_inner(data: &[u8]) -> Result<Vec<(image::RgbaImage, i32)>, String> {
-    let frames: image::Frames<'_> = if data.starts_with(b"GIF8") {
+    // One frame at a time against a running RGBA budget rather than
+    // `collect_frames()`: a compact source can decode to orders of magnitude
+    // more than its file size, and this is the only place holding a whole one.
+    let mut out: Vec<(image::RgbaImage, i32)> = Vec::new();
+    let mut decoded = 0usize;
+    for frame in animation_frames(data)? {
+        let (buf, ms) = timed_frame(frame)?;
+        decoded += buf.width() as usize * buf.height() as usize * 4;
+        if decoded > MAX_DECODE_RGBA_BYTES {
+            return Err("Animation is too large to decode".into());
+        }
+        out.push((buf, ms));
+    }
+
+    if out.is_empty() {
+        return Err("Animation has no frames".into());
+    }
+    Ok(out)
+}
+
+/// One decoded frame as its full-canvas RGBA and display time, with delays
+/// under 20ms read as 100ms.
+fn timed_frame(frame: image::ImageResult<image::Frame>) -> Result<(image::RgbaImage, i32), String> {
+    let frame = frame.map_err(|e| format!("Failed to decode frame: {e}"))?;
+    let delay: std::time::Duration = frame.delay().into();
+    let ms = i32::try_from(delay.as_millis()).unwrap_or(i32::MAX);
+    Ok((frame.into_buffer(), if ms < 20 { 100 } else { ms }))
+}
+
+/// The frame iterator for a GIF, animated WebP or APNG; it decodes lazily, so
+/// the caller bounds what it holds.
+fn animation_frames(data: &[u8]) -> Result<image::Frames<'_>, String> {
+    Ok(if data.starts_with(b"GIF8") {
         GifDecoder::new(Cursor::new(data))
             .map_err(|e| format!("Failed to decode GIF: {e}"))?
             .into_frames()
@@ -421,29 +453,7 @@ fn decode_animation_frames_inner(data: &[u8]) -> Result<Vec<(image::RgbaImage, i
             .into_frames()
     } else {
         return Err("Not an animated image".into());
-    };
-
-    // One frame at a time against a running RGBA budget rather than
-    // `collect_frames()`: a compact source can decode to orders of magnitude
-    // more than its file size, and this is the only place holding a whole one.
-    let mut out: Vec<(image::RgbaImage, i32)> = Vec::new();
-    let mut decoded = 0usize;
-    for frame in frames {
-        let frame = frame.map_err(|e| format!("Failed to decode frame: {e}"))?;
-        let delay: std::time::Duration = frame.delay().into();
-        let ms = delay.as_millis() as i32;
-        let buf = frame.into_buffer();
-        decoded += buf.width() as usize * buf.height() as usize * 4;
-        if decoded > MAX_DECODE_RGBA_BYTES {
-            return Err("Animation is too large to decode".into());
-        }
-        out.push((buf, if ms < 20 { 100 } else { ms }));
-    }
-
-    if out.is_empty() {
-        return Err("Animation has no frames".into());
-    }
-    Ok(out)
+    })
 }
 
 /// Hard ceiling on the decoded RGBA of ANY animation opened for authoring.
@@ -1223,6 +1233,263 @@ mod tests {
         out
     }
 
+    /// An APNG of `frames` frames of coloured noise in 2 px blocks around a
+    /// transparent middle: the busiest art a frame can be, as no two frames share
+    /// a pixel and lossy WebP has nothing to reuse.
+    fn make_busy_apng(side: u32, frames: u32, hole: f32) -> Vec<u8> {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let (hw, x0) = ((side as f32 * hole) as u32, (side - (side as f32 * hole) as u32) / 2);
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut ihdr = side.to_be_bytes().to_vec();
+        ihdr.extend_from_slice(&side.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        out.extend_from_slice(&png_chunk(b"IHDR", &ihdr));
+        let mut actl = frames.to_be_bytes().to_vec();
+        actl.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(&png_chunk(b"acTL", &actl));
+        let mut seq = 0u32;
+        for f in 0..frames {
+            let mut block = vec![[0u8; 3]; ((side / 2 + 1) * (side / 2 + 1)) as usize];
+            for b in block.iter_mut() {
+                let r = next();
+                *b = [r as u8, (r >> 8) as u8, (r >> 16) as u8];
+            }
+            let mut rows = Vec::with_capacity((side * (1 + side * 4)) as usize);
+            for y in 0..side {
+                rows.push(0);
+                for x in 0..side {
+                    let inside = x >= x0 && x < x0 + hw && y >= x0 && y < x0 + hw;
+                    if inside {
+                        rows.extend_from_slice(&[0, 0, 0, 0]);
+                    } else {
+                        let c = block[((y / 2) * (side / 2 + 1) + x / 2) as usize];
+                        rows.extend_from_slice(&[c[0], c[1], c[2], 255]);
+                    }
+                }
+            }
+            let mut fctl = seq.to_be_bytes().to_vec();
+            seq += 1;
+            fctl.extend_from_slice(&side.to_be_bytes());
+            fctl.extend_from_slice(&side.to_be_bytes());
+            fctl.extend_from_slice(&[0; 8]);
+            fctl.extend_from_slice(&50u16.to_be_bytes());
+            fctl.extend_from_slice(&1000u16.to_be_bytes());
+            fctl.extend_from_slice(&[0, 0]);
+            out.extend_from_slice(&png_chunk(b"fcTL", &fctl));
+            if f == 0 {
+                out.extend_from_slice(&png_chunk(b"IDAT", &zlib_stored(&rows)));
+            } else {
+                let mut fdat = seq.to_be_bytes().to_vec();
+                seq += 1;
+                fdat.extend_from_slice(&zlib_stored(&rows));
+                out.extend_from_slice(&png_chunk(b"fdAT", &fdat));
+            }
+        }
+        out.extend_from_slice(&png_chunk(b"IEND", b""));
+        out
+    }
+
+    /// #196: rungs shrink from the SOURCE's own side, capped at the ceiling,
+    /// and stop at the floor; nothing is ever upscaled.
+    #[test]
+    fn frame_rungs_shrink_from_the_source_down_to_the_floor() {
+        assert_eq!(frame_rung_side(224, 1000), 224);
+        assert_eq!(frame_rung_side(224, 750), 168);
+        assert_eq!(frame_rung_side(224, 500), FRAME_MIN_SIDE, "never under the floor");
+        assert_eq!(frame_rung_side(900, 1000), FRAME_DIM);
+        assert_eq!(frame_rung_side(900, 500), FRAME_DIM / 2);
+        assert_eq!(frame_rung_side(100, 500), 100, "a source under the floor keeps its own side");
+        for &(per_mille, _) in &FRAME_LADDER {
+            for side in [1, 64, 127, 128, 129, 224, 511, 512, 513, 4096, u32::MAX] {
+                let s = frame_rung_side(side, per_mille);
+                assert!(s <= side && s <= FRAME_DIM && s >= FRAME_MIN_SIDE.min(side), "{side} @{per_mille}: {s}");
+            }
+        }
+    }
+
+    /// #196: a busy 224 px APNG. The old rungs were ceilings on 512, so this
+    /// source never shrank, only its quality dropped, and it was refused.
+    #[test]
+    fn a_busy_small_animation_shrinks_until_it_fits_the_frame_cap() {
+        let apng = make_busy_apng(224, 64, 0.6);
+        let (webp, animated) =
+            process_avatar_frame(&apng).expect("a busy 224 px frame fits once it shrinks");
+        assert!(animated);
+        assert!(webp.len() <= MAX_FRAME_ANIMATED_BYTES, "{} bytes", webp.len());
+        let (w, h) = get_image_dimensions(&webp).unwrap();
+        assert!(w == h && (FRAME_MIN_SIDE..224).contains(&w), "{w}x{h}");
+        let kept = webp_animation::Decoder::new(&webp).unwrap().into_iter().count();
+        assert_eq!(kept, 64, "shrinking keeps every frame");
+    }
+
+    /// A frame just over the cap at its own size drops quality first and keeps
+    /// its side: shrinking is for the busy ones.
+    #[test]
+    fn a_frame_just_over_the_cap_keeps_its_size() {
+        let apng = make_busy_apng(224, 50, 0.6);
+        let (webp, _) = process_avatar_frame(&apng).expect("fits at a lower quality");
+        assert!(webp.len() <= MAX_FRAME_ANIMATED_BYTES);
+        assert_eq!(get_image_dimensions(&webp).unwrap(), (224, 224));
+    }
+
+    /// Fine noise that lossy WebP keeps at quality 80 and smooths away at 65: a
+    /// side whose first encode is far over the cap can still fit at a later
+    /// quality of the same side, so no rung is skipped on its size.
+    #[test]
+    fn a_frame_that_fits_only_at_a_later_quality_rung_is_accepted() {
+        let side = 256u32;
+        let hole = (side as f32 * 0.6) as u32;
+        let x0 = (side - hole) / 2;
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let frames: Vec<(image::RgbaImage, i32)> = (0..190)
+            .map(|_| {
+                let img = image::RgbaImage::from_fn(side, side, |x, y| {
+                    if (x0..x0 + hole).contains(&x) && (x0..x0 + hole).contains(&y) {
+                        return image::Rgba([0, 0, 0, 0]);
+                    }
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    let n = |k: u32| ((seed >> k) as i32 & 0xFF) * 32 / 255 - 16;
+                    let c = |base: u32, k: u32| (base as i32 + n(k)).clamp(0, 255) as u8;
+                    image::Rgba([c(x / 2, 0), c(y / 2, 8), c(128, 16), 255])
+                });
+                (img, 100)
+            })
+            .collect();
+        let first = encode_animation_frames(&frames, (side, side), FRAME_LADDER[0].1).unwrap();
+        assert!(first.len() > MAX_FRAME_ANIMATED_BYTES / 2 * 3, "the fixture starts far over the cap: {}", first.len());
+        let (webp, animated) = encode_frame_animation(&frames).expect("fits at the next quality");
+        assert!(animated && webp.len() <= MAX_FRAME_ANIMATED_BYTES);
+        assert_eq!(get_image_dimensions(&webp).unwrap(), (side, side), "at its own side");
+    }
+
+    /// #196: a frame no rung can fit is refused with what limits it and what to
+    /// change, in words Dart shows as they are (no generic size phrase, which
+    /// `friendlyError` swaps for "Try something smaller").
+    #[test]
+    fn a_frame_that_cannot_fit_says_what_to_change() {
+        // 128 px is the floor, so only quality can drop, and 200 noise frames never fit.
+        let apng = make_busy_apng(FRAME_MIN_SIDE, 200, 0.6);
+        let err = process_avatar_frame(&apng).expect_err("200 frames of noise never fit 1 MB");
+        assert_eq!(err, frame_anim_over_cap_error());
+        assert!(err.contains("1 MB") && err.contains("shorter") && err.contains("colours"), "{err}");
+        let still = frame_still_over_cap_error();
+        assert!(still.contains("256 KB") && still.contains("colours"), "{still}");
+        for message in [err, still] {
+            let lower = message.to_lowercase();
+            for generic in ["too large", "too big", "too long", "exceeds"] {
+                assert!(!lower.contains(generic), "{message}");
+            }
+            assert!(message.len() <= 160 && !message.contains('\u{2014}'), "{message}");
+        }
+    }
+
+    fn save(data: &[u8], target: &str) -> Result<Vec<u8>, String> {
+        convert_for_save(data, save_format(target)?, std::time::Instant::now() + SAVE_MAX_TIME)
+    }
+
+    fn far() -> std::time::Instant {
+        std::time::Instant::now() + SAVE_MAX_TIME
+    }
+
+    fn sent_animation() -> Vec<u8> {
+        let (webp, _, _) =
+            convert_animation_to_webp(&make_test_apng(64, 64, 0.0), WebpQuality::Balanced).unwrap();
+        assert!(is_animated_webp(&webp));
+        webp
+    }
+
+    /// #195: a sent APNG is stored as an animated WebP, and Save offers PNG
+    /// first; the PNG it wrote held frame 0 alone.
+    #[test]
+    fn saving_a_sent_animation_as_png_keeps_it_moving() {
+        let webp = sent_animation();
+        let png = save(&webp, "png").expect("save as png");
+        assert!(is_apng(&png), "Save as PNG writes an APNG, not a still");
+        assert!(super::super::image_check::check(&png).is_ok(), "and one every viewer can open");
+        let frames = decode_animation_frames(&png).unwrap();
+        assert_eq!(frames.len(), 2);
+        assert_eq!((frames[0].1, frames[1].1), (100, 100), "frame timing survives");
+        let (red, blue) = (frames[0].0.get_pixel(32, 32).0, frames[1].0.get_pixel(32, 32).0);
+        assert!(red[0] > 150 && red[2] < 100, "frame 0 is red: {red:?}");
+        assert!(blue[2] > 150 && blue[0] < 100, "frame 1 is blue: {blue:?}");
+
+        let gif = save(&webp, "GIF").expect("save as gif");
+        assert!(gif.starts_with(b"GIF8"));
+        assert_eq!(decode_animation_frames(&gif).unwrap().len(), 2, "Save as GIF keeps both frames");
+
+        // Frames that disagree with the count heading the APNG are an error.
+        let cap = super::super::image_check::Budget::PEER.max_bytes;
+        assert!(encode_saved_apng(&webp, 2, cap, far()).is_ok());
+        assert!(encode_saved_apng(&webp, 3, cap, far()).is_err(), "fewer frames than counted");
+        assert!(encode_saved_apng(&webp, 1, cap, far()).is_err(), "more frames than counted");
+
+        // A copy that would outgrow the cap stops there and says what to do.
+        for err in [encode_saved_apng(&webp, 2, 64, far()), encode_saved_gif(&webp, 64, far())] {
+            assert_eq!(err, Err(save_cap_error()));
+        }
+
+        // JPEG holds one picture: the first frame, as before.
+        let jpg = save(&webp, "jpg").expect("save as jpg");
+        assert!(jpg.starts_with(&[0xFF, 0xD8, 0xFF]));
+        assert_eq!(save(&webp, "tiff"), Err(SAVE_UNSUPPORTED.to_string()));
+    }
+
+    #[test]
+    fn saving_a_still_webp_as_png_stays_a_plain_png() {
+        let (webp, _, _) =
+            convert_to_webp_with_quality(&make_test_png(40, 30), WebpQuality::Balanced).unwrap();
+        let png = save(&webp, "png").unwrap();
+        assert!(png.starts_with(b"\x89PNG") && !is_apng(&png));
+        assert_eq!(get_image_dimensions(&png).unwrap(), (40, 30));
+    }
+
+    /// A long animation as APNG or GIF stops between frames once its time is up,
+    /// and says to save it as WebP, never "too long" (which Dart turns into "Try
+    /// something smaller") nor a timeout (which reads "Try again in a moment").
+    #[test]
+    fn a_save_past_its_deadline_stops_between_frames_and_suggests_webp() {
+        let webp = sent_animation();
+        let gone = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(1)).unwrap();
+        for format in [ImageFormat::Png, ImageFormat::Gif] {
+            assert_eq!(convert_for_save(&webp, format, gone), Err(save_deadline_error(format)));
+        }
+        // An APNG source counts its frames with a decode: that pass stops too.
+        let apng = make_test_apng(64, 64, 0.0);
+        assert_eq!(count_frames(&apng, gone), Err(save_deadline_error(ImageFormat::Png)));
+        assert_eq!(convert_for_save(&apng, ImageFormat::Png, gone), Err(save_deadline_error(ImageFormat::Png)));
+        // A still decodes in one call, which cannot stop midway: past the deadline
+        // after it, nothing is encoded.
+        let (still, _, _) = convert_to_webp_with_quality(&make_test_png(40, 30), WebpQuality::Balanced).unwrap();
+        for format in [ImageFormat::Png, ImageFormat::Jpeg, ImageFormat::Bmp, ImageFormat::Gif] {
+            assert_eq!(convert_for_save(&still, format, gone), Err(save_still_deadline_error(format)));
+        }
+        assert!(save_still_deadline_error(ImageFormat::Jpeg).contains("picture into a JPEG"));
+        assert!(save_deadline_error(ImageFormat::Gif).contains("GIF"));
+        assert!(save_deadline_error(ImageFormat::Png).contains(&format!("{} seconds", SAVE_MAX_TIME.as_secs())));
+    }
+
+    /// The count heading the APNG comes from the WebP's own chunks, walked only
+    /// as far as the file holds: a crafted chunk size never loops or panics.
+    #[test]
+    fn a_webp_frame_count_walks_only_what_the_file_holds() {
+        assert_eq!(count_frames(&sent_animation(), far()), Ok(2));
+        let mut crafted = b"RIFF\0\0\0\0WEBPVP8X\x0a\0\0\0\x02\0\0\0\0\0\0\0\0\0".to_vec();
+        crafted.extend_from_slice(b"ANMF\xf0\xff\xff\xff");
+        assert!(is_animated_webp(&crafted));
+        assert_eq!(count_frames(&crafted, far()), Ok(1));
+        crafted.extend_from_slice(b"ANMF\xff\xff\xff\xff");
+        assert_eq!(count_frames(&crafted, far()), Ok(1), "a size past the end ends the walk");
+        assert_eq!(count_frames(&crafted[..30], far()), Ok(0), "a cut header ends it too");
+    }
+
     #[test]
     fn a_real_apng_decodes_into_its_frames() {
         let apng = make_test_apng(64, 64, 0.0);
@@ -1673,29 +1940,226 @@ mod tests {
 
 }
 
-/// Convert a WebP file to another format (for "Save As").
-pub fn convert_from_webp(
-    data: &[u8],
-    target_format: &str,
-) -> Result<Vec<u8>, String> {
-    let img = load_bounded(data)
-        .map_err(|e| format!("Failed to decode image: {e}"))?;
+/// The format Save as writes, by the extension the person picked.
+pub(crate) fn save_format(target: &str) -> Result<ImageFormat, String> {
+    match target.to_ascii_lowercase().as_str() {
+        "png" => Ok(ImageFormat::Png),
+        "jpg" | "jpeg" => Ok(ImageFormat::Jpeg),
+        "bmp" => Ok(ImageFormat::Bmp),
+        "gif" => Ok(ImageFormat::Gif),
+        _ => Err(SAVE_UNSUPPORTED.into()),
+    }
+}
 
-    let format = match target_format.to_lowercase().as_str() {
-        "png" => ImageFormat::Png,
-        "jpg" | "jpeg" => ImageFormat::Jpeg,
-        "bmp" => ImageFormat::Bmp,
-        "gif" => ImageFormat::Gif,
-        _ => return Err(format!("Unsupported target format: {target_format}")),
+/// What a person reads when Save as cannot write the format they picked. Every
+/// Save sentence avoids a colon and the generic size and time phrases, which
+/// `friendlyError` would swap for advice that does not fit.
+pub(crate) const SAVE_UNSUPPORTED: &str = "Hollow saves pictures as PNG, JPEG, GIF or WebP. Pick one of those.";
+/// A codec failed on bytes the image check passed; its own words go to the log.
+pub(crate) const SAVE_FAILED: &str = "Hollow couldn't convert this picture. Save it as WebP instead.";
+pub(crate) const SAVE_NO_FRAMES: &str = "This animation has no frames to save.";
+
+/// Longest a Save as conversion runs before it gives up between frames: the
+/// time every job on a peer's image gets (`Budget::PEER.max_time`), so a Save
+/// holds an image slot no longer than a check does.
+pub(crate) const SAVE_MAX_TIME: std::time::Duration = super::image_check::Budget::PEER.max_time;
+
+/// The sentence for an animation the APNG or GIF encoder did not finish by the deadline.
+pub(crate) fn save_deadline_error(format: ImageFormat) -> String {
+    format!(
+        "Turning this animation into a {} ran past {} seconds, so Hollow stopped. Save it as WebP instead.",
+        if format == ImageFormat::Gif { "GIF" } else { "PNG" },
+        SAVE_MAX_TIME.as_secs()
+    )
+}
+
+/// The sentence for a still whose decode ran past the deadline: nothing is encoded after it.
+pub(crate) fn save_still_deadline_error(format: ImageFormat) -> String {
+    let name = match format {
+        ImageFormat::Gif => "GIF",
+        ImageFormat::Jpeg => "JPEG",
+        ImageFormat::Bmp => "BMP",
+        _ => "PNG",
     };
+    format!(
+        "Turning this picture into a {name} ran past {} seconds, so Hollow stopped. Save it as WebP instead.",
+        SAVE_MAX_TIME.as_secs()
+    )
+}
 
-    let mut buf = Vec::new();
-    let mut cursor = std::io::Cursor::new(&mut buf);
+fn save_failed(detail: &str) -> String {
+    hollow_log!("[HOLLOW-FILE] Save as conversion failed: {detail}");
+    SAVE_FAILED.into()
+}
 
-    img.write_to(&mut cursor, format)
-        .map_err(|e| format!("Failed to convert image: {e}"))?;
+/// A stored picture (WebP after the send conversion) in `format` for Save as,
+/// given up between frames once `deadline` passes.
+///
+/// An animation stays one where the format can carry it: PNG becomes an APNG,
+/// GIF an animated GIF. A first-frame PNG is how a sent APNG came back as a still
+/// (#195). JPEG and BMP hold one picture, so they get the first frame.
+///
+/// The bytes are a peer's: only `image_gate::save_as` calls this, inside an image
+/// slot and once the image check passed these exact bytes, so every decode below
+/// stays within the receivers' own budgets.
+pub(crate) fn convert_for_save(data: &[u8], format: ImageFormat, deadline: std::time::Instant) -> Result<Vec<u8>, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let cap = super::image_check::Budget::PEER.max_bytes;
+        if save_decodes_frames(data, format) {
+            if format == ImageFormat::Gif {
+                return encode_saved_gif(data, cap, deadline);
+            }
+            let frames = count_frames(data, deadline)?;
+            if frames > 1 {
+                return encode_saved_apng(data, frames, cap, deadline);
+            }
+        }
+        // One decoder call, which cannot stop midway: past the deadline after it,
+        // nothing is encoded.
+        let img = load_bounded(data).map_err(|e| save_failed(&e))?;
+        if std::time::Instant::now() > deadline {
+            return Err(save_still_deadline_error(format));
+        }
+        let mut buf = Vec::new();
+        img.write_to(&mut Cursor::new(&mut buf), format).map_err(|e| save_failed(&e.to_string()))?;
+        Ok(buf)
+    }))
+    .unwrap_or_else(|_| Err(save_failed("the decoder panicked")))
+}
 
-    Ok(buf)
+/// Whether Save as of `data` in `format` decodes it frame by frame (an animation
+/// kept moving as APNG or GIF) rather than as one still: the route its death
+/// marks count on (`image_gate::save_key`).
+pub(crate) fn save_decodes_frames(data: &[u8], format: ImageFormat) -> bool {
+    matches!(format, ImageFormat::Gif | ImageFormat::Png) && is_animated_image(data)
+}
+
+/// The frames of an animation: an animated WebP's top-level `ANMF` chunks,
+/// counted without a decode; else one decoder pass, since a GIF names no count.
+/// A count the decoder later disagrees with fails the APNG writer, never a file
+/// whose header and frames differ.
+fn count_frames(data: &[u8], deadline: std::time::Instant) -> Result<u32, String> {
+    if is_animated_webp(data) {
+        let mut at = 12usize;
+        let mut n = 0u32;
+        while let Some(head) = data.get(at..at.saturating_add(8)) {
+            if &head[..4] == b"ANMF" {
+                n = n.saturating_add(1);
+            }
+            let size = u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize;
+            at = at.saturating_add(8).saturating_add(size).saturating_add(size & 1);
+        }
+        return Ok(n);
+    }
+    let mut n = 0u32;
+    for frame in animation_frames(data).map_err(|e| save_failed(&e))? {
+        if std::time::Instant::now() > deadline {
+            return Err(save_deadline_error(ImageFormat::Png));
+        }
+        frame.map_err(|e| save_failed(&e.to_string()))?;
+        n = n.saturating_add(1);
+    }
+    Ok(n)
+}
+
+/// The sink a Save as conversion writes into. It stops at the largest picture a
+/// receiver takes (`image_check::Budget::PEER.max_bytes`): a hostile animation
+/// that passes the check can still inflate to a gigabyte of PNG, which the
+/// person's app would then hold twice.
+struct SaveSink {
+    out: Vec<u8>,
+    cap: usize,
+    full: bool,
+}
+
+impl std::io::Write for SaveSink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.out.len().saturating_add(buf.len()) > self.cap {
+            self.full = true;
+            return Err(std::io::Error::other("the saved copy reached its size limit"));
+        }
+        self.out.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Runs one Save as encode into a [`SaveSink`]; a full sink becomes the sentence
+/// the person reads, whatever error the encoder made of it.
+fn save_into_sink(
+    cap: usize,
+    encode: impl FnOnce(&mut SaveSink) -> Result<(), String>,
+) -> Result<Vec<u8>, String> {
+    let mut sink = SaveSink { out: Vec::new(), cap, full: false };
+    let result = encode(&mut sink);
+    if sink.full {
+        return Err(save_cap_error());
+    }
+    result.map(|()| sink.out)
+}
+
+/// The sentence for a copy that reached the [`SaveSink`] cap.
+pub(crate) fn save_cap_error() -> String {
+    format!(
+        "This animation would pass {} MB as a PNG or GIF. Save it as WebP instead.",
+        super::image_check::Budget::PEER.max_bytes / (1024 * 1024)
+    )
+}
+
+/// An animation re-encoded as an APNG of `frames` full-canvas frames, one frame
+/// held at a time. Loops forever, as Hollow plays it.
+fn encode_saved_apng(data: &[u8], frames: u32, cap: usize, deadline: std::time::Instant) -> Result<Vec<u8>, String> {
+    let fail = |e: png::EncodingError| save_failed(&e.to_string());
+    let mut decoded = animation_frames(data).map_err(|e| save_failed(&e))?;
+    let first = decoded.next().ok_or_else(|| SAVE_NO_FRAMES.to_string())?;
+    let (first, first_ms) = timed_frame(first).map_err(|e| save_failed(&e))?;
+    let (w, h) = first.dimensions();
+    save_into_sink(cap, |sink| {
+        let mut enc = png::Encoder::new(sink, w, h);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.set_animated(frames, 0).map_err(fail)?;
+        // More or fewer frames than counted is an error, never a file whose
+        // header and frames disagree.
+        enc.validate_sequence(true);
+        let mut writer = enc.write_header().map_err(fail)?;
+        for next in std::iter::once(Ok((first, first_ms))).chain(decoded.map(timed_frame)) {
+            if std::time::Instant::now() > deadline {
+                return Err(save_deadline_error(ImageFormat::Png));
+            }
+            let (buf, ms) = next.map_err(|e| save_failed(&e))?;
+            if buf.dimensions() != (w, h) {
+                return Err(save_failed("frames differ in size"));
+            }
+            // Milliseconds over a thousandth denominator; past 65.5 s a frame waits 65.5 s.
+            writer.set_frame_delay(u16::try_from(ms).unwrap_or(u16::MAX), 1000).map_err(fail)?;
+            writer.write_image_data(buf.as_raw()).map_err(fail)?;
+        }
+        writer.finish().map_err(fail)
+    })
+}
+
+/// An animation re-encoded as a looping GIF, one frame held at a time.
+fn encode_saved_gif(data: &[u8], cap: usize, deadline: std::time::Instant) -> Result<Vec<u8>, String> {
+    use image::codecs::gif::{GifEncoder, Repeat};
+    let fail = |e: image::ImageError| save_failed(&e.to_string());
+    save_into_sink(cap, |sink| {
+        // Speed 10: the gif crate's own balance of palette quality and time.
+        let mut enc = GifEncoder::new_with_speed(sink, 10);
+        enc.set_repeat(Repeat::Infinite).map_err(fail)?;
+        for frame in animation_frames(data).map_err(|e| save_failed(&e))? {
+            if std::time::Instant::now() > deadline {
+                return Err(save_deadline_error(ImageFormat::Gif));
+            }
+            let (buf, ms) = timed_frame(frame).map_err(|e| save_failed(&e))?;
+            let delay = image::Delay::from_numer_denom_ms(ms.unsigned_abs(), 1);
+            enc.encode_frame(image::Frame::from_parts(buf, 0, 0, delay)).map_err(fail)?;
+        }
+        Ok(())
+    })
 }
 
 /// A person's avatar, stored and rendered edge.
@@ -2987,13 +3451,30 @@ pub const FRAME_DIM: u32 = 512;
 const MAX_FRAME_ANIMATED_BYTES: usize = 1024 * 1024;
 /// Stills are held to a quarter of that — there is no animation to pay for.
 const MAX_FRAME_STILL_BYTES: usize = 262_144;
-/// Quality-then-size rungs the frame encoder walks before refusing. Legal only
-/// now that frame dimensions are a ceiling: the last rung genuinely shrinks.
-const FRAME_LADDER: [(u32, f32); 3] = [
-    (FRAME_DIM, 80.0),
-    (FRAME_DIM, 75.0),
-    (FRAME_DIM * 3 / 4, 80.0),
+/// Rungs the frame encoder walks before refusing: (side in thousandths of the
+/// source's own square, itself capped at [`FRAME_DIM`]; quality). Sides are
+/// relative to the SOURCE: rungs below the ceiling never shrank a 224 px source,
+/// so a busy animation only dropped quality from 80 to 75 and failed (#196).
+const FRAME_LADDER: [(u32, f32); 6] = [
+    (1000, 80.0),
+    (1000, 65.0),
+    (750, 65.0),
+    (750, 50.0),
+    (500, 50.0),
+    (500, 40.0),
 ];
+/// No rung shrinks a frame below this side (a smaller source keeps its own).
+/// Frames are authored down to 128 px and stay legal there; under it the art
+/// blurs on the profile card, which paints the frame box at about 147 px.
+const FRAME_MIN_SIDE: u32 = 128;
+
+/// The side a [`FRAME_LADDER`] rung encodes a `side` px square at: at most the
+/// source and [`FRAME_DIM`], at least [`FRAME_MIN_SIDE`] unless the source is smaller.
+fn frame_rung_side(side: u32, per_mille: u32) -> u32 {
+    let top = side.min(FRAME_DIM);
+    let scaled = u32::try_from(u64::from(top) * u64::from(per_mille) / 1000).unwrap_or(top);
+    scaled.max(FRAME_MIN_SIDE).min(top)
+}
 /// Diameter of the centre disc the transparency gate samples, as a fraction of
 /// the frame box. The avatar fills the middle 75%, so a 42% disc sits inside it:
 /// art may cross the avatar's EDGES, only a blocked middle is refused.
@@ -3034,6 +3515,25 @@ fn frame_centre_opacity(img: &image::RgbaImage) -> f32 {
 /// no em dashes (user-visible copy rule).
 fn frame_hole_error() -> String {
     "The middle of a frame has to be transparent so your avatar shows through".into()
+}
+
+/// Why an animated frame was refused once every ladder rung stayed over the cap:
+/// what limits it and what to change. Dart shows a Rust sentence word for word
+/// unless it names a generic size phrase ("too large"), which would replace it
+/// with "Try something smaller", the advice that told nobody what to shrink (#196).
+fn frame_anim_over_cap_error() -> String {
+    format!(
+        "This animation is still over {} MB after Hollow shrinks it. Try a shorter one, or one with fewer colours.",
+        MAX_FRAME_ANIMATED_BYTES / (1024 * 1024)
+    )
+}
+
+/// The still frame's twin of [`frame_anim_over_cap_error`].
+fn frame_still_over_cap_error() -> String {
+    format!(
+        "This picture is still over {} KB after Hollow shrinks it. Try one with fewer colours or less fine detail.",
+        MAX_FRAME_STILL_BYTES / 1024
+    )
 }
 
 /// Re-apply the see-through-centre gate to ALREADY-ENCODED frame bytes.
@@ -3168,8 +3668,9 @@ pub fn process_avatar_frame(data: &[u8]) -> Result<(Vec<u8>, bool), String> {
     // pixels (and the transparency gate over them) are computed once per size.
     let mut rgba = image::RgbaImage::new(1, 1);
     let mut rgba_dims = (0u32, 0u32);
-    for &(ceiling, quality) in &FRAME_LADDER {
-        let (dw, dh) = fit_dims(cw, ch, ceiling);
+    for &(per_mille, quality) in &FRAME_LADDER {
+        let side = frame_rung_side(cw, per_mille);
+        let (dw, dh) = (side, side);
         if rgba_dims != (dw, dh) {
             // A ceiling, not a target: skip the resample when the crop already
             // fits, exactly as `crop_resize_frames` does.
@@ -3190,10 +3691,7 @@ pub fn process_avatar_frame(data: &[u8]) -> Result<(Vec<u8>, bool), String> {
             return Ok((buf, false));
         }
     }
-    Err(format!(
-        "Frame is too large after processing (over {} KB)",
-        MAX_FRAME_STILL_BYTES / 1024
-    ))
+    Err(frame_still_over_cap_error())
 }
 
 /// Centre-crop decoded frames square, shrink to at most [`FRAME_DIM`], run the
@@ -3210,8 +3708,18 @@ fn encode_frame_animation(
 
     let mut prepared: Vec<(image::RgbaImage, i32)> = Vec::new();
     let mut prepared_dims = (0u32, 0u32);
-    for &(ceiling, quality) in &FRAME_LADDER {
-        let (dw, dh) = fit_dims(cw, ch, ceiling);
+    let mut last_rung = (0u32, 0f32);
+    // Every rung is tried: how much a lower quality saves depends on the art (fine
+    // noise lost three quarters from 80 to 50, coarse noise a fifth), so no
+    // size over the cap proves a later rung of the same side cannot fit.
+    for &(per_mille, quality) in &FRAME_LADDER {
+        let side = frame_rung_side(cw, per_mille);
+        // The floor folds small sources' rungs onto one side.
+        if (side, quality) == last_rung {
+            continue;
+        }
+        last_rung = (side, quality);
+        let (dw, dh) = (side, side);
         if prepared_dims != (dw, dh) {
             prepared = crop_resize_frames(frames, (x, y, cw, ch), dw, dh);
             prepared_dims = (dw, dh);
@@ -3227,8 +3735,6 @@ fn encode_frame_animation(
             return Ok((webp, true));
         }
     }
-    Err(format!(
-        "Animated frame is too large after processing (over {} MB)",
-        MAX_FRAME_ANIMATED_BYTES / (1024 * 1024)
-    ))
+    Err(frame_anim_over_cap_error())
 }
+

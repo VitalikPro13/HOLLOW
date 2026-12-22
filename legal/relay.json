@@ -1,19 +1,19 @@
 {
   "feed": "relay",
-  "version": "0.15.0",
+  "version": "0.15.2",
   "build": 0,
-  "issued": 1796934551,
-  "commit": "ede308bad407728c9fb200b3717195c49ee8c911",
+  "issued": 1797543951,
+  "commit": "c36de301100ecd8b04be2be6d117ff1f47ec8ddb",
   "artifacts": {
     "linux-x86_64": {
-      "url": "https://anonlisten.com/hollow/releases/hollow-relay-0.15.0-linux-x86_64.tar.gz",
-      "sha256": "d5c5be802790ef088ce3901ad8d7645aa3e69a4085a88fa0c3e768583970ed01",
-      "size": 9013918
+      "url": "https://anonlisten.com/hollow/releases/hollow-relay-0.15.2-linux-x86_64.tar.gz",
+      "sha256": "e07a2625040d81e572a4404d299ae964bffe0b968542e5467cadbab3e96b2a40",
+      "size": 8786110
     },
     "linux-aarch64": {
-      "url": "https://anonlisten.com/hollow/releases/hollow-relay-0.15.0-linux-aarch64.tar.gz",
-      "sha256": "804d05eb89ba7ee7c6f97bfd2e38766d79ce815db5d0004cc1b00a381d9efe60",
-      "size": 7432612
+      "url": "https://anonlisten.com/hollow/releases/hollow-relay-0.15.2-linux-aarch64.tar.gz",
+      "sha256": "28023a7c8efc75caa2b3fd73135f3d20eba9337ad79d083ced21ea3fee6a7a42",
+      "size": 7468181
     }
   }
 }

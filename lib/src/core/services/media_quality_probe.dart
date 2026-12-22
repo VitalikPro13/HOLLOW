@@ -1,5 +1,6 @@
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 
+import 'call_delay.dart';
 import 'ice_route_probe.dart';
 import 'video_quality_ladder.dart';
 
@@ -23,6 +24,7 @@ class MediaQualityProbe {
   /// Cumulative counters from the previous sample, for the inbound rate.
   int? _prevPacketsLost;
   int? _prevPacketsReceived;
+  final NetworkDelaySampler _delay = NetworkDelaySampler();
 
   /// Bytes sent so far and when, for the outgoing rate (S7's call load).
   int? _prevBytesSent;
@@ -36,6 +38,7 @@ class MediaQualityProbe {
     _prevPacketsReceived = null;
     _prevBytesSent = null;
     _prevSentAt = null;
+    _delay.reset();
   }
 
   /// Takes one sample. Null when the connection is gone or stats are
@@ -102,6 +105,7 @@ class MediaQualityProbe {
       isSendingVideo: sendingVideo,
       route: iceRouteFromStats(stats),
       outBps: _outgoingRate(bytesSent, _now()),
+      delay: _delay.read(stats),
     );
   }
 
@@ -185,6 +189,8 @@ class MediaQualitySample {
   /// Outgoing media bits per second over the last interval (every
   /// outbound-rtp stream); null until two samples exist.
   final int? outBps;
+  /// The network half of the call delay meter, from the same reading.
+  final NetworkDelay? delay;
 
   const MediaQualitySample({
     this.audioLossOut,
@@ -195,6 +201,7 @@ class MediaQualitySample {
     this.isSendingVideo = false,
     this.route,
     this.outBps,
+    this.delay,
   });
 
   /// The worst loss figure in either direction. What the flair keys on: the

@@ -1,0 +1,8 @@
+{
+ "late_first_frame_s": {"floor": 8, "better": "lower", "tol_abs": 3},
+ "rewatch_first_frame_s": {"floor": 8, "better": "lower", "tol_abs": 3},
+ "late_fps_median": {"floor": 30, "better": "higher", "tol_pct": 25},
+ "rewatch_fps_median": {"floor": 30, "better": "higher", "tol_pct": 25},
+ "late_blind_lines": {"floor": 0, "better": "lower"},
+ "rewatch_blind_lines": {"floor": 0, "better": "lower"}
+}

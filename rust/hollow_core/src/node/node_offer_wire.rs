@@ -674,7 +674,7 @@ pub(crate) fn send_health(
             let mut to = super::crypto_handler::online_devices_for(room_peers, &friend);
             to.retain(|d| olm.has_session(d) && super::blob_place::health_unheard(device, d, &send, now));
             for d in no::endpoint_audience(store, &friend, to) {
-                olm_lane::carry_json(ws_cmd_tx, &d, None, json.clone(), NoSession::Drop);
+                olm_lane::carry_json(ws_cmd_tx, &d, None, json.clone(), NoSession::DropQuiet);
                 super::blob_place::note_health_told(device, &d, &send, now);
             }
         }

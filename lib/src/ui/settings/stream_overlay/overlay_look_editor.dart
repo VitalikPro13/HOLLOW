@@ -32,6 +32,7 @@ import 'package:hollow/src/ui/settings/stream_overlay/overlay_preview_engine.dar
 import 'package:hollow/src/ui/settings/stream_overlay/overlay_stage.dart';
 import 'package:hollow/src/core/providers/name_color_provider.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
+import 'package:hollow/src/core/services/picked_copies.dart';
 
 /// An overlay image's bytes by hash, for thumbnails and the preview.
 final overlayImageBytesProvider = FutureProvider.autoDispose
@@ -54,7 +55,7 @@ Future<OverlayLook> reprocessSwept(OverlayLook look, OverlayLookDraft draft,
 
 /// Asks for an image file; swappable in tests. Null when the person cancels.
 Future<String?> Function() overlayPickImagePath = () async {
-  final result = await FilePicker.platform.pickFiles(type: FileType.image);
+  final result = await PickedCopies.pickFiles(type: FileType.image);
   return result?.files.firstOrNull?.path;
 };
 
