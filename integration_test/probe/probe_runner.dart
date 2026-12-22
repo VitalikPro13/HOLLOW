@@ -28,6 +28,7 @@ import 'package:hollow/src/core/providers/settings_provider.dart'
         inputThresholdDbProvider,
         inputThresholdEnabledProvider,
         voiceChainSettingsProvider;
+import 'package:hollow/src/core/viewer_display.dart';
 import 'package:hollow/src/core/voice/voice_chain_settings.dart';
 import 'package:hollow/src/core/providers/overlay_mic_provider.dart';
 import 'package:hollow/src/core/providers/profile_draft_provider.dart';
@@ -422,6 +423,7 @@ class ProbeRunner {
         'look',
         'video_state',
         'share_frames',
+        'display',
         'audio_state',
         'window_state',
         'expect_window_same',
@@ -1097,6 +1099,13 @@ class ProbeRunner {
 
       case 'share_frames':
         return _shareFrames(step);
+
+      case 'display':
+        // The display this peer's screen watches report, e.g. a small one
+        // that rides a forwarder's low layer: {"op":"display","w":800,"h":450}.
+        final w = step['w'] as int, h = step['h'] as int;
+        debugLargestDisplay = (w, h);
+        return 'display ${w}x$h';
 
       case 'mem':
         return _mem(step);

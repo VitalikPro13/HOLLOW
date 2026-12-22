@@ -344,6 +344,11 @@ class _FwdBranch {
   /// per-viewer; decided at ingest creation, drives the register's low_viewers.
   bool simulcast = false;
 
+  /// Audience members ever registered for the low layer and still here. An
+  /// attached egress keeps the layer it was given, so q encodes while any of
+  /// them remains, and only then (else it costs the full layer its bitrate).
+  final Set<String> lowRiders = {};
+
   /// The forwarder this branch's HEAD was elected to feed, so we upload one
   /// copy instead of two when a peer branch and the VPS both serve. Empty = none.
   String feedTarget = '';
@@ -585,6 +590,10 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
   /// Test seam: builds the direct per-viewer share leg.
   @visibleForTesting
   ScreenShareService Function()? debugDirectLegFactory;
+
+  /// Test seam: builds a forwarder branch's ingest leg.
+  @visibleForTesting
+  ScreenShareService Function()? debugIngestLegFactory;
 
   /// Test seam: builds the leg a share we watch arrives on.
   @visibleForTesting
@@ -3305,6 +3314,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       await _assignViewerToForwarder(viewer, candidate);
       vps.viewers.remove(viewer);
     }
+    await _dropLowRiders(vps, migrate);
     if (vps.viewers.isEmpty) {
       vps.linger?.cancel();
       vps.linger = Timer(const Duration(seconds: 30), () {
@@ -3584,14 +3594,22 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
   Future<void> _registerStreamAtForwarder(_FwdBranch branch) async {
     final origin = _myShareOrigin();
     if (origin == null) return;
-    final audience = [
-      ...branch.viewers,
-      if (branch.isPeer) branch.forwarderId,
-      // Direction matters: a feed leg is an EGRESS leg on the FEEDER's engine
-      // whose "viewer" is the forwarder being fed, so the FED forwarder must be
-      // allowlisted HERE - `admit_attach` knows nothing about feeds.
-      if (branch.feedTarget.isNotEmpty) branch.feedTarget,
-    ];
+    // q must already flow when the forwarder serves it to a low viewer, so it
+    // settles FIRST. The forwarder takes a register's allowlist whole: one read
+    // before an await would re-allow a viewer a `fwd_stream_auth` removed
+    // meanwhile, so the payload is built after the last await.
+    while (branch.simulcast) {
+      final ingest = branch.ingest;
+      final audience = _forwarderAudience(branch);
+      branch.lowRiders.addAll(audience.where((v) => _wantsLowLayer(branch, v)));
+      final want = branch.lowRiders.isNotEmpty;
+      if (ingest == null || ingest.lowLayerSettled(want)) break;
+      await ingest.setLowLayerWanted(want).catchError((_) {});
+    }
+    final audience = _forwarderAudience(branch);
+    final low = branch.simulcast
+        ? audience.where((v) => _wantsLowLayer(branch, v)).toList()
+        : const <String>[];
     await network_api
         .forwarderSendSignal(
           forwarderPeerId: branch.forwarderId,
@@ -3599,13 +3617,35 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
           payload: jsonEncode({
             'origin': origin,
             'allowed_viewers': audience,
-            if (branch.simulcast)
-              'low_viewers':
-                  audience.where((v) => _wantsLowLayer(branch, v)).toList(),
+            if (branch.simulcast) 'low_viewers': low,
             // Only this owner-authored register can set it: the security anchor.
             if (_feederFor(branch).isNotEmpty) 'feeder': _feederFor(branch),
           }),
         )
+        .catchError((_) {});
+  }
+
+  /// Everyone a branch's forwarder may serve: its viewers, a peer branch's own
+  /// display, and the forwarder it feeds.
+  List<String> _forwarderAudience(_FwdBranch branch) => [
+        ...branch.viewers,
+        if (branch.isPeer) branch.forwarderId,
+        // Direction matters: a feed leg is an EGRESS leg on the FEEDER's engine
+        // whose "viewer" is the forwarder being fed, so the FED forwarder must
+        // be allowlisted HERE - `admit_attach` knows nothing about feeds.
+        if (branch.feedTarget.isNotEmpty) branch.feedTarget,
+      ];
+
+  /// Drops [gone] from the branch's low riders; q turns off with the last.
+  Future<void> _dropLowRiders(_FwdBranch branch, Iterable<String> gone) async {
+    var changed = false;
+    for (final v in gone) {
+      changed = branch.lowRiders.remove(v) || changed;
+    }
+    final ingest = branch.ingest;
+    if (!changed || ingest == null || !branch.simulcast) return;
+    await ingest
+        .setLowLayerWanted(branch.lowRiders.isNotEmpty)
         .catchError((_) {});
   }
 
@@ -3645,12 +3685,14 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     // Never offer an ingest for a stream the forwarder might not hold.
     await _registerStreamAtForwarder(branch);
     final localPeerId = ref.read(identityProvider).peerId ?? '';
-    final service = ScreenShareService(
-      localPeerId: localPeerId,
-      iceServers: _forwarderLegIceConfig(),
-      forwarderLeg: true,
-    );
+    final service = debugIngestLegFactory?.call() ??
+        ScreenShareService(
+          localPeerId: localPeerId,
+          iceServers: _forwarderLegIceConfig(),
+          forwarderLeg: true,
+        );
     branch.ingest = service;
+    await service.setLowLayerWanted(branch.lowRiders.isNotEmpty);
     // Forwarder dropped the ingest: revert this branch's audience to direct.
     service.onDisconnected = () {
       if (branch.ingest != service) return;
@@ -3736,6 +3778,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
           }),
         )
         .catchError((_) {});
+    await _dropLowRiders(branch, [viewerPeer]);
     if (branch.viewers.isEmpty) {
       branch.linger?.cancel();
       branch.linger = Timer(const Duration(seconds: 30), () {

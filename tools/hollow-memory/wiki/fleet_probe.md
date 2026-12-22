@@ -234,6 +234,11 @@ fullscreen; the frameless restore is checked by hand. `media_fullscreen.json` ne
 `UI_PROBE_FIXTURES` = a folder with a plaintext `probe_video.mp4` and `probe_image.png`: the probe
 data's own files are at-rest ciphertext, and `build/ui_probe` is wiped per run.
 
+Display op (Dec 20, m1-fps): **`display`** (`w`, `h`) makes this peer's screen watches report that
+display (`debugLargestDisplay` in `viewer_display.dart`) instead of its monitor. Every fleet monitor
+is 1920x1080, so a viewer the sharer serves the forwarder's low layer (display at most half the
+branch's cap) exists only this way; `.team`-side example: m1-fps `qon_template.json` (c = 800x450).
+
 Deep link op (Dec 12, a18-confvoice): **`deep_link`** (`value` = a link, a `${CAPTURED}` meeting link
 too) feeds it to `DeepLinkService.handleUrl` as if the OS had delivered it, after attaching the
 probe's container (the probe never ran `main()`); its confirm dialogs then show as in the app.

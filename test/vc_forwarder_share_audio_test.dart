@@ -38,6 +38,8 @@ void main() {
     api.registers.clear();
     api.watches.clear();
     api.direct.clear();
+    api.events.clear();
+    api.registerPayloads.clear();
   });
 
   Future<_Rig> sharing({
@@ -88,6 +90,7 @@ void main() {
     String route = '',
     bool fwdCapable = false,
     List<String>? relayWith,
+    (int, int)? display,
   }) => vc.handleSignal(
     viewer,
     'screen_watch',
@@ -96,6 +99,8 @@ void main() {
       'route': route,
       'fwd_capable': fwdCapable,
       'relay_with': ?relayWith,
+      'viewer_width': ?display?.$1,
+      'viewer_height': ?display?.$2,
     }),
     'srv',
     'vc',
@@ -704,6 +709,97 @@ void main() {
       ], reason: 'the forwarder is no friend or co-member; Rust refuses it');
     });
   });
+
+  // m1-fps: q encoding beside the full layer makes libwebrtc pause the full
+  // layer on a small estimate dip, and the forwarder froze its viewers ~2.8 s.
+  group('the ingest low layer', () {
+    Future<(_Rig, List<_Ingest>)> relayed({
+      Map<String, ScreenShareService> direct = const {},
+      Set<String> friends = const {},
+    }) async {
+      final r = await sharing(direct: direct, friends: friends);
+      final made = <_Ingest>[];
+      r.vc.debugIngestLegFactory = () {
+        final i = _Ingest(api.events);
+        made.add(i);
+        return i;
+      };
+      return (r, made);
+    }
+
+    test('stays off while every branch viewer rides the full layer', () async {
+      final (r, made) = await relayed();
+      await watch(r.vc, 'big', route: 'relay', display: (1920, 1080));
+      expect(made, hasLength(1));
+      expect(made.single.lowWanted, isFalse);
+    });
+
+    test('goes on before the register names a low viewer, off when it leaves',
+        () async {
+      final (r, made) = await relayed();
+      await watch(r.vc, 'big', route: 'relay', display: (1920, 1080));
+      api.events.clear();
+      await watch(r.vc, 'small', route: 'relay', display: (800, 450));
+      expect(api.events, ['low:true', 'register'],
+          reason: 'q must flow before the forwarder serves it to a viewer');
+      await watch(r.vc, 'small', want: false);
+      expect(made.single.lowWanted, isFalse);
+    });
+
+    test('a register held by the q change never re-allows a viewer removed '
+        'meanwhile', () async {
+      final (r, made) = await relayed();
+      await watch(r.vc, 'big', route: 'relay', display: (1920, 1080));
+      await watch(r.vc, 'v2', route: 'relay', display: (1920, 1080));
+      expect(made, hasLength(1));
+      final gate = Completer<void>();
+      made.single.gate = gate;
+      api.events.clear();
+      final pending = watch(r.vc, 'small', route: 'relay', display: (800, 450));
+      await pumpEventQueue();
+      await watch(r.vc, 'v2', want: false);
+      gate.complete();
+      await pending;
+      await pumpEventQueue();
+      expect(api.registerPayloads.last['allowed_viewers'], isNot(contains('v2')),
+          reason: 'the forwarder takes the last register whole: v2 was '
+              'de-authorized by fwd_stream_auth and is allowed again');
+      expect(api.registerPayloads.last['low_viewers'], ['small']);
+    });
+
+    test('a register asks the platform nothing when q is already right',
+        () async {
+      final (r, made) = await relayed();
+      await watch(r.vc, 'big', route: 'relay', display: (1920, 1080));
+      await watch(r.vc, 'small', route: 'relay', display: (800, 450));
+      api.events.clear();
+      await watch(r.vc, 'small2', route: 'relay', display: (800, 450));
+      expect(api.events, ['register']);
+    });
+
+    test('goes off once the rebalancer moves its last low viewer away',
+        () async {
+      final (r, made) =
+          await relayed(direct: {'h': _Leg()}, friends: {'h'});
+      await watch(r.vc, 'big', route: 'relay', display: (1920, 1080));
+      await watch(r.vc, 'small', route: 'relay', display: (800, 450));
+      final vps = made.single;
+      expect(vps.lowWanted, isTrue);
+      await watch(r.vc, 'h', route: 'direct', fwdCapable: true);
+      expect(api.assigns['small'], 'h', reason: 'the rebalancer moved it');
+      expect(vps.lowWanted, isFalse,
+          reason: 'no viewer left on the infra branch rides q');
+    });
+
+    test('stays on for a low viewer whose display grew', () async {
+      final (r, made) = await relayed();
+      await watch(r.vc, 'big', route: 'relay', display: (1920, 1080));
+      await watch(r.vc, 'small', route: 'relay', display: (800, 450));
+      await watch(r.vc, 'small', route: 'relay', display: (1920, 1080));
+      expect(made.single.lowWanted, isTrue,
+          reason: 'its attached egress keeps riding q until it leaves');
+    });
+  });
 }
 
 class _Rig {
@@ -778,8 +874,19 @@ class _Api implements RustLibApi {
     required String payload,
   }) async {
     if (signalType == 'fwd_attach') attaches.add(forwarderPeerId);
-    if (signalType == 'fwd_stream_register') registers.add(forwarderPeerId);
+    if (signalType == 'fwd_stream_register') {
+      registers.add(forwarderPeerId);
+      events.add('register');
+      registerPayloads.add((jsonDecode(payload) as Map).cast<String, dynamic>());
+    }
+    if (signalType == 'fwd_stream_auth') {
+      events.add('auth:$payload');
+    }
   }
+
+  /// Registers and low-layer changes, in the order they happened.
+  final events = <String>[];
+  final registerPayloads = <Map<String, dynamic>>[];
 
   Completer<void>? leaveGate;
 
@@ -899,6 +1006,53 @@ class _Mesh extends VoiceChannelService {
 
   @override
   Future<void> closeAll() async {}
+}
+
+/// A forwarder ingest leg that records the low layer it was told to run.
+class _Ingest extends ScreenShareService {
+  _Ingest(this.events) : super(localPeerId: 'me', iceServers: const {});
+  final List<String> events;
+  bool? lowWanted;
+  Completer<void>? gate;
+
+  Future<void>? _inFlight;
+
+  @override
+  bool lowLayerSettled(bool wanted) =>
+      (lowWanted ?? true) == wanted && _inFlight == null;
+
+  @override
+  Future<void> setLowLayerWanted(bool wanted) async {
+    final change = () async {
+      await gate?.future;
+      lowWanted = wanted;
+      events.add('low:$wanted');
+    }();
+    _inFlight = change;
+    await change;
+    if (identical(_inFlight, change)) _inFlight = null;
+  }
+
+  @override
+  Future<bool> updateResolutionCap(int maxWidth, int maxHeight) async => true;
+
+  @override
+  Future<String> createOfferFromStream(
+    MediaStream stream, {
+    int maxWidth = 1920,
+    int maxHeight = 1080,
+    int fps = 60,
+    ScreenContentProfile profile = ScreenContentProfile.motion,
+    bool simulcast = false,
+  }) async => 'v=0';
+
+  @override
+  Future<String?> gatheredLocalSdp({
+    Duration timeout = const Duration(seconds: 10),
+  }) async => 'v=0';
+
+  @override
+  Future<void> close() async {}
 }
 
 /// A direct video leg; [capGate] holds a live cap change mid-flight.

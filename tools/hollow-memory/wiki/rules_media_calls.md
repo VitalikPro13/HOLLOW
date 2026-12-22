@@ -918,6 +918,17 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   seq as is: a viewer's SRTP starts at ROC 0, so every leg attached after the share's seq wrapped
   fails authentication on every packet, forever, while its transport looks healthy. A forwarder
   fix reaches the relay's forwarder only by its own deploy (the embedded one rides the app).
+- A forwarder ingest's low layer (rid q) encodes ONLY while a branch viewer rides it
+  (`setLowLayerWanted`, `_FwdBranch.lowRiders`): beside q, libwebrtc's simulcast allocator
+  fills q to its target (3/4 of max) first and pauses f outright on a small estimate dip.
+  Never turn q off before the answer (it writes `~q` into the offer: the SDP must stay as
+  0.15.2 knows it), re-assert it after every answer and cap re-apply (both turn it back on),
+  and turn it on BEFORE the register that names a low viewer. The register settles q FIRST
+  and builds its payload after the last await: the forwarder takes a register's allowlist
+  whole, so a list read before the q await re-allows a viewer a `fwd_stream_auth` removed
+  meanwhile. A viewer leaving the branch by ANY path (unwatch, refusal, rebalancer) leaves
+  `lowRiders`.
+  Wiki `services_voice_webrtc` capping (m1-fps).
 - A watched share leg that is connected and fed but shows nothing is BLIND (`ShareBlindLeg`,
   `share_blind_leg.dart`): bytes on the pairs beyond its audio while the video receiver counts no
   packet, or frames that arrive and never decode, as a RATE within one 8 s window (a window short of

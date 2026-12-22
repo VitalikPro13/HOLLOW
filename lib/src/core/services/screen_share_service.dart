@@ -126,6 +126,12 @@ class ScreenShareService {
   /// only). A cap change must keep BOTH layers consistent.
   bool _simulcast = false;
 
+  /// Whether the low layer (rid q) should encode: the branch has a viewer
+  /// riding it. While q encodes, libwebrtc fills it first and pauses the full
+  /// layer on a small estimate dip; off, the full layer is the first active
+  /// layer and keeps its floor, so a dip costs bitrate, never a layer switch.
+  bool _lowLayerWanted = true;
+
   ScreenAudioCapturer? _screenAudioCapturer;
   MacSckScreenAudioCapturer? _macSckAudioCapturer;
   MobileScreenAudioCapturer? _mobileAudioCapturer;
@@ -308,6 +314,7 @@ class ScreenShareService {
           final tw = low && maxWidth ~/ 2 >= 2 ? maxWidth ~/ 2 : maxWidth;
           final th = low && maxHeight ~/ 2 >= 2 ? maxHeight ~/ 2 : maxHeight;
           _configureVideoEncoding(encoding, capW, capH, tw, th, fps);
+          if (low) encoding.active = _lowLayerActive;
         }
         final ok = await sender.setParameters(params);
         _log('[HOLLOW-SCREEN] setParameters(cap ${maxWidth}x$maxHeight'
@@ -865,13 +872,75 @@ class ScreenShareService {
       {required int maxWidth,
       required int maxHeight,
       required int fps,
-      bool connected = false}) {
+      bool connected = false,
+      bool simulcast = false,
+      bool answered = false}) {
     _pc = pc;
     _ownsScreenStream = false;
     _capWidth = maxWidth;
     _capHeight = maxHeight;
     _capFps = fps;
     _everConnected = connected;
+    _simulcast = simulcast;
+    _remoteDescriptionSet = answered;
+  }
+
+  /// Turns the simulcast low layer on while a branch viewer rides it and off
+  /// otherwise. Takes effect once the answer is in: an encoding off at offer
+  /// time changes the SDP (`~q`), so the offer is always made with both on.
+  ///
+  /// A call for the value already in flight joins that change instead of
+  /// asking the platform again.
+  Future<void> setLowLayerWanted(bool wanted) {
+    final inFlight = _lowApply;
+    if (inFlight != null && wanted == _lowLayerWanted) return inFlight;
+    _lowLayerWanted = wanted;
+    late final Future<void> apply;
+    apply = _applyLowLayer().whenComplete(() {
+      if (identical(_lowApply, apply)) _lowApply = null;
+    });
+    _lowApply = apply;
+    return apply;
+  }
+
+  /// The low layer change in flight, if any.
+  Future<void>? _lowApply;
+
+  /// True when [wanted] is what q was last told and no change is in flight,
+  /// so a caller can skip [setLowLayerWanted] (and its platform call).
+  bool lowLayerSettled(bool wanted) =>
+      _lowLayerWanted == wanted && _lowApply == null;
+
+  /// q's `active` as it should be now: on until the answer is in.
+  bool get _lowLayerActive => !_remoteDescriptionSet || _lowLayerWanted;
+
+  /// Writes q's `active` to the sender when it differs. Applying an answer
+  /// sets every layer it names back on, so this runs after each one.
+  Future<void> _applyLowLayer() async {
+    final pc = _pc;
+    if (!_simulcast || pc == null || !_remoteDescriptionSet) return;
+    try {
+      for (final sender in await pc.getSenders()) {
+        if (sender.track?.kind != 'video') continue;
+        final params = sender.parameters;
+        final want = _lowLayerActive;
+        var changed = false;
+        for (final e in params.encodings ?? const <RTCRtpEncoding>[]) {
+          if (e.rid == 'q' && e.active != want) {
+            e.active = want;
+            changed = true;
+          }
+        }
+        if (!changed) return;
+        final ok = await sender.setParameters(params);
+        _log('[HOLLOW-SCREEN] Low layer q ${want ? 'on' : 'off'} -> '
+            '${ok ? 'accepted' : 'REJECTED by libwebrtc'}');
+        return;
+      }
+    } catch (e) {
+      // q stays on: today's behaviour, never a dark layer.
+      _log('[HOLLOW-SCREEN] Low layer change failed: $e');
+    }
   }
 
   /// Test seam: an incoming leg already built on [pc].
@@ -896,6 +965,7 @@ class ScreenShareService {
     await _pc!.setRemoteDescription(RTCSessionDescription(sdp, 'answer'));
     _remoteDescriptionSet = true;
     _log('[HOLLOW-SCREEN] Remote description set (answer)');
+    await _applyLowLayer();
     await _flushPendingCandidates();
   }
 
@@ -1683,9 +1753,14 @@ class ScreenShareService {
       }
     }
     String? source;
+    String? bwe;
     final layers = <String>[];
     for (final r in stats) {
       final v = r.values;
+      if (r.type == 'candidate-pair' && v['nominated'] == true) {
+        final b = v['availableOutgoingBitrate'];
+        if (b is num) bwe = 'bwe=${(b / 1000).round()}kbps';
+      }
       final kind = v['kind'] ?? v['mediaType'];
       if (kind != 'video') continue;
       if (r.type == 'media-source') {
@@ -1698,6 +1773,10 @@ class ScreenShareService {
             ? (encTime * 1000 / encoded).toStringAsFixed(1)
             : '?';
         final target = v['targetBitrate'];
+        if (v['active'] == false) {
+          layers.add('${v['rid'] ?? '-'}:off');
+          continue;
+        }
         layers.add('${v['rid'] ?? '-'}:${fmt(v['frameWidth'])}x'
             '${fmt(v['frameHeight'])}@${fmt(v['framesPerSecond'])}fps '
             'enc=${v['encoderImplementation'] ?? '?'} '
@@ -1709,7 +1788,7 @@ class ScreenShareService {
       }
     }
     if (source == null && layers.isEmpty) return null;
-    return [source ?? 'source ?', ...layers].join(' | ');
+    return [source ?? 'source ?', ?bwe, ...layers].join(' | ');
   }
 
   Future<void> _handleRemoteVideoTrack(RTCTrackEvent event) async {
