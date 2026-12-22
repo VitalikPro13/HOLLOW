@@ -48,9 +48,8 @@ const kNodeRemove = 'Remove';
 const kNodeCheckKey = 'Check fingerprint';
 const kNodeLimitsNote = 'The node computer sets these limits.';
 const kNodeHomeWarning =
-    "This device finds your node at a home network address, which friends "
-    "can't reach. If the address works from outside your home, you can "
-    'ignore this.';
+    "Friends can't reach a home network address. Use one that works from "
+    'outside your home, or ignore this if yours does.';
 
 String nodeStatusText(OwnNodeView n, DateTime now) => switch (n.health) {
       OwnNodeHealth.checking => 'Checking...',

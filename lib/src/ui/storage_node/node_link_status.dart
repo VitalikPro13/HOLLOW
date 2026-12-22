@@ -1,14 +1,18 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:hollow/src/core/file_send_limit.dart';
 import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/providers/device_link_provider.dart';
 import 'package:hollow/src/core/providers/profile_provider.dart';
+import 'package:hollow/src/core/providers/settings_place_provider.dart';
 import 'package:hollow/src/core/providers/storage_node_provider.dart';
 import 'package:hollow/src/theme/hollow_spacing.dart';
 import 'package:hollow/src/theme/hollow_theme.dart';
 import 'package:hollow/src/theme/hollow_typography.dart';
 import 'package:hollow/src/ui/components/hollow_button.dart';
 import 'package:hollow/src/ui/components/hollow_toast.dart';
+import 'package:hollow/src/ui/mobile/tabs/mobile_settings_tab.dart'
+    show openMobileSettingsPage;
 import 'package:hollow/src/ui/storage_node/storage_node_copy.dart';
 import 'package:hollow/src/ui/components/status_dot.dart';
 import 'package:hollow/src/ui/storage_node/storage_node_settings.dart';
@@ -69,13 +73,32 @@ String _nameOf(WidgetRef ref, String master) => displayNameForPeer(
     ref.watch(profileProvider.select((p) => p[master])), master);
 
 /// The Offer a DM composer's refused large file carries: null unless our node
-/// may go to the DM's friend ([nodeOfferableProvider]).
-Future<void> Function()? offerNodeFrom(WidgetRef ref, String peerId) {
+/// may go to the DM's friend ([nodeOfferableProvider]). The toast outlives the
+/// chat, so this and [openNodeSettingFrom] keep nothing of it.
+Future<bool> Function()? offerNodeFrom(WidgetRef ref, String peerId) {
   final master = ref.read(deviceLinkProvider).identityOf(peerId);
   if (!ref.read(nodeOfferableProvider(master))) return null;
-  return () => ref
+  final app = ProviderScope.containerOf(ref.context, listen: false);
+  return () => app
       .read(nodeActionsProvider)
-      .offerTo(ref.read(nodeSharingProvider), master);
+      .offerTo(app.read(nodeSharingProvider), master);
+}
+
+/// Opens the setting that keeps everyone out, for that refusal while nobody
+/// may use our node ([nodeForNobodyProvider]); null otherwise.
+VoidCallback? openNodeSettingFrom(WidgetRef ref, String peerId,
+    {required bool phone}) {
+  final master = ref.read(deviceLinkProvider).identityOf(peerId);
+  if (!ref.read(nodeForNobodyProvider(master))) return null;
+  if (phone) {
+    final root = Navigator.of(ref.context, rootNavigator: true);
+    return () => openMobileSettingsPage(root.context, SettingsCategory.security,
+        target: SettingsTarget.whoMayUseMyNode);
+  }
+  final read = ProviderScope.containerOf(ref.context, listen: false).read;
+  return () => openSettings(read,
+      category: SettingsCategory.security,
+      target: SettingsTarget.whoMayUseMyNode);
 }
 
 /// The node-link actions.
@@ -143,6 +166,7 @@ class NodeLinkSummary extends ConsumerWidget {
           line: NodeLine(nodeNotOfferedLine(name), NodeTone.neutral),
           touch: touch,
           actions: [(kNodeOffer, act.offer, true)],
+          semanticLabel: nodeOfferActionLabel(name),
         ),
       if (v.weOffer)
         _LinkRow(
@@ -193,11 +217,16 @@ class _LinkRow extends StatefulWidget {
   final List<_LinkAction> actions;
   final bool touch;
 
+  /// What a screen reader hears for a lone action whose label does not say
+  /// what it acts on.
+  final String? semanticLabel;
+
   const _LinkRow({
     required this.title,
     required this.line,
     required this.actions,
     required this.touch,
+    this.semanticLabel,
   });
 
   @override
@@ -221,7 +250,7 @@ class _LinkRowState extends State<_LinkRow> {
     final (label, _, outline) = widget.actions[i];
     final touch = widget.touch;
     final onPressed = _running != null ? null : () => _press(i);
-    final child = Text(label);
+    final child = Text(label, semanticsLabel: widget.semanticLabel);
     return outline
         ? HollowButton.outline(
             compact: !touch,

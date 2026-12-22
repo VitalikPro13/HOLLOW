@@ -4,6 +4,7 @@ import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/providers/friends_provider.dart';
 import 'package:hollow/src/core/providers/name_color_provider.dart';
 import 'package:hollow/src/core/providers/profile_provider.dart';
+import 'package:hollow/src/core/providers/settings_place_provider.dart';
 import 'package:hollow/src/core/providers/storage_node_provider.dart';
 import 'package:hollow/src/theme/hollow_spacing.dart';
 import 'package:hollow/src/theme/hollow_theme.dart';
@@ -16,6 +17,7 @@ import 'package:hollow/src/ui/components/hollow_text_field.dart';
 import 'package:hollow/src/ui/components/hollow_toast.dart';
 import 'package:hollow/src/ui/components/hollow_toggle.dart';
 import 'package:hollow/src/ui/settings/settings_kit.dart';
+import 'package:hollow/src/ui/settings/settings_target.dart';
 import 'package:hollow/src/ui/storage_node/storage_node_copy.dart';
 
 /// Settings > Security > Privacy: who our node is offered to (never anyone
@@ -45,21 +47,24 @@ class StorageNodePrivacyRows extends ConsumerWidget {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
       children: [
-        SettingsChoiceRow<String>(
-          title: kNodeWhoTitle,
-          subtitle: hasNode
-              ? nodeWhoSubtitle(sharing.mode,
-                  leftOut: sharing.mode == 'all' ? sharing.leftOut.length : 0)
-              : kNodeWhoNoNode,
-          value: sharing.mode,
-          options: kNodeWhoOptions,
-          // Each list belongs to its own choice: switching back finds it.
-          onChanged: hasNode
-              ? (mode) => _run(
-                  context,
-                  () => actions.setGrants(mode,
-                      picks: sharing.picks, leftOut: sharing.leftOut))
-              : null,
+        SettingsTargetRow(
+          target: SettingsTarget.whoMayUseMyNode,
+          child: SettingsChoiceRow<String>(
+            title: kNodeWhoTitle,
+            subtitle: hasNode
+                ? nodeWhoSubtitle(sharing.mode,
+                    leftOut: sharing.mode == 'all' ? sharing.leftOut.length : 0)
+                : kNodeWhoNoNode,
+            value: sharing.mode,
+            options: kNodeWhoOptions,
+            // Each list belongs to its own choice: switching back finds it.
+            onChanged: hasNode
+                ? (mode) => _run(
+                    context,
+                    () => actions.setGrants(mode,
+                        picks: sharing.picks, leftOut: sharing.leftOut))
+                : null,
+          ),
         ),
         if (hasNode && sharing.mode == 'all')
           SettingsRow(

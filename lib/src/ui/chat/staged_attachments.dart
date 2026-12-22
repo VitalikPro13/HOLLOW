@@ -69,7 +69,8 @@ class StagedAttachment {
 /// names that peer). With no answer from Rust every large file is left out.
 /// A file left out because that friend was never offered our node gets an
 /// Offer on its toast when [offerNode] is given (the friend's choice lets
-/// them in, `nodeOfferableProvider`).
+/// them in, `nodeOfferableProvider`); [openNodeSetting] is given while nobody
+/// may use our node, and the toast then points to that setting and opens it.
 Future<List<StagedAttachment>> admitStagedAttachments(
   BuildContext context, {
   required List<StagedAttachment> current,
@@ -77,7 +78,8 @@ Future<List<StagedAttachment>> admitStagedAttachments(
   bool mediaOnly = false,
   String? dmPeerId,
   String friendName = '',
-  Future<void> Function()? offerNode,
+  Future<bool> Function()? offerNode,
+  VoidCallback? openNodeSetting,
 }) async {
   var accepted = incoming;
   if (mediaOnly) {
@@ -118,9 +120,10 @@ Future<List<StagedAttachment>> admitStagedAttachments(
     ];
     if (refused.isNotEmpty && context.mounted) {
       final (file, route) = refused.first;
-      final offer = refused.length == 1 && route?.why == 'not_offered'
-          ? offerNode
-          : null;
+      final notOffered = refused.length == 1 && route?.why == 'not_offered';
+      final offer = notOffered ? offerNode : null;
+      final setting = notOffered ? openNodeSetting : null;
+      final overlay = Overlay.of(context);
       HollowToast.show(
         context,
         refused.length == 1
@@ -129,16 +132,21 @@ Future<List<StagedAttachment>> admitStagedAttachments(
                 why: route?.why,
                 limitBytes: route?.limitBytes?.toInt(),
                 friendName: friendName,
+                nodeForNobody: setting != null,
               )
             : _nodeAnswered(routes)
                 ? nodeFilesRefusedNotice(refused.length)
                 : filesTooLargeNotice(refused.length),
         type: HollowToastType.info,
-        duration: Duration(seconds: offer == null ? 5 : 8),
-        actionLabel: kNodeOfferAction,
-        onAction: offer == null
-            ? null
-            : () => _offerNode(context, offer, friendName),
+        // Longer when there is something to press.
+        duration: Duration(seconds: offer != null || setting != null ? 8 : 5),
+        actionLabel: offer != null ? kNodeOfferAction : kNodeOpenSettings,
+        actionSemanticLabel: offer != null
+            ? nodeOfferActionLabel(friendName)
+            : kNodeOpenSettingsLabel,
+        onAction: offer != null
+            ? () => _offerNode(overlay, offer, friendName)
+            : setting,
       );
     }
   }
@@ -156,17 +164,20 @@ Future<List<StagedAttachment>> admitStagedAttachments(
   return accepted;
 }
 
-Future<void> _offerNode(BuildContext context,
-    Future<void> Function() offer, String friendName) async {
+/// Answers on [overlay]: the chat may be closed by the time this is pressed.
+Future<void> _offerNode(OverlayState overlay,
+    Future<bool> Function() offer, String friendName) async {
   try {
-    await offer();
-    if (context.mounted) {
-      HollowToast.show(context, nodeOfferedNotice(friendName),
-          type: HollowToastType.success, duration: const Duration(seconds: 5));
+    if (await offer() && overlay.mounted) {
+      HollowToast.show(overlay.context, nodeOfferedNotice(friendName),
+          overlayState: overlay,
+          type: HollowToastType.success,
+          duration: const Duration(seconds: 5));
     }
   } catch (e) {
-    if (context.mounted) {
-      HollowToast.show(context, friendlyError(e), type: HollowToastType.error);
+    if (overlay.mounted) {
+      HollowToast.show(overlay.context, friendlyError(e),
+          overlayState: overlay, type: HollowToastType.error);
     }
   }
 }

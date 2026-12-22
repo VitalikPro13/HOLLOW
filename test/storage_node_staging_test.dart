@@ -243,13 +243,20 @@ void main() {
   // offer; no other reason ever does.
   group('S9 Offer on the not-offered toast', () {
     Future<List<StagedAttachment>> admitWith(WidgetTester tester,
-        Future<void> Function()? offerNode) async {
+        Future<void> Function()? offerNode,
+        {VoidCallback? openNodeSetting, bool offers = true}) async {
       final out = await tester.runAsync(() => admitStagedAttachments(host,
           current: const [],
           incoming: const [big],
           dmPeerId: 'friend',
           friendName: 'Ada',
-          offerNode: offerNode));
+          offerNode: offerNode == null
+              ? null
+              : () async {
+                  await offerNode();
+                  return offers;
+                },
+          openNodeSetting: openNodeSetting));
       await tester.pump();
       return out!;
     }
@@ -281,6 +288,102 @@ void main() {
         api.answer = [_route('refused', why: why)];
         await admitWith(tester, () async {});
         expect(find.text(kNodeOfferAction), findsNothing);
+        await clear(tester);
+      });
+    }
+
+    testWidgets('an Offer that no longer applies says nothing was offered',
+        (tester) async {
+      await pumpHost(tester);
+      api.answer = [_route('refused', why: 'not_offered')];
+      await admitWith(tester, () async {}, offers: false);
+      await tester.tap(find.text(kNodeOfferAction));
+      await tester.pump();
+      await tester.pump();
+      expect(find.text(nodeOfferedNotice('Ada')), findsNothing);
+      await clear(tester);
+    });
+
+    testWidgets('an Offer pressed after the chat closed still offers and says so',
+        (tester) async {
+      final open = ValueNotifier(true);
+      addTearDown(open.dispose);
+      await tester.pumpWidget(MaterialApp(
+        theme: HollowThemeData.dark(),
+        home: ValueListenableBuilder(
+          valueListenable: open,
+          builder: (_, isOpen, _) => isOpen
+              ? Builder(builder: (context) {
+                  host = context;
+                  return const SizedBox.expand();
+                })
+              : const SizedBox(),
+        ),
+      ));
+      api.answer = [_route('refused', why: 'not_offered')];
+      var offered = 0;
+      await admitWith(tester, () async => offered++);
+      open.value = false;
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(host.mounted, isFalse);
+      await tester.tap(find.text(kNodeOfferAction));
+      await tester.pump();
+      await tester.pump();
+      expect(offered, 1);
+      expect(find.text(nodeOfferedNotice('Ada')), findsOneWidget);
+      await clear(tester);
+    });
+
+    // Vitalik, Dec 21: under Nobody the refusal says where to change that and
+    // opens it.
+    testWidgets('under Nobody the toast points to the setting and opens it',
+        (tester) async {
+      await pumpHost(tester);
+      api.answer = [_route('refused', why: 'not_offered')];
+      var opened = 0;
+      await admitWith(tester, null, openNodeSetting: () => opened++);
+      expect(
+          find.text('"Archive.zip" is too big to send. To send it, let Ada '
+              'use your storage node in Security settings.'),
+          findsOneWidget);
+      expect(find.text(kNodeOfferAction), findsNothing);
+      await tester.tap(find.text(kNodeOpenSettings));
+      await tester.pumpAndSettle();
+      expect(opened, 1);
+      expect(find.text(kNodeOpenSettings), findsNothing, reason: 'closed');
+      await clear(tester);
+    });
+
+    testWidgets('a screen reader hears what each toast button acts on',
+        (tester) async {
+      final semantics = tester.ensureSemantics();
+      await pumpHost(tester);
+      api.answer = [_route('refused', why: 'not_offered')];
+      await admitWith(tester, () async {});
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(tester.getSemantics(find.text(kNodeOfferAction)),
+          isSemantics(label: 'Offer your storage node to Ada', isButton: true));
+      await admitWith(tester, null, openNodeSetting: () {});
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(
+          tester.getSemantics(find.text(kNodeOpenSettings)),
+          isSemantics(
+              label: 'Open settings to choose who may use your storage node',
+              isButton: true));
+      semantics.dispose();
+      await clear(tester);
+    });
+
+    for (final why in ['node_down', 'declined', 'home_only', 'no_node', null]) {
+      testWidgets('Nobody does not change the refusal for $why',
+          (tester) async {
+        await pumpHost(tester);
+        api.answer = [_route('refused', why: why)];
+        await admitWith(tester, null, openNodeSetting: () {});
+        expect(find.text(kNodeOpenSettings), findsNothing);
+        expect(find.textContaining('is too big to send').evaluate().length +
+            find.textContaining("can't be sent right now").evaluate().length, 1);
+        expect(find.textContaining('Security settings'), findsNothing);
         await clear(tester);
       });
     }

@@ -36,13 +36,15 @@ String fileSizeLabel(int bytes) {
 
 /// Why one DM or Saved messages file over the limit is not sent although we
 /// have a storage node: [why] is Rust's `SendRouteFfi.why` for a "refused"
-/// route, [friendName] the DM's other side. Anything unknown, and no node at
-/// all, reads as [fileTooLargeNotice].
+/// route, [friendName] the DM's other side. [nodeForNobody]: the friend was not
+/// offered the node because nobody is, so the line says where to change that.
+/// Anything unknown, and no node at all, reads as [fileTooLargeNotice].
 String largeFileRefusedNotice({
   required String fileName,
   required String? why,
   int? limitBytes,
   required String friendName,
+  bool nodeForNobody = false,
 }) {
   final name = friendName.isEmpty ? 'They' : friendName;
   switch (why) {
@@ -64,6 +66,10 @@ String largeFileRefusedNotice({
     case 'declined':
       return '"$fileName" is too big to send. $name doesn\'t use your storage '
           'node.';
+    case 'not_offered' when nodeForNobody:
+      return '"$fileName" is too big to send. To send it, let '
+          '${friendName.isEmpty ? 'them' : friendName} use your storage node '
+          'in Security settings.';
     case 'not_offered':
       return '"$fileName" is too big to send. $name can get big files once you '
           'offer them your storage node.';
@@ -76,6 +82,17 @@ String largeFileRefusedNotice({
 
 /// The action on the `not_offered` refusal: offers our node to that friend.
 const kNodeOfferAction = 'Offer';
+
+/// The action on that refusal while nobody may use our node: opens
+/// Security on the setting that decides who may.
+const kNodeOpenSettings = 'Open settings';
+
+/// What a screen reader hears for the two: the button alone names neither the
+/// friend nor the setting.
+String nodeOfferActionLabel(String friendName) =>
+    'Offer your storage node to ${friendName.isEmpty ? 'them' : friendName}';
+const kNodeOpenSettingsLabel =
+    'Open settings to choose who may use your storage node';
 
 /// After that Offer: the file still waits for the friend's accept.
 String nodeOfferedNotice(String friendName) =>

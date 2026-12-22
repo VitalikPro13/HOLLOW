@@ -198,7 +198,7 @@ class NodeLinkView {
   final bool theyOffer;
   final bool? weAccepted;
 
-  /// What the friend last told us (`heard_health`): their node answers and holds
+  /// What the friend last told us (`link_health`): their node answers and holds
   /// their files; they reach ours.
   final bool? theirOwnerOk;
   final bool? theirFriendOk;

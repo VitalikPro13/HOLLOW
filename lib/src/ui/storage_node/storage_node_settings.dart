@@ -108,15 +108,18 @@ class _StorageNodeSettingsPageState
               _StatusRow(node: node, now: clock),
               SettingsRow(
                 title: kNodeAddress,
-                subtitleWidget: node.homeNetwork
+                // Our own devices on that network reach it, so with nobody
+                // else let in there is nothing to warn about.
+                subtitleWidget: node.homeNetwork &&
+                        ref.watch(nodeSharingProvider).mode != 'none'
                     ? Column(
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         mainAxisSize: MainAxisSize.min,
                         children: [
                           _Mono(node.endpoint),
                           const SizedBox(height: HollowSpacing.xs),
-                          NodeStatusLine(kNodeHomeWarning, NodeTone.problem,
-                              touch: touch),
+                          const NodeStatusLine(
+                              kNodeHomeWarning, NodeTone.problem),
                         ],
                       )
                     : _Mono(node.endpoint),

@@ -88,7 +88,7 @@ final nodeForeignOfferProvider = Provider.family<bool, String>((ref, master) {
 /// Whether the choice of who may use our node keeps [master] out, so an Offer
 /// would let them in: left out under "All friends", not picked under "Picked
 /// friends". Never under "Nobody": offering one friend there would bring back
-/// every friend that choice keeps picked.
+/// every friend that choice keeps picked ([nodeForNobodyProvider]).
 bool nodeCanOfferTo(NodeSharingView sharing, String master) =>
     switch (sharing.mode) {
       'all' => sharing.leftOut.contains(master),
@@ -96,16 +96,29 @@ bool nodeCanOfferTo(NodeSharingView sharing, String master) =>
       _ => false,
     };
 
-/// We have a node, the friend (MASTER id) is an accepted, unblocked friend we
-/// do not offer it to, and the choice keeps them out ([nodeCanOfferTo]): their
-/// profile and a refused large file offer it.
-final nodeOfferableProvider = Provider.family<bool, String>((ref, master) {
-  if (ref.watch(ownNodeViewProvider) == null) return false;
-  if (ref.watch(friendsProvider)[master]?.status != 'accepted') return false;
-  if (ref.watch(peerBlockedProvider(master))) return false;
-  if (ref.watch(nodeLinkViewProvider(master))?.weOffer ?? true) return false;
-  return nodeCanOfferTo(ref.watch(nodeSharingProvider), master);
+/// Our choice of who may use our node, when we have one and the friend (MASTER
+/// id) is an accepted, unblocked friend we do not offer it to; null otherwise.
+final _notOfferedUnderProvider =
+    Provider.family<NodeSharingView?, String>((ref, master) {
+  if (ref.watch(ownNodeViewProvider) == null) return null;
+  if (ref.watch(friendsProvider)[master]?.status != 'accepted') return null;
+  if (ref.watch(peerBlockedProvider(master))) return null;
+  if (ref.watch(nodeLinkViewProvider(master))?.weOffer ?? true) return null;
+  return ref.watch(nodeSharingProvider);
 });
+
+/// The choice keeps this friend out and an Offer would let them in
+/// ([nodeCanOfferTo]): their profile and a refused large file offer it.
+final nodeOfferableProvider = Provider.family<bool, String>((ref, master) {
+  final sharing = ref.watch(_notOfferedUnderProvider(master));
+  return sharing != null && nodeCanOfferTo(sharing, master);
+});
+
+/// This friend is kept out because nobody may use our node: a refused large
+/// file points to the setting. Their profile says nothing about it, since the
+/// choice is not about them.
+final nodeForNobodyProvider = Provider.family<bool, String>((ref, master) =>
+    ref.watch(_notOfferedUnderProvider(master))?.mode == 'none');
 
 /// Whether the DM with a friend (MASTER id) shows its node link: a section in
 /// the profile panel (phone: the profile sheet).
@@ -166,14 +179,20 @@ class NodeActions {
 
   /// Our node goes to [master] too, every other friend's place kept: off the
   /// left-out list under "All friends", onto the picks under "Picked friends".
-  Future<void> offerTo(NodeSharingView sharing, String master) =>
-      sharing.mode == 'all'
-          ? setGrants('all',
-              picks: sharing.picks,
-              leftOut: [...sharing.leftOut]..remove(master))
-          : setGrants('picked',
-              picks: {...sharing.picks, master}.toList()..sort(),
-              leftOut: sharing.leftOut);
+  /// Changes nothing and answers false once [sharing] no longer keeps just
+  /// them out ([nodeCanOfferTo]): an Offer can stay on screen past a change of
+  /// the choice, here or on another device.
+  Future<bool> offerTo(NodeSharingView sharing, String master) async {
+    if (!nodeCanOfferTo(sharing, master)) return false;
+    await (sharing.mode == 'all'
+        ? setGrants('all',
+            picks: sharing.picks,
+            leftOut: [...sharing.leftOut]..remove(master))
+        : setGrants('picked',
+            picks: {...sharing.picks, master}.toList()..sort(),
+            leftOut: sharing.leftOut));
+    return true;
+  }
 
   Future<void> setOfferDefault(String value) =>
       _then(node_api.storageNodeSetOfferDefault(value: value));

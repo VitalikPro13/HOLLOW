@@ -28,7 +28,8 @@ class HollowToast {
   /// resolves from [context].
   ///
   /// [actionLabel] with [onAction] adds one button after the message; a tap
-  /// closes the toast and runs it.
+  /// closes the toast and runs it. [actionSemanticLabel] is what a screen
+  /// reader hears for it when the label alone does not say what it acts on.
   static void show(
     BuildContext context,
     String message, {
@@ -37,6 +38,7 @@ class HollowToast {
     OverlayState? overlayState,
     bool allowWhileLocked = false,
     String? actionLabel,
+    String? actionSemanticLabel,
     VoidCallback? onAction,
   }) {
     if (lockedOut && !allowWhileLocked) return;
@@ -51,6 +53,7 @@ class HollowToast {
         message: message,
         type: type,
         actionLabel: onAction == null ? null : actionLabel,
+        actionSemanticLabel: actionSemanticLabel,
         onAction: onAction == null
             ? null
             : () {
@@ -146,6 +149,7 @@ class _HollowToastWidget extends StatefulWidget {
   final String message;
   final HollowToastType type;
   final String? actionLabel;
+  final String? actionSemanticLabel;
   final VoidCallback? onAction;
   final ValueChanged<AnimationController> onControllerReady;
 
@@ -153,6 +157,7 @@ class _HollowToastWidget extends StatefulWidget {
     required this.message,
     required this.type,
     this.actionLabel,
+    this.actionSemanticLabel,
     this.onAction,
     required this.onControllerReady,
   });
@@ -308,7 +313,8 @@ class _HollowToastWidgetState extends State<_HollowToastWidget>
                         compact: !isMobileLayout,
                         touch: isMobileLayout,
                         onPressed: widget.onAction,
-                        child: Text(label),
+                        child: Text(label,
+                            semanticsLabel: widget.actionSemanticLabel),
                       ),
                     ],
                   ],
