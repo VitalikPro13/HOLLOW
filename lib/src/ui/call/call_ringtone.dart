@@ -13,8 +13,6 @@ import 'package:hollow/src/core/services/picked_copies.dart';
 Future<void> setRingtoneSource(AudioPlayer player, String path) =>
     _withRingtone(path, player.setSource);
 
-const _sealSlack = 64 * 1024;
-
 /// [setRingtoneSource], then plays.
 Future<void> playRingtoneFile(AudioPlayer player, String path) =>
     _withRingtone(path, player.play);
@@ -25,13 +23,10 @@ Future<void> _withRingtone(
   try {
     await use(UrlSource(await AtRest.mediaUrlFor(path)));
   } catch (_) {
-    // Read whole only up to what a pick may be (a ringtone an earlier version
-    // stored was never capped); the seal adds a header and a tag a chunk.
-    if (await File(path).length() >
-        PickedCopies.ringtoneMaxBytes + _sealSlack) {
-      rethrow;
-    }
-    await use(BytesSource(await AtRest.read(path)));
+    // Read whole only up to what a pick may be: a ringtone an earlier version
+    // stored was never capped.
+    await use(BytesSource(
+        await AtRest.read(path, maxBytes: PickedCopies.ringtoneMaxBytes)));
   }
 }
 

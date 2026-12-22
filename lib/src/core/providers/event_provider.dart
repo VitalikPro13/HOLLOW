@@ -1474,6 +1474,7 @@ class EventStreamNotifier extends Notifier<bool> {
         _fileRequestAttempts.remove(fileId);
         ref.read(fileTransferProvider.notifier).onFileCompleted(
               fileId, diskPath);
+        KeepAliveController.instance.onFileStored(fileId);
         _reloadChatForFile(fileId);
         // The emotes and GIFs cap; server media has its own budget in Rust.
         _enforceStorageCaps();
@@ -1494,6 +1495,7 @@ class EventStreamNotifier extends Notifier<bool> {
           ref.read(fileTransferProvider.notifier).onFileFailed(fileId, error);
           // Named by its message id only when it is our own send that failed.
           unawaited(PickedCopies.largeSendOver(fileId));
+          KeepAliveController.instance.onLargeSendFailed(fileId);
           // Our large path refused a send (S7): it was not sent, so say why.
           final toast = storageNodeSendFailureToast(error, () {
             final peer =

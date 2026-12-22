@@ -60,6 +60,17 @@ device, device targeting, channel push fan-out, the NSE) stay in CLAUDE.md; wiki
   push wake) closes again 10 s later; a session going live while away nudges `call`. No
   battery-exemption prompt, no `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`, no Wi-Fi lock (guard:
   `test/relay_triggers_native_test.dart`).
+- On Android the suspend also waits for an UNSENT POST (`unsentPostHoldsRelayProvider`,
+  `KeepAliveController.hasUnsentPost`; S9, Dec 22): a large file's message is signed only after
+  its pass, so closing the socket at 10 s left the post on the phone until Hollow was opened
+  again, with its file already on the node. It is not a call: the phone was told away and stays
+  hidden, and every "on screen" gate in Rust reads that flag (`ws_client::backgrounded`), never
+  the socket (`an_away_device_takes_no_mls_turn_until_its_session_is_back_and_read`). Only the
+  pass and its post hold it, never the upload after them. Stored = the usual 10 s to leave;
+  refused or stopped = closed at once; a wipe leaves it to the look every 15 s (its receipt
+  must get out). Never on an iPhone,
+  whose app freezes: a large file left there before it is prepared goes out when Hollow opens
+  again, and is lost if Hollow is closed first (the card does not say so yet).
 - Anything that must act while the phone is AWAY listens to SOURCE providers (Notifier
   state, a `ValueNotifier`), never a derived `Provider` that watches others: under the
   app's `ProviderScope` a derived provider recomputes only on a frame, and a phone behind
@@ -154,7 +165,12 @@ device, device targeting, channel push fan-out, the NSE) stay in CLAUDE.md; wiki
   upload the app was told of always ends with a terminal state, `dropped` when a hide, kill or
   prune took its row) and Dart checks its holds against Rust's queue (`storage_node_placements`)
   on new keys, ends, progress at most every 5 s and a 60 s timer, and lets go of any key silent
-  for 10 minutes. The wipe (`clearLocalSecretsAfterDestroy` calls `stopAll()` first, no network
+  for 10 minutes. The hold NEVER lets go between two steps of a send, since Android refuses a new
+  one from the background and the app then freezes: a finished pass keeps it until its file is
+  stored (`onFileStored`, on `FileCompleted`) and Rust has it queued, the file then keeps it
+  however late its upload starts, and an upload that ends passes it on to a file known to be
+  queued. A refused send (`onLargeSendFailed`), a node that puts the upload off (`waiting`), the
+  person's stop and the wipe let go at once; a pass nothing follows after 15 s. The wipe (`clearLocalSecretsAfterDestroy` calls `stopAll()` first, no network
   wait) LATCHES: Dart's controller and Kotlin's `wipe` refuse every later start in the process,
   so a queued upload event never re-holds or names a file after a duress code or a remote
   destroy. Disposal of the providers uses `release()` (no latch). A Task Manager stop is told to

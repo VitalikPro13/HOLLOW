@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:hollow/src/core/label_channels.dart';
 import 'package:hollow/src/core/moderation_format.dart';
 import 'package:hollow/src/rust/api/crdt.dart' as crdt_api;
 import 'package:hollow/src/theme/hollow_spacing.dart';
@@ -25,7 +26,7 @@ class ChannelAccessPicker extends StatelessWidget {
   final List<String> gateLabels;
   final List<crdt_api.LabelFfi> allLabels;
   final Future<void> Function(String) onChanged;
-  final VoidCallback onCustomPressed;
+  final VoidCallback onLabelsPressed;
 
   /// Spoken instead of the short visible value ("Mod+").
   final String semanticLabel;
@@ -35,13 +36,14 @@ class ChannelAccessPicker extends StatelessWidget {
     required this.icon,
     required this.value,
     required this.onChanged,
-    required this.onCustomPressed,
+    required this.onLabelsPressed,
     required this.semanticLabel,
     this.gateLabels = const [],
     this.allLabels = const [],
   });
 
   bool get _gated => gateLabels.isNotEmpty;
+  bool get _optIn => gateIsOptIn(gateLabels, allLabels);
 
   String get _label {
     if (_gated) {
@@ -65,10 +67,15 @@ class ChannelAccessPicker extends StatelessWidget {
       constraints: const BoxConstraints(maxWidth: _maxChipWidth),
       child: Builder(
         builder: (chipContext) => HollowChip(
-          icon: _gated ? LucideIcons.shieldCheck : icon,
+          // A tag anyone can pick, or a shield staff hold.
+          icon: _optIn
+              ? LucideIcons.tag
+              : _gated
+                  ? LucideIcons.shieldCheck
+                  : icon,
           label: _label,
           trailingIcon: LucideIcons.chevronDown,
-          semanticLabel: '$semanticLabel, $_label',
+          semanticLabel: '$semanticLabel, $_label${_optIn ? ', opt-in' : ''}',
           onTap: () => showHollowMenu(
             context: chipContext,
             anchor: _below(chipContext),
@@ -77,9 +84,10 @@ class ChannelAccessPicker extends StatelessWidget {
               _item('moderator', 'Mod+'),
               _item('admin', 'Admin+'),
               HollowMenuItem(
-                label: 'Custom…',
+                label: 'Labels…',
                 isChecked: _gated,
-                onTap: onCustomPressed,
+                trailing: _optIn ? 'Opt-in' : null,
+                onTap: onLabelsPressed,
               ),
             ],
           ),

@@ -2117,25 +2117,15 @@ class _HollowShellState extends ConsumerState<HollowShell>
       });
     });
 
-    // The channel being viewed can stop being visible in real time (tier raised,
-    // or a demotion); the CRDT already propagated, so this only moves the UI to
-    // the next visible text channel, else to the server's home.
-    ref.listen<Map<String, ChannelInfo>>(visibleChannelsProvider, (prev, next) {
-      final selectedChannel = ref.read(selectedChannelProvider);
-      final serverId = ref.read(selectedServerProvider);
-      if (selectedChannel == null || serverId == null) return;
-      // Do not yank the user out of the settings panel; it owns its own state.
-      if (ref.read(serverSettingsOpenProvider)) return;
-      if (next.containsKey(selectedChannel)) return;
-      final layout = ref.read(channelLayoutProvider);
-      final fallback = firstTextChannelInLayout(next, layout);
-      ref.read(selectedChannelProvider.notifier).state = fallback;
-      if (fallback != null) {
-        final map = Map<String, String>.from(
-            ref.read(lastChannelPerServerProvider));
-        map[serverId] = fallback;
-        ref.read(lastChannelPerServerProvider.notifier).state = map;
-      }
+    // The channel being viewed can stop being visible in real time: a raised
+    // tier, a demotion, its opt-in label switched off.
+    ref.listen<Map<String, ChannelInfo>>(
+        visibleChannelsProvider, (_, _) => _leaveHiddenChannel());
+    // Server settings hold that back while they are open, so closing them looks
+    // again. A microtask later: a server switch closes them mid-batch, with the
+    // new selection beside the old channel list.
+    ref.listen<bool>(serverSettingsOpenProvider, (_, open) {
+      if (!open) Future.microtask(_leaveHiddenChannel);
     });
 
     final hollow = HollowTheme.of(context);
@@ -2376,6 +2366,28 @@ class _HollowShellState extends ConsumerState<HollowShell>
     if (ref.watch(conferenceTabOpenProvider)) return 'conference';
     if (ref.watch(shopTabOpenProvider)) return 'shop';
     return selectedChannelId ?? selectedPeerId ?? 'empty';
+  }
+
+  /// Moves off a selected channel we can no longer see, to the next visible text
+  /// channel, else to the server's home.
+  void _leaveHiddenChannel() {
+    if (!mounted) return;
+    final selectedChannel = ref.read(selectedChannelProvider);
+    final serverId = ref.read(selectedServerProvider);
+    if (selectedChannel == null || serverId == null) return;
+    // Do not yank the user out of the settings panel; it owns its own state.
+    if (ref.read(serverSettingsOpenProvider)) return;
+    final visible = ref.read(visibleChannelsProvider);
+    if (visible.containsKey(selectedChannel)) return;
+    final fallback =
+        firstTextChannelInLayout(visible, ref.read(channelLayoutProvider));
+    ref.read(selectedChannelProvider.notifier).state = fallback;
+    if (fallback != null) {
+      final map =
+          Map<String, String>.from(ref.read(lastChannelPerServerProvider));
+      map[serverId] = fallback;
+      ref.read(lastChannelPerServerProvider.notifier).state = map;
+    }
   }
 
   /// Dock layout: FriendsBar, then ChannelSidebar + ChatPane + MemberPanel,

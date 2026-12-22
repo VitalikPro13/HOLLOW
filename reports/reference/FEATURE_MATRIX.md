@@ -173,7 +173,7 @@
 | 98 | Kick members | `members_tab.dart` | Done | Settings button | Confirmation dialog, permission-gated |
 | 99 | Ban/unban members | `members_tab.dart` | Done | Settings section | Collapsible banned section with unban |
 | 100 | Create/edit roles | `roles_tab.dart` | Done | Settings tab | MobileRolesRoute: 3 role cards, 6 permission toggles each |
-| 101 | Labels (cosmetic) | `labels_tab.dart` | Done | Settings tab | MobileLabelsRoute: self-assign + manage (create, delete, assign members) |
+| 101 | Labels (cosmetic, access) and opt-in channels | `labels_page.dart`, `profile_page.dart` | Done | Server settings: Labels, Profile | Same pages at touch density: manage under Labels, pick your own and join opt-in channels under Profile |
 | 102 | Server nickname | `overview_tab.dart` | Done | Text input, max 32 chars | Already in MobileServerSettingsRoute |
 
 ## 13. Invitations & Twitch
@@ -347,7 +347,6 @@
 | 210 | Image crop dialog | `image_crop_dialog.dart` | Done | Full-screen route | Fixed crop frame + pinch-zoom image. `mobile_image_crop_route.dart` |
 | 211 | Screen share picker dialog | `screen_share_dialog.dart` | N/A | Modal | Screens/windows, res, fps, audio |
 | 212 | Storage dashboard dialog | `storage_dashboard_dialog.dart` | Done | Full-screen route | Drill-down from server settings. `mobile_storage_route.dart` |
-| 213 | Paste link dialog | `paste_link_dialog.dart` | N/A | Modal | Share system excluded from mobile |
 
 ---
 
@@ -376,12 +375,19 @@
 | 227 | Recovery pool dashboard | `recovery_pool_dashboard.dart` | Done | Right panel | Reuses desktop widget directly in mobile vault view |
 | 228 | Shard bundle dialog | `shard_bundle_dialog.dart` | Done | Upload modal | Long-press vault server header → bottom sheet (Export/Import/Start Pool) |
 
-## 26. Share System
+## 26. Storage Node
+
+Hollow Share (old rows 213, 229 and 230) was removed in 0.14.4. The sender's own storage node carries direct message files over 34 MB since 0.16.
 
 | # | Feature | Desktop File(s) | Mobile | Interaction | Notes |
 |---|---------|-----------------|--------|-------------|-------|
-| 229 | Share card display | `share_card.dart` | N/A | In-chat card | **Mobile per plan:** Share excluded (STUN-only, dead on mobile CGNAT). HollowLinkCard shows but download won't work mobile↔mobile |
-| 230 | Share dashboard | `share_dashboard.dart` | N/A | Full panel | **Mobile per plan:** Share system excluded from mobile |
+| 229 | Connect, change or remove a node | `storage_node_settings.dart`, `storage_section.dart` | N/A | Settings → Storage node → Connect | Address, fingerprint compare, setup token. Phones say to do it on a computer |
+| 230 | Node status | `storage_node_settings.dart` | Done | Settings → Storage node | Status, address, fingerprint, space, file limit, friends using it. Read-only on a phone |
+| 230a | Who may use my node | `storage_node_privacy.dart` | Done | Settings → Security | Nobody, all friends (with a left-out list) or picked friends |
+| 230b | A friend's node offer | `node_offer_card.dart`, `node_link_status.dart` | Done | Note in the conversation, row in the profile | Accept or Not now; the row shows whether the link works for both |
+| 230c | Files over 34 MB in direct messages and Saved messages | `storage_placement_provider.dart`, `file_transfer_provider.dart` | Done | Attach as usual | Refused at staging with the reason when the node or the friend can't take the file |
+| 230d | Quit guard while a file is copied | `storage_node_exit_guard.dart` | N/A | Quit, or restart for an update | "Quit anyway" or "Keep Hollow open"; the copy goes on after the next start |
+| 230e | Copying in the background | `storage_keep_alive.dart`, `StorageKeepAlive.kt` | Done | Progress notification | Android only; an iPhone copies while Hollow is open |
 
 ---
 
@@ -489,9 +495,9 @@
 
 | Category | Total | Done | Partial | Not Impl | N/A |
 |----------|-------|------|---------|----------|-----|
-| All features | 288 | 236 | 0 | 0 | 52 |
+| All features | 292 | 241 | 0 | 0 | 51 |
 
-**Actionable (excl. N/A): 236 total, 236 Done (100%), 0 Partial, 0 Not impl.**
+**Actionable (excl. N/A): 241 total, 241 Done (100%), 0 Partial, 0 Not impl.**
 
 *Updated 2026-06-06. Push notifications complete.*
 

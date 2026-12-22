@@ -3,6 +3,10 @@
 /// file our own storage node carries.
 const int kMaxFileSendBytes = 34 * 1024 * 1024;
 
+/// The largest picture file Hollow shows (Rust's `image_check::Budget::PEER`);
+/// a storage node can carry one over the send limit.
+const int kMaxShownImageBytes = 128 * 1024 * 1024;
+
 bool fileTooLargeToSend(int sizeBytes) => sizeBytes > kMaxFileSendBytes;
 
 /// The notice for one file left out for its size.

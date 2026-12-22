@@ -138,6 +138,8 @@ impl PlaceTransport for Fake {
                 let take = self.mid_put.lock().unwrap().take_if(|(after, _)| at >= *after);
                 if let Some((_, f)) = take {
                     f();
+                    // The next piece's pace, as the real body asks it.
+                    obs.pace(0).await;
                     if self.sent_after_hook.load(Ordering::SeqCst) {
                         obs.sent(at);
                     }
@@ -1520,4 +1522,61 @@ fn s9_the_last_verdict_on_each_node_is_kept_with_its_age() {
     }
     assert!(health_book().lock().unwrap().told.len() <= HEALTH_KEPT, "stamps that ran out go");
     forget_health_for_test(me);
+}
+
+/// A call that starts inside the first large file finds the speed its finished parts
+/// showed, not the guess for an uplink nobody measured.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s9_a_call_inside_the_first_upload_finds_its_speed_measured() {
+    let mut f = Fix::new(MIB / 4);
+    let big = "c".repeat(64);
+    f.w.store.set_dm_message_hidden(MID, 9).unwrap();
+    f.data = bytes(12 * MIB, 5);
+    f.sealed = blob_send::seal_for_send(&f.data, true).1.unwrap();
+    f.post(&big, "cccccccccccccccccccccccccccccccc", "large", None);
+    *f.fake.parts.lock().unwrap() = Some(2);
+    // Known: this wire takes a part in half a second, so 12 MiB/s or a little more.
+    let (dev, heard) = (f.dev(), Arc::new(Mutex::new(None)));
+    let h = heard.clone();
+    let fake = f.fake.clone();
+    *f.fake.mid_put.lock().unwrap() = Some((MIB, Box::new(move || {
+        std::thread::sleep(Duration::from_millis(500));
+        *fake.mid_put.lock().unwrap() = Some((8 * MIB, Box::new(move || {
+            note_call(&dev, true);
+            *h.lock().unwrap() = current_cap(&dev);
+            note_call(&dev, false);
+        })));
+    })));
+    f.start();
+    f.until("placed", |f| f.row(&big).is_some_and(|r| r.state == PLACED)).await;
+    let cap = heard.lock().unwrap().expect("a cap in the call");
+    assert!(cap > 100.0 * 1024.0, "{cap:.0} B/s: a quarter of the guess is 62,500, nothing was measured");
+    assert!(cap < 16.0 * MIB as f64 / 4.0, "{cap:.0} B/s: a part's time runs from its start to the node's answer");
+}
+
+/// A body a call slowed teaches nothing, also when the call is over before it ends: the
+/// next call would start from that crawl.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s9_a_body_a_call_slowed_teaches_no_speed() {
+    for starts_in_the_call in [true, false] {
+        let mut f = Fix::new(MIB / 4);
+        let big = "c".repeat(64);
+        f.w.store.set_dm_message_hidden(MID, 9).unwrap();
+        f.data = bytes(8 * MIB, 5);
+        f.sealed = blob_send::seal_for_send(&f.data, true).1.unwrap();
+        f.post(&big, "cccccccccccccccccccccccccccccccc", "large", None);
+        *f.fake.parts.lock().unwrap() = Some(1);
+        let (dev, fake) = (f.dev(), f.fake.clone());
+        if starts_in_the_call {
+            note_call(&dev, true);
+        }
+        *f.fake.mid_put.lock().unwrap() = Some((MIB, Box::new(move || {
+            note_call(&dev, true);
+            *fake.mid_put.lock().unwrap() = Some((2 * MIB, Box::new(move || note_call(&dev, false))));
+        })));
+        f.start();
+        f.until("placed", |f| f.row(&big).is_some_and(|r| r.state == PLACED)).await;
+        note_call(&f.dev(), true);
+        assert_eq!(current_cap(&f.dev()), Some(2_000_000.0 / 8.0 / 4.0), "from the start {starts_in_the_call}: still the guess");
+    }
 }

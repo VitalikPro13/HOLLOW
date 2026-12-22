@@ -122,6 +122,28 @@ void main() {
     });
   }
 
+  // Rust sends the state once, when the fill starts, then only progress.
+  for (final state in [FileAvailabilityState.node, FileAvailabilityState.ownNode]) {
+    testWidgets('$state: Play stays while the chunks arrive', (tester) async {
+      final c = await pumpBubble(tester);
+      final notifier = c.read(fileTransferProvider.notifier);
+      notifier.onFileAvailability(_fid, state, _author);
+      for (final chunks in [0, 2, 4]) {
+        notifier.onFileProgress(_fid, chunks, 6);
+        await tester.pump();
+        expect(find.byIcon(LucideIcons.play), findsOneWidget,
+            reason: 'the node is still filling it after chunk $chunks');
+      }
+
+      await tester.tap(find.byIcon(LucideIcons.play));
+      await tester.pump();
+      await tester.pump();
+      expect(asked, [(_fid, _author)]);
+
+      await drain(tester);
+    });
+  }
+
   testWidgets('taps while Play prepares ask for one stream', (tester) async {
     final pending = Completer<String>();
     AtRest.debugNodeStreamUrl = (fileId, peerId) {

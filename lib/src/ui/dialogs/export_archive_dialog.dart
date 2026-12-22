@@ -236,7 +236,7 @@ class _ExportArchiveDialogContentState
   }
 
   static const _fileModes = <(String, String, String)>[
-    ('full', 'Full', 'Includes every file. The largest archive.'),
+    ('full', 'Full', 'Includes every file up to 34 MB. The largest archive.'),
     ('images_only', 'Images only',
         'Includes images, and leaves out videos and large files.'),
     ('placeholder', 'Messages only',

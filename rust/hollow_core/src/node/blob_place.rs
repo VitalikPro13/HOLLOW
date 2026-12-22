@@ -946,14 +946,9 @@ async fn place_one(ctx: &Ctx, row: &PlacementRow, lane: &'static str, cancel: Ar
     let obs = Arc::new(JobObserver::new(ctx, row, lane, cancel.clone(), src.clone()));
     let writer = ctx.writer(digest);
     obs.take_turn().await;
-    let started = Instant::now();
     let out = transport.put(&target, &writer, &index, src.clone(), &mut resume, obs.clone()).await;
     match out {
         Ok(_) => {
-            if lane == "large" || src.len() >= blob_pace::MEASURE_MIN_BYTES {
-                let took = started.elapsed();
-                with(&ctx.device_id, |d| d.throttle.note_body(src.len(), took));
-            }
             finish_placed(ctx, row, &target, &id).await
         }
         Err(_) if stopped() => {}
@@ -1075,6 +1070,8 @@ struct JobObserver {
     turn: Mutex<Option<BodyTurn>>,
     /// A body of this job started or went at the call's pace.
     throttled: AtomicBool,
+    /// When the body on its way started, while no call has slowed it.
+    free_since: Mutex<Option<Instant>>,
 }
 
 impl JobObserver {
@@ -1093,7 +1090,13 @@ impl JobObserver {
             small_idle,
             turn: Mutex::new(None),
             throttled: AtomicBool::new(false),
+            free_since: Mutex::new(None),
         }
+    }
+
+    fn slowed(&self) {
+        self.throttled.store(true, Ordering::SeqCst);
+        *self.free_since.lock().unwrap_or_else(|p| p.into_inner()) = None;
     }
 
     /// Takes this job's body turn unless it holds one.
@@ -1103,7 +1106,7 @@ impl JobObserver {
         }
         let t = body_turn(&self.ctx.device_id, || self.cancelled()).await;
         if current_cap(&self.ctx.device_id).is_some() {
-            self.throttled.store(true, Ordering::SeqCst);
+            self.slowed();
         }
         *self.turn.lock().unwrap_or_else(|p| p.into_inner()) = Some(t);
     }
@@ -1167,7 +1170,7 @@ impl UploadObserver for JobObserver {
     fn pace(&self, n: u64) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         let (rate, _) = blob_pace::body_plan(current_cap(&self.ctx.device_id), 0);
         if rate.is_some() {
-            self.throttled.store(true, Ordering::SeqCst);
+            self.slowed();
         }
         let wait = self.bucket.charge(n, rate, Instant::now());
         Box::pin(async move {
@@ -1178,10 +1181,19 @@ impl UploadObserver for JobObserver {
     }
 
     fn before_body(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
-        Box::pin(self.take_turn())
+        Box::pin(async move {
+            self.take_turn().await;
+            let free = current_cap(&self.ctx.device_id).is_none();
+            *self.free_since.lock().unwrap_or_else(|p| p.into_inner()) = free.then(Instant::now);
+        })
     }
 
     fn between_bodies(&self, bytes: u64) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        // Each body the node took teaches the speed: a call can start hours into the first
+        // large file.
+        if let Some(at) = self.free_since.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            with(&self.ctx.device_id, |d| d.throttle.note_body(bytes, at.elapsed()));
+        }
         Box::pin(async move {
             // The gap is the device's: no other body runs in it, so the average is the cap.
             let (_, gap) = blob_pace::body_plan(current_cap(&self.ctx.device_id), bytes);

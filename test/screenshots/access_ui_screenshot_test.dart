@@ -309,7 +309,7 @@ void main() {
     // Deselect the only chosen label — the tier-fallback warning appears.
     await tester.tap(find.text('VIP'));
     await tester.pumpAndSettle();
-    expect(find.textContaining('roles decide who can see it again'), findsOneWidget);
+    expect(find.textContaining('only admins and the owner can see it'), findsOneWidget);
     await capture(tester, 'label_picker_warning');
   });
 
@@ -354,7 +354,7 @@ void main() {
     );
     await tester.tap(find.text('open'));
     await tester.pumpAndSettle();
-    expect(find.textContaining('No access labels yet'), findsOneWidget);
+    expect(find.text('No labels yet'), findsOneWidget);
     await capture(tester, 'label_picker_empty');
   });
 }

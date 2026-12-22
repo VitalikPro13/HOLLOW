@@ -5,6 +5,7 @@ import 'package:flutter_local_notifications_platform_interface/flutter_local_not
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hollow/src/core/models/server_info.dart';
+import 'package:hollow/src/core/providers/channel_provider.dart';
 import 'package:hollow/src/core/providers/server_provider.dart';
 import 'package:hollow/src/rust/frb_generated.dart';
 import 'package:hollow/src/theme/hollow_theme_data.dart';
@@ -124,6 +125,33 @@ void main() {
     await _settle(tester);
     expect(find.text(_home), findsOneWidget);
   });
+
+  // Its opt-in label switched off (#137), a raised tier, a demotion.
+  for (final above in [false, true]) {
+    testWidgets(
+        'a channel closed to us takes its own page away'
+        '${above ? ', never the one above it' : ''}', (tester) async {
+      final nav = await _openPage(tester, servers: _server1);
+      final c = _container(tester);
+      c.read(selectedServerProvider.notifier).state = kServerId1;
+      c.read(channelListProvider.notifier).setChannels(testChannels);
+      if (above) {
+        unawaited(nav.currentState!.push(hollowMobileRoute<void>(
+          builder: (_) => const Scaffold(body: Text('above')),
+        )));
+      }
+      await _settle(tester);
+
+      c.read(channelListProvider.notifier).setChannels({
+        ...testChannels,
+        kChannelId1: testChannels[kChannelId1]!.copyWith(meCanSee: false),
+      });
+      await _settle(tester);
+
+      expect(find.byType(MobileChatRoute, skipOffstage: false), findsNothing);
+      expect(find.text(above ? 'above' : _home), findsOneWidget);
+    });
+  }
 
   testWidgets('a list still loading never closes the page', (tester) async {
     // A cold-start push tap opens the page before the list is read.

@@ -20,7 +20,7 @@ pub(crate) const BURST: f64 = 64.0 * 1024.0;
 pub(crate) const THROTTLED_PIECE: u64 = 64 * 1024;
 /// A stats sample counts this long.
 const SAMPLE_FRESH: Duration = Duration::from_secs(10);
-/// Uplink guess when nothing was measured and the call states none (2 Mbit/s).
+/// Uplink guess when nothing was measured and the call's estimate says nothing (2 Mbit/s).
 const UNKNOWN_CAPACITY: f64 = 2_000_000.0 / 8.0;
 const HEADROOM_MIN: f64 = 256_000.0 / 8.0;
 const F_MIN: f64 = 1.0 / 16.0;
@@ -42,8 +42,10 @@ pub(crate) struct CallLoad {
 #[derive(Debug)]
 pub(crate) struct Throttle {
     in_call: bool,
-    /// Capacity (bytes/s) frozen when the call started.
+    /// Capacity (bytes/s): what we measured before the call, frozen at its start.
     c_call: Option<f64>,
+    /// The best the call's own estimate has shown; it stands in when nothing was measured.
+    c_guess: Option<f64>,
     start_avail: Option<u64>,
     start_rtt: Option<u32>,
     f: f64,
@@ -54,7 +56,7 @@ pub(crate) struct Throttle {
 
 impl Default for Throttle {
     fn default() -> Self {
-        Throttle { in_call: false, c_call: None, start_avail: None, start_rtt: None, f: 1.0, last: None, measured: None }
+        Throttle { in_call: false, c_call: None, c_guess: None, start_avail: None, start_rtt: None, f: 1.0, last: None, measured: None }
     }
 }
 
@@ -63,6 +65,7 @@ impl Throttle {
     pub(crate) fn note_call(&mut self, active: bool) {
         if active && !self.in_call {
             self.c_call = self.measured;
+            self.c_guess = None;
             self.start_avail = None;
             self.start_rtt = None;
             self.f = 1.0;
@@ -80,9 +83,8 @@ impl Throttle {
         if !self.in_call {
             return;
         }
-        if self.c_call.is_none() {
-            self.c_call = Some(load.avail_out_bps.map_or(UNKNOWN_CAPACITY, |a| a as f64 / 8.0));
-        }
+        let shown = estimate(load);
+        self.c_guess = Some(self.c_guess.map_or(shown, |c| c.max(shown)));
         if self.start_avail.is_none() {
             self.start_avail = load.avail_out_bps;
         }
@@ -96,13 +98,18 @@ impl Throttle {
         self.last = Some((load, now));
     }
 
-    /// One unthrottled body's throughput, for the next call's capacity.
+    /// One unthrottled body's throughput up to the node's answer, for the next call's
+    /// capacity.
     pub(crate) fn note_body(&mut self, bytes: u64, took: Duration) {
         if self.in_call || bytes < MEASURE_MIN_BYTES || took.is_zero() {
             return;
         }
         let rate = bytes as f64 / took.as_secs_f64();
         self.measured = Some(self.measured.map_or(rate, |m| m + EWMA_ALPHA * (rate - m)));
+    }
+
+    fn capacity(&self) -> f64 {
+        self.c_call.or(self.c_guess).unwrap_or(UNKNOWN_CAPACITY)
     }
 
     /// The upload cap in bytes per second, `None` outside a call.
@@ -112,14 +119,22 @@ impl Throttle {
         }
         let fresh = self.last.filter(|(_, at)| now.saturating_duration_since(*at) <= SAMPLE_FRESH);
         let Some((load, _)) = fresh else {
-            let c = self.c_call.unwrap_or(UNKNOWN_CAPACITY);
-            return Some((c / 4.0).max(FLOOR_AVG));
+            return Some((self.capacity() / 4.0).max(FLOOR_AVG));
         };
-        let c = self.c_call.unwrap_or(UNKNOWN_CAPACITY);
+        let c = self.capacity();
         let headroom = (c / 5.0).max(HEADROOM_MIN);
         let room = c - load.out_bps as f64 / 8.0 - headroom;
         Some((room * self.f).max(FLOOR_AVG))
     }
+}
+
+/// The uplink a call's estimate shows. WebRTC raises it only a little past what the call
+/// sends, so a voice call reads a few hundred kbit/s on any line: a low estimate the call
+/// does not come near says nothing.
+fn estimate(load: CallLoad) -> f64 {
+    let Some(avail) = load.avail_out_bps else { return UNKNOWN_CAPACITY };
+    let shown = avail as f64 / 8.0;
+    if load.out_bps.saturating_mul(2) >= avail { shown } else { shown.max(UNKNOWN_CAPACITY) }
 }
 
 /// How fast a body in flight may go under `cap`, and how long to wait after a body of

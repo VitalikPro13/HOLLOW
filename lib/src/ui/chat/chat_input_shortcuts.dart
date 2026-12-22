@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:hollow/src/core/file_send_limit.dart';
 import 'package:hollow/src/core/providers/app_shortcuts_provider.dart';
 import 'package:hollow/src/core/services/hotkeys/hotkey_binding.dart';
 import 'package:super_clipboard/super_clipboard.dart';
@@ -201,14 +202,16 @@ KeyEventResult _handleFormattingKey(
 /// surface can hide the control rather than offer one that always fails.
 bool get canCopyImageToClipboard => SystemClipboard.instance != null;
 
-/// Copies image bytes to the system clipboard.
+/// Copies image bytes to the system clipboard; false when it cannot, a file
+/// too big for Hollow to show included.
 Future<bool> copyImageToClipboard(String filePath) async {
   final clipboard = SystemClipboard.instance;
   if (clipboard == null) return false;
 
   if (!File(filePath).existsSync()) return false;
 
-  final bytes = await AtRest.read(filePath);
+  if (!AtRest.fitsRead(filePath, maxBytes: kMaxShownImageBytes)) return false;
+  final bytes = await AtRest.read(filePath, maxBytes: kMaxShownImageBytes);
   final ext = filePath.split('.').last.toLowerCase();
 
   final SimpleFileFormat format;

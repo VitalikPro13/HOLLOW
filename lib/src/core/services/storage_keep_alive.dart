@@ -4,7 +4,9 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../rust/api/storage_node.dart' as node_api;
+import '../providers/file_transfer_provider.dart';
 import '../providers/os_call_provider.dart';
+import '../providers/storage_placement_provider.dart';
 import 'keep_alive_controller.dart';
 
 /// Android's hold for storage node uploads (`StorageKeepAlive.kt`): a
@@ -73,13 +75,13 @@ class AndroidKeepAlive implements KeepAliveBinding {
   }
 }
 
-/// Rust's placement state for [fileIds] (a file this device has no job for is
-/// left out); null while the store cannot be read.
+/// Rust's placement state for [fileIds] (a file this device has no job for, or
+/// one other devices can still get from here, is left out); null while the store cannot be read.
 Map<String, String>? openPlacementStates(List<String> fileIds) {
   try {
     return {
       for (final r in node_api.storageNodePlacements(fileIds: fileIds))
-        r.fileId: r.state,
+        if (r.nodeOnly) r.fileId: r.state,
     };
   } catch (_) {
     return null;
@@ -108,11 +110,17 @@ final storageKeepAliveProvider = Provider<void>((ref) {
     ref.listen<bool>(osContentAllowedProvider, (_, _) => controller.refresh());
     AndroidKeepAlive.listen(controller.onStoppedByUser);
     controller.placementTruth = openPlacementStates;
+    controller.queuedFiles = () => {
+          for (final p in ref.read(ownPlacementsProvider).values)
+            if (p.nodeOnly && p.state == 'queued')
+              p.fileId: ref.read(fileTransferProvider)[p.fileId]?.fileName ?? '',
+        };
   }
   controller.binding = binding;
   ref.onDispose(() {
     controller.release();
     controller.placementTruth = null;
+    controller.queuedFiles = null;
     if (binding is AndroidKeepAlive) AndroidKeepAlive.unlisten();
     controller.binding = const NoKeepAlive();
   });
