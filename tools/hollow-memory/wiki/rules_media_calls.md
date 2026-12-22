@@ -144,6 +144,12 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   is in a voice channel or meeting, that device alone rings ("Answering will leave #channel")
   and the others stay silent. The locked "In a call on another device" strip is `CallElsewhereRow` /
   `MobileCallElsewhereBar`. `project_one_call_per_identity`.
+- Before the person called accepts, a call takes ONLY the signals in `CallNotifier._beforeAccept`
+  (R-ME-21): an offer is answered by opening the microphone, and one sent behind the invite did so
+  while the phone rang. A new call signal is refused while ringing unless you add it there, and it
+  must not build or feed media. Every await on the way to `_service.handleOffer`/`createOffer` is
+  followed by `_mayBuildMedia(callId)`, and the build itself by `_mediaKept(callId)`: an end that
+  lands meanwhile finds nothing to close. `test/call_accept_gate_test.dart`.
 - A blocked master is never called and never rings: `startDmCallFlow` says why, `CallNotifier`
   refuses `startCall` and drops the invite (the node already drops it in `call_invite_allowed`),
   and a block (here or from a sibling) ends a ringing or live call with them. A new call entry
@@ -814,6 +820,17 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
 
 - Screen capture: native (WGC/SCK); desktop share audio = the out-of-process
   `screen_audio_capturer` over `0x03`; SCK audio-only needs an ignored `.screen` output.
+- Only a call or room voice leg receives sound (R-ME-20). libwebrtc plays any audio a connection
+  receives, no Dart or `onTrack` involved, past deafen and every slider, and a bare `createOffer()`
+  ASKS for it: the plugin's defaults add `recvonly` audio and video sections for the connection's
+  life. Share legs and general data legs make every description through `SilentLeg`
+  (`silent_leg.dart`, source-guarded): never call `createOffer`/`createAnswer` there directly, and a
+  new kind of connection that is not a voice leg uses it too. Never mute a receiver instead: its
+  volume covers only the SSRC the peer's SDP names, sound under another one plays at full level. `SilentLeg.share` leaves the VIDEO
+  receive constraint out, so that section stays `sendrecv` as before. Peers up to 0.15.2 list empty
+  `recvonly` sections in every offer: answer them `inactive`, never refuse the offer for them. A
+  share track that really carries audio must open exactly its own section, sealed and muted first.
+  `test/silent_leg_test.dart` (`FakeJsepPc.modelOfferToReceive` models the constraints).
 - The capturer and its render children end with Hollow: a stop is 'Q' on stdin, and a
   stdin whose writer is gone ends them too (render modes read EOF; the Windows pipe loop
   takes a failed `PeekNamedPipe` with BROKEN_PIPE, NO_DATA or PIPE_NOT_CONNECTED as EOF,

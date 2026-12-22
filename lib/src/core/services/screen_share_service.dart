@@ -18,6 +18,7 @@ import 'macos_version.dart';
 import 'setup_failure_grace.dart';
 import 'share_blind_leg.dart';
 import 'share_recv_stats.dart';
+import 'silent_leg.dart';
 
 /// Method channel exposed by the forked `flutter_webrtc` for the macOS-only
 /// system audio Process Tap (see `MacScreenShareAudioTap.m`).
@@ -574,7 +575,7 @@ class ScreenShareService {
 
     await _addCapturedAudioTracks(shareAudio);
 
-    final offer = await _pc!.createOffer();
+    final offer = await SilentLeg.share.createOffer(_pc!);
     await _pc!.setLocalDescription(offer);
 
     _log('[HOLLOW-SCREEN] Offer created, SDP length=${offer.sdp?.length}');
@@ -836,7 +837,7 @@ class ScreenShareService {
         _log('[HOLLOW-SCREEN] Added ${audioTracks.length} audio track(s)');
       }
 
-      final offer = await pc.createOffer();
+      final offer = await SilentLeg.share.createOffer(pc);
       ensureOpen();
       await pc.setLocalDescription(offer);
       ensureOpen();
@@ -990,7 +991,8 @@ class ScreenShareService {
     }
 
     try {
-      _pc = await createPeerConnection(iceServers);
+      _pc = await (debugPeerConnectionFactory ?? createPeerConnection)(
+          iceServers);
       _setupCallbacks();
 
       _pc!.onTrack = (event) {
@@ -1006,7 +1008,7 @@ class ScreenShareService {
       _remoteDescriptionSet = true;
       await _flushPendingCandidates();
 
-      final answer = await _pc!.createAnswer();
+      final answer = await SilentLeg.share.createAnswer(_pc!);
       await _pc!.setLocalDescription(answer);
 
       // Route audio to the preferred output device, as a voice call does.

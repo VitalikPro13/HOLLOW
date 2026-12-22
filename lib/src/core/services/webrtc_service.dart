@@ -16,6 +16,7 @@ import 'ice_route_probe.dart';
 import 'rtc_signal_pairing.dart';
 import 'rtc_stream_intake.dart';
 import 'sdp_sections.dart';
+import 'silent_leg.dart';
 import 'wire_transfer_id.dart';
 import 'setup_failure_grace.dart';
 
@@ -417,7 +418,7 @@ class WebRtcService {
         _handleConnectionState(conn, state);
       };
 
-      final offer = await pc.createOffer();
+      final offer = await SilentLeg.data.createOffer(pc);
       await pc.setLocalDescription(offer);
       // We gave way to the peer's offer meanwhile; ours would only be ignored.
       if (!_isCurrent(conn)) return;
@@ -730,6 +731,12 @@ class WebRtcService {
       _log('[HOLLOW-SECURITY] Offer from $peerId over the media section cap, dropped');
       return;
     }
+    // This leg carries files and packets. No release ever sent media on it;
+    // those up to 0.15.2 list receive-only sections, which pass.
+    if (sdpSendsMedia(sdp)) {
+      _log('[HOLLOW-SECURITY] Offer from $peerId would send media on a data leg, dropped');
+      return;
+    }
 
     // Glare tiebreaker: compare MASTER identities, not raw peer ids. The
     // relay reports DEVICE ids and a multi-device peer can surface as
@@ -776,7 +783,7 @@ class WebRtcService {
         await existing.pc.setRemoteDescription(
             RTCSessionDescription(sdp, 'offer'));
 
-        final answer = await existing.pc.createAnswer();
+        final answer = await SilentLeg.data.createAnswer(existing.pc);
         await existing.pc.setLocalDescription(answer);
 
         await network_api.webrtcSendSignal(
@@ -896,7 +903,7 @@ class WebRtcService {
     try {
       await pc.setRemoteDescription(RTCSessionDescription(sdp, 'offer'));
 
-      final answer = await pc.createAnswer();
+      final answer = await SilentLeg.data.createAnswer(pc);
       await pc.setLocalDescription(answer);
 
       await network_api.webrtcSendSignal(
@@ -910,6 +917,9 @@ class WebRtcService {
 
       // Flush any ICE candidates that arrived before the offer was processed.
       await _flushPendingIce(peerId, connId);
+    } on LegHearsPeer {
+      await _cleanupConnection(peerId);
+      rethrow;
     } finally {
       // A move after it was stored: the re-judge rebuilds it, a throw or not.
       if (epoch != _legEpoch) {
@@ -932,6 +942,11 @@ class WebRtcService {
     _log('[HOLLOW-WEBRTC-DART] Handling answer from $peerId (conn=$connId, key=${conn.peerId})');
     if (sdpOverSectionCap(payload)) {
       _log('[HOLLOW-SECURITY] Answer from $peerId over the media section cap, dropped');
+      return;
+    }
+    // Our offer lists no media, so an honest answer cannot either.
+    if (sdpListsMedia(payload)) {
+      _log('[HOLLOW-SECURITY] Answer from $peerId lists media on a data leg, dropped');
       return;
     }
 
