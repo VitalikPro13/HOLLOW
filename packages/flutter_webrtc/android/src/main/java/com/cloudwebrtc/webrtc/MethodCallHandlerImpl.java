@@ -1419,6 +1419,11 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
         }
         break;
       }
+      case "hollowHardwareVp8Encodes": {
+        result.success(videoEncoderFactory != null && videoEncoderFactory.hardwareVp8Encodes(
+                call.argument("width"), call.argument("height"), call.argument("fps")));
+        break;
+      }
       case "getRtpSenderCapabilities": {
         String kind = call.argument("kind");
         MediaStreamTrack.MediaType mediaType = MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO;

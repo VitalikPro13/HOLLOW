@@ -44,6 +44,7 @@ export 'package:hollow/src/core/services/screen_audio_capturer.dart'
     show ShareAudioCapture, ShareAudioCaptureStarter;
 import 'package:hollow/src/core/services/screen_audio_receiver.dart';
 import 'package:hollow/src/core/services/share_audio_level.dart';
+import 'package:hollow/src/core/services/share_frame_rate.dart';
 import 'package:hollow/src/core/services/sound_service.dart';
 import 'package:hollow/src/core/services/screen_share_service.dart';
 import 'package:hollow/src/core/services/voice_channel_service.dart';
@@ -1949,10 +1950,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     _screenCaptureStream = opened.capture;
     _localScreenPreviewRenderer = opened.preview;
 
-    // Use the SHORT side so a portrait capture (1080x1920) reads "1080p".
-    const resLabels = {360: '360p', 480: '480p', 720: '720p', 1080: '1080p', 1440: '1440p', 2160: '4K'};
-    final shortSide = height < width ? height : width;
-    final qualityLabel = '${resLabels[shortSide] ?? '${shortSide}p'}$fps';
+    final qualityLabel = shareQualityLabel(width, height, fps);
 
     final localPeerId = ref.read(identityProvider).peerId ?? '';
     // Our own share takes focus only when nothing else holds it: focus moves
@@ -2076,6 +2074,32 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       _shareSwitching = false;
       await ShareCapture.close(capture, null);
     }
+  }
+
+  /// A phone's leg is encoded in software: the whole share goes to
+  /// [PhoneShareRate.steady] until it ends, since every leg runs on the same
+  /// CPU. Nothing raises it again, so it cannot flap.
+  void _onShareEncodedInSoftware() {
+    final session = _shareSessionId;
+    // A share that is stopping must not be announced as live again.
+    if (session == null ||
+        _shareSuperseded(session) ||
+        _screenShareFps <= PhoneShareRate.steady) {
+      return;
+    }
+    // The field moves first: a leg not in the maps yet is built from it.
+    final fps = _screenShareFps = PhoneShareRate.steady;
+    _vcLog('[HOLLOW-VC] Software encoder: the share drops to $fps fps');
+    for (final leg in [
+      ..._outgoingScreenShares.values,
+      for (final branch in _fwdBranches.values) ?branch.ingest,
+    ]) {
+      unawaited(leg.limitFps(fps).catchError((_) => false));
+    }
+    state = state.copyWith(
+        screenShareLabel: shareQualityLabel(
+            _screenShareMaxWidth, _screenShareMaxHeight, fps));
+    _broadcastScreenState(true);
   }
 
   /// Moves one outgoing leg to [next]; false when it must be offered again.
@@ -2579,6 +2603,12 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       _outgoingScreenShares.remove(peerId);
       unawaited(service.close());
       unawaited(_dropShareSenders(peerId));
+    };
+
+    service.onSoftwareEncoder = (_) {
+      if (identical(_outgoingScreenShares[peerId], service)) {
+        _onShareEncodedInSoftware();
+      }
     };
 
     // Close any prior outgoing service before overwriting the map entry, or
@@ -3773,6 +3803,9 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     // Not awaited: a close landing between here and the build would be missed by
     // the build's own close check. With no connection yet it only sets the flag.
     unawaited(service.setLowLayerWanted(branch.lowRiders.isNotEmpty));
+    service.onSoftwareEncoder = (_) {
+      if (identical(branch.ingest, service)) _onShareEncodedInSoftware();
+    };
     // Forwarder dropped the ingest: revert this branch's audience to direct.
     service.onDisconnected = () {
       if (branch.ingest != service) return;

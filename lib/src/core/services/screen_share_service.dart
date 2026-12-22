@@ -17,6 +17,7 @@ import 'mobile_screen_audio_capturer.dart';
 import 'macos_version.dart';
 import 'setup_failure_grace.dart';
 import 'share_blind_leg.dart';
+import 'share_frame_rate.dart';
 import 'share_recv_stats.dart';
 
 /// Method channel exposed by the forked `flutter_webrtc` for the macOS-only
@@ -97,6 +98,11 @@ class ScreenShareService {
   /// asks for the share again (#202).
   void Function(String why)? onBlind;
 
+  /// An outgoing leg asked for more than a phone's software encoder can do is
+  /// encoded by one ([SoftwareEncoderWatch]); once per peer connection, with
+  /// its name. The leg stays as it is: the owner lowers the whole share.
+  void Function(String encoder)? onSoftwareEncoder;
+
   /// How long a `failed` before this link's first connect is held, waiting
   /// for a late candidate, before it counts as a setup failure.
   @visibleForTesting
@@ -130,6 +136,13 @@ class ScreenShareService {
   int? _capWidth;
   int? _capHeight;
   int? _capFps;
+
+  /// Rate ceiling set by [limitFps], for the rest of this leg's life.
+  int? _fpsLimit;
+  int _limited(int fps) {
+    final limit = _fpsLimit;
+    return limit != null && limit < fps ? limit : fps;
+  }
 
   /// This outgoing PC carries a 2-layer simulcast (forwarder ingest legs
   /// only). A cap change must keep BOTH layers consistent.
@@ -243,6 +256,16 @@ class ScreenShareService {
     return ok;
   }
 
+  /// Lowers this leg to [fps] for good, with that rate's bitrate cap; a build
+  /// or a cap change still running takes the limit too. False when a live
+  /// sender refused it.
+  Future<bool> limitFps(int fps) async {
+    _fpsLimit = fps;
+    final pc = _pc;
+    if (pc == null || _capFps == null) return true;
+    return _reapplyResolutionCap(pc);
+  }
+
   /// Waits for ICE gathering and returns the full local SDP.
   ///
   /// Forwarder legs exchange COMPLETE SDPs: the forwarder sits on a fixed
@@ -298,7 +321,7 @@ class ScreenShareService {
       {int? captureWidth, int? captureHeight}) async {
     _capWidth = maxWidth;
     _capHeight = maxHeight;
-    _capFps = fps;
+    _capFps = _limited(fps);
     if (_pc == null) return false;
     var applied = false;
     final senders = await _pc!.getSenders();
@@ -335,7 +358,7 @@ class ScreenShareService {
         }
         final ok = await sender.setParameters(params);
         _log('[HOLLOW-SCREEN] setParameters(cap ${maxWidth}x$maxHeight'
-            '@${fps}fps) -> ${ok ? 'accepted' : 'REJECTED by libwebrtc'}');
+            '@${_capFps}fps) -> ${ok ? 'accepted' : 'REJECTED by libwebrtc'}');
         applied = ok;
         break;
       }
@@ -450,9 +473,10 @@ class ScreenShareService {
     int captureHeight,
     int maxWidth,
     int maxHeight,
-    int fps, {
+    int askedFps, {
     required bool lowLayer,
   }) {
+    final fps = _limited(askedFps);
     final scale =
         scaleDownFor(captureWidth, captureHeight, maxWidth, maxHeight,
             anyOrientation: _captureRotates);
@@ -1598,6 +1622,7 @@ class ScreenShareService {
       if (pc == _pc) {
         _noteRouteIn(stats);
         _noteSendStatsIn(stats);
+        _noteEncoderIn(stats);
         _noteRecvStatsIn(stats);
         _noteBlindIn(stats);
       }
@@ -1840,6 +1865,25 @@ class ScreenShareService {
     if (why == null) return;
     _log('[HOLLOW-SCREEN] Blind leg: $why');
     onBlind?.call(why);
+  }
+
+  SoftwareEncoderWatch? _encoder;
+  RTCPeerConnection? _encoderPc;
+
+  void _noteEncoderIn(List<StatsReport> stats) {
+    // Phones only: a computer encodes 60 fps in software and keeps up.
+    final fps = _capFps;
+    if (fps == null || fps <= PhoneShareRate.steady) return;
+    if (!PhoneShareRate.onAndroid) return;
+    final pc = _pc;
+    if (!identical(pc, _encoderPc)) {
+      _encoderPc = pc;
+      _encoder = SoftwareEncoderWatch();
+    }
+    final encoder = _encoder?.note(stats);
+    if (encoder == null) return;
+    _log('[HOLLOW-SCREEN] A $fps fps share is encoded in software: $encoder');
+    onSoftwareEncoder?.call(encoder);
   }
 
   /// How often an outgoing leg logs what it sends, from the stats reading the

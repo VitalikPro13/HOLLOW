@@ -34,7 +34,7 @@ All fields are immutable; updates go through `copyWith()`.
 | `gossipNeighbors` | `Set<String>` | `{}` | Peer IDs of gossip neighbors (gossip mode only). |
 | `joinedAt` | `DateTime?` | `null` | When the local user joined the current channel. |
 | `isScreenSharing` | `bool` | `false` | Whether local user is sharing their screen. |
-| `screenShareLabel` | `String?` | `null` | Quality label for local screen share (e.g. `"1080p60"`, `"4K30"`). |
+| `screenShareLabel` | `String?` | `null` | Quality label for local screen share (e.g. `"1080p60"`, `"4K30"`); a phone share dropped to 30 mid-share changes it and re-sends `screen_state`. |
 | `peerScreenSharing` | `Map<String, bool>` | `{}` | Remote peers currently sharing (peer_id -> true). |
 | `peerScreenShareLabels` | `Map<String, String>` | `{}` | Quality labels for remote screen shares (peer_id -> label). |
 | `focusedScreenSharePeerId` | `String?` | `null` | Which sharer is displayed full-bleed. |

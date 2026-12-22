@@ -36,6 +36,20 @@ plus Hollow's changes, carried over from our 1.5.2 fork by a three-way merge
   another binary under our patched headers is a vtable and layout mismatch
   (`test/libwebrtc_vendored_guard_test.dart` in the app).
 
+## Android share fixes of ours (Dec 22, 2026)
+
+- `hollowHardwareVp8Encodes` (`Helper.hardwareVp8Encodes`,
+  `CustomVideoEncoderFactory`): whether a VP8 track of a size and rate is
+  encoded in hardware. It runs the AAR's `HardwareVideoEncoderFactory` with
+  the arguments our encoder factory uses and reads the codec it took, so a
+  WebRTC bump that changes its rules changes the answer too. After a bump,
+  check that its predicate is still asked last (`isSupportedCodec`).
+- `GetUserMediaImpl.getDisplayMediaInner` registers its
+  `SurfaceTextureHelper`, so `removeVideoCapturer` disposes it after the
+  capture stopped (upstream leaves one thread behind per share), and
+  `OrientationAwareScreenCapturer`'s delayed resize does nothing once the
+  capture is stopping: waiting on that ended thread would freeze the app.
+
 ## Upstream changes taken with a change
 
 - **#2145** (Windows: AddTransceiver/AddTrack on a worker thread, so a first

@@ -47,6 +47,7 @@ import 'package:hollow/src/core/services/realtime_session_flag.dart';
 import 'package:hollow/src/core/services/setup_failure_grace.dart';
 import 'package:hollow/src/core/services/screen_audio_receiver.dart';
 import 'package:hollow/src/core/services/share_audio_level.dart';
+import 'package:hollow/src/core/services/share_frame_rate.dart';
 import 'package:hollow/src/core/services/screen_share_service.dart';
 import 'package:hollow/src/core/services/sdp_sections.dart';
 import 'package:hollow/src/core/services/share_sframe.dart';
@@ -1817,10 +1818,7 @@ class CallNotifier extends Notifier<CallState> {
       preview = null;
       _dmShareStarting = false;
 
-      // Use the SHORT side so a portrait capture (1080x1920) reads "1080p".
-      const resLabels = {360: '360p', 480: '480p', 720: '720p', 1080: '1080p', 1440: '1440p', 2160: '4K'};
-      final shortSide = height < width ? height : width;
-      final qualityLabel = '${resLabels[shortSide] ?? '${shortSide}p'}$fps';
+      final qualityLabel = shareQualityLabel(width, height, fps);
       state = state.copyWith(
         isScreenSharing: true,
         screenShareLabel: qualityLabel,
@@ -1890,6 +1888,10 @@ class CallNotifier extends Notifier<CallState> {
       }));
     };
 
+    leg.onSoftwareEncoder = (_) {
+      if (!lost()) _onShareEncodedInSoftware(leg, peerId, callId);
+    };
+
     try {
       // Clamp the share quality to what the peer's display can show.
       final (effMaxW, effMaxH) = _dmEffectiveCap();
@@ -1943,6 +1945,20 @@ class CallNotifier extends Notifier<CallState> {
       }
       await _closeShareLeg(leg);
     }
+  }
+
+  /// A phone encodes our share in software: it goes to
+  /// [PhoneShareRate.steady] until it ends, re-offers and re-watches included.
+  void _onShareEncodedInSoftware(
+      ScreenShareService leg, String peerId, String callId) {
+    if (!state.isScreenSharing || _dmShareFps <= PhoneShareRate.steady) return;
+    final fps = _dmShareFps = PhoneShareRate.steady;
+    _callLog('[HOLLOW-CALL] Software encoder: the share drops to $fps fps');
+    unawaited(leg.limitFps(fps).catchError((_) => false));
+    final label = shareQualityLabel(_dmShareMaxWidth, _dmShareMaxHeight, fps);
+    state = state.copyWith(screenShareLabel: label);
+    _sendSignal(peerId, 'screen_state',
+        jsonEncode({'call_id': callId, 'enabled': true, 'quality': label}));
   }
 
   /// Takes our outgoing DM share leg for the caller to close. Taken BEFORE
