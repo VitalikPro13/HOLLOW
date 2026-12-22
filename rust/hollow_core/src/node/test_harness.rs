@@ -75409,12 +75409,18 @@ struct S6Pair {
 
 /// O (node owner, granting B) and B, who accepts the offer or says "Not now".
 async fn s6_pair(relay: &MockRelay, tags: [u8; 4], accept: bool) -> S6Pair {
-    use super::node_offer::OwnBody;
     super::file_handler::set_auto_download_conf(0, Default::default());
     let o_master = NativeKeypair::from_secret_bytes(&seed_bytes(tags[0])).peer_id();
     let b_master = NativeKeypair::from_secret_bytes(&seed_bytes(tags[2])).peer_id();
     let o = spawn_node_with_friends(relay, tags[0], tags[1], &[&b_master]).await;
     let b = spawn_node_with_friends(relay, tags[2], tags[3], &[&o_master]).await;
+    s6_pair_of(relay, o, b, accept).await
+}
+
+/// [`s6_pair`] of two running friends.
+async fn s6_pair_of(relay: &MockRelay, o: TestNode, b: TestNode, accept: bool) -> S6Pair {
+    use super::node_offer::OwnBody;
+    let (o_master, b_master) = (o.master_id.clone(), b.master_id.clone());
     let reset = S6Reset(vec![o.device_id.clone()]);
     expect_dm_pair_ready(relay, &o, &b, 20).await;
     assert!(wait_until(20, async || b.known_devices(&o_master).contains(&o.device_id)).await, "B knows O's roster");
@@ -90655,7 +90661,7 @@ async fn s7_node_health_reaches_accepted_friends_from_one_device_only() {
         .await
         .unwrap();
     assert!(
-        wait_until(30, async || super::node_offer::heard_health(&p.o_master, "owner").is_some_and(|(ok, _)| ok)).await,
+        wait_until(30, async || super::node_offer::heard_health(&p.o_master, "owner") == Some(true)).await,
         "B heard O's owner verdict",
     );
     // A second pass within the hour probes nothing more.
@@ -91469,7 +91475,7 @@ async fn s7_only_the_leading_device_sends_health() {
     assert!(super::node_offer::heard_health(&p.o_master, "owner").is_none(), "the other device stays quiet");
     lead.cmd_tx.send(NodeCommand::NodeOffersReconcile { why: super::node_offer_wire::NodeReconcile::Timer }).await.unwrap();
     assert!(
-        wait_until(30, async || super::node_offer::heard_health(&p.o_master, "owner").is_some_and(|(ok, _)| ok)).await,
+        wait_until(30, async || super::node_offer::heard_health(&p.o_master, "owner") == Some(true)).await,
         "the leading device's verdict reached the friend",
     );
     super::blob_place::set_health_client(&o2.device_id, None);
@@ -92146,8 +92152,9 @@ async fn s8_test_connection_on_a_device_that_does_not_lead_tells_no_friend() {
         n.cmd_tx.send(NodeCommand::NodeTest { reply: tx }).await.unwrap();
         rx.await.unwrap()
     };
-    let heard = || super::node_offer::heard_health(&p.o_master, "owner").map(|(_, at)| at);
-    let before = heard();
+    // Nothing held: any note that arrives shows, whatever it says.
+    super::node_offer::forget_heard_for_test();
+    let heard = || super::node_offer::heard_health(&p.o_master, "owner");
     assert_eq!(test(other).await, Ok(()), "the tap probes our node");
     assert!(
         super::hbp_client::health(&super::hbp_client::NodeTarget {
@@ -92159,9 +92166,9 @@ async fn s8_test_connection_on_a_device_that_does_not_lead_tells_no_friend() {
     );
     // Absence: a verdict that is never sent has no signal of its own.
     sleep_ms(2000).await;
-    assert_eq!(heard(), before, "B heard nothing from the device that does not lead");
+    assert_eq!(heard(), None, "B heard nothing from the device that does not lead");
     assert_eq!(test(lead).await, Ok(()));
-    assert!(wait_until(20, async || heard() != before).await, "control: the leading device's tap tells B");
+    assert!(wait_until(20, async || heard().is_some()).await, "control: the leading device's tap tells B");
 }
 
 // e16-sound
@@ -92430,7 +92437,7 @@ async fn s9_a_friend_node_on_a_home_network_says_so_and_tells_the_owner() {
     sleep_ms(1500).await; // ABSENCE: past every backoff step, no automatic retry
     assert_eq!(opens(), 1, "one try, no retries");
     assert!(
-        wait_until(20, async || super::node_offer::heard_health(&p.b_master, "friend").map(|h| h.0) == Some(false)).await,
+        wait_until(20, async || super::node_offer::heard_health(&p.b_master, "friend") == Some(false)).await,
         "the owner hears its friend cannot reach the node",
     );
     let o_link = crate::api::storage_node::link_for_test(&p.o.store(), &p.o_master, &p.b_master);
@@ -92444,4 +92451,151 @@ async fn s9_a_friend_node_on_a_home_network_says_so_and_tells_the_owner() {
     let (states, _) = s6_watch(&mut p.b, &fid, 15, Some("node_gone")).await;
     assert_eq!(states.last().map(String::as_str), Some("node_gone"), "the tap reached the node this time: {states:?}");
     assert_eq!(opens(), 2);
+}
+
+/// The fix round's stage: a node-only card of O's on B, whose node name leads into a home
+/// network. Returns the card's file id.
+fn s9_home_card(p: &S6Pair, mid: &str) -> String {
+    let size = super::file_transfer::DEFAULT_MAX_FILE_SIZE + 1;
+    let fid = super::file_commit::file_id_for(&super::file_commit::FileCommit {
+        author: &p.o_master, mid, size, sha256: &"ab".repeat(32), name: "big.bin", ext: "bin", vthumb: None,
+    });
+    s6_plant(&p.b, &p.o_master, &fid, mid, size, &p.node, None);
+    p.node.lookup.set("friend.test", &["192.168.18.37"]);
+    fid
+}
+
+async fn s9_refused_as_home(p: &mut S6Pair, fid: &str) {
+    drain_events(&mut p.b);
+    s6_tap(&p.b, fid, &p.o_master).await;
+    let (states, _) = s6_watch(&mut p.b, fid, 20, Some("node_home")).await;
+    assert_eq!(states.last().map(String::as_str), Some("node_home"), "{states:?}");
+}
+
+/// Review P1-2: B is refused while none of O's devices is on screen. O reads "can't reach it"
+/// once it opens the app, and so does its second device, opened later still.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests vs the global resolver
+async fn s9_an_owner_away_for_the_refusal_hears_it_on_every_device() {
+    let _g = test_guard();
+    let tmp = crate::test_tmp::tempdir().expect("tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", tmp.path()); }
+    let relay = MockRelay::new();
+    super::file_handler::set_auto_download_conf(0, Default::default());
+    let (o_master, b_master) = (tag_kp(186).peer_id(), tag_kp(189).peer_id());
+    let roster = protected_roster(186, &[187, 188], super::roster_book::now_ms() - 60_000);
+    let o = spawn_node_seeded(&relay, 186, 187, &[&b_master], Some(roster.clone())).await;
+    let o2 = spawn_node_seeded(&relay, 186, 188, &[&b_master], Some(roster)).await;
+    let b = spawn_node_with_friends(&relay, 189, 190, &[&o_master]).await;
+    expect_dm_pair_ready(&relay, &o2, &b, 20).await;
+    let mut p = s6_pair_of(&relay, o, b, true).await;
+    assert!(wait_until(20, async || super::node_offer::own_node(&o2.store(), &o_master).is_some()).await, "O2 holds the node");
+    assert!(wait_until(20, async || o2.store().node_out_get(&b_master).and_then(|r| r.offer()).is_some()).await, "and the offer");
+    let fid = s9_home_card(&p, "s9-away-0123456789abcdef0123456");
+    for d in [&p.o.device_id, &o2.device_id] {
+        relay.set_online(d, false);
+    }
+    s9_refused_as_home(&mut p, &fid).await;
+    let heard = || super::node_offer::heard_health(&b_master, "friend");
+    assert_eq!(heard(), None, "premise: nobody was there to hear it");
+    relay.set_online(&p.o.device_id, true);
+    assert!(wait_until(20, async || heard() == Some(false)).await, "O hears it on its return");
+    assert_eq!(crate::api::storage_node::link_for_test(&p.o.store(), &o_master, &b_master).their_friend_ok, Some(false));
+    // Harness nodes share one RAM book, and O's first device is not told twice: what is
+    // heard from here on, the second device heard.
+    super::node_offer::forget_heard_for_test();
+    relay.set_online(&o2.device_id, true);
+    assert!(wait_until(20, async || heard() == Some(false)).await, "O's second device hears it too");
+    // With what was told forgotten (as after six hours), the periodic pass tells it again:
+    // an owner that restarted meanwhile holds nothing of it.
+    super::node_offer::forget_heard_for_test();
+    super::blob_place::forget_told_for_test(&p.b.device_id);
+    p.b.cmd_tx.send(NodeCommand::NodeOffersReconcile { why: super::node_offer_wire::NodeReconcile::Timer }).await.unwrap();
+    assert!(wait_until(20, async || heard() == Some(false)).await, "the periodic pass tells it again");
+    drop(o2);
+}
+
+/// Review P1-1: O moves the same node to another address. Its link stops saying B can't
+/// reach it, and what B then finds at the new address is news at once, not in six hours,
+/// though B was offline when it found it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests vs the global resolver
+async fn s9_a_moved_node_starts_with_no_verdict_and_hears_the_next() {
+    use super::node_offer::OwnBody;
+    let _g = test_guard();
+    let tmp = crate::test_tmp::tempdir().expect("tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", tmp.path()); }
+    let relay = MockRelay::new();
+    let mut p = s6_pair(&relay, [191, 192, 193, 194], true).await;
+    let fid = s9_home_card(&p, "s9-move-0123456789abcdef0123456");
+    s9_refused_as_home(&mut p, &fid).await;
+    let link = |p: &S6Pair| {
+        let l = crate::api::storage_node::link_for_test(&p.o.store(), &p.o_master, &p.b_master);
+        (l.they_accepted, l.their_friend_ok)
+    };
+    assert!(wait_until(20, async || link(&p) == (Some(true), Some(false))).await, "premise: B can't reach it");
+
+    let endpoint = p.node.addr.endpoint.replace("friend.test", "moved.test");
+    s6_own_set(&p.o, OwnBody::Node { endpoint: endpoint.clone(), key: p.node.addr.key.clone(), removed: false }).await;
+    let offered = || p.b.store().node_in_get(&p.o_master).and_then(|r| r.offer()).and_then(|f| f.node).map(|n| n.endpoint);
+    assert!(wait_until(20, async || offered().as_ref() == Some(&endpoint)).await, "B is offered the new address");
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    p.b.cmd_tx.send(NodeCommand::NodeOfferAnswer { owner: p.o_master.clone(), accept: true, reply: tx }).await.unwrap();
+    assert_eq!(rx.await.unwrap(), Ok(()));
+    assert!(wait_until(20, async || link(&p).0 == Some(true)).await, "B accepts it");
+    assert_eq!(link(&p).1, None, "nobody has tried the new address");
+
+    relay.set_online(&p.b.device_id, false);
+    p.node.lookup.set("moved.test", &["192.168.18.37"]);
+    s9_refused_as_home(&mut p, &fid).await;
+    assert_eq!(link(&p).1, None, "premise: B is offline");
+    // A download that outlived the move ends now: what it found of the old address never
+    // takes the place of what B found of the new one.
+    let old = super::blob_place::HealthSend { addr: p.node.addr.clone(), ok: true, owner: Some(p.o_master.clone()) };
+    p.b.cmd_tx.send(NodeCommand::NodeHealth(Box::new(old))).await.unwrap();
+    relay.set_online(&p.b.device_id, true);
+    assert!(wait_until(20, async || link(&p).1 == Some(false)).await, "O hears of the new address");
+}
+
+/// The other direction: O's own look finds its node failing while B is away. B hears it on
+/// its return, not at O's next change or six hours on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests vs the global resolver
+async fn s9_a_friend_away_for_the_owners_look_hears_it_on_its_return() {
+    let _g = test_guard();
+    let tmp = crate::test_tmp::tempdir().expect("tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", tmp.path()); }
+    let relay = MockRelay::new();
+    let p = s6_pair(&relay, [181, 182, 183, 184], true).await;
+    let accepted = || p.o.store().node_out_get(&p.b_master).as_ref().and_then(super::node_offer::current_choice).is_some_and(|c| c.accept);
+    assert!(wait_until(20, async || accepted()).await, "O holds B's accept");
+    super::blob_place::forget_health_for_test(&p.o.device_id);
+    super::blob_place::set_health_client(&p.o.device_id, Some(p.node.client()));
+    p.node.book.lock().unwrap().down = true;
+    relay.set_online(&p.b.device_id, false);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    p.o.cmd_tx.send(NodeCommand::NodeTest { reply: tx }).await.unwrap();
+    assert_eq!(rx.await.unwrap(), Ok(()));
+    // Answered after the verdict was handed to the loop, so by now it was handled.
+    s6_own_set(&p.o, super::node_offer::OwnBody::Default { value: "ask".into() }).await;
+    let heard = || super::node_offer::heard_health(&p.o_master, "owner");
+    assert_eq!(heard(), None, "premise: B was away");
+    relay.set_online(&p.b.device_id, true);
+    assert!(wait_until(20, async || heard() == Some(false)).await, "B hears O's node is not working");
+    super::blob_place::set_health_client(&p.o.device_id, None);
+}
+
+/// Review P2-4: a node started in a process whose last one still owed a notice announces it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests vs the global resolver
+async fn s9_a_started_node_announces_an_owed_health_notice() {
+    let _g = test_guard();
+    let tmp = crate::test_tmp::tempdir().expect("tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", tmp.path()); }
+    let relay = MockRelay::new();
+    let friend = tag_kp(180).peer_id();
+    super::node_offer::owe_notice_for_test(&friend);
+    let mut a = spawn_node_with_friends(&relay, 178, 179, &[&friend]).await;
+    let told = |ev: &NetworkEvent| matches!(ev, NetworkEvent::NodeLinkChanged { peer } if *peer == friend);
+    assert!(wait_event(&mut a, std::time::Duration::from_secs(20), told).await, "the owed answer is announced");
 }

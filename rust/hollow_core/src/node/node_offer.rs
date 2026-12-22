@@ -45,8 +45,12 @@ pub(crate) const ENDPOINT_KEEP_MS: i64 = 30 * DAY_MS;
 pub(crate) const ENDPOINTS_PER_SIGNER: usize = 4;
 /// A withdraw to a former friend is kept as long as B4 re-sends withdraws, then dropped.
 pub(crate) const WITHDRAW_KEEP_MS: i64 = 30 * DAY_MS;
-/// At most one health note per peer device per this long.
-const HEALTH_EVERY_MS: i64 = 10 * 60 * 1000;
+/// Once [`HEALTH_NOTICE_BURST`] changes of a link's answer were shown at once, one more
+/// is shown per this long, and the last one always is.
+const HEALTH_NOTICE_MS: i64 = 10 * 60 * 1000;
+const HEALTH_NOTICE_BURST: i64 = 4;
+/// Links the health book holds before it drops those of former friends.
+const HEALTH_LINKS: usize = 512;
 
 pub(crate) const KIND_NODE: &str = "node";
 pub(crate) const KIND_GRANTS: &str = "grants";
@@ -826,32 +830,71 @@ pub(crate) fn unanswered(store: &MessageStore) -> Vec<NodeOfferStmt> {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct NodeHealthNote {
+    /// Hex [`addr_digest`] of the address the sender tried: a node moved to another
+    /// address starts with no verdict.
     #[serde(default)]
-    pub node_id: String,
+    pub addr: String,
     /// `owner` (the node holds our files) or `friend` (I reach it).
     #[serde(default)]
     pub side: String,
     #[serde(default)]
     pub ok: bool,
+    /// How long ago the sender found it: one kept for a device that was away is told late,
+    /// and an age needs no agreement between clocks.
+    #[serde(default)]
+    pub age_ms: u64,
 }
 
-/// (peer master, side) -> (ok, when we heard it).
-type HealthBook = std::sync::Mutex<HashMap<(String, String), (bool, i64)>>;
+/// What friends last told us, by (friend, side). One answer per link, not per device:
+/// when two devices of a friend disagree, what was found last stands.
+type HealthBook = std::sync::Mutex<HashMap<(String, String), HeardHealth>>;
+
+#[derive(Default)]
+struct HeardHealth {
+    addr: String,
+    ok: bool,
+    /// When it was found, by our clock.
+    found_ms: i64,
+    /// Notices are paid for up to here; it runs ahead of now by the burst at most.
+    paid_until_ms: i64,
+    /// When the notice put off is due; it will read the answer held then.
+    owed_at: Option<i64>,
+}
+
+impl HeardHealth {
+    /// Milliseconds until the screen hears of the change just taken, or `None` when a
+    /// notice already on its way covers it. Never over [`HEALTH_NOTICE_MS`].
+    fn notice(&mut self, now_ms: i64) -> Option<u64> {
+        // A due time already past means its timer died with a stopped node; one further
+        // off than any wait, that the clock was set back.
+        if self.owed_at.is_some_and(|due| (1..=HEALTH_NOTICE_MS).contains(&due.saturating_sub(now_ms))) {
+            return None;
+        }
+        let burst = HEALTH_NOTICE_BURST * HEALTH_NOTICE_MS;
+        self.paid_until_ms = self.paid_until_ms.clamp(now_ms, now_ms.saturating_add(burst)).saturating_add(HEALTH_NOTICE_MS);
+        let wait = self.paid_until_ms.saturating_sub(now_ms).saturating_sub(burst).max(0);
+        self.owed_at = (wait > 0).then(|| now_ms.saturating_add(wait));
+        Some(wait as u64)
+    }
+}
+
+/// A link whose answer moved; its views re-read it in `wait_ms`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HealthNews {
+    pub friend: String,
+    pub wait_ms: u64,
+}
 
 fn health_book() -> &'static HealthBook {
     static BOOK: std::sync::OnceLock<HealthBook> = std::sync::OnceLock::new();
     BOOK.get_or_init(Default::default)
 }
 
-fn health_heard() -> &'static std::sync::Mutex<HashMap<String, i64>> {
-    static HEARD: std::sync::OnceLock<std::sync::Mutex<HashMap<String, i64>>> = std::sync::OnceLock::new();
-    HEARD.get_or_init(Default::default)
-}
-
 /// Gate 5: a health note, from a counted device of a friend we share an offer with
-/// (either way) naming that node, at most one per device per ten minutes. Returns the
-/// friend whose link status moved.
-pub(crate) fn take_health(store: &MessageStore, local_master: &str, sender: &str, note: &NodeHealthNote, now_ms: i64) -> Option<String> {
+/// (either way) naming that very address. A newer answer that differs from the one held
+/// always lands: its sender counts it as heard and stays silent for hours, so only the
+/// notices are paced, never the answers. A repeat, or an older find, moves nothing.
+pub(crate) fn take_health(store: &MessageStore, local_master: &str, sender: &str, note: &NodeHealthNote, now_ms: i64) -> Option<HealthNews> {
     let master = super::resolver::resolve(sender);
     if master == local_master || !accepted_friend(store, &master) || !counted_for(store, &master, sender) {
         return None;
@@ -859,29 +902,72 @@ pub(crate) fn take_health(store: &MessageStore, local_master: &str, sender: &str
     if !matches!(note.side.as_str(), "owner" | "friend") {
         return None;
     }
-    let names = |o: Option<NodeOfferStmt>| o.and_then(|o| o.node).and_then(|n| n.node_id()).as_deref() == Some(note.node_id.as_str());
+    let names = |o: Option<NodeOfferStmt>| o.and_then(|o| o.node).and_then(|n| n.digest()).as_deref() == Some(note.addr.as_str());
     let shared = (note.side == "owner" && names(store.node_in_get(&master).and_then(|r| r.offer())))
         || (note.side == "friend" && names(store.node_out_get(&master).and_then(|r| r.offer())));
     if !shared {
         return None;
     }
-    {
-        let mut heard = health_heard().lock().ok()?;
-        if heard.get(sender).is_some_and(|t| now_ms.saturating_sub(*t) < HEALTH_EVERY_MS) {
-            return None;
-        }
-        if heard.len() > 4096 {
-            heard.retain(|_, t| now_ms.saturating_sub(*t) < HEALTH_EVERY_MS);
-        }
-        heard.insert(sender.to_string(), now_ms);
+    let key = (master.clone(), note.side.clone());
+    let mut book = health_book().lock().ok()?;
+    if book.len() >= HEALTH_LINKS && !book.contains_key(&key) {
+        book.retain(|(friend, _), _| accepted_friend(store, friend));
     }
-    health_book().lock().ok()?.insert((master.clone(), note.side.clone()), (note.ok, now_ms));
-    Some(master)
+    let held = book.entry(key).or_default();
+    // The sender's word, but it only points back from now: it can pin no answer ahead of a
+    // later find.
+    let found_ms = now_ms.saturating_sub(i64::try_from(note.age_ms).unwrap_or(i64::MAX));
+    let same_addr = held.addr == note.addr;
+    // A held find past now means the clock was set back: it outranks nothing.
+    if same_addr && held.found_ms > found_ms && held.found_ms <= now_ms {
+        return None;
+    }
+    held.found_ms = found_ms;
+    if same_addr && held.ok == note.ok {
+        return None;
+    }
+    held.addr.clone_from(&note.addr);
+    held.ok = note.ok;
+    held.notice(now_ms).map(|wait_ms| HealthNews { friend: master, wait_ms })
 }
 
-/// What `peer` last told us about a node link: (ok, when).
-pub(crate) fn heard_health(peer: &str, side: &str) -> Option<(bool, i64)> {
-    health_book().lock().ok()?.get(&(peer.to_string(), side.to_string())).copied()
+/// The notice [`take_health`] put off leaves now: a later change asks for its own.
+pub(crate) fn health_notice_left(friend: &str, side: &str) {
+    if let Ok(mut book) = health_book().lock()
+        && let Some(held) = book.get_mut(&(friend.to_string(), side.to_string()))
+    {
+        held.owed_at = None;
+    }
+}
+
+/// The links whose put-off notice went with a stopped node of this process: the next one
+/// announces them at its start.
+pub(crate) fn take_owed_notices() -> Vec<String> {
+    let Ok(mut book) = health_book().lock() else { return Vec::new() };
+    book.iter_mut().filter_map(|((friend, _), held)| held.owed_at.take().map(|_| friend.clone())).collect()
+}
+
+/// What `peer` last told us about the link over `node`, the one offered now; an answer
+/// about an earlier node or address says nothing of this one.
+pub(crate) fn link_health(peer: &str, side: &str, node: Option<&NodeAddr>) -> Option<bool> {
+    let addr = node?.digest()?;
+    health_book().lock().ok()?.get(&(peer.to_string(), side.to_string())).filter(|h| h.addr == addr).map(|h| h.ok)
+}
+
+#[cfg(test)]
+pub(crate) fn heard_health(peer: &str, side: &str) -> Option<bool> {
+    health_book().lock().ok()?.get(&(peer.to_string(), side.to_string())).map(|h| h.ok)
+}
+
+#[cfg(test)]
+pub(crate) fn owe_notice_for_test(friend: &str) {
+    let held = HeardHealth { owed_at: Some(1), ..Default::default() };
+    health_book().lock().unwrap_or_else(|p| p.into_inner()).insert((friend.to_string(), "friend".into()), held);
+}
+
+#[cfg(test)]
+pub(crate) fn forget_heard_for_test() {
+    health_book().lock().unwrap_or_else(|p| p.into_inner()).clear();
 }
 
 // -- The sibling book --

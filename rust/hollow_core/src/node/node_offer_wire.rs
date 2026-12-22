@@ -304,11 +304,14 @@ pub(crate) async fn on_book(
     db_passphrase: &str,
 ) {
     let Ok(store) = MessageStore::lease(db_path, db_passphrase) else { return };
-    let before = no::own_node(&store, local_master);
+    // Every own setting, not the node alone: Settings signs the grants it shows back whole,
+    // so a sibling's change it does not re-read is undone by the next press here.
+    let settings = |s: &MessageStore| (no::own_node(s, local_master), no::grants(s, local_master), no::offer_default(s, local_master));
+    let before = settings(&store);
     if !no::ingest_book(&store, local_master, sender, &book, frame_ts_ms) {
         return;
     }
-    if no::own_node(&store, local_master) != before {
+    if settings(&store) != before {
         let _ = event_tx.send(NetworkEvent::OwnNodeChanged { by_device: sender.to_string() }).await;
     }
     let mut peers: Vec<String> = book.offers.iter().map(|o| if o.owner == local_master { o.friend.clone() } else { o.owner.clone() }).collect();
@@ -330,8 +333,27 @@ pub(crate) async fn on_health(
     db_passphrase: &str,
 ) {
     let Ok(store) = MessageStore::lease(db_path, db_passphrase) else { return };
-    if let Some(peer) = no::take_health(&store, local_master, sender, &note, super::types::now_ms()) {
-        let _ = event_tx.send(NetworkEvent::NodeLinkChanged { peer }).await;
+    let Some(news) = no::take_health(&store, local_master, sender, &note, super::types::now_ms()) else { return };
+    if news.wait_ms == 0 {
+        let _ = event_tx.send(NetworkEvent::NodeLinkChanged { peer: news.friend }).await;
+        return;
+    }
+    // Weak: a notice still to come never keeps a stopped node's event stream open.
+    let tx = event_tx.downgrade();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(news.wait_ms)).await;
+        // Before the event: a change from here on asks for a notice of its own.
+        no::health_notice_left(&news.friend, &note.side);
+        if let Some(tx) = tx.upgrade() {
+            let _ = tx.send(NetworkEvent::NodeLinkChanged { peer: news.friend }).await;
+        }
+    });
+}
+
+/// At start: what a stopped node of this process still had to announce.
+pub(crate) fn announce_owed_health(event_tx: &mpsc::Sender<NetworkEvent>) {
+    for peer in no::take_owed_notices() {
+        let _ = event_tx.try_send(NetworkEvent::NodeLinkChanged { peer });
     }
 }
 
@@ -415,6 +437,10 @@ pub(crate) fn command_step<'a>(
                     let (answers, ask) = defaults_due(&store, device, local_master, db_path, db_passphrase, now);
                     outs.extend(answers);
                     outs.extend(reanswers_after_fetch(&store, now));
+                    // Whom an arrival could not reach: no Olm session yet, or a full queue.
+                    if why == NodeReconcile::Timer {
+                        send_health(ws_cmd_tx, room_peers, olm, &store, local_master, device_peer_id, None);
+                    }
                     (Ok(outs), None, ask)
                 }
                 Err(_) => (Ok(Vec::new()), None, Vec::new()),
@@ -430,10 +456,18 @@ pub(crate) fn command_step<'a>(
             }
             NodeCommand::NodeHealth(send) => {
                 if let Ok(store) = lease() {
-                    match &send.owner {
-                        Some(owner) => send_friend_health(ws_cmd_tx, room_peers, &store, local_master, device_peer_id, owner, &send),
-                        None => send_health(ws_cmd_tx, room_peers, &store, local_master, &send),
+                    let owner = send.owner.clone();
+                    // A download that outlived the address it used never replaces the new one's.
+                    if owner.as_deref().is_none_or(|o| uses_node(&store, local_master, o, &send.addr)) {
+                        super::blob_place::keep_health(device_peer_id, *send, super::types::now_ms());
                     }
+                    send_health(ws_cmd_tx, room_peers, olm, &store, local_master, device_peer_id, owner.as_deref());
+                }
+                return;
+            }
+            NodeCommand::NodeHealthMissed { friend } => {
+                if let Ok(store) = lease() {
+                    send_health(ws_cmd_tx, room_peers, olm, &store, local_master, device_peer_id, Some(&friend));
                 }
                 return;
             }
@@ -459,7 +493,7 @@ pub(crate) fn command_step<'a>(
                         let _ = reply.send(Err("No storage node is set".into()));
                         return;
                     };
-                    if tell && super::blob_place::health_send_due(&device, &send, super::types::now_ms()) {
+                    if tell {
                         let _ = cmd_tx.send(NodeCommand::NodeHealth(Box::new(send))).await;
                     }
                     let _ = reply.send(Ok(()));
@@ -581,7 +615,7 @@ pub(crate) fn test_tells_friends(leads: bool, device: &str, now_ms: i64) -> bool
 }
 
 /// The leading device's hourly look at our own node (D11): probed off the loop, and the
-/// verdict comes back as `NodeHealth` when it changed or six hours passed.
+/// verdict comes back as `NodeHealth`.
 fn health_tick(cmd_tx: &CmdTx, device: &str, local_master: &str, db_path: &str, db_passphrase: &str, now_ms: i64) {
     if !super::blob_place::health_due(device, now_ms) {
         return;
@@ -590,64 +624,60 @@ fn health_tick(cmd_tx: &CmdTx, device: &str, local_master: &str, db_path: &str, 
         (cmd_tx.clone(), device.to_owned(), local_master.to_owned(), db_path.to_owned(), db_passphrase.to_owned());
     tokio::spawn(async move {
         let Some(send) = super::blob_place::probe_health(&device, &master, &p, &q).await else { return };
-        if super::blob_place::health_send_due(&device, &send, super::types::now_ms()) {
-            let _ = cmd_tx.send(super::types::NodeCommand::NodeHealth(Box::new(send))).await;
-        }
+        let _ = cmd_tx.send(super::types::NodeCommand::NodeHealth(Box::new(send))).await;
     });
 }
 
-/// The friends an owner health note reaches: granted, and their answer to our live offer
-/// for this very node is an accept (a decline or no answer learns nothing of our node).
-pub(crate) fn health_audience(store: &MessageStore, local_master: &str, node_id: &str) -> Vec<String> {
+/// The friends an owner health note reaches (`only`: that one, if it is among them):
+/// granted, and their answer to our live offer of this very address is an accept (a decline
+/// or no answer learns nothing of our node).
+pub(crate) fn health_audience(store: &MessageStore, local_master: &str, addr: &no::NodeAddr, only: Option<&str>) -> Vec<String> {
     no::grantees(store, local_master)
         .into_iter()
+        .filter(|f| only.is_none_or(|o| o == f))
         .filter(|f| {
             let Some(row) = store.node_out_get(f) else { return false };
-            let names = row.offer().and_then(|o| o.node).and_then(|n| n.node_id()).as_deref() == Some(node_id);
+            let names = row.offer().and_then(|o| o.node).as_ref() == Some(addr);
             names && no::current_choice(&row).is_some_and(|c| c.accept && no::counted_for(store, f, &c.by))
         })
         .collect()
 }
 
-/// Send our owner verdict to the online devices of each accepted friend the roster counts;
-/// a device with no session drops it (never queued, never on a DM open).
-fn send_health(ws_cmd_tx: &WsCmdTx, room_peers: &RoomPeers, store: &MessageStore, local_master: &str, send: &super::blob_place::HealthSend) {
-    let note = no::NodeHealthNote { node_id: send.node_id.clone(), side: "owner".into(), ok: send.ok };
-    let Some(json) = carried(&HavenMessage::NodeHealth { note: Box::new(note) }) else { return };
-    for friend in health_audience(store, local_master, &send.node_id) {
-        let online = super::crypto_handler::online_devices_for(room_peers, &friend);
-        for device in no::endpoint_audience(store, &friend, online) {
-            olm_lane::carry_json(ws_cmd_tx, &device, None, json.clone(), NoSession::Drop);
-        }
-    }
+/// Whether we use `owner`'s node at exactly this address now.
+fn uses_node(store: &MessageStore, local_master: &str, owner: &str, addr: &no::NodeAddr) -> bool {
+    addr.node_id().and_then(|id| no::usable(store, local_master, owner, &id)).as_ref() == Some(addr)
 }
 
-/// Our verdict on `owner`'s node from a real download (side `friend`), to the owner's
-/// online counted devices, only while we use that very node. It goes on a change or after
-/// six hours; one nobody was online to hear is not counted as sent.
-#[allow(clippy::too_many_arguments)]
-fn send_friend_health(
+/// Tell the online counted devices of `only` (or of every friend) the kept verdicts they
+/// have not heard: on our own node while we lead, to the friends who accepted that address;
+/// from a real download, to the node's owner while we use that address. A device with no
+/// session is not told and not stamped.
+pub(crate) fn send_health(
     ws_cmd_tx: &WsCmdTx,
     room_peers: &RoomPeers,
+    olm: &crate::crypto::OlmManager,
     store: &MessageStore,
     local_master: &str,
     device: &str,
-    owner: &str,
-    send: &super::blob_place::HealthSend,
+    only: Option<&str>,
 ) {
-    let uses = store.node_in_get(owner).and_then(|r| r.offer()).and_then(|o| o.node).and_then(|n| n.node_id()).as_deref() == Some(send.node_id.as_str());
-    if !uses || owner == local_master || !no::accepted_friend(store, owner) {
-        return;
-    }
-    let online = super::crypto_handler::online_devices_for(room_peers, owner);
-    let to = no::endpoint_audience(store, owner, online);
-    if to.is_empty() || !super::blob_place::health_send_due(&format!("{device}>{owner}"), send, super::types::now_ms()) {
-        return;
-    }
-    let note = no::NodeHealthNote { node_id: send.node_id.clone(), side: "friend".into(), ok: send.ok };
-    let Some(json) = carried(&HavenMessage::NodeHealth { note: Box::new(note) }) else { return };
-    for d in to {
-        olm_lane::carry_json(ws_cmd_tx, &d, None, json.clone(), NoSession::Drop);
+    let now = super::types::now_ms();
+    for (send, age_ms) in super::blob_place::kept_health(device, only, now) {
+        let (side, friends) = match &send.owner {
+            Some(owner) if uses_node(store, local_master, owner, &send.addr) => ("friend", vec![owner.clone()]),
+            None if leads_offers(store, room_peers, local_master, device) => ("owner", health_audience(store, local_master, &send.addr, only)),
+            _ => continue,
+        };
+        let note = no::NodeHealthNote { addr: send.addr.digest().unwrap_or_default(), side: side.into(), ok: send.ok, age_ms };
+        let Some(json) = carried(&HavenMessage::NodeHealth { note: Box::new(note) }) else { continue };
+        for friend in friends {
+            let mut to = super::crypto_handler::online_devices_for(room_peers, &friend);
+            to.retain(|d| olm.has_session(d) && super::blob_place::health_unheard(device, d, &send, now));
+            for d in no::endpoint_audience(store, &friend, to) {
+                olm_lane::carry_json(ws_cmd_tx, &d, None, json.clone(), NoSession::Drop);
+                super::blob_place::note_health_told(device, &d, &send, now);
+            }
+        }
     }
 }
 
@@ -663,6 +693,19 @@ pub(crate) fn friend_device_joined(cmd_tx: &CmdTx, local_master: &str, device: &
     let friend = super::resolver::resolve(device);
     if friend != local_master && room == super::dm_room::dm_room_code(local_master, &friend) {
         let _ = cmd_tx.try_send(super::types::NodeCommand::NodeOfferResend { friend });
+    }
+}
+
+/// Devices came on screen in `room`, or we did and found them there: a friend's in our DM
+/// room hears the verdicts it was away for. The RAM books answer first, so a big server
+/// room costs nothing.
+pub(crate) fn health_for_arrivals<'a>(cmd_tx: &CmdTx, local_master: &str, local_device: &str, arrived: impl Iterator<Item = &'a String> + Clone, room: &str) {
+    let Some(friend) = arrived.clone().map(|d| super::resolver::resolve(d)).find(|m| m != local_master) else { return };
+    let now = super::types::now_ms();
+    let kept = super::blob_place::kept_health(local_device, Some(&friend), now);
+    let missed = arrived.into_iter().any(|d| kept.iter().any(|(send, _)| super::blob_place::health_unheard(local_device, d, send, now)));
+    if missed && room == super::dm_room::dm_room_code(local_master, &friend) {
+        let _ = cmd_tx.try_send(super::types::NodeCommand::NodeHealthMissed { friend });
     }
 }
 

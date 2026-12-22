@@ -1701,6 +1701,8 @@ pub(crate) enum NodeCommand {
     /// The leading device's verdict on our node, to send to every granted friend who
     /// accepted it; built off the loop, never crosses FFI.
     NodeHealth(Box<super::blob_place::HealthSend>),
+    /// A device of `friend` came on screen: it hears the kept verdicts it missed.
+    NodeHealthMissed { friend: String },
 }
 
 impl NodeCommand {
@@ -1902,6 +1904,7 @@ impl NodeCommand {
             Self::MediaBudgetChanged => "MediaBudgetChanged",
             Self::MediaBudgetPassed { .. } => "MediaBudgetPassed",
             Self::NodeHealth(..) => "NodeHealth",
+            Self::NodeHealthMissed { .. } => "NodeHealthMissed",
         }
     }
 }

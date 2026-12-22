@@ -1444,6 +1444,7 @@ async fn run_event_loop(
     node_offer_timer.tick().await;
     // Offers the push fetch kept while the app was closed are answered now (B9, F1).
     super::node_offer_wire::answer_after_fetch(&cmd_tx, &db_path, &db_passphrase);
+    super::node_offer_wire::announce_owed_health(&event_tx);
 
     let mut rebootstrap_timer = tokio::time::interval(Duration::from_secs(30));
     rebootstrap_timer.tick().await; // consume immediate first tick
@@ -2968,7 +2969,8 @@ async fn run_event_loop(
                     | NodeCommand::NodeOfferResend { .. }
                     | NodeCommand::NodeConnect { .. }
                     | NodeCommand::NodeTest { .. }
-                    | NodeCommand::NodeHealth(..)) => {
+                    | NodeCommand::NodeHealth(..)
+                    | NodeCommand::NodeHealthMissed { .. }) => {
                         super::node_offer_wire::command_step(
                             cmd, &mut olm, &crypto_store, &event_tx, &ws_cmd_tx, &cmd_tx, &ws_room_peers,
                             &mut pending_messages, &mut key_request_in_flight, &local_peer_str, &device_keypair,
@@ -4319,6 +4321,7 @@ async fn run_event_loop(
                         // A friend that never answered our storage node offer gets it again (B4),
                         // at most daily per friend; outside `is_new` on purpose.
                         super::node_offer_wire::friend_device_joined(&cmd_tx, &local_peer_str, &peer_id, &room);
+                        super::node_offer_wire::health_for_arrivals(&cmd_tx, &local_peer_str, &device_peer_id, std::iter::once(&peer_id), &room);
                         carry_unseen_ops(&mut crdt_resync, &server_states, &ws_cmd_tx, &ws_room_peers, &local_peer_str, &room);
                         hand_unsent_ops(
                             &mut crdt_resync.unsent, &server_states, &denials, &mut frame_budget, &ws_cmd_tx, &ws_room_peers,
@@ -4946,6 +4949,7 @@ async fn run_event_loop(
                             }
                         }
                         ws_room_peers.insert(room.clone(), room_set);
+                        super::node_offer_wire::health_for_arrivals(&cmd_tx, &local_peer_str, &device_peer_id, arrived.iter(), &room);
                         // Our voice seats, against this fresh list only: the whole room after our
                         // own resume (it dropped our seat), and each device new to the list (it is
                         // behind on us, a fresh session of ours included). A hidden session keeps

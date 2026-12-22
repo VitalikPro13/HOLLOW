@@ -837,8 +837,14 @@ fn s7_health_goes_only_to_counted_devices_of_accepted_friends() {
             node_offer::record_sent_offer(&w.store, &node_offer::sign_offer(&w.me.d[0], &me, &f.master(), t + 4, None));
         }
     }
-    let got = super::super::node_offer_wire::health_audience(&w.store, &me, &node.node_id().unwrap());
+    let got = super::super::node_offer_wire::health_audience(&w.store, &me, &node, None);
     assert_eq!(got, vec![ids[0].master()], "only the friend who accepted this node");
+    for (i, f) in ids.iter().enumerate() {
+        let one = super::super::node_offer_wire::health_audience(&w.store, &me, &node, Some(&f.master()));
+        assert_eq!(one.len(), usize::from(i == 0), "asking for one friend widens nothing");
+    }
+    let moved = node_offer::NodeAddr { key: node.key.clone(), endpoint: "https://moved.example.com/".into() };
+    assert!(super::super::node_offer_wire::health_audience(&w.store, &me, &moved, None).is_empty(), "nobody accepted this node there");
 }
 
 /// F9: one probe samples our bound blobs over every conversation, never one conversation's.
@@ -1450,4 +1456,68 @@ async fn e16pr2_g_a_running_placer_drops_a_large_send_whose_row_never_came() {
     f.until("dropped", |f| f.row(&orphan).is_some_and(|r| r.state == DROPPED)).await;
     f.until("copy gone", |_| !path.exists()).await;
     assert!(f.w.store.get_file_metadata(&orphan).unwrap().is_none(), "its files row went with it");
+}
+
+// e16-s9fix: a verdict is kept for whoever was away for it.
+
+fn found(n: u8, ok: bool, owner: Option<&str>) -> HealthSend {
+    HealthSend { addr: off::addr(n), ok, owner: owner.map(str::to_string) }
+}
+
+const H: i64 = 3_600_000;
+
+/// Each device hears a verdict once in six hours, and a change of the answer or of the
+/// address at once; what one device heard says nothing of another.
+#[test]
+fn s9_each_device_hears_a_verdict_on_a_change_or_after_six_hours() {
+    let me = "s9-told";
+    forget_health_for_test(me);
+    let (t, bad) = (1_900_000_000_000, found(1, false, Some("owner")));
+    let due = |to: &str, v: &HealthSend, at: i64| health_unheard(me, to, v, at);
+    assert!(due("o1", &bad, t) && due("o2", &bad, t));
+    note_health_told(me, "o1", &bad, t);
+    assert!(!due("o1", &bad, t) && !due("o1", &bad, t + 6 * H - 1), "o1 heard it");
+    assert!(due("o2", &bad, t + 1), "o2 did not");
+    assert!(due("o1", &bad, t + 6 * H));
+    assert!(due("o1", &found(1, true, Some("owner")), t + 1), "it works now");
+    let moved = HealthSend { addr: node_offer::NodeAddr { key: off::addr(1).key, endpoint: "https://moved.example.com/".into() }, ..bad.clone() };
+    assert!(due("o1", &moved, t + 1), "the same answer about a new address is news");
+    assert!(due("o1", &found(1, false, None), t + 1), "a look at our node is another matter");
+    assert!(due("o1", &bad, t - H), "a clock set back never silences it");
+}
+
+/// One verdict per node is kept, the last; a look at our own node is told late only within
+/// its hour, a download's for as long as it is the last. The books are bounded.
+#[test]
+fn s9_the_last_verdict_on_each_node_is_kept_with_its_age() {
+    let (me, t) = ("s9-kept", 1_900_000_000_000);
+    forget_health_for_test(me);
+    forget_health_for_test("s9-other");
+    keep_health(me, found(1, true, Some("x")), t);
+    keep_health(me, found(1, false, Some("x")), t + 5);
+    keep_health(me, found(2, true, Some("y")), t + 6);
+    keep_health(me, found(3, true, None), t + 7);
+    keep_health("s9-other", found(4, true, Some("x")), t);
+    let kept = |friend: Option<&str>, at: i64| {
+        let mut v = kept_health(me, friend, at);
+        v.sort_by_key(|(send, age)| (*age, send.owner.clone()));
+        v
+    };
+    let (own, y, x) = (found(3, true, None), found(2, true, Some("y")), found(1, false, Some("x")));
+    assert_eq!(kept(None, t + 10), [(own.clone(), 3), (y.clone(), 4), (x.clone(), 5)]);
+    assert_eq!(kept(Some("x"), t + 10), [(own.clone(), 3), (x.clone(), 5)], "y's node is not x's business");
+    assert_eq!(kept(Some("z"), t + 7 + H - 1), [(own.clone(), (H - 1) as u64)]);
+    assert_eq!(kept(Some("x"), t + 7 + H), [(x.clone(), (H + 2) as u64)], "an old look at our node waits for the next one");
+    assert_eq!(kept(Some("y"), t), [(own, 0), (y, 0)], "a clock set back makes no age");
+
+    for i in 0..2 * HEALTH_KEPT as i64 {
+        keep_health(me, found(1, true, Some(&format!("friend-{i}"))), t + 100 + i);
+        note_health_told(me, &format!("dev-{i}"), &x, t + i * H);
+    }
+    assert!(kept_health(me, None, t).len() <= HEALTH_KEPT && health_book().lock().unwrap().kept.len() <= HEALTH_KEPT);
+    for i in [2 * HEALTH_KEPT - 1, 2 * HEALTH_KEPT - 2, HEALTH_KEPT + 1] {
+        assert_eq!(kept(Some(&format!("friend-{i}")), t + 2 * H).len(), 1, "the newest stay: {i}");
+    }
+    assert!(health_book().lock().unwrap().told.len() <= HEALTH_KEPT, "stamps that ran out go");
+    forget_health_for_test(me);
 }

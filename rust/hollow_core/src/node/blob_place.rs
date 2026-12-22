@@ -1283,22 +1283,29 @@ async fn tombstone_one(ctx: &Ctx, queued: &PlacementRow) {
 /// node (`owner` None), or a real download's on a friend's node (`owner` = that friend).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct HealthSend {
-    pub node_id: String,
+    /// The address tried; a verdict says nothing of any other.
+    pub addr: super::node_offer::NodeAddr,
     pub ok: bool,
     pub owner: Option<String>,
 }
 
 /// The owner probes at most this often.
 const HEALTH_PROBE_MS: i64 = 3_600_000;
-/// An unchanged verdict is sent again this often.
+/// An unchanged verdict is sent to one device again this often.
 const HEALTH_RESEND_MS: i64 = 6 * 3_600_000;
+/// Verdicts kept at most, and stamps held before the spent ones go.
+const HEALTH_KEPT: usize = 512;
 /// Blobs one probe HEADs.
 pub(crate) const HEALTH_SAMPLE: usize = 3;
 
 #[derive(Default)]
 struct HealthBook {
     probed_at: HashMap<String, i64>,
-    sent: HashMap<String, (String, bool, i64)>,
+    /// Each device's last verdict on each node (keyed by `HealthSend::owner`) and when it
+    /// was found: whoever was away for it hears it later.
+    kept: HashMap<(String, Option<String>), (HealthSend, i64)>,
+    /// What we last told each device, by (ours, theirs, whether about our node).
+    told: HashMap<(String, String, bool), (HealthSend, i64)>,
 }
 
 fn health_book() -> &'static Mutex<HealthBook> {
@@ -1316,24 +1323,60 @@ pub(crate) fn health_due(device: &str, now_ms: i64) -> bool {
     true
 }
 
-/// Whether a verdict goes out: it changed, or the last one is six hours old.
-pub(crate) fn health_send_due(device: &str, send: &HealthSend, now_ms: i64) -> bool {
+/// Keep a verdict just found, in the place of the last one on that node.
+pub(crate) fn keep_health(device: &str, send: HealthSend, now_ms: i64) {
     let mut b = health_book().lock().unwrap_or_else(|p| p.into_inner());
-    let due = match b.sent.get(device) {
-        Some((n, ok, at)) => *n != send.node_id || *ok != send.ok || now_ms.saturating_sub(*at) >= HEALTH_RESEND_MS,
-        None => true,
-    };
-    if due {
-        b.sent.insert(device.to_owned(), (send.node_id.clone(), send.ok, now_ms));
+    let key = (device.to_owned(), send.owner.clone());
+    if b.kept.len() >= HEALTH_KEPT && !b.kept.contains_key(&key) {
+        let oldest = b.kept.iter().min_by_key(|(_, (_, at))| *at).map(|(k, _)| k.clone());
+        oldest.and_then(|k| b.kept.remove(&k));
     }
-    due
+    b.kept.insert(key, (send, now_ms));
+}
+
+/// The verdicts `device` keeps, each with its age: all of them, or only those `friend` may
+/// hear. A look at our own node counts until the next one is due; what a download found
+/// stands until another download.
+pub(crate) fn kept_health(device: &str, friend: Option<&str>, now_ms: i64) -> Vec<(HealthSend, u64)> {
+    let b = health_book().lock().unwrap_or_else(|p| p.into_inner());
+    b.kept
+        .iter()
+        .filter(|((d, owner), _)| d == device && (friend.is_none() || owner.is_none() || owner.as_deref() == friend))
+        .map(|(_, (send, at))| (send.clone(), now_ms.saturating_sub(*at).max(0)))
+        .filter(|(send, age)| send.owner.is_some() || *age < HEALTH_PROBE_MS)
+        .map(|(send, age)| (send, age.unsigned_abs()))
+        .collect()
+}
+
+/// Whether `to` has yet to hear this verdict: it heard none, another one, or this one six
+/// hours ago.
+pub(crate) fn health_unheard(device: &str, to: &str, send: &HealthSend, now_ms: i64) -> bool {
+    let b = health_book().lock().unwrap_or_else(|p| p.into_inner());
+    b.told
+        .get(&(device.to_owned(), to.to_owned(), send.owner.is_none()))
+        .is_none_or(|(told, at)| told != send || !(0..HEALTH_RESEND_MS).contains(&now_ms.saturating_sub(*at)))
+}
+
+/// `to` was sent this verdict.
+pub(crate) fn note_health_told(device: &str, to: &str, send: &HealthSend, now_ms: i64) {
+    let mut b = health_book().lock().unwrap_or_else(|p| p.into_inner());
+    if b.told.len() >= HEALTH_KEPT {
+        b.told.retain(|_, (_, at)| (0..HEALTH_RESEND_MS).contains(&now_ms.saturating_sub(*at)));
+    }
+    b.told.insert((device.to_owned(), to.to_owned(), send.owner.is_none()), (send.clone(), now_ms));
 }
 
 #[cfg(test)]
 pub(crate) fn forget_health_for_test(device: &str) {
     let mut b = health_book().lock().unwrap_or_else(|p| p.into_inner());
     b.probed_at.remove(device);
-    b.sent.remove(device);
+    b.kept.retain(|(d, _), _| d != device);
+    b.told.retain(|(d, _, _), _| d != device);
+}
+
+#[cfg(test)]
+pub(crate) fn forget_told_for_test(device: &str) {
+    health_book().lock().unwrap_or_else(|p| p.into_inner()).told.retain(|(d, _, _), _| d != device);
 }
 
 /// What one health probe asks of the node: up to three of our own BOUND blobs drawn at
@@ -1360,7 +1403,7 @@ pub(crate) async fn probe_health(device: &str, local_master: &str, db_path: &str
         return None;
     }
     let (m, p, q) = (local_master.to_owned(), db_path.to_owned(), db_passphrase.to_owned());
-    let (node, sample) = tokio::task::spawn_blocking(move || {
+    let (addr, sample) = tokio::task::spawn_blocking(move || {
         let s = MessageStore::lease(&p, &q).ok()?;
         let node = super::node_offer::own_node(&s, &m)?;
         let id = node.node_id()?;
@@ -1370,10 +1413,9 @@ pub(crate) async fn probe_health(device: &str, local_master: &str, db_path: &str
     .await
     .ok()
     .flatten()?;
-    let node_id = node.node_id()?;
     let client = health_client(device)?;
-    let h = client.probe_health(&NodeTarget { addr: node, own: true }, &sample).await;
-    Some(HealthSend { node_id, ok: h.answers && h.accepting && h.holds != Some(false), owner: None })
+    let h = client.probe_health(&NodeTarget { addr: addr.clone(), own: true }, &sample).await;
+    Some(HealthSend { addr, ok: h.answers && h.accepting && h.holds != Some(false), owner: None })
 }
 
 #[cfg(not(test))]

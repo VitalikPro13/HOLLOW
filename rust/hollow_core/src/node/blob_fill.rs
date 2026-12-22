@@ -955,8 +955,7 @@ fn tell_owner(ctx: &FillCtx, p: &Plan, ok: bool) {
     if p.target.own {
         return;
     }
-    let Some(node_id) = p.target.addr.node_id() else { return };
-    let send = super::blob_place::HealthSend { node_id, ok, owner: Some(p.author.clone()) };
+    let send = super::blob_place::HealthSend { addr: p.target.addr.clone(), ok, owner: Some(p.author.clone()) };
     let _ = ctx.cmd_tx.try_send(NodeCommand::NodeHealth(Box::new(send)));
 }
 

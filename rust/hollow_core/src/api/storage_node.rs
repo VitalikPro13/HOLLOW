@@ -163,8 +163,8 @@ pub fn storage_node_test() -> Result<(), String> {
 pub fn storage_node_friends_using() -> Result<Vec<String>, String> {
     let me = local_master()?;
     with_store(|s| {
-        let Some(id) = no::own_node(s, &me).and_then(|n| n.node_id()) else { return Ok(Vec::new()) };
-        Ok(node::node_offer_wire::health_audience(s, &me, &id))
+        let Some(ours) = no::own_node(s, &me) else { return Ok(Vec::new()) };
+        Ok(node::node_offer_wire::health_audience(s, &me, &ours, None))
     })
 }
 
@@ -268,7 +268,8 @@ pub(crate) fn link_for_test(s: &crate::storage::MessageStore, me: &str, friend: 
 fn link_of(s: &crate::storage::MessageStore, me: &str, friend: &str) -> NodeLinkFfi {
     // An answer counts only for the offer held now (`current_choice`), as `usable` reads it.
     let out = s.node_out_get(friend);
-    let we_offer = out.as_ref().and_then(|r| r.offer()).is_some_and(|o| o.node.is_some());
+    let our_node = out.as_ref().and_then(|r| r.offer()).and_then(|o| o.node);
+    let we_offer = our_node.is_some();
     let they_accepted = out.as_ref().and_then(no::current_choice).map(|c| c.accept);
     let inn = s.node_in_get(friend);
     let they_offer = inn.as_ref().and_then(|r| r.offer()).is_some_and(|o| o.node.is_some());
@@ -289,8 +290,8 @@ fn link_of(s: &crate::storage::MessageStore, me: &str, friend: &str) -> NodeLink
         they_accepted,
         they_offer,
         we_accepted,
-        their_owner_ok: no::heard_health(friend, "owner").map(|h| h.0),
-        their_friend_ok: no::heard_health(friend, "friend").map(|h| h.0),
+        their_owner_ok: no::link_health(friend, "owner", their_node.as_ref()),
+        their_friend_ok: no::link_health(friend, "friend", our_node.as_ref()),
         our_node_ok: own_node_ok(s, me),
         we_reach_theirs,
         their_node_home,
