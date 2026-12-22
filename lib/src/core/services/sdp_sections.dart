@@ -111,6 +111,46 @@ Set<String> sdpSendingMids(String sdp) {
   return out;
 }
 
+/// Whether [sdp], a description of OURS, lets the far end send us media of
+/// [kinds]: a live section of one marked sendrecv or recvonly (no direction
+/// attribute means sendrecv).
+bool sdpReceives(String sdp, Set<String> kinds) =>
+    _sdpFlows(sdp, kinds, 'recvonly', 'sendonly');
+
+/// Whether [sdp]'s sender may send audio or video on it.
+bool sdpSendsMedia(String sdp) =>
+    _sdpFlows(sdp, const {'audio', 'video'}, 'sendonly', 'recvonly');
+
+/// Whether [sdp] lists an audio or video section at all, live or not.
+bool sdpListsMedia(String sdp) =>
+    sdp.split('\n').any((l) => l.startsWith('m=') && !_isDataSection(l));
+
+bool _isDataSection(String mLine) => mLine.startsWith('m=application ');
+
+/// A live section of [kinds] whose direction is [on], sendrecv or not said.
+bool _sdpFlows(String sdp, Set<String> kinds, String on, String off) {
+  var counts = false, live = false, flows = false;
+  bool open() => counts && live && flows;
+  for (var line in sdp.split('\n')) {
+    if (line.endsWith('\r')) line = line.substring(0, line.length - 1);
+    if (line.startsWith('m=')) {
+      if (open()) return true;
+      final parts = line.substring(2).split(RegExp(r'\s+'));
+      counts = kinds.contains(parts.first);
+      live = parts.length > 1 && parts[1].split('/').first != '0';
+      flows = true;
+    } else if (sdpHasAttribute(line, 'bundle-only')) {
+      live = true;
+    } else if (sdpHasAttribute(line, off) ||
+        sdpHasAttribute(line, 'inactive')) {
+      flows = false;
+    } else if (sdpHasAttribute(line, 'sendrecv') || sdpHasAttribute(line, on)) {
+      flows = true;
+    }
+  }
+  return open();
+}
+
 /// Spaces out leg rebuilds a peer can ask for (an over-cap description, a
 /// voice lost to a stopped section): the first runs at once, each further one
 /// waits twice as long as the last, up to [max]; a quiet [forgetAfter] starts

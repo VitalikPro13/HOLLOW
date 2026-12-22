@@ -419,6 +419,8 @@ Master dispatcher `handleCallSignal(peerId, signalType, payload)` routes by `sig
 | `screen_answer` | `_handleScreenAnswer` | incoming |
 | `screen_ice` | `_handleScreenIce` | incoming |
 
+Until the call is accepted (and once it is being ended) only the types in `_beforeAccept` pass: invite, invite_busy, answered_elsewhere, accept, reject, end, busy, audio_state. Everything else, unknown types included, is dropped, since it could open the microphone or feed media (R-ME-21).
+
 ### Signal Handlers Detail
 
 **`_handleInvite(peerId, payload)`**
@@ -448,7 +450,7 @@ See memory `feedback_call_glare_before_busy`.
 **`_handleSdpOffer(peerId, payload)`**
 Two paths, routed by **call identity, NOT status**: `if (_service.hasActiveCall)` (a PC exists for this call) → renegotiation; only otherwise → initial setup. CRITICAL: `status == active` lags ICE/DTLS by seconds; an offer arriving in that connecting window (the staggered camera auto-enable lands right in it) used to fall into the initial-setup branch and was silently consumed — never answered, never retried (the "first camera enable invisible" bug). The 1200ms glare retry and `_drainQueuedRenegOffer` also gate on `hasActiveCall`, not status.
 1. **Renegotiation:** Guarded by `_renegotiationInProgress` (queue while busy). Calls `_service.handleRenegotiationOffer(sdp)`, sends `sdp_answer`.
-2. **Initial setup:** Awaits device preferences, calls `_service.handleOffer()` (audio-only), enables SFrame E2EE, sends `sdp_answer`.
+2. **Initial setup:** Awaits device preferences, checks the call is still accepted (`_mayBuildMedia`), calls `_service.handleOffer()` (audio-only, opens the microphone), closes that media again if the call ended meanwhile (`_mediaKept`), enables SFrame E2EE, sends `sdp_answer`.
 
 **`_handleSdpAnswer(peerId, payload)`** -- forwards to `_service.handleAnswer(sdp)`.
 

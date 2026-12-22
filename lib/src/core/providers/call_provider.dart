@@ -1063,6 +1063,7 @@ class CallNotifier extends Notifier<CallState> {
 
       // Audio-only, exactly like call setup; the camera returns via addTrack.
       final sdp = await _service.createOffer(peerId, callId, withVideo: false);
+      if (!await _mediaKept(callId)) return;
 
       final keyHex = state.sframeKey;
       if (keyHex.isNotEmpty) {
@@ -2349,6 +2350,42 @@ class CallNotifier extends Notifier<CallState> {
     }
   }
 
+  /// The signals a call takes before the person called accepts it. Anything
+  /// else, a type this build does not know included, could build or feed media:
+  /// an offer sent behind the invite opened the microphone of a phone that
+  /// still rang.
+  static const _beforeAccept = {
+    'invite',
+    'invite_busy',
+    'answered_elsewhere',
+    'accept',
+    'reject',
+    'end',
+    'busy',
+    // A caller that mutes while it rings; only flips two badges.
+    'audio_state',
+  };
+
+  /// Accepted and not being ended: a teardown keeps the status until its end.
+  bool get _accepted =>
+      _ending == null &&
+      (state.status == CallStatus.connecting ||
+          state.status == CallStatus.active);
+
+  /// Whether [callId] is the live call and accepted: the only call whose
+  /// signals may open the microphone. Asked again after every await on the way.
+  bool _mayBuildMedia(String callId) => state.callId == callId && _accepted;
+
+  /// Whether media just built for [callId] still has its call. One that ended
+  /// meanwhile found nothing to close, so its microphone is closed here; a
+  /// newer accepted call owns the voice service and is left alone.
+  Future<bool> _mediaKept(String callId) async {
+    if (_mayBuildMedia(callId)) return true;
+    _callLog('[HOLLOW-CALL] Call $callId ended while its media was built');
+    if (!_accepted) await _service.endCall();
+    return false;
+  }
+
   /// Master dispatcher for incoming call signals from Rust events.
   ///
   /// Every signal but an invite belongs to the live call, so it must come from
@@ -2363,6 +2400,11 @@ class CallNotifier extends Notifier<CallState> {
         signalType != 'invite_busy' &&
         !_fromCallPeer(peerId)) {
       debugPrint('[HOLLOW-CALL] Dropped $signalType from $peerId: not the peer of the live call');
+      return;
+    }
+    if (!_accepted && !_beforeAccept.contains(signalType)) {
+      _callLog('[HOLLOW-SECURITY] Dropped $signalType from $peerId: the call '
+          'is not accepted');
       return;
     }
     try {
@@ -2729,6 +2771,7 @@ class CallNotifier extends Notifier<CallState> {
     state = state.copyWith(status: CallStatus.connecting, answeredBy: peerId);
 
     await _ensureDevicePreferences();
+    if (!_mayBuildMedia(callId)) return;
 
     // We are the caller: create the voice PC and offer, always audio-only even
     // for video calls. `withVideo: true` here puts us back in the initial-SDP
@@ -2738,6 +2781,7 @@ class CallNotifier extends Notifier<CallState> {
       callId,
       withVideo: false,
     );
+    if (!await _mediaKept(callId)) return;
 
     final keyHex = state.sframeKey;
     if (keyHex.isNotEmpty) {
@@ -2852,7 +2896,7 @@ class CallNotifier extends Notifier<CallState> {
     final callId = json['call_id'] as String;
     final sdp = json['sdp'] as String;
 
-    if (state.callId != callId) return;
+    if (!_mayBuildMedia(callId)) return;
 
     // A rebuild we were asked for may still be tearing down; wait for it.
     final restarting = _pendingMediaRestart;
@@ -2912,6 +2956,7 @@ class CallNotifier extends Notifier<CallState> {
     } else {
       CallSetupTrace.markCurrent(CallSetupTrace.kRemoteSdp);
       await _ensureDevicePreferences();
+      if (!_mayBuildMedia(callId)) return;
       // Initial call setup: always audio-only, matching createOffer above; the
       // camera is enabled post-connect via the mid-call addTrack path.
       final String answerSdp;
@@ -2926,6 +2971,7 @@ class CallNotifier extends Notifier<CallState> {
         _onSdpOverCap();
         return;
       }
+      if (!await _mediaKept(callId)) return;
       _notePeerVoiceSdp(sdp, answer: false);
 
       final keyHex = state.sframeKey;

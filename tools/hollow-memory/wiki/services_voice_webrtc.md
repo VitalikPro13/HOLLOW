@@ -553,10 +553,11 @@ Takes `localPeerId`, optional `iceServers`, and optional `resolveIdentity` (devi
 4. Creates ordered data channel named `'hollow-data'` via `pc.createDataChannel()`
 5. Wires `onIceCandidate`: serializes and sends via `network_api.webrtcSendSignal()`
 6. Wires `onConnectionState` handler
-7. Creates and sends SDP offer (raw SDP string, not JSON-wrapped)
+7. Creates and sends the SDP offer (raw SDP string, not JSON-wrapped) with `SilentLeg.data`: no audio or video section, since libwebrtc plays whatever audio a connection receives (R-ME-20)
 8. Starts 10s timeout: if data channel hasn't opened, cleans up and notifies Rust via `webrtcPeerDisconnected`
 
 `_handleOffer(peerId, payload, connId)`:
+- **Media is refused first**: an offer that would send audio or video (`sdpSendsMedia`), new or on the same connection, drops before a connection sees it; `_handleAnswer` drops an answer that lists any. Every answer goes through `SilentLeg.data` (media sections `inactive`). Builds up to 0.15.2 list empty `recvonly` sections in each offer and still connect.
 - **Glare tiebreaker is MULTI-DEVICE-SAFE**: `politeSelf = resolveIdentity(localPeerId).compareTo(resolveIdentity(peerId)) < 0` — compares MASTER identities, NOT raw device ids. The relay tags a multi-device peer with a DIFFERENT device id on each side, so a raw-id compare is not antisymmetric → both sides could pick "impolite" → nobody answers → the channel never opens (the deadlock that broke screen-share audio, 2026-06-26). `resolveIdentity` is injected from `deviceLinkProvider.identityOf` (no-op on single-device).
 - **Same connId** (renegotiation): renegotiation glare — `politeSelf` rolls back, else ignores theirs.
 - **Different connId** (initial glare): `politeSelf` drops own connection and accepts incoming offer; else ignores it.
@@ -752,7 +753,7 @@ Gate lives in ONE place, `flutter_screen_capture.cc::BuildDesktopSourcesList`: i
 6. Adds screen video track via `pc.addTransceiver(track, init: sendEncodings=[cap])` (see Resolution and Bitrate Capping)
 7. Applies resolution/bitrate cap via setParameters (second layer + degradationPreference)
 8. If audio tracks present, adds them all via `pc.addTrack()`
-9. Creates offer, sets local description
+9. Creates the offer with `SilentLeg.share` (never asks to receive audio, R-ME-20), sets local description
 10. Starts track poller (2s interval checks if screen track is still enabled)
 11. Returns SDP offer string
 
@@ -767,7 +768,7 @@ Gate lives in ONE place, `flutter_screen_capture.cc::BuildDesktopSourcesList`: i
 2. Wires `pc.onTrack` for remote screen video via `_handleRemoteVideoTrack()`
 3. Sets remote description
 4. Flushes pending ICE candidates
-5. Creates answer
+5. Creates the answer with `SilentLeg.share`: audio sections the sharer offers are answered `inactive`, since libwebrtc would play them past deafen and volume (R-ME-20)
 6. Sets preferred audio output device
 7. Returns SDP answer string
 
