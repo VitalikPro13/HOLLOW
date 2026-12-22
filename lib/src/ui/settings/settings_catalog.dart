@@ -82,17 +82,28 @@ class SettingsSearchEntry {
   /// A row only a device with an earpiece shows (`hasEarpieceProvider`).
   final bool phoneOnly;
 
+  /// A row only Dark and Light show: every other theme brings its own (#156).
+  final bool fixedThemeOnly;
+
   const SettingsSearchEntry(this.label, this.category, [this.keywords = ''])
       : ageGateSetting = false,
-        phoneOnly = false;
+        phoneOnly = false,
+        fixedThemeOnly = false;
 
   const SettingsSearchEntry.ageGate(this.label, this.category, [this.keywords = ''])
       : ageGateSetting = true,
-        phoneOnly = false;
+        phoneOnly = false,
+        fixedThemeOnly = false;
 
   const SettingsSearchEntry.phone(this.label, this.category, [this.keywords = ''])
       : ageGateSetting = false,
-        phoneOnly = true;
+        phoneOnly = true,
+        fixedThemeOnly = false;
+
+  const SettingsSearchEntry.fixedTheme(this.label, this.category, [this.keywords = ''])
+      : ageGateSetting = false,
+        phoneOnly = false,
+        fixedThemeOnly = true;
 
   bool matches(String query) {
     final q = query.toLowerCase();
@@ -131,8 +142,10 @@ const List<SettingsSearchEntry> kSettingsSearchIndex = [
   SettingsSearchEntry('Link another device', SettingsCategory.devices, 'link a device code sync new'),
   SettingsSearchEntry('Reset the device list', SettingsCategory.devices, 'ghost devices sign out'),
   SettingsSearchEntry('Sync check', SettingsCategory.devices, 'counts compare'),
-  SettingsSearchEntry('Theme', SettingsCategory.appearance, 'dark light mode'),
-  SettingsSearchEntry('Accent color', SettingsCategory.appearance, 'colour hue'),
+  SettingsSearchEntry('Theme', SettingsCategory.appearance, 'dark light mode colour color custom midnight plum forest ember harbor sand rose meadow'),
+  SettingsSearchEntry('New theme', SettingsCategory.appearance, 'custom colour color make edit palette background panels text accent'),
+  SettingsSearchEntry('Add from a code', SettingsCategory.appearance, 'theme code import paste share HT1'),
+  SettingsSearchEntry.fixedTheme('Accent color', SettingsCategory.appearance, 'colour hue'),
   SettingsSearchEntry('Background image', SettingsCategory.appearance, 'wallpaper'),
   SettingsSearchEntry('Darken', SettingsCategory.appearance, 'background image dim'),
   SettingsSearchEntry('Ambient light', SettingsCategory.appearance, 'ambient background glow'),

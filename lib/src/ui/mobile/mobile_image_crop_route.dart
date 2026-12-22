@@ -5,7 +5,7 @@ import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:hollow/src/core/providers/accent_color_provider.dart';
+import 'package:hollow/src/core/providers/custom_themes_provider.dart';
 import 'package:hollow/src/theme/hollow_colors.dart';
 import 'package:hollow/src/theme/hollow_spacing.dart';
 import 'package:hollow/src/theme/hollow_theme.dart';
@@ -292,10 +292,10 @@ class _MobileImageCropRouteState extends State<MobileImageCropRoute> {
   Widget build(BuildContext context) {
     // The crop canvas is a picture, black in both themes, so its controls
     // take the dark theme whatever the app's (the accent kept).
-    final hue = ProviderScope.containerOf(context, listen: false)
-        .read(accentHueProvider);
+    final media = ProviderScope.containerOf(context, listen: false)
+        .read(mediaThemeProvider);
     return Theme(
-      data: HollowThemeData.dark(accentHue: hue),
+      data: HollowThemeData.of(media, Brightness.dark, inkFromRoles: true),
       child: Builder(builder: _buildCanvas),
     );
   }

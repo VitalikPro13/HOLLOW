@@ -7,7 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/color_utils.dart';
 import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/models/overlay_look.dart';
-import 'package:hollow/src/core/providers/accent_color_provider.dart';
+import 'package:hollow/src/core/providers/custom_themes_provider.dart';
 import 'package:hollow/src/core/providers/avatar_provider.dart';
 import 'package:hollow/src/core/providers/overlay_settings_provider.dart';
 import 'package:hollow/src/core/providers/profile_anim_provider.dart';
@@ -220,7 +220,7 @@ class _OverlayLookEditorState extends ConsumerState<OverlayLookEditor> {
     final name = displayNameForPeer(profile, widget.master);
     // The colour OBS gets: the publisher reads the DARK theme at our accent,
     // whatever theme this window shows.
-    final obsTheme = HollowTheme.darkWithHue(ref.watch(accentHueProvider));
+    final obsTheme = ref.watch(mediaThemeProvider);
     final field = ref.watch(shownNameColorProvider(widget.master));
     final colour = _local
         ? namePaintFor(widget.master, obsTheme, field: field).color

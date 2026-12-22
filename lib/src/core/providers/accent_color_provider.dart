@@ -39,8 +39,12 @@ class AccentHueNotifier extends Notifier<double> {
     }
   }
 
+  /// Changes the hue on screen only, for each step of a drag; its end saves
+  /// it through [setHue].
+  void show(double hue) => state = hue % 360;
+
   Future<void> setHue(double hue) async {
-    state = hue % 360;
+    show(hue);
     try {
       await storage_api.saveSetting(key: _hueKey, value: state.toString());
     } catch (e) {

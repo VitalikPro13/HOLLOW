@@ -235,7 +235,7 @@ void main() {
       ]) {
         Color canvas(double darken) => _on(
             hollow.opaqueBackground
-                .withValues(alpha: HollowTheme.wallpaperDim(darken)),
+                .withValues(alpha: hollow.wallpaperDim(darken)),
             picture);
         test('$name theme over a $pictureName picture: muted tiers clear '
             '4.5:1 at full Darken, primary text at the lowest', () {

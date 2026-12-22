@@ -31,12 +31,16 @@ const double kSheetTallHeightFactor = 0.85;
 ///
 /// [maxHeightFactor] caps the WHOLE sheet, handle included, at that share of
 /// the screen height.
+///
+/// [dimBehind] is false only for a sheet of controls whose result shows on the
+/// page above it, which a scrim would hide.
 Future<T?> showHollowSheet<T>({
   required BuildContext context,
   required WidgetBuilder builder,
   bool scrollControlled = false,
   double? maxHeightFactor,
   bool handle = true,
+  bool dimBehind = true,
   bool isDismissible = true,
   bool enableDrag = true,
   bool useRootNavigator = false,
@@ -75,7 +79,7 @@ Future<T?> showHollowSheet<T>({
     // The surface is painted inside the builder from the sheet's own context,
     // so a theme change while the sheet is open repaints it too.
     backgroundColor: Colors.transparent,
-    barrierColor: hollow.scrim,
+    barrierColor: dimBehind ? hollow.scrim : Colors.transparent,
     isScrollControlled: scrollControlled,
     isDismissible: isDismissible,
     // The sheet's own drag would lose every pull that starts on scrolling

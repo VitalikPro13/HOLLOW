@@ -440,6 +440,9 @@ class AccentHueSliderRow extends StatelessWidget {
   final double thumbRadius;
   final ValueChanged<double> onChanged;
 
+  /// The drag's end, where a hue that is saved gets saved.
+  final ValueChanged<double>? onChangeEnd;
+
   const AccentHueSliderRow({
     super.key,
     required this.hue,
@@ -447,6 +450,7 @@ class AccentHueSliderRow extends StatelessWidget {
     required this.trackHeight,
     required this.thumbRadius,
     required this.onChanged,
+    this.onChangeEnd,
   });
 
   @override
@@ -471,6 +475,7 @@ class AccentHueSliderRow extends StatelessWidget {
           min: 0,
           max: 359,
           onChanged: onChanged,
+          onChangeEnd: onChangeEnd,
         ),
       ),
     );
