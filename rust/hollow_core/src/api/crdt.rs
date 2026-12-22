@@ -87,8 +87,9 @@ pub struct MemberFfi {
     pub labels: Vec<LabelFfi>,
 }
 
-/// Label info for FFI (Dart-visible). `access` labels gate channels and are
-/// assigned only by MANAGE_ROLES holders (never self-service).
+/// Label info for FFI (Dart-visible). A label of either kind can gate a channel:
+/// `access` ones are assigned only by MANAGE_ROLES holders, the rest by any member
+/// to itself.
 pub struct LabelFfi {
     pub label_id: String,
     pub name: String,

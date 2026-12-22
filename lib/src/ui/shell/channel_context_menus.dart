@@ -1,11 +1,13 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/fold_text.dart';
+import 'package:hollow/src/core/label_channels.dart';
 import 'package:hollow/src/core/models/channel_info.dart';
 import 'package:hollow/src/core/models/channel_layout.dart';
 import 'package:hollow/src/core/providers/channel_chat_provider.dart';
 import 'package:hollow/src/core/providers/channel_provider.dart';
 import 'package:hollow/src/core/providers/notification_provider.dart';
+import 'package:hollow/src/core/providers/server_provider.dart';
 import 'package:hollow/src/core/providers/unread_provider.dart';
 import 'package:hollow/src/rust/api/crdt.dart' as crdt_api;
 import 'package:hollow/src/ui/components/hollow_dialog.dart';
@@ -94,6 +96,8 @@ List<HollowMenuEntry> _channelTileEntries(
   final channel =
       menuRef.watch(channelListProvider)[fallback.channelId] ?? fallback;
   menuRef.watch(notificationSettingsProvider);
+  final labels =
+      menuRef.watch(serverLabelsProvider(serverId)).valueOrNull ?? const [];
   final notifier = ref.read(notificationSettingsProvider.notifier);
   final isMuted = notifier.channelOverride(serverId, channel.channelId) ==
       ChannelNotificationLevel.nothing;
@@ -130,7 +134,8 @@ List<HollowMenuEntry> _channelTileEntries(
       HollowMenuItem(
         icon: LucideIcons.eye,
         label: 'Visibility',
-        trailing: accessTrailing(channel.visibility, channel.visibilityLabels),
+        trailing: accessTrailing(
+            channel.visibility, channel.visibilityLabels, labels),
         submenu: _accessSubmenu(
           context: context,
           ref: ref,
@@ -143,7 +148,7 @@ List<HollowMenuEntry> _channelTileEntries(
         HollowMenuItem(
           icon: LucideIcons.messageSquare,
           label: 'Who can post',
-          trailing: accessTrailing(channel.posting, channel.postingLabels),
+          trailing: accessTrailing(channel.posting, channel.postingLabels, labels),
           submenu: _accessSubmenu(
             context: context,
             ref: ref,
@@ -188,9 +193,11 @@ void _markChannelRead(WidgetRef ref, String serverId, String channelId) {
       .markChannelSeen(serverId, channelId, latestId);
 }
 
-/// The short form beside a menu row: the tier, or how many labels gate it.
-String accessTrailing(String tier, List<String> labels) {
+/// The short form beside a menu row: the tier, or what kind of label gate it is.
+String accessTrailing(
+    String tier, List<String> labels, List<crdt_api.LabelFfi> all) {
   if (labels.isNotEmpty) {
+    if (gateIsOptIn(labels, all)) return 'Opt-in';
     return '${labels.length} label${labels.length == 1 ? '' : 's'}';
   }
   return switch (tier) {
@@ -233,9 +240,9 @@ List<HollowMenuEntry> _accessSubmenu({
     const HollowMenuDivider(),
     HollowMenuItem(
       icon: LucideIcons.tag,
-      label: gated ? 'Edit access labels' : 'Require access labels',
+      label: gated ? 'Edit labels' : 'Require labels',
       isChecked: gated,
-      onTap: () => _editAccessLabels(
+      onTap: () => _editGateLabels(
         context,
         ref: ref,
         serverId: serverId,
@@ -254,6 +261,7 @@ Future<void> _setAccessTier(
   required bool forVisibility,
   required String tier,
 }) async {
+  final host = Overlay.maybeOf(context, rootOverlay: true);
   final labels =
       forVisibility ? channel.visibilityLabels : channel.postingLabels;
   // Dropping a label gate WIDENS access, so it confirms first, like the
@@ -264,101 +272,71 @@ Future<void> _setAccessTier(
     if (!ok) return;
   }
 
-  // Optimistic FIRST: the setter only QUEUES a CRDT op, so a read back before
-  // it lands returns the old value and the sidebar, this menu and the settings
-  // editor disagree until something unrelated reloads the list.
+  await _writeGate(
+    host,
+    ref: ref,
+    serverId: serverId,
+    channel: channel,
+    gate: forVisibility ? AccessLabelGate.see : AccessLabelGate.post,
+    setting: GateSetting.tier(tier),
+  );
+}
+
+/// Optimistic FIRST: the setter only QUEUES a CRDT op, so a read back before it
+/// lands returns the old value and the sidebar, this menu and the settings
+/// editor disagree until something unrelated reloads the list. The menu's own
+/// context is gone once a dialog closed, so a failure shows on [host].
+Future<void> _writeGate(
+  OverlayState? host, {
+  required WidgetRef ref,
+  required String serverId,
+  required ChannelInfo channel,
+  required AccessLabelGate gate,
+  required GateSetting setting,
+}) async {
   final notifier = ref.read(channelListProvider.notifier);
   final previous = ref.read(channelListProvider)[channel.channelId];
-  notifier.updateChannel(
-    channel.channelId,
-    (ch) => forVisibility
-        ? ch.copyWith(visibility: tier, visibilityLabels: const [])
-        : ch.copyWith(posting: tier, postingLabels: const []),
-  );
-
+  notifier.updateChannel(channel.channelId, (ch) => setting.on(ch, gate));
   try {
-    if (forVisibility) {
-      await crdt_api.setChannelVisibility(
-        serverId: serverId,
-        channelId: channel.channelId,
-        visibility: tier,
-      );
-    } else {
-      await crdt_api.setChannelPosting(
-        serverId: serverId,
-        channelId: channel.channelId,
-        posting: tier,
-      );
-    }
+    await setting.write(
+        serverId: serverId, channelId: channel.channelId, gate: gate);
   } catch (_) {
     if (previous != null) {
       notifier.updateChannel(channel.channelId, (_) => previous);
     }
-    if (context.mounted) {
-      HollowToast.show(context, 'Could not update channel',
-          type: HollowToastType.error);
+    if (host != null && host.mounted) {
+      HollowToast.show(host.context, 'Could not update channel',
+          type: HollowToastType.error, overlayState: host);
     }
   }
 }
 
-Future<void> _editAccessLabels(
+Future<void> _editGateLabels(
   BuildContext context, {
   required WidgetRef ref,
   required String serverId,
   required ChannelInfo channel,
   required bool forVisibility,
 }) async {
-  final initial =
-      (forVisibility ? channel.visibilityLabels : channel.postingLabels)
-          .toSet();
+  final host = Overlay.maybeOf(context, rootOverlay: true);
+  final gate = forVisibility ? AccessLabelGate.see : AccessLabelGate.post;
   final picked = await showAccessLabelPicker(
     context: context,
     serverId: serverId,
-    gate: forVisibility ? AccessLabelGate.see : AccessLabelGate.post,
+    gate: gate,
     target: '#${channel.name}',
-    initial: initial,
+    initial: (forVisibility ? channel.visibilityLabels : channel.postingLabels)
+        .toSet(),
   );
   if (picked == null) return;
-
-  // A non-empty label gate implies the Admin+ tier, as the settings editor
-  // writes it.
-  final notifier = ref.read(channelListProvider.notifier);
-  final previous = ref.read(channelListProvider)[channel.channelId];
-  final labels = picked.toList();
-  notifier.updateChannel(
-    channel.channelId,
-    (ch) => forVisibility
-        ? ch.copyWith(
-            visibilityLabels: labels,
-            visibility: labels.isEmpty ? ch.visibility : 'admin')
-        : ch.copyWith(
-            postingLabels: labels,
-            posting: labels.isEmpty ? ch.posting : 'admin'),
+  await _writeGate(
+    host,
+    ref: ref,
+    serverId: serverId,
+    channel: channel,
+    gate: gate,
+    setting: picked,
   );
-
-  try {
-    if (forVisibility) {
-      await crdt_api.setChannelVisibilityLabels(
-        serverId: serverId,
-        channelId: channel.channelId,
-        labels: picked.toList(),
-      );
-    } else {
-      await crdt_api.setChannelPostingLabels(
-        serverId: serverId,
-        channelId: channel.channelId,
-        labels: picked.toList(),
-      );
-    }
-  } catch (_) {
-    if (previous != null) {
-      notifier.updateChannel(channel.channelId, (_) => previous);
-    }
-    if (context.mounted) {
-      HollowToast.show(context, 'Could not update channel',
-          type: HollowToastType.error);
-    }
-  }
 }
 
 /// What a tier is called wherever a person picks one.
@@ -368,7 +346,7 @@ String accessTierLabel(String tier) => switch (tier) {
       _ => 'Everyone',
     };
 
-/// Asks before a plain tier replaces a channel's access labels, which lets
+/// Asks before a plain tier replaces the labels on a channel's gate, which lets
 /// more people in. One wording for the desktop menu and the phone sheet.
 Future<bool> confirmClearLabelGate(
   BuildContext context, {
@@ -382,9 +360,8 @@ Future<bool> confirmClearLabelGate(
   final can = forVisibility ? 'can see' : 'can post in';
   return showHollowConfirm(
     context: context,
-    title: 'Drop the access labels?',
-    message: '$who $can #$channelName, not only people with its access '
-        'labels.',
+    title: 'Stop using labels here?',
+    message: '$who $can #$channelName, not only people with its labels.',
     confirmLabel: tier == 'everyone'
         ? 'Open to everyone'
         : 'Open to ${accessTierLabel(tier)}',

@@ -4,7 +4,6 @@ import 'package:hollow/src/core/models/channel_info.dart';
 import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/providers/channel_provider.dart';
 import 'package:hollow/src/core/providers/shell_tab.dart';
-import 'package:hollow/src/rust/api/crdt.dart' as crdt_api;
 import 'package:hollow/src/theme/hollow_spacing.dart';
 import 'package:hollow/src/ui/components/hollow_button.dart';
 import 'package:hollow/src/ui/components/hollow_dialog.dart';
@@ -14,7 +13,7 @@ import 'package:hollow/src/ui/settings/settings_kit.dart';
 import 'package:hollow/src/ui/components/hollow_chip.dart';
 
 /// What the category bulk-access dialog resolved to. `visLabels`/`postLabels`
-/// non-empty means Custom (label-gated) mode for that dimension.
+/// non-empty gates that dimension by label.
 class CategoryBulkAccess {
   final bool changeVisibility;
   final String visMode;
@@ -31,6 +30,12 @@ class CategoryBulkAccess {
     required this.postMode,
     required this.postLabels,
   });
+
+  GateSetting get see => _setting(visMode, visLabels);
+  GateSetting get post => _setting(postMode, postLabels);
+
+  static GateSetting _setting(String mode, List<String> labels) =>
+      labels.isEmpty ? GateSetting.tier(mode) : GateSetting.labels(labels);
 }
 
 /// Shows the bulk-access dialog for [channelIds] and applies the result to all
@@ -95,52 +100,18 @@ Future<void> applyCategoryBulkAccess({
     if (info == null) continue;
     final prev = info;
     try {
-      if (access.changeVisibility) {
-        if (access.visLabels.isNotEmpty) {
-          notifier.updateChannel(
-              id,
-              (ch) => ch.copyWith(
-                  visibilityLabels: access.visLabels, visibility: 'admin'));
-          await crdt_api.setChannelVisibilityLabels(
-            serverId: serverId,
-            channelId: id,
-            labels: access.visLabels,
-          );
-        } else {
-          notifier.updateChannel(
-              id,
-              (ch) => ch.copyWith(
-                  visibility: access.visMode, visibilityLabels: const []));
-          await crdt_api.setChannelVisibility(
-            serverId: serverId,
-            channelId: id,
-            visibility: access.visMode,
-          );
-        }
-      }
-      // Voice channels have no posting gate to set.
-      if (access.changePosting && info.channelType != ChannelType.voice) {
-        if (access.postLabels.isNotEmpty) {
-          notifier.updateChannel(
-              id,
-              (ch) => ch.copyWith(
-                  postingLabels: access.postLabels, posting: 'admin'));
-          await crdt_api.setChannelPostingLabels(
-            serverId: serverId,
-            channelId: id,
-            labels: access.postLabels,
-          );
-        } else {
-          notifier.updateChannel(
-              id,
-              (ch) => ch.copyWith(
-                  posting: access.postMode, postingLabels: const []));
-          await crdt_api.setChannelPosting(
-            serverId: serverId,
-            channelId: id,
-            posting: access.postMode,
-          );
-        }
+      for (final (change, gate, setting) in [
+        (access.changeVisibility, AccessLabelGate.see, access.see),
+        // Voice channels have no posting gate to set.
+        (
+          access.changePosting && info.channelType != ChannelType.voice,
+          AccessLabelGate.post,
+          access.post
+        ),
+      ]) {
+        if (!change) continue;
+        notifier.updateChannel(id, (ch) => setting.on(ch, gate));
+        await setting.write(serverId: serverId, channelId: id, gate: gate);
       }
     } catch (_) {
       notifier.updateChannel(id, (_) => prev);
@@ -287,14 +258,15 @@ class _CategoryBulkAccessDialogState extends State<_CategoryBulkAccessDialog>
       target: 'the channels in ${widget.categoryName}',
       initial: (forVisibility ? _visLabels : _postLabels).toSet(),
     );
-    if (picked == null || picked.isEmpty || !mounted) return;
+    if (picked == null || !mounted) return;
+    // With no label left the tier chip shows who that leaves: Admin+.
     setState(() {
       if (forVisibility) {
-        _visLabels = picked.toList();
-        _visMode = 'custom';
+        _visLabels = picked.labels;
+        _visMode = picked.tier;
       } else {
-        _postLabels = picked.toList();
-        _postMode = 'custom';
+        _postLabels = picked.labels;
+        _postMode = picked.tier;
       }
     });
   }

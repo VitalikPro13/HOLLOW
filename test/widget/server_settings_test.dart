@@ -323,6 +323,20 @@ void main() {
       expect(channelSummary(ch, labels: [patreon]), 'Patreon can see');
     });
 
+    test('a gate anyone can pick their way through says opt-in', () {
+      const games = crdt_api.LabelFfi(
+          labelId: 'g', name: 'Games', color: '#22C55E', access: false);
+      const staff = crdt_api.LabelFfi(
+          labelId: 's', name: 'Staff', color: '#EF4444', access: true);
+      final ch = plain.copyWith(
+          visibility: 'admin',
+          visibilityLabels: ['g', 's'],
+          posting: 'admin',
+          postingLabels: ['s']);
+      expect(channelSummary(ch, labels: [games, staff]),
+          '2 labels can see, opt-in · Staff can post');
+    });
+
     test('a voice channel ignores text-only settings', () {
       final ch = plain.copyWith(
           channelType: ChannelType.voice, posting: 'admin', mediaOnly: true);

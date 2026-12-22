@@ -5099,10 +5099,11 @@ pub(crate) async fn handle_label_op(
     crypto_store: &CryptoStore,
     crdt_store: &CrdtStore,
 ) -> bool {
-    // Self-assign/unassign: any member can toggle their own COSMETIC labels. Access
-    // labels (and unknown label ids) require MANAGE_ROLES even on yourself, because
-    // they gate channels and self-assignment would be privilege escalation. Shared
-    // rule with op_allowed via `can_self_toggle_label`, so the gates cannot drift.
+    // Self-assign/unassign: any member can toggle their own COSMETIC labels, also one
+    // on a channel's gate (staff made that channel opt-in). Access labels (and unknown
+    // label ids) require MANAGE_ROLES even on yourself: having one is staff's word on
+    // who gets in, so self-assignment would be privilege escalation. Shared rule with
+    // op_allowed via `can_self_toggle_label`, so the gates cannot drift.
     let is_self_toggle = match &payload {
         CrdtPayload::LabelAssigned { label_id, peer_id }
         | CrdtPayload::LabelUnassigned { label_id, peer_id } => server_states

@@ -1,11 +1,12 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/friendly_error.dart';
+import 'package:hollow/src/core/label_channels.dart';
 import 'package:hollow/src/core/models/channel_info.dart';
 import 'package:hollow/src/core/providers/channel_chat_provider.dart';
 import 'package:hollow/src/core/providers/notification_provider.dart';
+import 'package:hollow/src/core/providers/server_provider.dart';
 import 'package:hollow/src/core/providers/unread_provider.dart';
-import 'package:hollow/src/rust/api/crdt.dart' as crdt_api;
 import 'package:hollow/src/theme/hollow_spacing.dart';
 import 'package:hollow/src/theme/hollow_theme.dart';
 import 'package:hollow/src/theme/hollow_typography.dart';
@@ -72,19 +73,14 @@ class _ChannelActionsSheet extends ConsumerStatefulWidget {
 
 class _ChannelActionsSheetState extends ConsumerState<_ChannelActionsSheet> {
   _SheetView _view = _SheetView.actions;
-  late String _visibility;
-  late String _posting;
-  late List<String> _visibilityLabels;
-  late List<String> _postingLabels;
 
-  @override
-  void initState() {
-    super.initState();
-    _visibility = widget.channel.visibility;
-    _posting = widget.channel.posting;
-    _visibilityLabels = List.of(widget.channel.visibilityLabels);
-    _postingLabels = List.of(widget.channel.postingLabels);
-  }
+  /// The channel with the gates this sheet has written, ahead of a reload.
+  late ChannelInfo _channel = widget.channel;
+
+  ({String tier, List<String> labels}) _gate(AccessLabelGate gate) =>
+      gate == AccessLabelGate.see
+          ? (tier: _channel.visibility, labels: _channel.visibilityLabels)
+          : (tier: _channel.posting, labels: _channel.postingLabels);
 
   BuildContext get _host => widget.hostContext;
 
@@ -99,14 +95,10 @@ class _ChannelActionsSheetState extends ConsumerState<_ChannelActionsSheet> {
             curve: HollowCurves.enter,
             child: switch (_view) {
               _SheetView.actions => _buildActionsView(),
-              _SheetView.visibility => _buildAccessView(
-                  'Visibility', _visibility, _setVisibility,
-                  gateLabels: _visibilityLabels,
-                  onCustom: () => _editGateLabels(forVisibility: true)),
-              _SheetView.posting => _buildAccessView(
-                  'Who can post', _posting, _setPosting,
-                  gateLabels: _postingLabels,
-                  onCustom: () => _editGateLabels(forVisibility: false)),
+              _SheetView.visibility =>
+                _buildAccessView('Visibility', AccessLabelGate.see),
+              _SheetView.posting =>
+                _buildAccessView('Who can post', AccessLabelGate.post),
             },
           ),
           const SizedBox(height: HollowSpacing.sm),
@@ -138,9 +130,13 @@ class _ChannelActionsSheetState extends ConsumerState<_ChannelActionsSheet> {
         onTap();
       });
 
-  String _accessSummary(String tier, List<String> labels) => labels.isNotEmpty
-      ? '${labels.length} label${labels.length == 1 ? '' : 's'}'
-      : accessTierLabel(tier);
+  String _accessSummary(AccessLabelGate gate) {
+    final (:tier, :labels) = _gate(gate);
+    if (labels.isEmpty) return accessTierLabel(tier);
+    final all = ref.watch(serverLabelsProvider(widget.serverId)).valueOrNull;
+    if (gateIsOptIn(labels, all ?? const [])) return 'Opt-in';
+    return '${labels.length} label${labels.length == 1 ? '' : 's'}';
+  }
 
   Widget _buildActionsView() {
     final channel = widget.channel;
@@ -181,14 +177,14 @@ class _ChannelActionsSheetState extends ConsumerState<_ChannelActionsSheet> {
             LucideIcons.eye,
             'Visibility',
             () => setState(() => _view = _SheetView.visibility),
-            trailing: _accessSummary(_visibility, _visibilityLabels),
+            trailing: _accessSummary(AccessLabelGate.see),
           ),
           if (!isVoice)
             _row(
               LucideIcons.messageSquare,
               'Who can post',
               () => setState(() => _view = _SheetView.posting),
-              trailing: _accessSummary(_posting, _postingLabels),
+              trailing: _accessSummary(AccessLabelGate.post),
             ),
           _closingRow(LucideIcons.userPlus, 'Temporary access', () {
             showChannelGrantsDialog(
@@ -225,15 +221,10 @@ class _ChannelActionsSheetState extends ConsumerState<_ChannelActionsSheet> {
     if (deleted) onChanged?.call();
   }
 
-  Widget _buildAccessView(
-    String title,
-    String currentValue,
-    void Function(String) onSelect, {
-    required List<String> gateLabels,
-    required VoidCallback onCustom,
-  }) {
+  Widget _buildAccessView(String title, AccessLabelGate gate) {
     final hollow = HollowTheme.of(context);
-    final gated = gateLabels.isNotEmpty;
+    final current = _gate(gate);
+    final gated = current.labels.isNotEmpty;
     // A label gate outranks the tier, so no tier reads as chosen while one is
     // set.
     Widget option(String label, bool selected, VoidCallback onTap) =>
@@ -276,60 +267,54 @@ class _ChannelActionsSheetState extends ConsumerState<_ChannelActionsSheet> {
           ),
         ),
         for (final tier in const ['everyone', 'moderator', 'admin'])
-          option(accessTierLabel(tier), !gated && currentValue == tier,
-              () => onSelect(tier)),
+          option(accessTierLabel(tier), !gated && current.tier == tier,
+              () => _setTier(gate, tier)),
         option(
-          gated
-              ? 'Edit access labels (${gateLabels.length})'
-              : 'Require access labels',
+          gated ? 'Edit labels (${current.labels.length})' : 'Require labels',
           gated,
-          onCustom,
+          () => _editGateLabels(gate),
         ),
       ],
     );
   }
 
-  /// Opens the access-label picker for this channel. Setting labels stamps the
-  /// tier to Admin and above Rust-side.
-  Future<void> _editGateLabels({required bool forVisibility}) async {
-    final initial = forVisibility ? _visibilityLabels : _postingLabels;
+  /// Opens the label picker for one of this channel's gates.
+  Future<void> _editGateLabels(AccessLabelGate gate) async {
     final picked = await showAccessLabelPicker(
       context: context,
       serverId: widget.serverId,
-      gate: forVisibility ? AccessLabelGate.see : AccessLabelGate.post,
+      gate: gate,
       target: '#${widget.channel.name}',
-      initial: initial.toSet(),
+      initial: _gate(gate).labels.toSet(),
     );
     if (picked == null || !mounted) return;
-    final labels = picked.toList();
+    await _writeGate(gate, picked);
+  }
+
+  Future<void> _setTier(AccessLabelGate gate, String tier) async {
+    // A plain tier clears any label gate; Rust authors that op too.
+    if (_gate(gate).labels.isNotEmpty &&
+        !await confirmClearLabelGate(context,
+            channelName: widget.channel.name,
+            tier: tier,
+            forVisibility: gate == AccessLabelGate.see)) {
+      return;
+    }
+    await _writeGate(gate, GateSetting.tier(tier));
+  }
+
+  Future<void> _writeGate(AccessLabelGate gate, GateSetting setting) async {
     try {
-      if (forVisibility) {
-        await crdt_api.setChannelVisibilityLabels(
+      await setting.write(
           serverId: widget.serverId,
           channelId: widget.channel.channelId,
-          labels: labels,
-        );
-      } else {
-        await crdt_api.setChannelPostingLabels(
-          serverId: widget.serverId,
-          channelId: widget.channel.channelId,
-          labels: labels,
-        );
-      }
+          gate: gate);
     } catch (e) {
       _failed(e);
       return;
     }
     if (!mounted) return;
-    setState(() {
-      if (forVisibility) {
-        _visibilityLabels = labels;
-        if (labels.isNotEmpty) _visibility = 'admin';
-      } else {
-        _postingLabels = labels;
-        if (labels.isNotEmpty) _posting = 'admin';
-      }
-    });
+    setState(() => _channel = setting.on(_channel, gate));
     widget.onChanged?.call();
   }
 
@@ -339,58 +324,5 @@ class _ChannelActionsSheetState extends ConsumerState<_ChannelActionsSheet> {
           context, friendlyError(e, fallback: "Couldn't update the channel"),
           type: HollowToastType.error);
     }
-  }
-
-  Future<void> _setVisibility(String value) async {
-    // A plain tier clears any label gate; Rust authors that op too.
-    if (_visibilityLabels.isNotEmpty &&
-        !await confirmClearLabelGate(context,
-            channelName: widget.channel.name,
-            tier: value,
-            forVisibility: true)) {
-      return;
-    }
-    try {
-      await crdt_api.setChannelVisibility(
-        serverId: widget.serverId,
-        channelId: widget.channel.channelId,
-        visibility: value,
-      );
-    } catch (e) {
-      _failed(e);
-      return;
-    }
-    if (!mounted) return;
-    setState(() {
-      _visibility = value;
-      _visibilityLabels = const [];
-    });
-    widget.onChanged?.call();
-  }
-
-  Future<void> _setPosting(String value) async {
-    if (_postingLabels.isNotEmpty &&
-        !await confirmClearLabelGate(context,
-            channelName: widget.channel.name,
-            tier: value,
-            forVisibility: false)) {
-      return;
-    }
-    try {
-      await crdt_api.setChannelPosting(
-        serverId: widget.serverId,
-        channelId: widget.channel.channelId,
-        posting: value,
-      );
-    } catch (e) {
-      _failed(e);
-      return;
-    }
-    if (!mounted) return;
-    setState(() {
-      _posting = value;
-      _postingLabels = const [];
-    });
-    widget.onChanged?.call();
   }
 }

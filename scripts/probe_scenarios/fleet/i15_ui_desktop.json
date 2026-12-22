@@ -1037,7 +1037,7 @@
   {
    "peer": "a",
    "op": "tap",
-   "target": "menu > text:Require access labels",
+   "target": "menu > text:Require labels",
    "index": 0
   },
   {
