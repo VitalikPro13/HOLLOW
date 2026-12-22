@@ -154,6 +154,18 @@ class Helper {
     });
   }
 
+  /// Hollow, Android only: whether a VP8 track of this size and rate is
+  /// encoded in HARDWARE, judged on the encoder libwebrtc itself would take.
+  /// False below Android 10.
+  static Future<bool> hardwareVp8Encodes(
+          {required int width, required int height, required int fps}) async =>
+      await WebRTC.invokeMethod('hollowHardwareVp8Encodes', <String, dynamic>{
+        'width': width,
+        'height': height,
+        'fps': fps,
+      }) ==
+      true;
+
   /// Enable or disable speakerphone
   /// for iOS/Android only
   static Future<void> setSpeakerphoneOn(bool enable) =>

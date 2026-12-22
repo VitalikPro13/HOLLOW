@@ -220,6 +220,12 @@ public class OrientationAwareScreenCapturer implements VideoCapturer, VideoSink 
                 handler.postDelayed(new Runnable() {
                     @Override
                     public void run() {
+                        // Hollow fork: the capture's thread ends with the share,
+                        // and a call posted to an ended thread waits forever.
+                        // Teardown runs on this (main) thread too.
+                        if (stopping || isDisposed) {
+                            return;
+                        }
                         ThreadUtils.invokeAtFrontUninterruptibly(surfaceTextureHelper.getHandler(), new Runnable() {
                             @Override
                             public void run() {

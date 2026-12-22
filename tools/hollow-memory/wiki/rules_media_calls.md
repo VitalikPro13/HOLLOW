@@ -1015,6 +1015,24 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   Wiki `rust_voice_handler` engine layer selection, `services_voice_webrtc` capping.
 - A phone's share cap fits long side to long side (`scaleDownFor(anyOrientation:)`): the
   capture turns with the phone; a box applied as given squeezed a sideways phone to 45%.
+- A phone's share rate comes from `PhoneShareRate.pick` (`share_frame_rate.dart`), never a
+  constant: 60 fps only on an Android whose own libwebrtc would encode VP8 1080x1920 at 60 in
+  HARDWARE, else 30 (Android below 10, any error, no answer in 2 s, iPhone). Software asked for 60
+  sends fewer frames than asked for 30 (18 against 21 on a Pixel 8 Pro). The native question
+  (`hollowHardwareVp8Encodes`) runs libwebrtc's `HardwareVideoEncoderFactory` and reads which codec
+  it took: never list codecs with our own rule, the two would drift apart. The answer is only a
+  promise (libwebrtc falls back to libvpx when the hardware fails), so every outgoing leg of a
+  phone above 30 watches its own stats (`SoftwareEncoderWatch`: 3 readings in a row that encoded
+  frames) and `onSoftwareEncoder` drops the WHOLE share to 30 with the 30 fps bitrate cap, until it
+  ends. The provider moves its fps field first, then `limitFps` on every leg (direct, ingest, DM),
+  so later legs and re-offers start at 30; nothing raises a limit. Judge the encoder NAME before
+  `powerEfficientEncoder`: a simulcast leg names all active layers' encoders on each layer and
+  is efficient when ONE of them is. Computers are never lowered (they encode 60 in software).
+  `HOLLOW_SHARE_START_FPS` (dart-define, test builds) forces the start. `test/share_frame_rate_test.dart`.
+- Android's share capture thread (`SurfaceTextureHelper`) is disposed by `removeVideoCapturer`
+  after the capture stopped, like the camera's; until Dec 22, 2026 each share left one behind.
+  Nothing may post to it later and WAIT: `invokeAtFrontUninterruptibly` on an ended thread never
+  returns (the capturer's 700 ms delayed resize checks `stopping`/`isDisposed` first).
 - A watched share leg that is connected and fed but shows nothing is BLIND (`ShareBlindLeg`,
   `share_blind_leg.dart`): bytes on the pairs beyond its audio while the video receiver counts no
   packet, or frames that arrive and never decode, as a RATE within one 8 s window (a window short of
