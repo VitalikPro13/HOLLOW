@@ -554,11 +554,98 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
   DateTime? _sframeKeylessAskedAt;
   int _sframeKeylessTicks = 0;
 
-  /// Whether a channel is cryptographically isolated in its own MLS subgroup:
-  /// restricted visibility. Mirrors Rust `channel_uses_subgroup`;
-  /// such a channel's SFrame key comes ONLY from its subgroup.
-  bool _channelUsesSubgroup(String channelId) =>
-      ref.read(channelListProvider)[channelId]?.usesSubgroup ?? false;
+  _RoomKeying? _roomKeying;
+
+  /// Whether [channelId] is restricted, so only its own MLS subgroup's key may
+  /// seal it. Asked of the node by server id: the channel list on screen is
+  /// often another server's (HOL-SEC-316). A room nobody can look up counts as
+  /// restricted, since the server-wide key opens it to every member.
+  Future<bool> _roomHasOwnGroup(String serverId, String channelId) async {
+    // A meeting is one group and in no channel list.
+    if (serverId.startsWith('conf:')) return false;
+    try {
+      final channels = await ChannelListNotifier.fetchChannels(serverId);
+      return channels[channelId]?.usesSubgroup ?? true;
+    } catch (_) {
+      return true;
+    }
+  }
+
+  /// Puts the newest key of the current room's own group on its cryptors, or
+  /// leaves them as they are while we hold none. [force] sets it again even
+  /// when it is already on.
+  ///
+  /// One pass at a time: a call meanwhile makes that pass look again, so an
+  /// answer from before a restriction never lands after it.
+  Future<void> _keyRoom({bool force = false}) {
+    final svc = _service;
+    if (svc == null || !state.isInVoiceChannel) return Future.value();
+    var keying = _roomKeying;
+    if (keying == null || !identical(keying.service, svc)) {
+      keying = _roomKeying = _RoomKeying(svc);
+    }
+    if (force) keying.applied = null;
+    keying.again = true;
+    return keying.pass ??= _runKeyRoom(keying);
+  }
+
+  Future<void> _runKeyRoom(_RoomKeying keying) async {
+    final svc = keying.service;
+    try {
+      while (keying.again) {
+        keying.again = false;
+        final sid = state.currentServerId, cid = state.currentChannelId;
+        if (sid == null || cid == null) return;
+        final own = _sframeCacheKey(sid, cid);
+        final ownGroup = await _roomHasOwnGroup(sid, cid);
+        if (!identical(_service, svc)) return;
+        if (keying.again ||
+            state.currentServerId != sid ||
+            state.currentChannelId != cid) {
+          continue;
+        }
+        // The subgroup went with the restriction; a later one starts afresh.
+        if (!ownGroup) _sframeKeys.remove(own);
+        final held = _sframeKeys[ownGroup ? own : _sframeCacheKey(sid, null)];
+        keying.missing = held == null;
+        if (held == null) {
+          debugPrint('[HOLLOW-VC] No key of its own yet for $cid, waiting');
+          if (_sframeKeylessTimer == null) _armSframeKeylessWatchdog();
+          continue;
+        }
+        if (identical(keying.applied, held.key)) continue;
+        debugPrint('[HOLLOW-VC] SFrame key epoch=${held.epoch} '
+            '(${ownGroup ? "subgroup $cid" : "server group"})');
+        try {
+          await svc.setSframeKey(held.epoch, Uint8List.fromList(held.key));
+        } catch (e) {
+          // Never the caller's: a join still dials, a newer key still lands.
+          debugPrint('[HOLLOW-VC] Setting the room key failed: $e');
+          keying
+            ..applied = null
+            ..missing = true;
+          if (_sframeKeylessTimer == null) _armSframeKeylessWatchdog();
+          continue;
+        }
+        // Before the audio starts there is nothing to key.
+        if (svc.frameCryptor?.isEnabled == true) keying.applied = held.key;
+      }
+    } finally {
+      // In step with the loop's last look: a call from here on starts a pass.
+      keying.pass = null;
+    }
+  }
+
+  /// The channels, labels or roles of [serverId] moved: the room we sit in may
+  /// have become restricted, or open to everyone.
+  Future<void> onServerAccessChanged(String serverId) async {
+    if (state.currentServerId != serverId || _service == null) return;
+    final before = _roomKeying?.applied;
+    await _keyRoom();
+    if (!identical(_roomKeying?.applied, before)) await _sealShareLegs();
+    // No new epoch announces a group we already hold, or one we never joined.
+    if (_roomKeying?.missing == true) _sframeHealRust('', escalate: false);
+  }
 
   /// Shared screen capture stream (captured once, shared across outgoing PCs).
   /// Every write is announced through [ShareCapture.noteOwnShare].
@@ -1266,18 +1353,8 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       });
     }
 
-    // Apply cached SFrame key. A RESTRICTED channel uses ONLY its subgroup key,
-    // never the server-group key, which would defeat the cryptographic isolation.
-    final usesSubgroup = _channelUsesSubgroup(channelId);
-    final cached = _sframeKeys[_sframeCacheKey(serverId, channelId)] ??
-        (usesSubgroup ? null : _sframeKeys[_sframeCacheKey(serverId, null)]);
-    if (cached != null) {
-      debugPrint('[HOLLOW-VC] Applying cached SFrame key (epoch=${cached.epoch}) to new service');
-      await svc.setSframeKey(cached.epoch, Uint8List.fromList(cached.key));
-    } else if (usesSubgroup) {
-      // Not delivered yet: MlsEpochChanged(channelId) rotates it in later.
-      debugPrint('[HOLLOW-VC] Restricted channel $channelId — awaiting subgroup SFrame key');
-    }
+    // A key not delivered yet is rotated in by its MlsEpochChanged.
+    await _keyRoom();
 
     // Each dial is a full PC bring-up, so re-check between them rather than
     // build a mesh into a channel we've left. Self-skip covers BOTH id forms:
@@ -1809,16 +1886,22 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     if (_service == null || !state.isInVoiceChannel || _leaving) return;
 
     if (!state.isCameraOn) {
-      final stream = await _service!.startCamera();
+      final svc = _service!;
+      final stream = await svc.startCamera();
       if (stream == null) return;
 
-      _localCameraRenderer = RTCVideoRenderer();
-      await _localCameraRenderer!.initialize();
-      _localCameraRenderer!.srcObject = stream;
+      final renderer = RTCVideoRenderer();
+      await renderer.initialize();
+      // Left meanwhile: the teardown closed the camera and knows no renderer.
+      if (_leaving || _teardownInFlight != null || !identical(_service, svc)) {
+        await renderer.dispose();
+        return;
+      }
+      _localCameraRenderer = renderer..srcObject = stream;
 
       state = state.copyWith(
         isCameraOn: true,
-        isFrontCamera: _service!.useFrontCamera,
+        isFrontCamera: svc.useFrontCamera,
       );
       // After startCamera: a failed camera must not sound like it turned on.
       SoundService.instance.play(HollowSound.toggle, duringCall: true);
@@ -5224,25 +5307,16 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     if (state.currentServerId != serverId) return;
     if (!state.isInVoiceChannel || _service == null) return;
 
-    // Only apply a key that belongs to the channel we're in: a subgroup key must
-    // match the current channel; the server-group key applies to unrestricted ones.
     if (channelId != null && state.currentChannelId != channelId) return;
-    // A SERVER-GROUP epoch change must never clobber a restricted channel's
-    // SUBGROUP key: that would re-key this VC onto material every non-qualifying
-    // member holds.
-    if (channelId == null &&
-        state.currentChannelId != null &&
-        _channelUsesSubgroup(state.currentChannelId!)) {
-      return;
-    }
 
-    debugPrint('[HOLLOW-VC] MLS epoch changed: $epoch '
-        '(${channelId == null ? "server group" : "subgroup $channelId"}) '
-        '— rotating SFrame key');
-    await _service!.setSframeKey(epoch, sframeKey);
+    // Which group's key goes on is the room's own matter, never this event's.
+    await _keyRoom();
+    await _sealShareLegs();
+  }
 
-    // A share started before the FIRST key has no cryptors yet - enable them
-    // now (idempotent; rotateKey already re-indexed existing share cryptors).
+  /// A share started before the FIRST key has no cryptors yet: enables them
+  /// (idempotent; rotateKey already re-indexed existing share cryptors).
+  Future<void> _sealShareLegs() async {
     final fc = _service?.frameCryptor;
     if (fc != null && fc.isEnabled) {
       // Copies: a leg added or removed during these awaits would throw under
@@ -5370,7 +5444,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
         Timer.periodic(const Duration(seconds: 5), (_) => _sframeKeylessTick());
   }
 
-  /// A voice is still silent for want of a room key. The watchdog asks every
+  /// A voice is still silent for want of any room key. The watchdog asks every
   /// 5 s after a join; once it has stopped, this asks twice a minute.
   void _onVoiceKeyless() {
     final now = DateTime.now();
@@ -5391,7 +5465,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       _sframeKeylessTimer = null;
       return;
     }
-    if (svc.frameCryptor?.isEnabled == true) {
+    if (svc.frameCryptor?.isEnabled == true && _roomKeying?.missing != true) {
       // First key landed — the cryptor-state heal ladder owns recovery now.
       _sframeKeylessTimer?.cancel();
       _sframeKeylessTimer = null;
@@ -5399,16 +5473,24 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     }
     _sframeKeylessTicks++;
     if (_sframeKeylessTicks > 24) {
-      // ~2 min without a key: stop nagging, a later epoch change still applies.
-      _sframeKeylessTimer?.cancel();
-      _sframeKeylessTimer = null;
-      return;
+      // ~2 min without a key: [_onVoiceKeyless] goes on for the voices waiting.
+      if (svc.frameCryptor?.isEnabled != true) {
+        _sframeKeylessTimer?.cancel();
+        _sframeKeylessTimer = null;
+        return;
+      }
+      // On an earlier key every voice has its decryptor, so none of them asks,
+      // while whoever moved on is not heard and does not hear us.
+      if (_sframeKeylessTicks % 6 != 0) return;
     }
     debugPrint('[HOLLOW-VC] SFrame keyless after join '
         '(tick $_sframeKeylessTicks) — nudging Rust for the group key');
     // Rust's group-less heal branch re-requests the MLS bootstrap; peerId unused.
     _sframeHealRust('', escalate: false);
   }
+
+  @visibleForTesting
+  void debugSframeKeylessTick() => _sframeKeylessTick();
 
   Future<void> _sframeHealTick() async {
     if (!state.isInVoiceChannel || _service == null) {
@@ -5476,16 +5558,9 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
 
   /// Heal step 1: re-apply the cached key and rebind the peer's receiver cryptors.
   Future<void> _sframeHealReapply(String peerId) async {
-    final sid = state.currentServerId;
-    final cid = state.currentChannelId;
     final svc = _service;
-    if (sid == null || cid == null || svc == null) return;
-    final usesSubgroup = _channelUsesSubgroup(cid);
-    final cached = _sframeKeys[_sframeCacheKey(sid, cid)] ??
-        (usesSubgroup ? null : _sframeKeys[_sframeCacheKey(sid, null)]);
-    if (cached != null) {
-      await svc.setSframeKey(cached.epoch, Uint8List.fromList(cached.key));
-    }
+    if (!state.isInVoiceChannel || svc == null) return;
+    await _keyRoom(force: true);
     await svc.rebindReceiversFor(peerId);
     // Share-PC cryptors live under 'screen:$peerId' and 'ingest:$peerId',
     // which the voice rebind above cannot reach (setKeyIndexForPeer prefix-matches '$peerId:').
@@ -5665,6 +5740,23 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       return ownsLeg == null;
     }
   }
+}
+
+/// Which key one room's service runs on; it goes with the service.
+class _RoomKeying {
+  _RoomKeying(this.service);
+  final VoiceChannelService service;
+
+  /// The pass under way, and whether it must look again before it ends.
+  Future<void>? pass;
+  bool again = false;
+
+  /// The held key last set on [service].
+  Uint8List? applied;
+
+  /// The newest key of the room's own group is not on [service], for want of
+  /// one or because setting it failed, whatever [service] runs on.
+  bool missing = false;
 }
 
 final voiceChannelProvider =

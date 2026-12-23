@@ -42,6 +42,13 @@ Audio quality settings: `opusBitrate` (default 32000), `opusStereo` (default fal
 
 If audio capture fails, the service proceeds without local audio (user can still hear others).
 
+A native step can outlast its room (a microphone prompt nobody answered over a leave). `_sessionGen` moves with
+every `closeAll()`: each step of `startAudio`, the camera start and the camera switch checks it, `_capture(gen, ...)`
+frees a capture that lands too late, and nothing later opens a device or starts the level poll. A connection still
+being made is dropped when the room was left or its peer left (`_createPeerConnection` answers null, `_departures`);
+a peer who is back before that dial ended is dialled once more (`_dial`, the ONE way to offer a leg: join and
+rebuild). `setSframeKey` walks a COPY of the legs, since legs land and close under its awaits. `test/vc_build_race_test.dart`.
+
 `VoiceChannelService.closeAll()` tears down everything:
 1. Cancels VAD timer
 2. Stops and disposes local video stream (no renegotiation -- closing everything)
@@ -966,7 +973,7 @@ Wraps flutter_webrtc's `FrameCryptor` + `KeyProvider` APIs for SFrame encryption
 
 `setSharedKey(index, key)`: Sets shared key for all participants (server voice channels). SECURITY: zeros key bytes after setting.
 
-`rotateKey(newIndex, newKey)`: Sets new shared key and updates key index on ALL active sender and receiver cryptors. Also updates `currentKeyIndex` field. Used by `setSframeKey()` on MLS epoch change.
+`rotateKey(newIndex, newKey)`: Sets new shared key and updates key index on ALL active sender and receiver cryptors. Also updates `currentKeyIndex` field. Used by `setSframeKey()` on MLS epoch change. A key native refuses throws and leaves `currentKeyIndex` where it was; one cryptor that will not move is logged and holds back neither the others nor the retirement of the old key.
 
 **`isEnabled` = "key material present" (0.8.6, issue #27):** `setKey`/`setSharedKey`/`rotateKey` all set `_enabled = true`. Every VC enable path gates on `isEnabled` — historically ONLY `enableForSender` set the flag, so server-VC SFrame never engaged at all until the unguarded screen-share enable flipped it on the SHARER's side only; the next MLS epoch change then made the sharer encrypt while the watcher had no decryptor (ciphertext → Opus decoder = the issue #27 garbage audio). Enables must stay SYMMETRIC across peers — never add an unguarded enable that flips shared state one-sided. See memory `project_sframe_heal_ladder`.
 

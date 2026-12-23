@@ -298,7 +298,14 @@ class FrameCryptorService {
         if (_keyProvider == null) return;
         final previous = currentKeyIndex;
         currentKeyIndex = newIndex;
-        await _keyProvider!.setSharedKey(key: newKey, index: newIndex);
+        try {
+          await _keyProvider!.setSharedKey(key: newKey, index: newIndex);
+        } catch (_) {
+          // The slot may be empty or retired: a cryptor made on it now would
+          // seal for nobody.
+          currentKeyIndex = previous;
+          rethrow;
+        }
         _keyedSlots.add(newIndex);
         // CRITICAL: key material present means cryptors may be created. This
         // flag was historically only set in enableForSender while every VC
@@ -306,11 +313,17 @@ class FrameCryptorService {
         // a screen share flipped it on ONE side, and the first epoch change then
         // made that side encrypt while the other had no decryptor (issue #27).
         _enabled = true;
-        for (final cryptor in _senderCryptors.values) {
-          await cryptor.setKeyIndex(newIndex);
-        }
-        for (final cryptor in _receiverCryptors.values) {
-          await cryptor.setKeyIndex(newIndex);
+        for (final cryptor in [
+          ..._senderCryptors.values,
+          ..._receiverCryptors.values,
+        ]) {
+          // One that will not move must not keep the others on the old key,
+          // nor that key from retiring.
+          try {
+            await cryptor.setKeyIndex(newIndex);
+          } catch (e) {
+            _fcLog('[HOLLOW-SFRAME] A cryptor stayed on its old key: $e');
+          }
         }
         if (previous != newIndex && _keyedSlots.contains(previous)) {
           late final Timer timer;

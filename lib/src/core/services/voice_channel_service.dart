@@ -473,6 +473,7 @@ class VoiceChannelService {
   // Lifecycle
 
   Future<void> startAudio(String serverId, String channelId) async {
+    final gen = _sessionGen;
     _serverId = serverId;
     _channelId = channelId;
     _aloneMeterOff = false;
@@ -482,9 +483,14 @@ class VoiceChannelService {
         ? (_localAudioSettled = Completer<void>())
         : _localAudioSettled;
 
-    frameCryptor = FrameCryptorService(factory: debugCryptorFactory);
-    await frameCryptor!.init(sharedKey: true);
-    frameCryptor!.onCryptorStateChanged = (participantId, kind, isReceiver, state) {
+    final cryptor =
+        frameCryptor = FrameCryptorService(factory: debugCryptorFactory);
+    await cryptor.init(sharedKey: true);
+    if (gen != _sessionGen) {
+      await cryptor.dispose();
+      return;
+    }
+    cryptor.onCryptorStateChanged = (participantId, kind, isReceiver, state) {
       // Screen-share cryptors use participant 'screen:$peerId' (or, for our
       // ingest to a forwarder, 'ingest:$peerId') - collapse to the mesh peer
       // so the heal ladder tracks one entry per peer.
@@ -507,6 +513,7 @@ class VoiceChannelService {
     // Send the chain's settings and decide the WebRTC-NS fallback BEFORE
     // building constraints (see the matching note in voice_service.dart).
     await _syncVoiceChain();
+    if (gen != _sessionGen) return;
     final audioConstraints = <String, dynamic>{
       'echoCancellation': true,
       // WebRTC NS off while the chain suppresses (unless fallback re-armed).
@@ -535,14 +542,17 @@ class VoiceChannelService {
     } catch (e) {
       _vcLog('[HOLLOW-VC] Overlay listening handover failed: $e');
     }
+    if (gen != _sessionGen) return;
 
     try {
-      _localAudioStream = await navigator.mediaDevices.getUserMedia({
+      final stream = await _capture(gen, {
         'audio': audioConstraints,
         'video': false,
       });
+      if (stream == null) return;
+      _localAudioStream = stream;
       _capturedAudioInputDeviceId = preferredAudioInputDeviceId;
-      final tracks = _localAudioStream!.getAudioTracks();
+      final tracks = stream.getAudioTracks();
       _vcLog('[HOLLOW-VC] Got local audio, tracks=${tracks.length}');
       // A join muted before the mic opened starts with its track off.
       if (_isMuted) {
@@ -566,16 +576,30 @@ class VoiceChannelService {
       _vcLog('[HOLLOW-VC] Failed to capture audio: $e');
       // Proceed without audio — user can still hear others.
     }
+    if (gen != _sessionGen) return;
     if (!micSettled.isCompleted) micSettled.complete();
 
     if (preferredAudioOutputDeviceId != null) {
       try {
         await Helper.selectAudioOutput(preferredAudioOutputDeviceId!);
       } catch (_) {}
+      if (gen != _sessionGen) return;
     }
 
     _startVadTimer();
     unawaited(_reconcileAloneMeter());
+  }
+
+  /// getUserMedia for session [gen]. A native prompt can outlast its room, and
+  /// nothing else knows of a capture that lands after [closeAll]: it is freed
+  /// here, and the answer is null.
+  Future<MediaStream?> _capture(
+      int gen, Map<String, dynamic> constraints) async {
+    final stream = await navigator.mediaDevices.getUserMedia(constraints);
+    if (gen == _sessionGen) return stream;
+    _vcLog('[HOLLOW-VC] Freeing a capture whose room was left meanwhile');
+    await _freeCapture(stream);
+    return null;
   }
 
   /// Completes once [startAudio] holds its microphone or gave up on it.
@@ -602,6 +626,7 @@ class VoiceChannelService {
 
     _vcLog('[HOLLOW-VC] Creating offer for peer $peerId');
     final pc = await _createPeerConnection(peerId);
+    if (pc == null) return;
     try {
       if (!await _awaitLocalAudio(peerId, pc)) return;
       await _addLocalAudioTracks(pc);
@@ -688,6 +713,7 @@ class VoiceChannelService {
 
     _vcLog('[HOLLOW-VC] Received SDP offer from $peerId');
     final pc = await _createPeerConnection(peerId);
+    if (pc == null) return;
     try {
       if (!await _awaitLocalAudio(peerId, pc)) return;
       await _addLocalAudioTracks(pc);
@@ -832,20 +858,39 @@ class VoiceChannelService {
 
     // Glare prevention: lower peer_id creates the offer.
     if (localPeerId.compareTo(peerId) < 0) {
-      _connecting.add(peerId);
-      try {
-        await connectToPeer(peerId);
-      } finally {
-        _connecting.remove(peerId);
-      }
+      await _dial(peerId);
     }
     // Otherwise, wait for the other peer to send us an offer.
   }
 
+  /// Offers [peerId] a leg, and another when they left and were back before
+  /// this one was made: their return found it still under way.
+  Future<void> _dial(String peerId) async {
+    final gen = _sessionGen, left = _departures[peerId];
+    _connecting.add(peerId);
+    try {
+      await connectToPeer(peerId);
+    } catch (_) {
+      if (gen == _sessionGen && left == _departures[peerId]) rethrow;
+    } finally {
+      if (gen == _sessionGen) _connecting.remove(peerId);
+    }
+    if (gen == _sessionGen &&
+        left != _departures[peerId] &&
+        (isChannelParticipant?.call(peerId) ?? false)) {
+      await onPeerJoinedMyChannel(peerId);
+    }
+  }
+
   /// Called when a remote peer leaves the voice channel.
   Future<void> onPeerLeftMyChannel(String peerId) async {
+    _departures[peerId] = (_departures[peerId] ?? 0) + 1;
     await closePeer(peerId);
   }
+
+  /// How often each peer left this session, so a leg still being built when
+  /// they went is dropped: [closePeer] finds nothing of it to close.
+  final Map<String, int> _departures = {};
 
   Future<void> closePeer(String peerId) async {
     _closingPeers.add(peerId);
@@ -1102,30 +1147,16 @@ class VoiceChannelService {
       isSynthetic = true;
     }
 
-    final oldRenderer = _remoteVideoRenderers.remove(peerId);
-    if (oldRenderer != null) {
-      oldRenderer.srcObject = null;
-      await oldRenderer.dispose();
-    }
-    // Only dispose old stream if we own it (synthetic). libwebrtc-owned
-    // streams throw MediaStreamDisposeFailed when disposed from Dart.
-    final oldStream = _remoteVideoStreams.remove(peerId);
-    final oldWasSynthetic = _remoteVideoStreamSynthetic.remove(peerId) ?? false;
-    if (oldStream != null && oldWasSynthetic) {
-      try {
-        await oldStream.dispose();
-      } catch (e) {
-        _vcLog('[HOLLOW-VC] Old stream dispose failed for $peerId (non-fatal): $e');
-      }
-    }
-
+    await _dropRemoteVideo(peerId, pc);
     final renderer = RTCVideoRenderer();
     await renderer.initialize();
+    // The safety net may have made one of its own meanwhile.
+    await _dropRemoteVideo(peerId, pc);
 
     // The peer may have LEFT while we awaited initialize(): closePeer would
     // already have cleared this peer's maps, so storing a renderer now would
     // orphan it. Dispose what we just built and bail.
-    if (!_peerConnections.containsKey(peerId)) {
+    if (!identical(_peerConnections[peerId], pc)) {
       _vcLog('[HOLLOW-VC] $peerId left during video track setup — discarding orphan renderer/stream');
       try {
         await renderer.dispose();
@@ -1142,10 +1173,39 @@ class VoiceChannelService {
     _remoteVideoRenderers[peerId] = renderer;
     _remoteVideoStreams[peerId] = stream;
     _remoteVideoStreamSynthetic[peerId] = isSynthetic;
+    await _showRemoteVideo(peerId, renderer);
+  }
 
-    // Notify provider after a short delay (renderer needs a frame to display).
+  /// Takes down what the leg [pc] shows of [peerId]; the picture of a leg that
+  /// replaced it stays.
+  Future<void> _dropRemoteVideo(String peerId, RTCPeerConnection pc) async {
+    if (!identical(_peerConnections[peerId], pc)) return;
+    final renderer = _remoteVideoRenderers.remove(peerId);
+    // Only dispose the stream if we own it (synthetic). libwebrtc-owned
+    // streams throw MediaStreamDisposeFailed when disposed from Dart.
+    final stream = _remoteVideoStreams.remove(peerId);
+    final synthetic = _remoteVideoStreamSynthetic.remove(peerId) ?? false;
+    if (renderer != null) {
+      renderer.srcObject = null;
+      await renderer.dispose();
+    }
+    if (stream != null && synthetic) {
+      try {
+        await stream.dispose();
+      } catch (e) {
+        _vcLog('[HOLLOW-VC] Old stream dispose failed for $peerId (non-fatal): $e');
+      }
+    }
+  }
+
+  /// Hands [renderer] to the provider once it has had a beat to draw a frame,
+  /// unless its leg closed meanwhile and disposed it.
+  Future<void> _showRemoteVideo(
+      String peerId, RTCVideoRenderer renderer) async {
     await Future.delayed(const Duration(milliseconds: 100));
-    onRemoteVideoChanged?.call(peerId, renderer);
+    if (identical(_remoteVideoRenderers[peerId], renderer)) {
+      onRemoteVideoChanged?.call(peerId, renderer);
+    }
   }
 
   /// Sets the SFrame key and enables encryption on all existing PCs, when
@@ -1153,9 +1213,12 @@ class VoiceChannelService {
   Future<void> setSframeKey(int epoch, Uint8List key) async {
     if (frameCryptor == null) return;
     await frameCryptor!.rotateKey(epoch % 16, key); // sets key + updates all cryptor indices
-    for (final entry in _peerConnections.entries) {
+    // A copy: legs land and close under these awaits. One that lands seals
+    // itself, now that there is a key.
+    for (final entry in _peerConnections.entries.toList()) {
       final peerId = entry.key;
       final pc = entry.value;
+      if (!identical(_peerConnections[peerId], pc)) continue;
       await _enableSframeSender(peerId, pc);
       await _enableSframeReceiver(peerId, pc);
       // Also enable for video if camera is on.
@@ -1201,6 +1264,7 @@ class VoiceChannelService {
     if (!_localAudioSettled.isCompleted) _localAudioSettled.complete();
     _localAudioSettled = Completer<void>();
     _connecting.clear();
+    _departures.clear();
     for (final t in _legRedial.values) {
       t.cancel();
     }
@@ -1562,6 +1626,7 @@ class VoiceChannelService {
   /// against stopCamera (shared [_cameraLock]) so a stop then start cannot
   /// race two V4L2 capturers on the same device.
   Future<MediaStream?> startCamera() async {
+    final gen = _sessionGen;
     final prev = _cameraLock;
     final completer = Completer<void>();
     _cameraLock = completer.future;
@@ -1569,13 +1634,14 @@ class VoiceChannelService {
       try {
         await prev;
       } catch (_) {}
-      return await _startCameraInner();
+      return await _startCameraInner(gen);
     } finally {
       completer.complete();
     }
   }
 
-  Future<MediaStream?> _startCameraInner() async {
+  Future<MediaStream?> _startCameraInner(int gen) async {
+    if (gen != _sessionGen) return null;
     if (_isCameraOn) return _localVideoStream;
 
     // LINUX: with the device still open from an earlier startCamera this
@@ -1586,7 +1652,7 @@ class VoiceChannelService {
     }
 
     if (_localVideoStream == null) {
-      if (!await _captureCameraStream()) return null;
+      if (!await _captureCameraStream(gen)) return null;
     }
 
     final videoTrack = _localVideoStream?.getVideoTracks().firstOrNull;
@@ -1618,7 +1684,7 @@ class VoiceChannelService {
 
   /// Captures the camera into [_localVideoStream] for [_startCameraInner].
   /// False when getUserMedia fails, leaving the camera off.
-  Future<bool> _captureCameraStream() async {
+  Future<bool> _captureCameraStream(int gen) async {
     try {
       final videoConstraints = <String, dynamic>{
         'width': {'ideal': 640},
@@ -1635,10 +1701,12 @@ class VoiceChannelService {
         videoConstraints['facingMode'] =
             _useFrontCamera ? 'user' : 'environment';
       }
-      _localVideoStream = await navigator.mediaDevices.getUserMedia({
+      final stream = await _capture(gen, {
         'audio': false,
         'video': videoConstraints,
       });
+      if (stream == null) return false;
+      _localVideoStream = stream;
       if (_localVideoStream!.getVideoTracks().isEmpty) {
         final emptyStream = _localVideoStream!;
         _localVideoStream = null;
@@ -1995,7 +2063,7 @@ class VoiceChannelService {
 
       // Release the old camera (never reached on Linux — guarded above).
       if (oldStream != null) {
-        await _disposeReplacedCameraStream(oldStream);
+        await _freeCapture(oldStream);
       }
       _vcLog('[HOLLOW-VC] Camera switched live to ${deviceId ?? "default"}');
       return newStream;
@@ -2017,14 +2085,15 @@ class VoiceChannelService {
         {'sourceId': deviceId}
       ];
     }
-    MediaStream newStream;
+    final MediaStream? newStream;
     try {
-      newStream = await navigator.mediaDevices
-          .getUserMedia({'audio': false, 'video': videoConstraints});
+      newStream = await _capture(
+          _sessionGen, {'audio': false, 'video': videoConstraints});
     } catch (e) {
       _vcLog('[HOLLOW-VC] Camera switch: getUserMedia failed: $e');
       return null;
     }
+    if (newStream == null) return null;
     if (newStream.getVideoTracks().isEmpty) {
       await newStream.dispose();
       return null;
@@ -2069,13 +2138,13 @@ class VoiceChannelService {
     }
   }
 
-  /// Stop + dispose the camera stream replaced by a live switch.
-  Future<void> _disposeReplacedCameraStream(MediaStream oldStream) async {
+  /// Stop + dispose a capture nothing uses any more.
+  Future<void> _freeCapture(MediaStream stream) async {
     try {
-      for (final t in oldStream.getTracks()) {
+      for (final t in stream.getTracks()) {
         await t.stop();
       }
-      await oldStream.dispose();
+      await stream.dispose();
     } catch (_) {}
   }
 
@@ -2273,15 +2342,21 @@ class VoiceChannelService {
 
       final renderer = RTCVideoRenderer();
       await renderer.initialize();
+      // The leg closed meanwhile and found nothing of this to free, or the
+      // track event brought its own.
+      if (!identical(_peerConnections[peerId], pc) ||
+          _remoteVideoRenderers.containsKey(peerId)) {
+        await renderer.dispose();
+        await stream.dispose();
+        return;
+      }
       renderer.srcObject = stream;
       _remoteVideoRenderers[peerId] = renderer;
       _remoteVideoStreams[peerId] = stream;
       _remoteVideoStreamSynthetic[peerId] = true; // always synthetic here
 
       await _enableSframeReceiverVideo(peerId, pc);
-
-      await Future.delayed(const Duration(milliseconds: 100));
-      onRemoteVideoChanged?.call(peerId, renderer);
+      await _showRemoteVideo(peerId, renderer);
     } catch (e) {
       _vcLog('[HOLLOW-VC] _checkRemoteVideoTrack error: $e');
     }
@@ -2766,7 +2841,11 @@ class VoiceChannelService {
     return a.containsAll(b);
   }
 
-  Future<RTCPeerConnection> _createPeerConnection(String peerId) async {
+  /// A fresh connection to [peerId], replacing the leg we held. Null when the
+  /// room was left, or the peer left it, while it was being made.
+  Future<RTCPeerConnection?> _createPeerConnection(String peerId) async {
+    final gen = _sessionGen, left = _departures[peerId];
+    bool unwanted() => gen != _sessionGen || left != _departures[peerId];
     await closePeer(peerId);
 
     var epoch = _legEpoch;
@@ -2777,16 +2856,16 @@ class VoiceChannelService {
     for (var tries = 0; epoch != _legEpoch && tries < 3; tries++) {
       _vcLog('[HOLLOW-VC] $peerId: leg policy moved while building, '
           'building it again');
-      try {
-        await pc.close();
-      } catch (_) {}
-      try {
-        await pc.dispose();
-      } catch (_) {}
+      await _discardConnection(pc);
       epoch = _legEpoch;
       config = iceConfigFor?.call(peerId) ?? iceServers;
       _noteLegPolicy(peerId, config);
       pc = await pcFactory(config);
+    }
+    if (unwanted()) {
+      _vcLog('[HOLLOW-VC] $peerId: left while its leg was built, dropping it');
+      await _discardConnection(pc);
+      return null;
     }
     _peerConnections[peerId] = pc;
     // Never resets the held candidates: what the peer trickled since closePeer
@@ -2804,6 +2883,16 @@ class VoiceChannelService {
         .track(() => _onPeerTrack(peerId, pc, event));
 
     return pc;
+  }
+
+  /// Closes a connection that never became a leg.
+  Future<void> _discardConnection(RTCPeerConnection pc) async {
+    try {
+      await pc.close();
+    } catch (_) {}
+    try {
+      await pc.dispose();
+    } catch (_) {}
   }
 
   void _noteLegPolicy(String peerId, Map<String, dynamic> config) {
@@ -3029,15 +3118,12 @@ class VoiceChannelService {
         peerId, const LinkHealthSnapshot(health: LinkHealth.reconnecting));
     if (_serverId == null || _channelId == null) return;
     if (_connecting.contains(peerId)) return;
-    _connecting.add(peerId);
     try {
-      await connectToPeer(peerId);
+      await _dial(peerId);
     } catch (e) {
       _vcLog('[HOLLOW-VC] $peerId: leg rebuild dial failed: $e');
       onLinkHealth?.call(
           peerId, const LinkHealthSnapshot(health: LinkHealth.lost));
-    } finally {
-      _connecting.remove(peerId);
     }
   }
 

@@ -114,11 +114,15 @@ class FakeKeyProvider implements KeyProvider {
   List<String> calls = [];
   final slots = <int, Uint8List>{};
 
+  /// Native refuses every key.
+  bool fail = false;
+
   @override
   String get id => 'keys';
 
   @override
   Future<void> setSharedKey({required Uint8List key, int index = 0}) async {
+    if (fail) throw StateError('no key set');
     slots[index] = Uint8List.fromList(key);
     calls.add('setSharedKey:$index');
   }
@@ -150,6 +154,9 @@ class FakeFrameCryptor extends FrameCryptor {
   RTCRtpReceiver? receiver;
   bool disposed = false;
 
+  /// Native refuses to move it to another key.
+  bool stuck = false;
+
   @override
   String get participantId => _participantId;
 
@@ -164,6 +171,7 @@ class FakeFrameCryptor extends FrameCryptor {
 
   @override
   Future<bool> setKeyIndex(int index) async {
+    if (stuck) throw StateError('no such cryptor');
     calls.add('$name.setKeyIndex:$index');
     return true;
   }

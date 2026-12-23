@@ -134,7 +134,9 @@ void main() {
     final redial = _between(mesh, 'Future<void> _redialLeg(', '\n  }');
     expect(redial, isNotNull, reason: '_redialLeg moved; re-point this guard.');
     expect(redial!.contains('closePeer'), isTrue);
-    expect(redial.contains('connectToPeer'), isTrue);
+    expect(redial.contains('_dial('), isTrue);
+    final dial = _between(mesh, 'Future<void> _dial(', '\n  }');
+    expect(dial?.contains('connectToPeer'), isTrue);
   });
 
   test('the side that cannot dial ASKS instead of waiting forever', () {

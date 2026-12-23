@@ -526,6 +526,44 @@ void main() {
       }
     });
 
+    test('a room whose key native refuses is heard once one goes on', () async {
+      final built = <FakeJsepPc>[];
+      final members = <String, VoiceChannelService>{};
+      final f = <String, FakeFrameCryptorFactory>{};
+      var keyless = 0;
+      for (final id in ['a', 'b']) {
+        final svc = members[id] = newMember(id, built);
+        await svc.startAudio('srv', 'vc');
+        svc.onVoiceKeyless = () => keyless++;
+        svc.frameCryptor = FrameCryptorService(
+            factory: f[id] = FakeFrameCryptorFactory());
+        await svc.frameCryptor!.init(sharedKey: true);
+      }
+      await members['a']!.connectToPeer('b');
+      await pump(wire, members);
+      final a = built.lastWhere((p) => p.name.startsWith('a#'));
+      Future<void> key(int epoch, {bool refused = false}) async {
+        f['a']!.keys.fail = refused;
+        final set = members['a']!.setSframeKey(epoch, Uint8List(32));
+        refused ? await expectLater(set, throwsStateError) : await set;
+        await ms(150);
+      }
+
+      await key(1, refused: true);
+      expect(heard(a), 0, reason: 'nothing opens it');
+      expect(keyless, greaterThan(0), reason: 'and it goes on asking');
+      await key(1);
+      expect(heard(a), 1.0);
+      await key(2, refused: true);
+      expect(heard(a), 1.0, reason: 'the key before still opens it');
+      await key(2);
+      expect(heard(a), 1.0);
+      expect(members['a']!.frameCryptor!.currentKeyIndex, 2);
+      for (final m in members.values) {
+        await m.closeAll();
+      }
+    });
+
     test('a call whose decryptor cannot be made asks for its key and retries',
         () async {
       final f = FakeFrameCryptorFactory();

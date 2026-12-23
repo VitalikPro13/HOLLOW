@@ -63,16 +63,17 @@ void main() {
       expect(tracks, greaterThan(waited), reason: sig);
     }
     final start = _body(src, 'Future<void> startAudio(String serverId, String channelId) async {');
-    expect(start.indexOf('Completer<void>()'),
-        lessThan(start.indexOf('navigator.mediaDevices.getUserMedia')));
+    final opened = start.indexOf('await _capture(gen,');
+    expect(opened, isNonNegative);
+    expect(_body(src, 'Future<MediaStream?> _capture('),
+        contains('navigator.mediaDevices.getUserMedia'));
+    expect(start.indexOf('Completer<void>()'), lessThan(opened));
     // The overlay's listening lets go of the mic while legs already wait on
     // the pending completer, and before our own capture opens.
     final yielded = start.indexOf('overlayMic.yieldToCall(');
     expect(yielded, greaterThan(start.indexOf('Completer<void>()')));
-    expect(yielded,
-        lessThan(start.indexOf('navigator.mediaDevices.getUserMedia')));
-    expect(start.indexOf('micSettled.complete()'),
-        greaterThan(start.indexOf('navigator.mediaDevices.getUserMedia')));
+    expect(yielded, lessThan(opened));
+    expect(start.indexOf('micSettled.complete()'), greaterThan(opened));
   });
 
   test('the loopback never lands in the mesh maps', () {

@@ -656,7 +656,7 @@ This is the single most dangerous gotcha in the codebase. It has caused data los
 
 **Posting** is still NOT cryptographically enforced (authorization gate, not a confidentiality boundary).
 
-**Where:** `MlsManager` (opaque-string group keys), `crypto_handler::send_mls_broadcast_topic`/`reconcile_subgroups_for_server`/`elect_subgroup_coordinator`/`request_subgroup_bootstrap`, `voice_handler.rs` (SFrame derivation + guard + auto-leave), `message_ops.rs` send sites, swarm.rs MLS handlers (KeyPackage/Welcome/Commit/decrypt resolve `channel_id`→group_key). Dart `visibleChannelsProvider`/`canPostInChannelProvider` + `voiceChannelProvider._channelUsesSubgroup` are defense-in-depth + UX. See `project_per_channel_mls_subgroups` memory.
+**Where:** `MlsManager` (opaque-string group keys), `crypto_handler::send_mls_broadcast_topic`/`reconcile_subgroups_for_server`/`elect_subgroup_coordinator`/`request_subgroup_bootstrap`, `voice_handler.rs` (SFrame derivation + guard + auto-leave), `message_ops.rs` send sites, swarm.rs MLS handlers (KeyPackage/Welcome/Commit/decrypt resolve `channel_id`→group_key). Dart `visibleChannelsProvider`/`canPostInChannelProvider` are defense-in-depth + UX; `voiceChannelProvider._keyRoom` is NOT: it picks the key that seals our voice, camera and shares, so it asks the node by server id and treats unknown as restricted (HOL-SEC-316). See `project_per_channel_mls_subgroups` memory.
 
 ### Channel visibility/posting UI reactivity must defeat the CrdtStore write race (desktop + mobile)
 

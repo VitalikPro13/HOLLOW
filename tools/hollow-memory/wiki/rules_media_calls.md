@@ -157,6 +157,15 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   open devices only through `_capture(build, ...)`, `_checkBuild(build)` after every other await
   before touching a field or `_pc!`, free what landed late, and never call `endCall()` from an older
   build's failure (it would end the newer call). `test/voice_build_race_test.dart`.
+- A room or meeting's media belongs to its service's session the same way (`VoiceChannelService._sessionGen`,
+  moved by `closeAll`): open devices only through `_capture(gen, ...)`, check `gen` after every other
+  await of a bring-up, and build legs only through `_createPeerConnection`, whose null means the room was
+  left or the peer went while the connection was made. Until Dec 2026 a room left at the microphone prompt
+  kept that microphone open with no room on screen until the app quit. `test/vc_build_race_test.dart`.
+- Which key seals a room is asked of the node BY SERVER ID, only in `VoiceChannelNotifier._keyRoom`, and an
+  unknown room takes no server-wide key (HOL-SEC-316, R-ME-23). `channelListProvider`,
+  `selectedServerProvider` and `visibleChannelsProvider` describe the SCREEN: never let them pick a key, a
+  send target or an access answer for a room, call or share. `test/vc_room_key_test.dart`.
 - Whatever takes a call off the screen closes its media first (`_endWithMedia`): a peer can send
   `reject` or `busy` into a live call.
 - A blocked master is never called and never rings: `startDmCallFlow` says why, `CallNotifier`

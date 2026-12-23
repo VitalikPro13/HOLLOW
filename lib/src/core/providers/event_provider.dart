@@ -18,6 +18,7 @@ import 'package:hollow/src/core/providers/duress_provider.dart';
 import 'package:hollow/src/core/providers/verified_peers_provider.dart';
 import 'package:hollow/src/core/services/destroy_flow.dart';
 import 'package:hollow/src/core/providers/device_link_sync_provider.dart';
+import 'package:hollow/src/core/models/channel_info.dart';
 import 'package:hollow/src/core/providers/channel_chat_provider.dart';
 import 'package:hollow/src/core/providers/channel_peek_provider.dart';
 import 'package:hollow/src/core/providers/conference_provider.dart';
@@ -439,7 +440,14 @@ class EventStreamNotifier extends Notifier<bool> {
     // and open mobile chat route, serverChannelsProvider the mobile Chats tab.
     _reloadChannelsWithRetry(serverId);
     _evictVoiceIfInvisible(serverId);
+    _rekeyVoiceRoom(serverId);
   }
+
+  /// A room of [serverId] we sit in may have become restricted, or open.
+  void _rekeyVoiceRoom(String serverId) => ref
+      .read(voiceChannelProvider.notifier)
+      .onServerAccessChanged(serverId)
+      .catchError((_) {});
 
   /// If we're in a VOICE channel on [serverId] that we can no longer SEE, hang
   /// up: the UI equivalent of pressing Disconnect. Belt-and-suspenders next to
@@ -451,18 +459,26 @@ class EventStreamNotifier extends Notifier<bool> {
     const delays = [Duration(milliseconds: 150), Duration(milliseconds: 600),
         Duration(milliseconds: 1400)];
     for (final d in delays) {
-      Future.delayed(d, () {
+      Future.delayed(d, () async {
         final vc = ref.read(voiceChannelProvider);
         if (!vc.isInVoiceChannel) return;
         if (vc.currentServerId != serverId) return;
         final cid = vc.currentChannelId;
         if (cid == null) return;
 
-        final channels = ref.read(serverChannelsProvider(serverId)).valueOrNull;
-        if (channels == null) return; // not loaded yet — a later tick re-checks
-        final ch = channels[cid];
         // Channel gone (deleted / kicked) or the Rust-computed predicate now
-        // excludes us. This snapshot re-reads post-ramp, so access is fresh.
+        // excludes us. Read by server id: with another server on screen
+        // nothing keeps this one's channels loaded.
+        final ChannelInfo? ch;
+        try {
+          ch = (await ChannelListNotifier.fetchChannels(serverId))[cid];
+        } catch (_) {
+          return; // a later tick re-checks
+        }
+        final now = ref.read(voiceChannelProvider);
+        if (now.currentServerId != serverId || now.currentChannelId != cid) {
+          return;
+        }
         final canStay = ch != null &&
             ref.read(ageGateProvider).showsChannel(ch, ownRoom: cid);
         if (!canStay) {
@@ -880,6 +896,7 @@ class EventStreamNotifier extends Notifier<bool> {
 
       case NetworkEvent_SyncCompleted(:final serverId, :final opsApplied):
         debugPrint('[HOLLOW] Sync completed: $serverId ($opsApplied ops)');
+        _rekeyVoiceRoom(serverId);
         ref.read(serverListProvider.notifier).onServerUpdated(serverId);
         ref.read(serverAvatarProvider.notifier).loadAvatar(serverId);
         ref.read(serverAvatarAnimProvider.notifier).loadAnim(serverId);
