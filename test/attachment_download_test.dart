@@ -48,12 +48,14 @@ class _Api implements RustLibApi {
 
   /// Holds an export open until it completes.
   Completer<void>? exporting;
+  var exportStarted = false;
 
   @override
   Future<BigInt> crateApiAtRestExportAtRest({
     required String srcPath,
     required String destPath,
   }) async {
+    exportStarted = true;
     await exporting?.future;
     exported.add((srcPath, destPath));
     return BigInt.one;
@@ -179,6 +181,21 @@ class _Channels extends ChannelListNotifier {
       };
 }
 
+/// The app lock, telling [heard] when something starts (1) or stops (-1)
+/// listening to it. A Save listens only while it waits for the unlock, or while
+/// iOS's sheet is open.
+class _WatchedLock extends AppLockedNotifier {
+  _WatchedLock(this.heard);
+  final void Function(int change) heard;
+
+  @override
+  bool build() {
+    ref.onAddListener(() => heard(1));
+    ref.onRemoveListener(() => heard(-1));
+    return super.build();
+  }
+}
+
 class _Picker extends FilePicker {
   final suggested = <String?>[];
 
@@ -205,9 +222,22 @@ void main() {
   final api = _Api();
   late _Picker picker;
 
+  /// The Saves [save] started that have not ended. One that ended has dropped
+  /// its plain copy and raised its toast: nothing more comes of it.
+  final openSaves = <Object>{};
+  void track(Future<void> run) {
+    final mine = Object();
+    openSaves.add(mine);
+    run.whenComplete(() => openSaves.remove(mine));
+  }
+
+  var lockListeners = 0;
+
   setUpAll(() => RustLib.initMock(api: api));
   setUp(() {
     HollowToast.lockedOut = false;
+    openSaves.clear();
+    lockListeners = 0;
     api
       ..contextType = 'dm'
       ..contentId = null
@@ -216,7 +246,9 @@ void main() {
       ..cached = '';
     api.asked.clear();
     api.pressed.clear();
-    api.exporting = null;
+    api
+      ..exporting = null
+      ..exportStarted = false;
     api.vault.clear();
     api.exported.clear();
     api.converted.clear();
@@ -453,16 +485,19 @@ void main() {
     bool fromMenu = false,
   }) async {
     await tester.pumpWidget(ProviderScope(
-      overrides: hollowTestOverrides(),
+      overrides: hollowTestOverrides(extra: [
+        appLockedProvider.overrideWith(
+            () => _WatchedLock((change) => lockListeners += change)),
+      ]),
       child: MaterialApp(
         theme: HollowThemeData.dark(),
         home: Scaffold(
           body: Consumer(
             builder: (context, ref, _) => GestureDetector(
-              onTap: () => fromMenu
+              onTap: () => track(fromMenu
                   ? saveOrDownloadAttachment(context, ref, attachment)
                   : saveAttachment(context, ref, attachment,
-                      serverId: serverId),
+                      serverId: serverId)),
               child: const Text('save'),
             ),
           ),
@@ -651,6 +686,15 @@ void main() {
     Object? intoPhotos = 'saved';
     Completer<void>? photosGate;
 
+    /// Every [AppLifecycleListener] made and not disposed: a Save holds one
+    /// while it waits for the app to be on screen again.
+    final screenWaits = <Object>{};
+    void onObject(ObjectEvent event) {
+      if (event.object is! AppLifecycleListener) return;
+      if (event is ObjectCreated) screenWaits.add(event.object);
+      if (event is ObjectDisposed) screenWaits.remove(event.object);
+    }
+
     List<String> methods() => [for (final c in calls) c.method];
     int written() => [
           for (final c in calls)
@@ -659,6 +703,10 @@ void main() {
 
     setUp(() {
       debugMobileMediaPlatform = true;
+      shown = [];
+      saidSaved = false;
+      screenWaits.clear();
+      FlutterMemoryAllocations.instance.addListener(onObject);
       answer = 'content://documents/1';
       sheetOpen = null;
       failing = null;
@@ -693,6 +741,7 @@ void main() {
       });
     });
     tearDown(() {
+      FlutterMemoryAllocations.instance.removeListener(onObject);
       debugMobileMediaPlatform = null;
       AtRest.debugRead = null;
       AtRest.debugReadRange = null;
@@ -700,43 +749,15 @@ void main() {
       temp.deleteSync(recursive: true);
     });
 
-    /// Runs [body] as [platform], where real files and the fake clock both move.
-    Future<void> phone(WidgetTester tester, TargetPlatform platform,
-        Future<void> Function() body) async {
-      debugDefaultTargetPlatformOverride = platform;
-      try {
-        await tester.runAsync(body);
-        await settle(tester);
-        shown = [
-          for (final m in [
-            'File saved',
-            kSavedToPhotos,
-            kPhotosOff,
-            kPhotosOffSaved,
-            kPhotosRestricted,
-            kPhotosRestrictedSaved,
-            kSaveBusy,
-          ])
-            if (find.text(m).evaluate().isNotEmpty) m,
-        ];
-        saidSaved = shown.contains('File saved');
-        await drain(tester);
-        // A fetch still polling ends once its overlay goes, so the next test's
-        // Save of the same file is not taken for a second tap.
-        await tester.pumpWidget(const SizedBox());
-        await tester.runAsync(
-            () => Future<void>.delayed(const Duration(milliseconds: 700)));
-      } finally {
-        debugDefaultTargetPlatformOverride = null;
-      }
-    }
-
     /// Pumps until [done]. The fake clock moves at most 36 s; past that only real
-    /// time does, as long as the file work behind [done] needs on a loaded machine
-    /// (a fixed step count gave it about a second). A step that never comes fails.
+    /// time does, as long as the file work behind [done] needs on a loaded machine.
+    /// Fails for a step that never comes, at once when no Save is left to take it.
     Future<void> until(WidgetTester tester, bool Function() done) async {
       final real = Stopwatch()..start();
       for (var i = 0; !done(); i++) {
+        if (openSaves.isEmpty) {
+          fail('the save ended before the awaited step; calls: ${methods()}');
+        }
         if (real.elapsed > const Duration(seconds: 60)) {
           fail('the awaited step never came; calls so far: ${methods()}');
         }
@@ -746,9 +767,43 @@ void main() {
       }
     }
 
-    Future<void> aWhile(WidgetTester tester) async {
-      var n = 0;
-      await until(tester, () => n++ > 15);
+    /// Runs [body] as [platform], where real files and the fake clock both move,
+    /// then waits for the Saves it started to end and reads what they said.
+    Future<void> phone(WidgetTester tester, TargetPlatform platform,
+        Future<void> Function() body) async {
+      debugDefaultTargetPlatformOverride = platform;
+      try {
+        await tester.runAsync(() async {
+          await body();
+          await until(tester, () => openSaves.isEmpty);
+          // Read in the very frame that builds the toast: its few seconds run on
+          // the real clock from there, which a loaded machine outlasts.
+          await tester.pump();
+          shown = [
+            for (final m in [
+              'File saved',
+              kSavedToPhotos,
+              kPhotosOff,
+              kPhotosOffSaved,
+              kPhotosRestricted,
+              kPhotosRestrictedSaved,
+              kSaveBusy,
+            ])
+              if (find.text(m).evaluate().isNotEmpty) m,
+          ];
+          saidSaved = shown.contains('File saved');
+        });
+        await drain(tester);
+        await tester.pumpWidget(const SizedBox());
+        // Only after a failure: a fetch still polling ends once its overlay
+        // goes, so the next test's Save is not taken for a second tap.
+        if (openSaves.isNotEmpty) {
+          await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 700)));
+        }
+      } finally {
+        debugDefaultTargetPlatformOverride = null;
+      }
     }
 
     // Not on screen, though not paused: a paused test binding stops its clock.
@@ -770,8 +825,8 @@ void main() {
           c
               .read(fileTransferProvider.notifier)
               .onVaultDownloadComplete('vid', '/hollow/vault_cache/vid.mp4');
-          await aWhile(tester);
         });
+        expect(api.vault, ['srv/vid']);
         expect(api.exported, isEmpty, reason: 'decrypted while locked');
         expect(calls, isEmpty, reason: 'a Save sheet over the lock cover');
       });
@@ -786,14 +841,13 @@ void main() {
         await phone(tester, platform, () async {
           go(tester, leaving);
           final c = await save(tester, poster);
+          await until(tester, () => screenWaits.isNotEmpty);
           final lock = AppLifecycleListener(
               onResume: () =>
                   c.read(appLockedProvider.notifier).setLocked(true));
-          await aWhile(tester);
           expect(api.vault, ['srv/vid'], reason: 'the fetch ended');
           expect(calls, isEmpty, reason: 'a sheet opened behind the home screen');
           go(tester, returning);
-          await aWhile(tester);
           lock.dispose();
         });
         expect(api.exported, isEmpty);
@@ -803,7 +857,15 @@ void main() {
       testWidgets('$on: a picture decoded while the lock rose opens no sheet',
           (tester) async {
         final read = Completer<Uint8List>();
-        AtRest.debugRead = (_) => read.future;
+        var reading = false;
+        Future<Uint8List> held() {
+          reading = true;
+          return read.future;
+        }
+
+        // Android reads the picture whole, iOS its head first.
+        AtRest.debugRead = (_) => held();
+        AtRest.debugReadRange = (_, _, _) => held();
         await phone(tester, platform, () async {
           final c = await save(
               tester,
@@ -818,9 +880,9 @@ void main() {
                 isComplete: true,
                 diskPath: '/hollow/files/f1.webp',
               ));
+          await until(tester, () => reading);
           c.read(appLockedProvider.notifier).setLocked(true);
           read.complete(Uint8List(40));
-          await aWhile(tester);
         });
         AtRest.debugRead = null;
         // iOS asked about Photos before the lock rose; nothing came after it.
@@ -870,7 +932,6 @@ void main() {
           await save(tester, poster);
           await until(tester,
               () => methods().contains(android ? 'finish' : 'photos'));
-          await Future<void>.delayed(const Duration(milliseconds: 200));
         });
         expect(shown, [android ? 'File saved' : kSavedToPhotos]);
         expect(picker.suggested, isEmpty);
@@ -896,7 +957,6 @@ void main() {
         await phone(tester, platform, () async {
           await save(tester, pdf);
           await until(tester, () => calls.isNotEmpty);
-          await aWhile(tester);
         });
         expect(saidSaved, isFalse);
         expect(methods(), [android ? 'pick' : 'save']);
@@ -912,12 +972,13 @@ void main() {
         await until(tester, () => calls.isNotEmpty);
         final lock = AppLifecycleListener(
             onResume: () => c.read(appLockedProvider.notifier).setLocked(true));
+        screenWaits.clear();
         go(tester, leaving);
         // The answer arrives before the resume that raises the lock.
         sheetOpen!.complete();
-        await Future<void>.delayed(const Duration(milliseconds: 100));
+        await until(tester, () => screenWaits.isNotEmpty);
         go(tester, returning);
-        await aWhile(tester);
+        await until(tester, () => lockListeners > 0);
         lock.dispose();
         expect(methods(), ['pick'], reason: 'decrypted while locked');
         c.read(appLockedProvider.notifier).setLocked(false);
@@ -932,7 +993,6 @@ void main() {
       await phone(tester, TargetPlatform.android, () async {
         await save(tester, pdf);
         await until(tester, () => methods().contains('drop'));
-        await aWhile(tester);
       });
       expect(saidSaved, isFalse);
       expect(methods(), ['pick', 'write', 'drop']);
@@ -943,9 +1003,9 @@ void main() {
       api.exporting = Completer<void>();
       await phone(tester, TargetPlatform.iOS, () async {
         final c = await save(tester, pdf);
+        await until(tester, () => api.exportStarted);
         c.read(appLockedProvider.notifier).setLocked(true);
         api.exporting!.complete();
-        await aWhile(tester);
       });
       expect(api.exported, hasLength(1));
       expect(calls, isEmpty, reason: 'a Save sheet over the lock cover');
@@ -959,7 +1019,6 @@ void main() {
         await until(tester, () => calls.isNotEmpty);
         c.read(appLockedProvider.notifier).setLocked(true);
         await until(tester, () => methods().contains('close'));
-        await aWhile(tester);
       });
       expect(methods(), ['save', 'close']);
       expect(temp.listSync(), isEmpty);
@@ -1028,7 +1087,6 @@ void main() {
         await phone(tester, TargetPlatform.iOS, () async {
           await save(tester, picture(name));
           await until(tester, () => methods().contains('photos'));
-          await aWhile(tester);
         });
         expect(methods(), ['photosAccess', 'photos']);
         expect(stagedFor('photos'), endsWith('/cat.$kept'));
@@ -1058,7 +1116,6 @@ void main() {
               diskPath: '/hollow/files/pj.jpg',
             ));
         await until(tester, () => methods().contains('photos'));
-        await aWhile(tester);
       });
       expect(api.converted, ['jpg']);
       expect(api.exported, isEmpty);
@@ -1073,7 +1130,6 @@ void main() {
       await phone(tester, TargetPlatform.iOS, () async {
         await save(tester, picture('cat.jpg'));
         await until(tester, () => methods().contains('photos') || methods().contains('save'));
-        await aWhile(tester);
       });
       AtRest.debugRead = null;
       api.convertFails = false;
@@ -1088,7 +1144,6 @@ void main() {
       await phone(tester, TargetPlatform.iOS, () async {
         await save(tester, picture('cat.gif'));
         await until(tester, () => methods().contains('photos') || methods().contains('save'));
-        await aWhile(tester);
       });
       AtRest.debugRead = null;
       api.convertFails = false;
@@ -1113,7 +1168,6 @@ void main() {
               diskPath: '/hollow/files/pj.jpg',
             ));
         await until(tester, () => methods().contains('photos') || methods().contains('save'));
-        await aWhile(tester);
       });
       final toPhotos = methods().contains('photos');
       expect(toPhotos && api.converted.isEmpty, isFalse,
@@ -1131,7 +1185,6 @@ void main() {
         await phone(tester, TargetPlatform.iOS, () async {
           await save(tester, picture('cat.gif'));
           await until(tester, () => methods().contains('save'));
-          await aWhile(tester);
         });
         api.convertFails = false;
         expect(methods(), ['photosAccess', 'save']);
@@ -1151,7 +1204,6 @@ void main() {
       await phone(tester, TargetPlatform.iOS, () async {
         await save(tester, picture('cat.png'));
         await until(tester, () => api.convertStarted);
-        await aWhile(tester);
       });
       api.convertFails = false;
       api.convertError = 'Hollow is busy checking other pictures.';
@@ -1180,7 +1232,6 @@ void main() {
               diskPath: '/hollow/files/pj.jpg',
             ));
         await until(tester, () => methods().contains('save'));
-        await aWhile(tester);
       });
       expect(methods(), ['photosAccess', 'save']);
       expect(stagedFor('save'), endsWith('/photo.jpg'));
@@ -1196,7 +1247,6 @@ void main() {
         await until(tester, () => api.convertStarted);
         c.read(appLockedProvider.notifier).setLocked(true);
         api.converting!.complete();
-        await aWhile(tester);
       });
       expect(methods(), ['photosAccess']);
       expect(shown, isEmpty);
@@ -1231,7 +1281,6 @@ void main() {
         preparing = find.text(kPreparingPicture).evaluate().isNotEmpty;
         api.converting!.complete();
         await until(tester, () => methods().contains('photos'));
-        await aWhile(tester);
       });
       expect(preparing, isTrue);
       expect(shown, [kSavedToPhotos], reason: 'the result replaces it');
@@ -1249,7 +1298,6 @@ void main() {
         await phone(tester, TargetPlatform.iOS, () async {
           await save(tester, video('clip.mp4'));
           await until(tester, () => methods().contains('save'));
-          await aWhile(tester);
         });
         expect(methods().last, 'save');
         expect(shown, [kPhotosRestrictedSaved]);
@@ -1263,7 +1311,6 @@ void main() {
         await phone(tester, TargetPlatform.iOS, () async {
           await save(tester, video(name));
           await until(tester, () => calls.isNotEmpty);
-          await aWhile(tester);
         });
         expect(methods(), ['save']);
         expect(shown, ['File saved']);
@@ -1276,7 +1323,6 @@ void main() {
       await phone(tester, TargetPlatform.iOS, () async {
         await save(tester, video('clip.mp4'));
         await until(tester, () => methods().contains('save'));
-        await aWhile(tester);
       });
       expect(methods(), ['photosAccess', 'photos', 'save']);
       expect(stagedFor('save'), stagedFor('photos'), reason: 'one plain copy');
@@ -1296,7 +1342,6 @@ void main() {
         await phone(tester, TargetPlatform.iOS, () async {
           await save(tester, picture('cat.gif'));
           await until(tester, () => methods().contains('save'));
-          await aWhile(tester);
         });
         AtRest.debugRead = null;
         expect(methods(), ['photosAccess', 'save']);
@@ -1324,7 +1369,6 @@ void main() {
           await until(tester, () => calls.isNotEmpty);
           c.read(appLockedProvider.notifier).setLocked(true);
           accessAsked!.complete();
-          await aWhile(tester);
         });
         AtRest.debugRead = null;
         expect(methods(), ['photosAccess']);
@@ -1345,7 +1389,6 @@ void main() {
         await until(tester, () => methods().contains('photos'));
         c.read(appLockedProvider.notifier).setLocked(true);
         photosGate!.complete();
-        await aWhile(tester);
       });
       expect(methods(), ['photosAccess', 'photos']);
       expect(temp.listSync(), isEmpty);
@@ -1357,7 +1400,6 @@ void main() {
       await phone(tester, TargetPlatform.android, () async {
         await save(tester, picture('cat.gif'));
         await until(tester, () => methods().contains('finish'));
-        await aWhile(tester);
       });
       AtRest.debugRead = null;
       expect(methods().where((m) => m.startsWith('photos')), isEmpty);
