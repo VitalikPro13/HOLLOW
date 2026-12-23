@@ -288,6 +288,48 @@ What it cost: the voice mesh's presence re-announce sat inside it.
 could SEND voice signals and never receive one. `BLOCKED VC SDP offer from
 non-participant` on the side that was asking for the rebuild.
 
+### A seat may reach a device before it can place us (Dec 22)
+
+Seen in the app: C joins a server while A and B sit in a voice room there. A tells C its seat a
+second later, C's view does not place A yet, so C drops it as "not a member". B's view does not
+place C yet, so B tells nobody. Both announces happen only on arrival (`PeerJoined`,
+`RoomMembers`), so nothing was ever said again: C entered, showed an empty room and refused every
+offer as "from non-participant", while A and B saw C seated. Any order of the two views could do
+it: a roster not here yet, a `MemberAdded` still on its way, a label or role that opens a
+restricted channel, a meeting commit a member had not merged.
+
+Three rules in `node/voice_seats.rs` heal it, none with a new wire message:
+1. **Told once it may hear.** `SeatBook::told` holds, per seat of ours, the listed devices that
+   heard it. The 500 ms sweep tells every listed device not in it that passes `may_hear_our_seat`
+   now (32 a sweep). Only for rooms whose `members` arrived on this socket, and not until 3 s after
+   we show again: a list kept through a drop or while hidden names devices gone since (R-ME-14).
+   The relay answers `active` with a fresh `members` ONLY for rooms whose presence changed
+   meanwhile, so "wait for the next list" waits for ever in a quiet room. A drop or a time off
+   screen empties `told`: the others took our seat away with our `peer_left`.
+2. **Heard too early waits.** `hold_early` keeps a refused join for 60 s and the sweep judges it
+   again with the SAME `join_refusal`. Never kept: a device its roster removed, a bare master id, a
+   room we are not in. A leave, a departure, our own leave or a lost session forgets it.
+3. **A join is answered** with our own seat, to that device alone, when it newly seats it in the
+   channel we sit in, or when the device came back to the room while we still showed its old seat
+   (`SeatBook::returned`): the relay says no `peer_left` for an app that died and logged in anew,
+   so a set insert alone calls that join old news. The answer seats us there and may earn one
+   answer back, then both know: at most one each way, never a loop. This is what heals a 0.15.2
+   peer, which drops an early announce for good.
+
+A meeting's own join rides its group alone, so it marks nobody as told and the sweep sends each
+seated device an Olm copy: a member an epoch behind keeps it until it merges the commit.
+
+Seats of a server we are out of go too (`unqualified_seats`, no state held = every remote seat
+leaves, Dart hears `VoiceChannelLeft`). Until Dec 23 they stayed: a member kicked and back dialed
+whoever sat there before, that offer reached nobody, and when they really sat down the dialer took
+its dead leg for the live one, so they stayed silent to each other (seen in the app, only when the
+returning member's id is the lower one, since that side dials).
+
+Mixed rooms: two updated devices heal whoever was early. An updated joiner beside a 0.15.2 member
+heals when that member's announce came (it waits here); if the 0.15.2 member could not place the
+joiner on arrival it says nothing until either reconnects. A 0.15.2 joiner beside updated members
+heals when it enters the voice room (rule 3).
+
 ### A resumed session must say its voice seat again (Dec 2)
 
 Resumable sessions flip the asymmetry above. The relay's presence follows the SOCKET

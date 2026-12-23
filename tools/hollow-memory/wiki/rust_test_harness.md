@@ -94,7 +94,8 @@ ordering lives in the nodes):
   since the nodes share one process) and the relay's `inactive` / `active`: hidden, the device is
   in no member list, discovery or `check_peers` answer and announced to nobody, its own view gets
   no unasked presence, frames still reach it; shown, the others see it join and it gets a fresh
-  `members` per room. Helper `join_holding_key_package_from_all` holds a joiner's one KeyPackage
+  `members` ONLY for the rooms whose presence changed meanwhile (`withheld`, the relay's
+  `send_withheld_members`; until Dec 23 the mock listed every room, which hid a seat never said). Helper `join_holding_key_package_from_all` holds a joiner's one KeyPackage
   back from the owner's devices (a sender whose view is a moment old). Tests `a_backgrounded_phone_*`,
   `a_phone_back_before_its_session_waits_for_the_replay`.
 - **Topic rings (pending joins rung 1, 2026-08-29), mirroring the real relay's `topic_buffers`:**

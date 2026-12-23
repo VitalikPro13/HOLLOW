@@ -1317,4 +1317,14 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   the drop, and nothing while hidden. Every seat said again passes `may_hear_our_seat` (J3/D4;
   a meeting = seated in its group). Wiki `couplings_gotchas` "A resumed session must say its
   voice seat again".
+- A seat and the view that judges it arrive in any order (`node/voice_seats.rs`, one `SeatBook`
+  per node). A join we refuse for something our view may still learn WAITS (60 s, listed device,
+  judged again by the same `join_refusal` each 500 ms sweep and right before our own join); our
+  seat goes to each listed device ONCE, when `may_hear_our_seat` first lets it (never dropped
+  because the device was unplaced when it arrived); a join in our own channel is ANSWERED with
+  our seat, only when it newly seats the device or the device came back while still shown seated,
+  and only to that device in Olm. Never answer a join over a group: every answer is a join, so
+  seated meeting devices answered each other until the voice signal limit ate their offers. Every
+  remote seat goes through `Seats::hear_join` or the sweep, never a direct insert into the
+  participant set. Wiki `couplings_gotchas` "A seat may reach a device before it can place us".
 - Log lines carrying `derived_key`/`raw_key` from libwebrtc are dropped in both sinks.

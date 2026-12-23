@@ -303,21 +303,12 @@ Used by: `handle_envelope_voice_channel_sdp_offer`, `handle_envelope_voice_chann
 
 These handlers process `MessageEnvelope` variants that arrive via the MLS-encrypted path. They are called from `swarm.rs` after MLS decryption and envelope deserialization.
 
-### handle_envelope_voice_channel_join()
+### A remote join: `voice_seats::Seats::hear_join`
 
-`voice_handler.rs:handle_envelope_voice_channel_join(server_states, voice_channel_participants, voice_channel_gossip_mode, gossip_overlays, event_tx, local_peer_str, sender_peer_id, sid, cid)`
-
-Processes a remote peer joining a voice channel via MLS.
-
-Security checks:
-1. Ignores if the sender matches EITHER of our own id forms (`local_peer_str` OR `device_peer_id`) — an echo carries our DEVICE id, so the master compare alone would admit our own join as a remote participant
-2. Validates sender is a server member via `server_states[sid].members.contains_key(sender_peer_id)`. Blocks non-members with security log.
-3. Validates the target channel is a Voice type channel via `server_states[sid].channels[cid].channel_type == ChannelType::Voice`. Blocks non-voice channels with security log.
-
-If valid:
-1. Adds sender to `voice_channel_participants[vc_key]`
-2. Emits `NetworkEvent::VoiceChannelJoined { server_id, channel_id, peer_id, is_self: false }`
-3. Calls `check_voice_mode_transition()`
+Both lanes go here straight from their `swarm.rs` arms, `MessageEnvelope::VoiceChannelJoin` (MLS) and the carried `HavenMessage::VoiceChannelJoin`:
+1. Ignores EITHER of our own id forms (`local_peer_str` OR `device_peer_id`): an echo carries our DEVICE id, so the master compare alone would admit our own join as a remote participant.
+2. Asks `voice_handler::join_refusal`: a counted device of a member who can see the voice channel (`voice_join_refusal`), or, in a meeting, a device seated in its group. A refused join is logged and may wait for our view (`SeatBook::hold_early`).
+3. `Seats::seat`: adds it to `voice_channel_participants[vc_key]`, ALWAYS emits `NetworkEvent::VoiceChannelJoined { is_self: false }` (Dart counts an arrival only once, `onPeerJoined`), calls `check_voice_mode_transition()`, and answers a newly seated device in our own channel with our seat, in Olm to that device alone, meetings too (`conferences`, reply-on-join sync).
 
 ### handle_envelope_voice_channel_leave()
 
@@ -400,7 +391,7 @@ Processes camera state change. Participant check, then emits with `signal_type =
 
 When MLS is unavailable, voice channel signals arrive as plaintext `HavenMessage` variants processed directly in `swarm.rs:handle_incoming_request()`. These mirror the MLS envelope handlers but are separate code paths:
 
-- `HavenMessage::VoiceChannelJoin { server_id, channel_id }` — same member + voice channel validation, adds to participants, emits VoiceChannelJoined, calls `check_voice_mode_transition()`
+- `HavenMessage::VoiceChannelJoin { server_id, channel_id }` — `voice_seats::Seats::hear_join`, the same as the MLS lane
 - `HavenMessage::VoiceChannelLeave { server_id, channel_id }` — removes from participants, cleans up empty sets, emits VoiceChannelLeft, calls `check_voice_mode_transition()`
 - `HavenMessage::VoiceChannelAudioState { server_id, channel_id, muted, deafened }` — participant check, emits VoiceChannelSignal
 - `HavenMessage::VoiceChannelScreenState { server_id, channel_id, enabled, quality }` — participant check, emits VoiceChannelSignal
@@ -471,7 +462,7 @@ All emit `NetworkEvent::CallSignal { peer_id, signal_type, payload }`:
 
 ## PeerJoined Voice Channel Sync
 
-When a new peer joins a WS room (`PeerJoined` event in swarm.rs), the existing node sends `HavenMessage::VoiceChannelJoin` for every voice channel the local user is currently in. This ensures newly connected peers immediately learn about existing voice channel participants. The sync iterates `voice_channel_participants`, splits each vc_key back into server_id and channel_id, and sends individual plaintext join messages.
+When a new peer joins a WS room (`PeerJoined` event in swarm.rs), the existing node sends `HavenMessage::VoiceChannelJoin` for every voice channel the local user is currently in. This ensures newly connected peers immediately learn about existing voice channel participants. Each goes through `voice_seats::tell_seat` (`may_hear_our_seat`, nothing while hidden) and rides Olm. A device that may not hear a seat yet is told by the 500 ms sweep once it may (`couplings_gotchas` "A seat may reach a device before it can place us").
 
 ## Call Signal Whitelist + CallAudioState (2026-06)
 

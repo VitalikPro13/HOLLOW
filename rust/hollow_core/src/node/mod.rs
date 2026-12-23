@@ -114,6 +114,7 @@ pub(crate) mod types;
 pub(crate) mod union_list;
 pub(crate) mod vault_ops;
 pub(crate) mod voice_handler;
+pub(crate) mod voice_seats;
 pub(crate) mod witness;
 pub(crate) mod ws_stream_transfer;
 mod swarm;

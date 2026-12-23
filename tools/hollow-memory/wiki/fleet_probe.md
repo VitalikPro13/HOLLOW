@@ -320,6 +320,11 @@ the way to scroll a phone list by finger. Two scenarios use it or came with it:
   70 px drag from `x: 6` settles back, a 300 px one pops to Chats. STALE since 2026-10-07: its
   expression-panel steps (the chat's `PopScope` blocking the swipe, "Show keyboard") describe the
   keyboard-slot panel, which is now a modal sheet (wiki `ui_mobile`); rewrite them before the next run.
+- `fleet/vc_join_during_call.json` (desktop, a, b and c, 3 strangers): c joins the server while a and b
+  sit in its voice room; c's sidebar must name both BEFORE it enters, then every sidebar shows three
+  muted rows and every bar says Relayed (ONE connected leg is enough for that badge: read `ICE route
+  to` in each log for a leg to each). Then the reverse: c is kicked, joins again and sits first, a and
+  b enter after it. Who dials follows the random ids, so run it twice or more.
 - `fleet/chat_panel_fixes.json` (desktop, a and b, creates and deletes `chat-probe`): the DM profile
   panel at its default width, dragged narrow and to the minimum (avatar shrinks with the banner,
   icon strip moves under the name, Verify stacks under its text) and to the maximum through

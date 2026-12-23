@@ -7,7 +7,6 @@ use crate::crdt::server_state::ServerState;
 use crate::crypto::{MlsManager, OlmManager, CryptoStore};
 use crate::identity::native_identity::NativeKeypair;
 use super::crypto_handler::{
-    send_mls_broadcast,
     send_encrypted_message, send_encrypted_message_in_room,
     send_message_to_peer, send_raw_to_identity,
 };
@@ -1468,7 +1467,7 @@ impl SeatSweep {
     }
 }
 
-/// The (server, channel, device, reason) of each seat in our servers' voice calls that
+/// The (server, channel, device, reason) of each seat in a server's voice calls that
 /// [`voice_join_refusal`] would refuse now. Our own seat leaves through
 /// [`auto_leave_invisible_voice_channels`]; a meeting's seats are judged by its group.
 pub(crate) fn unqualified_seats(
@@ -1483,9 +1482,10 @@ pub(crate) fn unqualified_seats(
             continue;
         }
         let Some((sid, cid)) = vc_key.split_once(':') else { continue };
-        let Some(state) = server_states.get(sid) else { continue };
+        // A server we are out of included: who sits down or leaves there is no longer said to us.
+        let state = server_states.get(sid);
         for device in devices.iter().filter(|d| *d != local_peer_str && *d != device_peer_id) {
-            if let Some(reason) = seat_refusal(Some(state), device, cid, crate::crdt::hold::Hold::Keep) {
+            if let Some(reason) = seat_refusal(state, device, cid, crate::crdt::hold::Hold::Keep) {
                 gone.push((sid.to_string(), cid.to_string(), device.clone(), reason));
             }
         }
@@ -2056,7 +2056,7 @@ pub(crate) fn vc_rate_check(
 /// Whether `peer_id` may learn that we sit in `cid` of `room`. A server room: a member
 /// who can see the channel (J3; no state = nobody). A meeting: a device seated in its
 /// group, never a knocker in the waiting room (the group is the membership).
-fn may_hear_our_seat(
+pub(crate) fn may_hear_our_seat(
     server_states: &HashMap<String, ServerState>,
     mls: Option<&MlsManager>,
     room: &str,
@@ -2089,11 +2089,11 @@ fn our_seats_in<'a>(
 
 /// Tells `peer_id`, a device that is behind on us (it just came into `room`, or the
 /// relay's fresh `members` lists it as new), which voice channels of `room` we sit in.
-/// Until it hears this it refuses every VC signal from us. One plaintext join carried
-/// in Olm, idempotent at the receiver: a device just back likely holds a stale MLS
-/// epoch. Nothing while our session is hidden (frozen view).
+/// Until it hears this it refuses every VC signal from us. A device that may not hear a
+/// seat yet is told by [`super::voice_seats::Seats::sweep`] once it may.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn reannounce_voice_seats(
+    book: &mut super::voice_seats::SeatBook,
     voice_channel_participants: &HashMap<String, std::collections::HashSet<String>>,
     server_states: &HashMap<String, ServerState>,
     mls: Option<&MlsManager>,
@@ -2104,24 +2104,9 @@ pub(crate) fn reannounce_voice_seats(
     peer_id: &str,
     why: &str,
 ) {
-    if super::ws_client::backgrounded() {
-        return;
-    }
+    book.on_arrived(voice_channel_participants, room, peer_id);
     for vc_cid in our_seats_in(voice_channel_participants, local_peer_str, device_peer_id, room) {
-        if !may_hear_our_seat(server_states, mls, room, vc_cid, peer_id) {
-            continue;
-        }
-        hollow_log!("[HOLLOW-VC] Re-announcing our presence in {vc_cid} to {peer_id} ({why})");
-        // The room is KNOWN here, so send into it directly rather than through
-        // `ws_room_for_peer` (first-match is the silent one-way-loss trap).
-        super::olm_lane::carry(
-            ws_cmd_tx, peer_id, Some(room),
-            &HavenMessage::VoiceChannelJoin {
-                server_id: room.to_string(),
-                channel_id: vc_cid.to_string(),
-            },
-            super::olm_lane::NoSession::Queue,
-        );
+        super::voice_seats::tell_seat(book, server_states, mls, ws_cmd_tx, room, vc_cid, peer_id, why);
     }
 }
 
@@ -2146,12 +2131,14 @@ pub(crate) fn announce_seats_to_room(
     device_peer_id: &str,
     room: &str,
     room_set: &std::collections::HashSet<String>,
+    book: &mut super::voice_seats::SeatBook,
 ) -> std::collections::HashSet<String> {
     let mut carried = std::collections::HashSet::new();
     let seats: Vec<String> = our_seats_in(voice_channel_participants, local_peer_str, device_peer_id, room)
         .map(str::to_string)
         .collect();
     for cid in seats {
+        book.on_announced(voice_channel_participants, server_states, ws_room_peers, room, &cid, device_peer_id);
         let envelope = MessageEnvelope::VoiceChannelJoin { sid: room.to_string(), cid: cid.clone() };
         if super::conference::is_conference_sid(room) {
             if let Some(m) = mls.as_mut().filter(|m| m.has_group(room)) {
@@ -2201,69 +2188,25 @@ fn is_vc_participant(
         .unwrap_or(false)
 }
 
-/// Handle `MessageEnvelope::VoiceChannelJoin` (MLS path).
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn handle_envelope_voice_channel_join(
-    mls: &mut MlsManager,
-    crypto_store: &CryptoStore,
+/// Why `device` may not sit in `cid` of `room` now, or `None`: the ONE judge of a seat a
+/// device takes, whichever lane its join came on and however long it waited. A meeting
+/// holds no server state, so its group is the membership: a seat in it NOW, since a past
+/// epoch still decrypts for a device a commit already took out.
+pub(crate) fn join_refusal(
     server_states: &HashMap<String, ServerState>,
-    voice_channel_participants: &mut HashMap<String, std::collections::HashSet<String>>,
-    voice_channel_gossip_mode: &mut HashMap<String, bool>,
-    gossip_overlays: &HashMap<String, super::gossip::GossipOverlay>,
-    ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
-    event_tx: &mpsc::Sender<NetworkEvent>,
-    local_peer_str: &str,
-    device_peer_id: &str,
-    sender_peer_id: String,
-    sid: String,
-    cid: String,
-) {
-    // Self-echo guard: match BOTH our id forms (an echo carries our DEVICE id;
-    // the master compare alone would admit it as a remote participant).
-    if sender_peer_id == local_peer_str || sender_peer_id == device_peer_id { return; }
-    // Conferences are virtual servers with no CRDT state, so the group is the
-    // membership: a seat in it now, since a past epoch still decrypts for a device
-    // a commit already took out. Channel is always the synthetic "main".
-    let refusal = if super::conference::is_conference_sid(&sid) {
-        if !super::conference::seated(&mls.group_leaves(&sid), &sender_peer_id) {
-            Some("no seat in the meeting group")
-        } else {
-            (cid != super::conference::CONF_CHANNEL).then_some("not the meeting channel")
-        }
+    mls: Option<&MlsManager>,
+    room: &str,
+    device: &str,
+    cid: &str,
+) -> Option<&'static str> {
+    if !super::conference::is_conference_sid(room) {
+        return voice_join_refusal(server_states.get(room), device, cid);
+    }
+    if !mls.is_some_and(|m| super::conference::seated(&m.group_leaves(room), device)) {
+        Some("no seat in the meeting group")
     } else {
-        voice_join_refusal(server_states.get(&sid), &sender_peer_id, &cid)
-    };
-    if let Some(reason) = refusal {
-        hollow_log!("[HOLLOW-SECURITY] BLOCKED VoiceChannelJoin from {sender_peer_id} for {sid}/{cid}: {reason}");
-        return;
+        (cid != super::conference::CONF_CHANNEL).then_some("not the meeting channel")
     }
-    hollow_log!("[HOLLOW-VC] {sender_peer_id} joined voice channel {cid} in {sid}");
-    let vc_key = format!("{sid}:{cid}");
-    // Conference participant sync: a freshly-admitted member's join is the FIRST
-    // thing existing participants hear from them, and there is no CRDT or room
-    // history to learn the pre-existing roster from. Reply with our own join over
-    // the meeting's group, which their join just proved they read.
-    if super::conference::is_conference_sid(&sid)
-        && voice_channel_participants
-            .get(&vc_key)
-            .is_some_and(|p| p.contains(device_peer_id) || p.contains(local_peer_str))
-    {
-        let ours = MessageEnvelope::VoiceChannelJoin { sid: sid.clone(), cid: cid.clone() };
-        if let Err(e) = send_mls_broadcast(mls, ws_cmd_tx, &sid, &ours, crypto_store, None) {
-            hollow_log!("[HOLLOW-VC] Meeting roster reply to {sender_peer_id} failed: {e}");
-        }
-    }
-    voice_channel_participants.entry(vc_key.clone()).or_default()
-        .insert(sender_peer_id.clone());
-    let _ = event_tx.send(NetworkEvent::VoiceChannelJoined {
-        server_id: sid.clone(), channel_id: cid.clone(),
-        peer_id: sender_peer_id, is_self: false,
-    }).await;
-    check_voice_mode_transition(
-        &vc_key, &sid, &cid,
-        voice_channel_participants, voice_channel_gossip_mode,
-        gossip_overlays, device_peer_id, event_tx,
-    ).await;
 }
 
 /// Why `sender` (a device) may not sit in voice channel `cid` of a server, or
@@ -2981,8 +2924,13 @@ mod tests {
         let send = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/node/voice_handler.rs"))
             .unwrap()
             .replace("\r\n", "\n");
-        let reannounce = send.find("Re-announcing our presence in {vc_cid}").unwrap();
-        assert!(send[reannounce - 400..reannounce].contains("may_hear_our_seat("), "J3: a seat announce skips its gate");
+        let seats = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/node/voice_seats.rs"))
+            .unwrap()
+            .replace("\r\n", "\n");
+        let tell = seats.find("pub(crate) fn tell_seat(").unwrap();
+        let said = seats[tell..].find("Re-announcing our presence in {cid}").unwrap();
+        assert!(seats[tell..tell + said].contains("!may_hear_our_seat("), "J3: a seat announce skips its gate");
+        assert_eq!(seats.matches("HavenMessage::VoiceChannelJoin {").count(), 1, "a seat announce skips the J3 helper");
         let gate = send.find("fn may_hear_our_seat(").unwrap();
         assert!(send[gate..gate + 700].contains("s.is_member(peer_id) && s.can_see_channel(peer_id, cid)"), "J3");
         assert!(send[gate..gate + 700].contains("conference::seated("), "a meeting seat reaches only seated devices");
@@ -3012,7 +2960,7 @@ mod tests {
         assert!(super::super::conference::seated(&mgr.group_leaves(room), &member), "fixture: our device holds the group's leaf");
         let sent = |mls: Option<&MlsManager>, to: &str| {
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-            reannounce_voice_seats(&seated, &states, mls, &tx, "me", "me", room, to, "test");
+            reannounce_voice_seats(&mut Default::default(), &seated, &states, mls, &tx, "me", "me", room, to, "test");
             let mut n = 0;
             while let Ok(cmd) = rx.try_recv() {
                 if let super::super::ws_client::WsCommand::Carry { json, room: r, .. } = cmd {
@@ -3051,7 +2999,7 @@ mod tests {
         let elsewhere = HashMap::from([(format!("srv:{cid}"), std::collections::HashSet::from([admin.to_string()]))]);
         let announced = |seats: &HashMap<String, std::collections::HashSet<String>>, room: &str, to: &str| {
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-            reannounce_voice_seats(seats, &states, None, &tx, me, me, room, to, "test");
+            reannounce_voice_seats(&mut Default::default(), seats, &states, None, &tx, me, me, room, to, "test");
             let mut n = 0;
             while let Ok(cmd) = rx.try_recv() {
                 if let super::super::ws_client::WsCommand::Carry { device, room: r, .. } = cmd {
@@ -3178,7 +3126,7 @@ mod tests {
         let mut mls = Some(mgr);
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
 
-        let told = announce_seats_to_room(&mut mls, &crypto_store, &tx, &states, &rooms, &seats, me, me, "srv", &fresh);
+        let told = announce_seats_to_room(&mut mls, &crypto_store, &tx, &states, &rooms, &seats, me, me, "srv", &fresh, &mut Default::default());
         let (mut carried, mut groups) = (Vec::new(), Vec::new());
         while let Ok(cmd) = rx.try_recv() {
             match cmd {
