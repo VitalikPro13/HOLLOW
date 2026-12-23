@@ -753,10 +753,8 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
                           Container(
                             width: 24,
                             height: 24,
-                            decoration: BoxDecoration(
-                              color: hollow.accent.withValues(alpha: 0.2),
-                              shape: BoxShape.circle,
-                            ),
+                            decoration: hollow.avatarDisc(
+                                24, hollow.accent.withValues(alpha: 0.2)),
                             child: Icon(LucideIcons.atSign,
                                 size: 14, color: hollow.accent),
                           ),

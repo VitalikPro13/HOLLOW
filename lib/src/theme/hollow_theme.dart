@@ -1,8 +1,9 @@
-import 'dart:math' show max, min;
+import 'dart:math' show max, min, sqrt2;
 
 import 'package:flutter/material.dart';
 import 'package:hollow/src/core/providers/accent_color_provider.dart';
 import 'contrast.dart';
+import 'corner_shape.dart';
 import 'hollow_colors.dart';
 import 'hollow_spacing.dart';
 import 'surface_ladder.dart';
@@ -55,6 +56,11 @@ class HollowTheme extends ThemeExtension<HollowTheme> {
   final double radiusMd;
   final double radiusLg;
   final double radiusXl;
+  /// The device's own choice (#186), never part of a theme or its code. Read
+  /// it through [avatarRadius], [avatarDotInset] and [avatarDisc].
+  final AvatarShape avatarShape;
+  /// As [avatarShape], read through [pictureRadius] and [pictureInnerRadius].
+  final PictureShape pictureShape;
 
   const HollowTheme({
     required this.background,
@@ -84,6 +90,8 @@ class HollowTheme extends ThemeExtension<HollowTheme> {
     required this.radiusMd,
     required this.radiusLg,
     required this.radiusXl,
+    this.avatarShape = AvatarShape.soft,
+    this.pictureShape = PictureShape.soft,
   });
 
   factory HollowTheme.dark() => HollowTheme._build(
@@ -315,6 +323,55 @@ class HollowTheme extends ThemeExtension<HollowTheme> {
       ? textPrimary.withValues(alpha: 0.06)
       : Color.lerp(background, elevated, 0.5)!;
 
+  /// The corner of a person's or a server's picture [size] px wide, or of an
+  /// outline running [ring] px outside it. [soft] is what the surface draws on
+  /// Soft, [radiusMd] around the picture unless it says otherwise.
+  double avatarRadius(double size, {double? soft, double ring = 0}) {
+    final today = soft ?? radiusMd + ring;
+    return switch (avatarShape) {
+      AvatarShape.square => 0,
+      AvatarShape.soft => today,
+      AvatarShape.rounder => max(today, size * 0.34 + ring),
+      AvatarShape.circle => size / 2 + ring,
+    };
+  }
+
+  /// How much further in a dot on the corner of a [size] px avatar sits than
+  /// on Soft, so a rounder corner never leaves it hanging in the air.
+  double avatarDotInset(double size) {
+    // How far a corner of radius r pulls the edge in, along each side.
+    const pull = 1 - 1 / sqrt2;
+    return max(0, (avatarRadius(size) - radiusMd) * pull).roundToDouble();
+  }
+
+  /// The fill of a [size] px glyph or placeholder standing in for an avatar:
+  /// a disc on Soft, the shape of the faces beside it on the others.
+  BoxDecoration avatarDisc(double size, Color color) => switch (avatarShape) {
+        AvatarShape.soft ||
+        AvatarShape.circle =>
+          BoxDecoration(color: color, shape: BoxShape.circle),
+        _ => BoxDecoration(
+            color: color,
+            borderRadius: BorderRadius.circular(avatarRadius(size))),
+      };
+
+  /// The corner of a picture or card in chat that draws [soft] on Soft.
+  /// [shortest] is its shorter side where it can be small: Rounder takes at
+  /// most a quarter of it, so a thumbnail never turns into a blob.
+  double pictureRadius(double soft, {double? shortest}) =>
+      switch (pictureShape) {
+        PictureShape.square => 0,
+        PictureShape.soft => soft,
+        PictureShape.rounder => shortest == null
+            ? radiusXl
+            : max(soft, min(radiusXl, shortest / 4)),
+      };
+
+  /// The corner of a picture inside a card or between the tiles of an album,
+  /// always the smaller stop of the two.
+  double pictureInnerRadius(double soft) =>
+      pictureShape == PictureShape.square ? 0 : soft;
+
   static HollowTheme of(BuildContext context) =>
       Theme.of(context).extension<HollowTheme>()!;
 
@@ -347,6 +404,8 @@ class HollowTheme extends ThemeExtension<HollowTheme> {
     double? radiusMd,
     double? radiusLg,
     double? radiusXl,
+    AvatarShape? avatarShape,
+    PictureShape? pictureShape,
   }) {
     return HollowTheme(
       background: background ?? this.background,
@@ -376,6 +435,8 @@ class HollowTheme extends ThemeExtension<HollowTheme> {
       radiusMd: radiusMd ?? this.radiusMd,
       radiusLg: radiusLg ?? this.radiusLg,
       radiusXl: radiusXl ?? this.radiusXl,
+      avatarShape: avatarShape ?? this.avatarShape,
+      pictureShape: pictureShape ?? this.pictureShape,
     );
   }
 
@@ -413,6 +474,8 @@ class HollowTheme extends ThemeExtension<HollowTheme> {
       radiusMd: radiusMd + (other.radiusMd - radiusMd) * t,
       radiusLg: radiusLg + (other.radiusLg - radiusLg) * t,
       radiusXl: radiusXl + (other.radiusXl - radiusXl) * t,
+      avatarShape: t > 0 ? other.avatarShape : avatarShape,
+      pictureShape: t > 0 ? other.pictureShape : pictureShape,
     );
   }
 }

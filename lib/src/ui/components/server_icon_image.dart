@@ -24,7 +24,7 @@ class ServerIconImage extends ConsumerStatefulWidget {
   /// Shown when neither icon variant is loaded (usually initials).
   final Widget fallback;
 
-  /// The icon's corners; null is the theme's `radiusMd`.
+  /// The icon's corners; null is an avatar's at [size].
   final BorderRadius? borderRadius;
 
   const ServerIconImage({
@@ -46,7 +46,8 @@ class _ServerIconImageState extends ConsumerState<ServerIconImage> {
   @override
   Widget build(BuildContext context) {
     final radius = widget.borderRadius ??
-        BorderRadius.circular(HollowTheme.of(context).radiusMd);
+        BorderRadius.circular(
+            HollowTheme.of(context).avatarRadius(widget.size));
     final anim = ref
         .watch(serverAvatarAnimProvider.select((m) => m[widget.serverId]));
     if (anim != null) {

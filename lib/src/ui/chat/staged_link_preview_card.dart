@@ -87,7 +87,8 @@ class StagedLinkPreviewCard extends StatelessWidget {
       try {
         final bytes = base64Decode(p.thumbWebpB64!);
         return ClipRRect(
-          borderRadius: BorderRadius.circular(hollow.radiusMd),
+          borderRadius: BorderRadius.circular(
+              hollow.pictureRadius(hollow.radiusMd, shortest: 48)),
           child: Image.memory(
             bytes,
             width: 48,
@@ -104,7 +105,8 @@ class StagedLinkPreviewCard extends StatelessWidget {
       height: 48,
       decoration: BoxDecoration(
         color: hollow.elevated,
-        borderRadius: BorderRadius.circular(hollow.radiusMd),
+        borderRadius: BorderRadius.circular(
+            hollow.pictureRadius(hollow.radiusMd, shortest: 48)),
       ),
       child: loading
           ? const Center(child: HollowSpinner())

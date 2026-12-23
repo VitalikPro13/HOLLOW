@@ -350,7 +350,7 @@ class _PendingJoinRow extends ConsumerWidget {
             height: _kAvatar,
             decoration: BoxDecoration(
               color: hollow.elevated,
-              borderRadius: BorderRadius.circular(hollow.radiusMd),
+              borderRadius: BorderRadius.circular(hollow.avatarRadius(_kAvatar)),
             ),
             alignment: Alignment.center,
             child: joining

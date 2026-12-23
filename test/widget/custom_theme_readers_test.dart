@@ -136,7 +136,8 @@ void main() {
     String source(String path) =>
         File(path).readAsStringSync().replaceAll(RegExp(r'\s+'), ' ');
     final app = source('lib/src/ui/app.dart');
-    expect(app,
+    expect(app, contains('themeData = ref.watch(appThemeProvider)'));
+    expect(source('lib/src/core/providers/corner_shape_provider.dart'),
         contains('ref.watch(themeInUseProvider.select((theme) => theme.data))'));
     expect(app, contains('theme: themeData,'));
     final shell = source('lib/src/ui/shell/hollow_shell.dart');

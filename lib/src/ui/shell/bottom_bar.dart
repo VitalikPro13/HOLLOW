@@ -504,28 +504,31 @@ class _IdentityAvatar extends StatelessWidget {
 
   const _IdentityAvatar({required this.peerId, required this.visual});
 
+  static const double _size = 28;
+
   @override
   Widget build(BuildContext context) {
     final hollow = HollowTheme.of(context);
     final hovered = HoverScope.maybeOf(context) ?? false;
     final id = peerId;
+    final inset = hollow.avatarDotInset(_size) - HollowSpacing.xxs;
     return Stack(
       clipBehavior: Clip.none,
       children: [
         if (id != null)
-          HollowAvatar(peerId: id, size: 28)
+          HollowAvatar(peerId: id, size: _size)
         else
           Container(
-            width: 28,
-            height: 28,
+            width: _size,
+            height: _size,
             decoration: BoxDecoration(
               color: hollow.elevated,
-              borderRadius: BorderRadius.circular(hollow.radiusMd),
+              borderRadius: BorderRadius.circular(hollow.avatarRadius(_size)),
             ),
           ),
         Positioned(
-          right: -HollowSpacing.xxs,
-          bottom: -HollowSpacing.xxs,
+          right: inset,
+          bottom: inset,
           child: AnimatedContainer(
             duration: HollowDurations.fast,
             width: 11,
@@ -642,7 +645,7 @@ class _DockTile extends StatelessWidget {
     Widget tile = HollowPressable(
       onTap: onTap,
       semanticLabel: label,
-      borderRadius: BorderRadius.circular(hollow.radiusLg),
+      borderRadius: BorderRadius.circular(_tileRadius(hollow)),
       child: _TileFace(fill: fill, hoverFill: hoverFill, child: child),
     );
     if (tooltip != null) tile = HollowTooltip(message: tooltip!, child: tile);
@@ -697,6 +700,9 @@ class _DockTile extends StatelessWidget {
   }
 }
 
+double _tileRadius(HollowTheme hollow) =>
+    hollow.avatarRadius(_kTile, soft: hollow.radiusLg);
+
 class _TileFace extends StatelessWidget {
   final Color fill;
   final Color? hoverFill;
@@ -717,14 +723,14 @@ class _TileFace extends StatelessWidget {
       clipBehavior: Clip.antiAlias,
       decoration: BoxDecoration(
         color: hovered && hoverFill != null ? hoverFill : fill,
-        borderRadius: BorderRadius.circular(hollow.radiusLg),
+        borderRadius: BorderRadius.circular(_tileRadius(hollow)),
       ),
       foregroundDecoration: hoverFill != null
           ? null
           : BoxDecoration(
               // Same colour at both ends, so the fade never lerps via black.
               color: hollow.textPrimary.withValues(alpha: hovered ? 0.1 : 0),
-              borderRadius: BorderRadius.circular(hollow.radiusLg),
+              borderRadius: BorderRadius.circular(_tileRadius(hollow)),
             ),
       alignment: Alignment.center,
       child: child,

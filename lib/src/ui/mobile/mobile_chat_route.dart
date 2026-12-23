@@ -825,10 +825,8 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
                     Container(
                       width: 26,
                       height: 26,
-                      decoration: BoxDecoration(
-                        color: hollow.accent.withValues(alpha: 0.2),
-                        shape: BoxShape.circle,
-                      ),
+                      decoration: hollow.avatarDisc(
+                          26, hollow.accent.withValues(alpha: 0.2)),
                       child: Icon(LucideIcons.atSign,
                           size: 15, color: hollow.accent),
                     ),

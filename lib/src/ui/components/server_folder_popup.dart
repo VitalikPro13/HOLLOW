@@ -12,6 +12,7 @@ import 'package:hollow/src/core/providers/server_strip_layout_provider.dart';
 import 'package:hollow/src/core/providers/unread_provider.dart';
 import 'package:hollow/src/theme/hollow_shadows.dart';
 import 'package:hollow/src/theme/hollow_spacing.dart';
+import 'package:hollow/src/theme/corner_shape.dart';
 import 'package:hollow/src/theme/hollow_theme.dart';
 import 'package:hollow/src/theme/hollow_typography.dart';
 import 'package:hollow/src/ui/components/hollow_count_badge.dart';
@@ -53,15 +54,32 @@ class ServerFolderIcon extends ConsumerWidget {
           ? constraints.biggest.shortestSide
           : size;
       const gap = HollowSpacing.xxs;
-      final cellSize = (actualSize - gap * 4) / 2;
+      // Smaller on a rounder tile, or its corners cut into the outer cells.
+      final fit = switch (hollow.avatarShape) {
+        AvatarShape.square || AvatarShape.soft => 1.0,
+        AvatarShape.rounder => 0.92,
+        AvatarShape.circle => 0.84,
+      };
+      final cellSize = (actualSize - gap * 4) / 2 * fit;
 
       Widget cell(int i) {
         if (i >= previews.length) return SizedBox.square(dimension: cellSize);
         final sid = previews[i];
         final avatar = avatars[sid];
         final name = servers[sid]?.name ?? '';
+        final initials = Text(
+          initialsFromName(name.isNotEmpty ? name : sid),
+          style: HollowTypography.micro.copyWith(
+            color: Colors.white, // design-ignore: initials on an identity colour, as ServerAvatar
+            fontWeight: FontWeight.w600,
+            height: 1,
+          ),
+          maxLines: 1,
+          overflow: TextOverflow.clip,
+        );
         return ClipRRect(
-          borderRadius: BorderRadius.circular(hollow.radiusXs),
+          borderRadius: BorderRadius.circular(
+              hollow.avatarRadius(cellSize, soft: hollow.radiusXs)),
           child: SizedBox.square(
             dimension: cellSize,
             child: avatar != null
@@ -69,16 +87,14 @@ class ServerFolderIcon extends ConsumerWidget {
                 : Container(
                     color: colorFromId(sid),
                     alignment: Alignment.center,
-                    child: Text(
-                      initialsFromName(name.isNotEmpty ? name : sid),
-                      style: HollowTypography.micro.copyWith(
-                        color: Colors.white, // design-ignore: initials on an identity colour, as ServerAvatar
-                        fontWeight: FontWeight.w600,
-                        height: 1,
-                      ),
-                      maxLines: 1,
-                      overflow: TextOverflow.clip,
-                    ),
+                    child: fit == 1
+                        ? initials
+                        : Padding(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: HollowSpacing.xxs),
+                            child: FittedBox(
+                                fit: BoxFit.scaleDown, child: initials),
+                          ),
                   ),
           ),
         );

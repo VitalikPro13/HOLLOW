@@ -71,6 +71,9 @@ class VideoMessageBubble extends ConsumerStatefulWidget {
   /// message. Never the selected one: a split shows two.
   final String? serverId;
 
+  /// The tile's corners inside its album.
+  final BorderRadius? tileCorners;
+
   const VideoMessageBubble({
     super.key,
     required this.attachment,
@@ -82,6 +85,7 @@ class VideoMessageBubble extends ConsumerStatefulWidget {
     this.isMine = false,
     this.tileSize,
     this.serverId,
+    this.tileCorners,
   });
 
   @override
@@ -432,7 +436,7 @@ class _VideoMessageBubbleState extends ConsumerState<VideoMessageBubble> {
       onVisibilityChanged: _onVisibilityChanged,
       child: RepaintBoundary(
         child: ClipRRect(
-          borderRadius: BorderRadius.circular(hollow.radiusMd),
+          borderRadius: _corners(hollow),
           child: SizedBox(
             width: size.width,
             height: size.height,
@@ -446,6 +450,11 @@ class _VideoMessageBubbleState extends ConsumerState<VideoMessageBubble> {
       ),
     );
   }
+
+  BorderRadius _corners(HollowTheme hollow) =>
+      widget.tileCorners ??
+      BorderRadius.circular(hollow.pictureRadius(hollow.radiusMd,
+          shortest: _resolveDisplaySize().shortestSide));
 
   /// The bubble's display dimensions, from the FileHeader's pixel dimensions so
   /// image and video bubbles share one source of truth.
@@ -549,7 +558,7 @@ class _VideoMessageBubbleState extends ConsumerState<VideoMessageBubble> {
     return HollowFocusRing(
       enabled: tapAction != null,
       onActivate: tapAction,
-      borderRadius: BorderRadius.circular(hollow.radiusMd),
+      borderRadius: _corners(hollow),
       child: MouseRegion(
       cursor: tapAction != null ? SystemMouseCursors.click : MouseCursor.defer,
       child: GestureDetector(

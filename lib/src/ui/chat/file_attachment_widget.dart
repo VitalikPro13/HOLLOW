@@ -1,6 +1,7 @@
 ﻿import 'dart:async' show unawaited;
 import 'dart:convert' show base64Decode;
 import 'dart:io';
+import 'dart:math' show min;
 import 'dart:typed_data' show Uint8List;
 import 'dart:ui' show ImageFilter;
 
@@ -63,6 +64,9 @@ class FileAttachmentWidget extends ConsumerWidget {
   /// The message's own server, for a file its vault holds.
   final String? serverId;
 
+  /// The tile's corners inside its album. Null everywhere else.
+  final BorderRadius? tileCorners;
+
   const FileAttachmentWidget({
     super.key,
     required this.attachment,
@@ -72,7 +76,21 @@ class FileAttachmentWidget extends ConsumerWidget {
     this.isMine = false,
     this.tileSize,
     this.serverId,
+    this.tileCorners,
   });
+
+  bool get _knownSize =>
+      tileSize != null ||
+      ((attachment.width ?? 0) > 0 && (attachment.height ?? 0) > 0);
+
+  /// The picture's corners in every state. One of unknown size may be tiny, so
+  /// it never takes more than Soft.
+  BorderRadius _corners(HollowTheme hollow) {
+    final box = _displayBoxSize();
+    return tileCorners ??
+        BorderRadius.circular(hollow.pictureRadius(hollow.radiusMd,
+            shortest: _knownSize ? min(box.w, box.h) : 0));
+  }
 
   MediaItem _mediaItem() => MediaItem(
         attachment: attachment,
@@ -167,6 +185,7 @@ class FileAttachmentWidget extends ConsumerWidget {
         isMine: isMine,
         tileSize: tileSize,
         serverId: serverId,
+        tileCorners: tileCorners,
       );
     }
 
@@ -223,7 +242,8 @@ class FileAttachmentWidget extends ConsumerWidget {
       clipBehavior: Clip.antiAlias,
       decoration: BoxDecoration(
         color: hollow.elevated,
-        borderRadius: BorderRadius.circular(HollowSpacing.sm),
+        borderRadius:
+            BorderRadius.circular(hollow.pictureRadius(hollow.radiusMd)),
       ),
       child: Padding(
         padding: const EdgeInsets.all(HollowSpacing.md),
@@ -303,12 +323,13 @@ class FileAttachmentWidget extends ConsumerWidget {
     final box = _displayBoxSize();
     final displayWidth = box.w;
     final displayHeight = box.h;
+    final corners = _corners(hollow);
 
     // A photo Rust would not send (AR-28: receivers could not show it) says so on
     // the sender's own row, instead of looking sent.
     if (sendError != null && sendError.isNotEmpty && sendError != 'auto_download_off') {
       return ClipRRect(
-        borderRadius: BorderRadius.circular(hollow.radiusMd),
+        borderRadius: corners,
         child: CantShowImage(
             width: displayWidth, height: displayHeight, caption: sendError),
       );
@@ -316,8 +337,6 @@ class FileAttachmentWidget extends ConsumerWidget {
 
     if (isComplete && diskPath != null && File(diskPath).existsSync()) {
       final isGif = attachment.fileExt.toLowerCase() == 'gif';
-      final knownSize = tileSize != null ||
-          ((attachment.width ?? 0) > 0 && (attachment.height ?? 0) > 0);
       // The stored row may not carry the disk path yet, so the item opens on
       // the path this bubble resolved.
       void open() => unawaited(openMediaViewer(
@@ -328,7 +347,7 @@ class FileAttachmentWidget extends ConsumerWidget {
       return HollowFocusRing(
         enabled: true,
         onActivate: open,
-        borderRadius: BorderRadius.circular(hollow.radiusMd),
+        borderRadius: corners,
         child: GestureDetector(
           onTap: open,
           child: MouseRegion(
@@ -341,15 +360,15 @@ class FileAttachmentWidget extends ConsumerWidget {
                       maxHeight: maxHeight,
                     ),
               child: ClipRRect(
-                borderRadius: BorderRadius.circular(hollow.radiusMd),
+                borderRadius: corners,
                 child: AttachmentImage(
                   path: diskPath,
                   animated: isGif,
                   // The final size from the first frame when the dimensions
                   // are known, so a decode never grows the row under the
                   // reader.
-                  width: knownSize ? displayWidth : null,
-                  height: knownSize ? displayHeight : null,
+                  width: _knownSize ? displayWidth : null,
+                  height: _knownSize ? displayHeight : null,
                   fit: tileSize != null ? BoxFit.cover : BoxFit.contain,
                   // Decode at bubble size: a 12 MP camera image decoded on
                   // first paint is a visible beat on phones. ResizeImage never
@@ -377,6 +396,7 @@ class FileAttachmentWidget extends ConsumerWidget {
     // A header thumbnail (issue #41) renders BLURRED under the content behind a
     // scrim, so the download button and progress labels keep their contrast.
     final thumbBytes = _thumbBytes();
+    final corners = _corners(hollow);
     // An album cell can be smaller than the button and its caption.
     Widget fit(Widget child) => tileSize == null
         ? child
@@ -389,7 +409,7 @@ class FileAttachmentWidget extends ConsumerWidget {
           clipBehavior: Clip.antiAlias,
           decoration: BoxDecoration(
             color: hollow.elevated,
-            borderRadius: BorderRadius.circular(hollow.radiusMd),
+            borderRadius: corners,
           ),
           child: thumbBytes == null
               ? child
@@ -481,7 +501,7 @@ class FileAttachmentWidget extends ConsumerWidget {
       return HollowPressable(
         onTap: onDownload,
         semanticLabel: 'Download ${attachment.fileName}',
-        borderRadius: BorderRadius.circular(hollow.radiusMd),
+        borderRadius: corners,
         child: body,
       );
     }
@@ -562,7 +582,8 @@ class FileAttachmentWidget extends ConsumerWidget {
       clipBehavior: Clip.antiAlias,
       decoration: BoxDecoration(
         color: hollow.elevated,
-        borderRadius: BorderRadius.circular(hollow.radiusLg),
+        borderRadius:
+            BorderRadius.circular(hollow.pictureRadius(hollow.radiusLg)),
       ),
       child: Column(
         mainAxisSize: MainAxisSize.min,

@@ -297,7 +297,8 @@ class _AvatarFramePainter extends CustomPainter {
     canvas.drawRRect(
       RRect.fromRectAndRadius(
         avatar.inflate(inset),
-        Radius.circular(avatarRadius + inset),
+        // Square around a square avatar, as the speaking ring.
+        Radius.circular(avatarRadius > 0 ? avatarRadius + inset : 0),
       ),
       Paint()
         ..style = PaintingStyle.stroke

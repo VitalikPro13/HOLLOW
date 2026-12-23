@@ -1159,6 +1159,7 @@ Shell chrome the user can size and shape. Every one is a plain synchronous `Noti
 - **`memberPanelWidthProvider`** — double, key `member_panel_width`, default 240, clamped 180..420. Dragged by the seam inside `_MemberPanelWithSeam`. `MemberPanel` reads it whenever no explicit `width` is passed.
 - **`panelScaleProvider`** — double, key `panel_scale`, default 1.0, clamped 0.8..1.4. Zooms the CONTENTS of the server strip, channel sidebar and member panel via `PanelScale`. Slider: Settings > Accessibility, "Side panel size".
 - **`collapsedMemberGroupsProvider`** — `Set<String>` of `serverId:label` keys, key `collapsed_member_groups`, stored newline-joined. `CollapsedMemberGroupsNotifier.keyFor(serverId, label)` builds the key; `toggle()` flips one section. Read by `_serverMemberEntriesProvider`, which drops the member rows of a folded section but keeps its divider and full count.
+- **`avatarShapeProvider`**, **`pictureShapeProvider`** (`corner_shape_provider.dart`, #186): enums, keys `avatar_shape` and `picture_shape`, default Soft, loaded by `loadCornerShapes` BEFORE the shell opens, not with the rest: `loadLayoutPrefs` runs after that, and every launch drew the old shape first. `appThemeProvider` puts them on the theme the app draws.
 
 Both width notifiers share `_PanelWidthNotifier` (same clamp + write-through, different key and bounds). Writes are optimistic: state moves on the frame, the DB write trails it, and a failed write is logged rather than surfaced — it only costs the width on next launch.
 

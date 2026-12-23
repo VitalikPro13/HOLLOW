@@ -140,7 +140,9 @@ class AlbumBubble extends StatelessWidget {
         else if (media.length > 1)
           LayoutBuilder(
             builder: (context, constraints) => _mosaic(
-                media, math.min(_maxWidth, constraints.maxWidth)),
+                HollowTheme.of(context),
+                media,
+                math.min(_maxWidth, constraints.maxWidth)),
           ),
         if (media.length > 1)
           UnsentFilesLine(named: true, messageIds: [
@@ -160,7 +162,8 @@ class AlbumBubble extends StatelessWidget {
     );
   }
 
-  Widget _cell(AlbumItem item, Size? tile) => FileAttachmentWidget(
+  Widget _cell(AlbumItem item, Size? tile, [BorderRadius? corners]) =>
+      FileAttachmentWidget(
         key: ValueKey('album-cell-${item.messageId ?? item.attachment.fileId}'),
         attachment: item.attachment,
         messageId: item.messageId,
@@ -169,35 +172,56 @@ class AlbumBubble extends StatelessWidget {
         isMine: item.isMine,
         tileSize: tile,
         serverId: serverId,
+        tileCorners: corners,
       );
 
-  Widget _mosaic(List<AlbumItem> media, double width) {
+  Widget _mosaic(HollowTheme hollow, List<AlbumItem> media, double width) {
     final n = media.length;
     final hidden = n - _maxCells;
 
-    Widget tile(int index, double w, double h) {
-      final cell = _cell(media[index], Size(w, h));
+    // The album's own four corners are a picture's, the seams' an inner one.
+    Widget tile(int index, double w, double h,
+        {bool top = true,
+        bool bottom = true,
+        bool left = true,
+        bool right = true}) {
+      final outer = Radius.circular(
+          hollow.pictureRadius(hollow.radiusMd, shortest: math.min(w, h)));
+      final inner =
+          Radius.circular(hollow.pictureInnerRadius(hollow.radiusMd));
+      final corners = BorderRadius.only(
+        topLeft: top && left ? outer : inner,
+        topRight: top && right ? outer : inner,
+        bottomLeft: bottom && left ? outer : inner,
+        bottomRight: bottom && right ? outer : inner,
+      );
+      final cell = _cell(media[index], Size(w, h), corners);
       if (hidden <= 0 || index != _maxCells - 1) return cell;
       return Stack(
         children: [
           cell,
           Positioned.fill(
             child: IgnorePointer(
-              child: _MoreOverlay(count: hidden),
+              child: _MoreOverlay(count: hidden, corners: corners),
             ),
           ),
         ],
       );
     }
 
-    Widget row(List<int> indices, double height) {
+    Widget row(List<int> indices, double height,
+        {bool top = true, bool bottom = true}) {
       final w = (width - _gap * (indices.length - 1)) / indices.length;
       return Row(
         mainAxisSize: MainAxisSize.min,
         children: [
           for (final i in indices) ...[
             if (i != indices.first) const SizedBox(width: _gap),
-            tile(i, w, height),
+            tile(i, w, height,
+                top: top,
+                bottom: bottom,
+                left: i == indices.first,
+                right: i == indices.last),
           ],
         ],
       );
@@ -227,38 +251,47 @@ class AlbumBubble extends StatelessWidget {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            tile(0, bigW, h),
+            tile(0, bigW, h, right: false),
             const SizedBox(width: _gap),
             Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                tile(1, sideW, smallH),
+                tile(1, sideW, smallH, left: false, bottom: false),
                 const SizedBox(height: _gap),
-                tile(2, sideW, smallH),
+                tile(2, sideW, smallH, left: false, top: false),
               ],
             ),
           ],
         );
       case 4:
-        return column([row([0, 1], half * 0.75), row([2, 3], half * 0.75)]);
+        return column([
+          row([0, 1], half * 0.75, bottom: false),
+          row([2, 3], half * 0.75, top: false),
+        ]);
       case 5:
-        return column([row([0, 1], half * 0.75), row([2, 3, 4], third)]);
+        return column([
+          row([0, 1], half * 0.75, bottom: false),
+          row([2, 3, 4], third, top: false),
+        ]);
       default:
-        return column([row([0, 1, 2], third), row([3, 4, 5], third)]);
+        return column([
+          row([0, 1, 2], third, bottom: false),
+          row([3, 4, 5], third, top: false),
+        ]);
     }
   }
 }
 
 class _MoreOverlay extends StatelessWidget {
   final int count;
+  final BorderRadius corners;
 
-  const _MoreOverlay({required this.count});
+  const _MoreOverlay({required this.count, required this.corners});
 
   @override
   Widget build(BuildContext context) {
-    final hollow = HollowTheme.of(context);
     return ClipRRect(
-      borderRadius: BorderRadius.circular(hollow.radiusMd),
+      borderRadius: corners,
       child: ColoredBox(
         color: HollowColors.mediaBlack.withValues(alpha: 0.55),
         child: Center(

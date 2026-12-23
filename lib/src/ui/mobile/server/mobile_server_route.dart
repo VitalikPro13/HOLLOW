@@ -474,6 +474,8 @@ class _BigTitle extends StatelessWidget {
     required this.onSwitch,
   });
 
+  static const double _icon = 44;
+
   @override
   Widget build(BuildContext context) {
     final hollow = HollowTheme.of(context);
@@ -486,11 +488,12 @@ class _BigTitle extends StatelessWidget {
           DecoratedBox(
             // The canvas ring lifts the icon off the art.
             decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(hollow.radiusLg),
+              borderRadius: BorderRadius.circular(hollow.avatarRadius(_icon,
+                  soft: hollow.radiusLg, ring: HollowSpacing.xxs)),
               border: Border.all(
                   color: hollow.opaqueBackground, width: HollowSpacing.xxs),
             ),
-            child: ServerAvatar(serverId: serverId, name: name, size: 44),
+            child: ServerAvatar(serverId: serverId, name: name, size: _icon),
           ),
           const SizedBox(width: HollowSpacing.md),
           Flexible(

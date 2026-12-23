@@ -114,7 +114,7 @@ When downloading or not-yet-complete with progress > 0: a 3px `LinearProgressInd
 
 ### Container Styling
 
-`maxWidth: 280`, clipped with `Clip.antiAlias`, surface background, `radiusMd` corners, border.
+`maxWidth: 280`, clipped with `Clip.antiAlias`, surface background, `pictureRadius` corners (#186), border.
 
 ### _PlayButton Widget
 
@@ -314,7 +314,7 @@ For our own message (`isMine`) whose id is in `unsentFilesProvider`, `build` put
 ### Expired Card
 
 `_buildExpiredCard(hollow)`:
-- `maxWidth: 280`, surface background, border, `radiusMd` corners.
+- `maxWidth: 280`, surface background, border, `pictureRadius` corners (#186).
 - Row: `clock` icon (24px, secondary) + Column: fileName (secondary 13px, ellipsized) + "File expired . {formattedSize}" (italic caption).
 
 ### Manual Download (issue #41)
@@ -344,7 +344,7 @@ A vault VIDEO is fetched by its bubble (`VideoMessageBubble._resolveVaultVideoPa
 ### Generic File Card
 
 `_buildFileCard(...)`:
-- `maxWidth: 280`, surface background, border, `radiusMd` corners.
+- `maxWidth: 280`, surface background, border, `pictureRadius` corners (#186).
 - Row: file-type icon (28px, accent) + Column: fileName (body 13px w500, ellipsized) + status text (caption 11px, secondary) + one trailing icon button (18px `HollowPressable`): `download` when not complete/downloading (issue #41), `fileDown` labelled `Save <name>` once the bytes are here (#206, `saveAttachment`). On a phone the button is a 44 px target that takes the extra from the card's own padding, so card and glyph stay where they are on a desktop.
 - **Why the card itself carries Save (#206):** a landed file is ciphertext under `files/{file_id}.{ext}`, so it cannot be found on disk by name, and the Downloads list names only files SAVED out of Hollow. With Save only in the hover bar and the long-press sheet, a pressed Download ended in a bare card and read as a lost file.
 - Status text priority: downloading with bytes > downloading > `"{formattedSize} · .{ext}"` (extension repeated because the name column ellipsizes).

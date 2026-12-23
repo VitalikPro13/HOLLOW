@@ -143,6 +143,17 @@ guard catches the breakage, this page says why. Mobile-only UI rules are in
 
 ## Shell, window, scale, theme
 
+- Avatar and chat picture corners are the person's choice (#186): read `hollow.avatarRadius(size)`,
+  `pictureRadius(soft)`, `pictureInnerRadius(soft)`, `avatarDotInset(size)` and `avatarDisc(size, colour)`,
+  never a raw stop (guard "corners follow the shape settings" in `design_language_guard_test`). The two
+  choices are fields of `HollowTheme`, filled ONLY by `appThemeProvider`, which `app.dart` draws, so a
+  dialog or sheet on the root navigator follows with no provider of its own. `themeInUseProvider` and
+  `mediaThemeProvider` stay without them on purpose: a theme code, the theme samples and the stream overlay
+  must not carry one viewer's shapes, and a new `HollowTheme` there would republish the overlay. A widget
+  that builds its own `Theme` from `HollowThemeData` draws Soft. A new surface joins `test/helpers/corner_scene.dart`;
+  `corner_shape_surfaces_test` pins Soft to what was drawn before the setting. Two shapes are capped on
+  purpose: a picture of unknown size keeps Soft on Rounder (it may be a 20 px icon), and a folder tile's
+  cells shrink on Rounder and Circle or the tile cuts their corners.
 - Navigation shell: `layoutModeProvider` (a sync Notifier from `_bootstrap`, NEVER an
   AsyncNotifier-in-build, #58): Dock (default, `bottom_bar.dart`) / Classic (4-panel,
   never inherits Dock surfaces). Centre tabs = ONE via `setShellTab()` (CI-guarded);

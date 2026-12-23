@@ -360,7 +360,8 @@ class _AudioMessageBubbleState extends ConsumerState<AudioMessageBubble> {
           clipBehavior: Clip.antiAlias,
           decoration: BoxDecoration(
             color: hollow.elevated,
-            borderRadius: BorderRadius.circular(hollow.radiusMd),
+            borderRadius:
+                BorderRadius.circular(hollow.pictureRadius(hollow.radiusMd)),
           ),
           child: Column(
             mainAxisSize: MainAxisSize.min,

@@ -18,6 +18,7 @@ import 'package:hollow/src/core/providers/overlay_settings_provider.dart';
 import 'package:hollow/src/core/app_relaunch.dart'
     show beforeAppExit, relaunchApp;
 import 'package:hollow/src/core/earlier_engine.dart';
+import 'package:hollow/src/core/providers/corner_shape_provider.dart';
 import 'package:hollow/src/core/providers/call_provider.dart'
     show hangUpBeforeExit;
 import 'package:hollow/src/ui/dialogs/relay_denied_dialog.dart';
@@ -1292,6 +1293,7 @@ class _HollowShellState extends ConsumerState<HollowShell>
     if (welcomeResult?.action == 'link_device') {
       await storage_api.markLinkThrowaway().catchError((_) {});
     }
+    await loadCornerShapes(ref);
     await _settleStoredPicks();
     // The throwaway is never the person's: every way out of the first-run
     // link relaunches, so no shell is built for it. A load that failed shows
@@ -1336,6 +1338,7 @@ class _HollowShellState extends ConsumerState<HollowShell>
   Future<void> _afterRepair(String relay) async {
     await ref.read(identityProvider.notifier).load();
     if (ref.read(identityProvider).error != null || !mounted) return;
+    await loadCornerShapes(ref);
     await _settleStoredPicks();
     _openShell();
     if (relay != kDefaultRelayDomain) {

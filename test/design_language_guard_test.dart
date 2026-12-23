@@ -233,7 +233,111 @@ void main() {
             'rest to the row\'s info: (HollowInfoButton):\n  '
             '${hits.join('\n  ')}');
   });
+
+  test('corners follow the shape settings', () {
+    // Avatars and chat pictures or cards take the shape the person picked
+    // (#186): a raw stop there looks right on Soft and wrong on the rest.
+    final raw = RegExp(r'\.radius(Xs|Md|Lg|Xl)\b|HollowRadius\.\w+');
+    // The resolvers take a stop as an argument, which is not a fixed corner.
+    final resolver = RegExp(
+        r'\b(avatarRadius|pictureRadius|pictureInnerRadius)\(');
+    String unresolved(String s) {
+      final out = StringBuffer();
+      var from = 0;
+      for (final m in resolver.allMatches(s)) {
+        if (m.start < from) continue;
+        out.write(s.substring(from, m.end));
+        from = m.end + _balancedArgs(s, m.end - 1).length;
+      }
+      return '$out${s.substring(from)}';
+    }
+
+    final hits = <String>[];
+    for (final entity in Directory('lib/src/ui').listSync(recursive: true)) {
+      if (entity is! File || !entity.path.endsWith('.dart')) continue;
+      final path = entity.path.replaceAll(r'\', '/');
+      final source = _blankComments(entity.readAsStringSync());
+      void hit(int at, String what) => hits.add(
+          '$path:${'\n'.allMatches(source.substring(0, at)).length + 1} $what');
+
+      // A frame or a speaking ring around an avatar, and the box behind it.
+      for (final m
+          in RegExp(r'\b(SpeakingRing(?:\.\w+)?|AvatarFrame)\(').allMatches(source)) {
+        final args = _balancedArgs(source, m.end - 1);
+        final radius = RegExp(r'\bradius:([^,]*)').firstMatch(args)?.group(1);
+        if (radius != null && raw.hasMatch(unresolved(radius))) {
+          hit(m.start, 'a ring around an avatar');
+        }
+      }
+      for (final m in RegExp(r'\b(Container|DecoratedBox|ClipRRect)\(')
+          .allMatches(source)) {
+        final args = _balancedArgs(source, m.end - 1);
+        final child =
+            RegExp(r'\bchild:\s*(?:const\s+)?(?:(?:Hollow|Server|Presence|'
+                    r'SavedMessages)Avatar|ServerIconImage)\(')
+                .firstMatch(args);
+        if (child == null) continue;
+        final before = args.substring(0, child.start);
+        // Its own child, not one further down.
+        if (RegExp(r'[(\[{]').allMatches(before).length !=
+            RegExp(r'[)\]}]').allMatches(before).length) {
+          continue;
+        }
+        if (raw.hasMatch(unresolved(before))) {
+          hit(m.start, 'a box around an avatar');
+        }
+      }
+      // A face drawn from its identity colour.
+      for (final m in RegExp(r'\bBoxDecoration\(').allMatches(source)) {
+        final args = _balancedArgs(source, m.end - 1);
+        if (args.contains('colorFromId(') && raw.hasMatch(unresolved(args))) {
+          hit(m.start, 'an avatar');
+        }
+      }
+      if (_avatarFiles.contains(path.split('/').last)) {
+        for (final m in raw.allMatches(unresolved(source))) {
+          hits.add('$path: ${m.group(0)} in an avatar');
+        }
+      }
+
+      // Every card, bubble and staged file in chat, new files included.
+      if (!RegExp(r'^lib/src/ui/chat/(staged_\w+|\w+_card|\w+_bubble|'
+              r'file_attachment_widget|pinned_messages|emote_image)\.dart$')
+          .hasMatch(path)) {
+        continue;
+      }
+      final fixed = RegExp(r'\.radius(Md|Lg|Xl)\b|HollowRadius\.(md|lg|xl)\b')
+          .allMatches(unresolved(source))
+          .length;
+      if (fixed != (_chatOwnCorners[path.split('/').last] ?? 0)) {
+        hits.add('$path: $fixed fixed corners in a chat card');
+      }
+    }
+    expect(hits, isEmpty,
+        reason: 'Read these from hollow.avatarRadius / avatarDisc, or '
+            'pictureRadius / pictureInnerRadius '
+            '(HOLLOW_DESIGN_LANGUAGE.md 3.6). A button inside a chat card '
+            'keeps its stop: count it in _chatOwnCorners.\n  '
+            '${hits.join('\n  ')}');
+  });
 }
+
+/// The widgets that ARE an avatar: no fixed corner of any kind.
+const _avatarFiles = {
+  'hollow_avatar.dart',
+  'server_avatar.dart',
+  'server_icon_image.dart',
+  'saved_messages_avatar.dart',
+};
+
+/// What keeps its own corner in the chat files: buttons, stickers, a hovered row.
+const _chatOwnCorners = {
+  'emote_image.dart': 3,
+  'pinned_messages.dart': 1,
+  'file_attachment_widget.dart': 1,
+  'staged_attachments.dart': 2,
+  'video_message_bubble.dart': 1,
+};
 
 /// Toasts that interpolate `$e`, `${e}`, `$err` or `$error`, the day the rule
 /// landed. May fall, never rise.

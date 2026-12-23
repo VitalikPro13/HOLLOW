@@ -249,7 +249,8 @@ class _StickerPackCardState extends ConsumerState<StickerPackCard> {
       clipBehavior: Clip.antiAlias,
       decoration: BoxDecoration(
         color: hollow.elevated,
-        borderRadius: BorderRadius.circular(hollow.radiusLg),
+        borderRadius:
+            BorderRadius.circular(hollow.pictureRadius(hollow.radiusLg)),
       ),
       child: Padding(
         padding: const EdgeInsets.all(HollowSpacing.md),

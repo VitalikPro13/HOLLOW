@@ -440,9 +440,11 @@ class StagedAttachmentStrip extends StatelessWidget {
       );
 
   Widget _thumb(HollowTheme hollow, StagedAttachment item, double size) {
+    final corners = BorderRadius.circular(
+        hollow.pictureRadius(hollow.radiusMd, shortest: size));
     if (item.isImage) {
       return ClipRRect(
-        borderRadius: BorderRadius.circular(hollow.radiusMd),
+        borderRadius: corners,
         child: gifAwareImage(item.path, width: size, height: size),
       );
     }
@@ -451,7 +453,7 @@ class StagedAttachmentStrip extends StatelessWidget {
       height: size,
       decoration: BoxDecoration(
         color: hollow.elevated,
-        borderRadius: BorderRadius.circular(hollow.radiusMd),
+        borderRadius: corners,
       ),
       child: Icon(item.isVideo ? LucideIcons.video : LucideIcons.file,
           color: hollow.textSecondary, size: 20),
