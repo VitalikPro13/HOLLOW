@@ -330,11 +330,13 @@ fn e16s9_no_copy_and_no_new_device_holds_a_pending_send() {
 fn e16s9_a_source_in_our_folders_is_found_after_they_move() {
     let f = Fix::new();
     let (docs, temp) = (f.tmp.path().join("c1/Documents"), f.tmp.path().join("c1/tmp"));
+    // Not the fixture's root: Windows moves no folder that holds an open database.
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", f.tmp.path().join("c1/data")) };
     set_pick_folders(Some(docs.clone()), Some(temp.clone()));
     let cases = [
         ("c1/Documents/picked_images/a.mov", ROOT_DOCUMENTS),
         ("c1/tmp/pick_1/b.mov", ROOT_TEMP),
-        ("root/files/c.bin", ROOT_DATA),
+        ("c1/data/files/c.bin", ROOT_DATA),
     ];
     let rows: Vec<LargeSendRow> = cases
         .iter()
@@ -346,8 +348,7 @@ fn e16s9_a_source_in_our_folders_is_found_after_they_move() {
         })
         .collect();
     std::fs::rename(f.tmp.path().join("c1"), f.tmp.path().join("c2")).unwrap();
-    std::fs::rename(f.tmp.path().join("root"), f.tmp.path().join("moved")).unwrap();
-    unsafe { std::env::set_var("HOLLOW_DATA_DIR", f.tmp.path().join("moved")) };
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", f.tmp.path().join("c2/data")) };
     set_pick_folders(Some(f.tmp.path().join("c2/Documents")), Some(f.tmp.path().join("c2/tmp")));
     for r in &rows {
         assert!(source_path(r).is_some_and(|p| p.is_file()), "{} was not found again", r.path);

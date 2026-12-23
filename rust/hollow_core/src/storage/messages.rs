@@ -1070,13 +1070,14 @@ fn note_share_path(conn: &Connection, path: &str, partial: bool) -> Result<(), S
 
 /// The files our own node still needs from this device (S7, F6): for a node-only post their
 /// bytes are the only copy anywhere, and a large send still being prepared from one of our
-/// own files reads it again after a restart.
+/// own files reads it again after a restart. Both separators count as one, since Windows
+/// takes either in a path.
 macro_rules! copying_ids {
     () => {
         "SELECT file_id FROM blob_placements WHERE device IS NOT NULL
     AND kind = 'place' AND state IN ('queued', 'uploading', 'waiting')
     UNION SELECT src.file_id FROM files src JOIN large_sends l ON l.root = 'data' AND l.failed IS NULL
-    AND substr(src.disk_path, -length(l.path)) = l.path"
+    AND substr(replace(src.disk_path, '\\', '/'), -length(l.path)) = replace(l.path, '\\', '/')"
     };
 }
 
