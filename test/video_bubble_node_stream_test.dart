@@ -14,11 +14,14 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:hollow/src/core/hollow_data_dir.dart';
 import 'package:hollow/src/core/models/file_attachment.dart';
 import 'package:hollow/src/core/providers/file_transfer_provider.dart';
+import 'package:hollow/src/core/providers/video_playback_provider.dart';
 import 'package:hollow/src/core/services/at_rest.dart';
 import 'package:hollow/src/core/services/video_thumbnail_service.dart';
 import 'package:hollow/src/theme/hollow_theme_data.dart';
 import 'package:hollow/src/ui/chat/video_message_bubble.dart';
+import 'package:hollow/src/ui/media/media_playback_session.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
+import 'package:video_player/video_player.dart';
 import 'package:visibility_detector/visibility_detector.dart';
 
 const _fid = 'vid-from-a-node';
@@ -43,6 +46,7 @@ void main() {
   });
 
   tearDown(() {
+    MediaPlaybackSession.debugOpen = null;
     AtRest.debugNodeStreamUrl = null;
     VideoThumbnailService.debugFfmpegPath = null;
     VideoThumbnailService.debugStartProcess = null;
@@ -167,6 +171,58 @@ void main() {
     await tester.pump();
     await drain(tester);
   });
+
+  // The first chunks can take a while, and so can a download that ends meanwhile.
+  for (final (how, ends) in [
+    ('stream', false),
+    ('finished file', true),
+  ]) {
+    testWidgets('a $how that comes after another video started stays at its poster',
+        (tester) async {
+      final opened = <String, VideoPlayerController>{};
+      MediaPlaybackSession.debugOpen = (path) async {
+        final c =
+            VideoPlayerController.networkUrl(Uri.parse('https://example.invalid'));
+        opened[path] = c;
+        return MediaPlaybackSession.debugWrap(c, path);
+      };
+      var pending = Completer<String>();
+      AtRest.debugNodeStreamUrl = (_, _) => pending.future;
+      final c = await pumpBubble(tester);
+      final notifier = c.read(fileTransferProvider.notifier);
+      notifier.onFileAvailability(_fid, FileAvailabilityState.node, _author);
+      await tester.pump();
+      final path = '${root.path}${Platform.pathSeparator}$_fid.mp4';
+
+      Future<bool> comes({required bool wanted}) async {
+        opened.clear();
+        pending = Completer<String>();
+        await tester.tap(find.byIcon(LucideIcons.play));
+        await tester.pump();
+        if (!wanted) {
+          c.read(currentlyPlayingVideoProvider.notifier).state = 'another';
+        }
+        if (ends && !wanted) {
+          File(path).writeAsBytesSync(<int>[0x48, 0x46, 0x45, 0x31]);
+          notifier.onFileCompleted(_fid, path);
+          pending.completeError(AtRest.nodeStreamComplete);
+        } else if (!ends) {
+          pending.complete('http://127.0.0.1:1/x');
+        }
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(opened, hasLength(1));
+        return opened.values.single.value.isPlaying;
+      }
+
+      expect(await comes(wanted: false), isFalse);
+      expect(find.byIcon(LucideIcons.play), findsOneWidget);
+      // The finished file is here now, so this press asks for no stream.
+      expect(await comes(wanted: true), isTrue, reason: 'nothing else plays now');
+
+      await drain(tester);
+    });
+  }
 
   testWidgets('an album tile streams a video its node is filling', (tester) async {
     final c = await pumpBubble(tester, tileSize: const Size(160, 160));

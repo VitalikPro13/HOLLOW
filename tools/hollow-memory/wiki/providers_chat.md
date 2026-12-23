@@ -260,7 +260,7 @@ bottom on it; a page or merge in flight for an older generation lands nowhere). 
 ONE notifier-wide counter that only rises for the life of the process, so a window dropped by
 `clearServerCache` and started again never reuses an old number. `topReached` (how often
 scrolling reached the local top). While detached, `liveEndId` (the newest row let go, for
-mark-as-read) and `ownPastEndMs` (the newest own post let go, for slow mode). Kept in its own
+mark-as-read) and `ownPastEndMs` (when the newest own post let go began, for slow mode). Kept in its own
 provider so panes listen without rebuilding per row.
 
 ### Reading "the newest" while detached
@@ -268,7 +268,8 @@ provider so panes listen without rebuilding per row.
 The bottom of a detached list is a row far back. Anything that means "the newest message"
 asks the notifier, never `list.last`: `latestIdOf(sid, cid)` (every mark-as-read: the channel
 and server menus, the phone channel actions, channel selection, both panes; the newest held
-arrival, else `liveEndId`) and `newestOwnAt(sid, cid)` (both panes' slow-mode countdown).
+arrival, else `liveEndId`) and `newestOwnAt(sid, cid)` (both panes' slow-mode countdown; an
+album is one post there, counted from its first file by `newestPostStart`, as Rust judges it).
 Up-to-edit (#103) on desktop first resets to the newest rows, then picks the post. A source
 scan in `channel_scroll_up_paging_test` checks every `markChannelSeen` in `lib/src/ui`.
 

@@ -808,6 +808,43 @@ fn s10_the_usage_line_counts_only_what_the_budget_counts() {
     assert_eq!(usage(&s, &f.root, ME).unwrap(), (spare_len, std::fs::metadata(&here).unwrap().len()));
 }
 
+/// The whole files we keep of our own posts on a server of six or more, a video behind its
+/// poster among them, are shown as ours and never go; what peers ask of us (transfer temps in
+/// files/) neither counts nor goes, so it pushes no server file out.
+#[test]
+fn e16mg_the_budget_takes_no_kept_file_and_counts_no_transfer_temp() {
+    let _g = guard();
+    let f = fx();
+    let s = f.store();
+    s.save_setting(SETTING, "2").unwrap();
+    let old = Some(1_000);
+    let theirs = f.file(&s, "theirs", CHAN, "them", false, 1536 * KB);
+    // From another device of ours: its rows are not `is_mine` here.
+    let plain = f.file(&s, "plain", CHAN, ME, false, 1536 * KB);
+    let poster = f.file(&s, "poster", CHAN, ME, true, KB);
+    for fid in ["theirs", "plain", "poster"] {
+        s.set_file_budget_marks_for_test(fid, None, old, None);
+    }
+    let name = format!("{}.mp4", "ab".repeat(32));
+    let video = f.root.join("files").join(&name);
+    at_rest::write_all(&video, &vec![1u8; (1536 * KB) as usize]).unwrap();
+    s.note_kept_video("poster", &name).unwrap();
+    let temps = [".stream_shard_ab.tmp", ".stream_send_cd.tmp", ".ws_recv_ef.0.tmp"].map(|n| f.root.join("files").join(n));
+    for temp in &temps {
+        std::fs::write(temp, vec![0u8; (1536 * KB) as usize]).unwrap();
+    }
+    let len = |p: &Path| std::fs::metadata(p).unwrap().len();
+    assert_eq!(usage(&s, &f.root, ME).unwrap(), (len(&theirs), len(&plain) + len(&poster) + len(&video)), "the usage lines miss or misplace a file");
+    let out = run_pass(&f.ctx(later())).unwrap();
+    assert!(out.evicted.is_empty() && theirs.exists(), "our own files or a transfer pushed a server file out: {out:?}");
+    s.save_setting(SETTING, "1").unwrap();
+    let out = run_pass(&f.ctx(later())).unwrap();
+    assert_eq!(out.evicted, vec!["theirs".to_string()]);
+    assert!(plain.exists() && poster.exists() && video.exists(), "a file we keep for the members went by itself");
+    assert_eq!(s.kept_video_names().unwrap().len(), 1);
+    assert!(temps.iter().all(|temp| temp.exists()), "a transfer lost its temp");
+}
+
 #[test]
 fn s10_bytes_replaced_since_judged_keep_their_row() {
     let _g = guard();
@@ -994,4 +1031,43 @@ fn s10_clearing_the_vault_cache_takes_only_reconstructions() {
     for p in &dm {
         assert!(p.exists(), "{p:?}: a file a DM row names stays");
     }
+}
+
+/// Clearing is the person's own choice: it takes the whole files and videos we keep for a
+/// server's members too, and leaves only what something unfinished still reads.
+#[test]
+fn e16mg_a_clear_takes_kept_files_and_leaves_a_pending_sends_source() {
+    let _g = guard();
+    let f = fx();
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", &f.root) };
+    let _s = crate::api::storage::store_test_lock();
+    crate::api::storage::set_test_store(f.store());
+    let s = f.store();
+    let source = f.file(&s, "source", ("dm", "bob"), "bob", false, KB);
+    let send = crate::node::large_resume::new_row("dev", "ann", "m-large", "", "source.bin", "bin", None, (None, None), 1, KB, &source).unwrap();
+    assert_eq!(send.root, "data", "premise: the send reads one of our own files");
+    s.large_send_add(&send).unwrap();
+    let name = format!("{}.mp4", "ab".repeat(32));
+    let video = f.root.join("files").join(&name);
+    let kept = || {
+        let plain = f.file(&s, "plain", CHAN, ME, true, KB);
+        f.file(&s, "poster", CHAN, ME, true, KB);
+        at_rest::write_all(&video, &[1u8; 4096]).unwrap();
+        s.note_kept_video("poster", &name).unwrap();
+        plain
+    };
+    let check = |plain: &Path, how: &str| {
+        assert!(!plain.exists() && !video.exists(), "{how} left a file we keep");
+        assert!(s.kept_video_names().unwrap().is_empty(), "{how} left the note of a video that is gone");
+        let row = s.get_file_metadata("source").unwrap().unwrap();
+        assert!(source.exists() && row.disk_path.is_some(), "{how} took the file a pending send reads");
+    };
+    let plain = kept();
+    assert!(crate::api::storage::clear_file_bytes_for_context(CHAN.0.into(), CHAN.1.into()).unwrap() > 4096);
+    check(&plain, "clearing one conversation");
+    let plain = kept();
+    assert!(crate::api::storage::clear_file_bytes_for_context("dm".into(), "bob".into()).unwrap() == 0 && plain.exists());
+    assert!(crate::api::storage::clear_all_file_bytes().unwrap() > 4096);
+    unsafe { std::env::remove_var("HOLLOW_DATA_DIR") };
+    check(&plain, "clearing everything");
 }

@@ -703,7 +703,7 @@ class _WholeServer extends ConsumerWidget {
         vault.activeUploads.values
             .where((u) => u.phase != 'complete' && u.phase != 'failed')
             .length +
-        vault.activeDownloads.length;
+        vault.activeDownloads.values.where((d) => d.phase != 'failed').length;
     if (failed == 0 && moving == 0) return const [];
     String files(int n) => n == 1 ? '1 file' : '$n files';
     return [

@@ -1,3 +1,4 @@
+import 'package:hollow/src/core/album_grouping.dart';
 import 'package:hollow/src/rust/api/crdt.dart';
 
 /// File extensions the chat renders inline (images / GIFs / videos) — the
@@ -24,9 +25,37 @@ String formatMuteRemaining(Duration d) {
   return '${d.inSeconds}s';
 }
 
-/// When the local user may next post in a slow-mode channel, given their last post
-/// at [lastOwn], DERIVED from the rows in memory (never ephemeral widget state, so
-/// it survives channel switches and cannot drift from the Rust gate). Null = none.
+/// When the newest of one author's [posts] began. An album is one post, begun by
+/// its first file, as Rust `slow_mode.rs` judges it.
+DateTime? newestPostStart(Iterable<({DateTime at, String? albumId})> posts) {
+  final albums = <String, ({DateTime first, DateTime last})>{};
+  DateTime? newest;
+  void begun(DateTime at) {
+    if (newest == null || at.isAfter(newest!)) newest = at;
+  }
+
+  for (final p in posts) {
+    final id = p.albumId;
+    if (id == null || id.isEmpty) {
+      begun(p.at);
+      continue;
+    }
+    final held = albums[id];
+    albums[id] = (
+      first: held == null || p.at.isBefore(held.first) ? p.at : held.first,
+      last: held == null || p.at.isAfter(held.last) ? p.at : held.last,
+    );
+  }
+  for (final a in albums.values) {
+    begun(a.last.difference(a.first) > kAlbumSpan ? a.last : a.first);
+  }
+  return newest;
+}
+
+/// When the local user may next post in a slow-mode channel, given when their last
+/// post began ([newestPostStart]), DERIVED from the rows in memory (never ephemeral
+/// widget state, so it survives channel switches and cannot drift from the Rust gate).
+/// Null = none.
 DateTime? slowModeReadyAfter(DateTime? lastOwn, int slowSecs) {
   if (slowSecs <= 0 || lastOwn == null) return null;
   final ready = lastOwn.add(Duration(seconds: slowSecs));

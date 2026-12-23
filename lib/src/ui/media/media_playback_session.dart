@@ -57,6 +57,8 @@ class MediaPlaybackSession extends ChangeNotifier {
   /// storage-node download). [key] stands in for the path in the fullscreen
   /// handoff.
   static Future<MediaPlaybackSession> openUrl(String url, String key) async {
+    final debug = debugOpen;
+    if (debug != null) return debug(key);
     final controller = VideoPlayerController.networkUrl(Uri.parse(url));
     try {
       await controller.initialize();
@@ -68,7 +70,7 @@ class MediaPlaybackSession extends ChangeNotifier {
     return MediaPlaybackSession._(controller, key);
   }
 
-  /// Stands in for [open] in widget tests, which have no player to open.
+  /// Stands in for [open] and [openUrl] in widget tests, which have no player to open.
   @visibleForTesting
   static Future<MediaPlaybackSession> Function(String diskPath)? debugOpen;
 

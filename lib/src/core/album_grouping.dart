@@ -8,6 +8,10 @@ import 'package:hollow/src/core/models/chat_message.dart';
 /// second group rather than an eleventh tile.
 const kMaxAlbumItems = 10;
 
+/// How far apart the files of one album may be sent and still be one post in
+/// slow mode (Rust `slow_mode::ALBUM_SPAN_MS`).
+const kAlbumSpan = Duration(minutes: 15);
+
 /// A fresh album id: a random v4 UUID, the shape Rust requires before it
 /// signs or accepts one.
 String generateAlbumId() {

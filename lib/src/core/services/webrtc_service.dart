@@ -1300,11 +1300,11 @@ class WebRtcService {
     }
   }
 
-  /// A file stream's progress goes to Rust, which knows which file its stream id
-  /// names; the id alone names no card.
+  /// A stream's progress goes to Rust, which knows which file or vault piece its
+  /// stream id names; the id alone names no card.
   void _reportProgress(_IncomingTransfer transfer) {
     transfer.lastProgressReport = transfer.bytesReceived;
-    if (transfer.kind != 'file') return;
+    if (transfer.kind != 'file' && transfer.kind != 'shard') return;
     network_api
         .webrtcTransferProgress(
           transferId: transfer.transferId,

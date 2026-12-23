@@ -796,6 +796,10 @@ pub(crate) fn usage(store: &MessageStore, root: &Path, master: &str) -> Result<(
             kept += r.disk_bytes.unwrap_or(m.len());
         }
     }
+    // The whole videos behind our own posters, which no row's path names.
+    for name in store.kept_video_names()? {
+        kept += std::fs::metadata(root.join("files").join(name)).map(|m| m.len()).unwrap_or(0);
+    }
     Ok((server, kept))
 }
 

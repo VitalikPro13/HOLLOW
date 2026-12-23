@@ -590,6 +590,7 @@ pub(crate) async fn handle_send_file(
     pending_webrtc_sends: &mut WebrtcSends,
     peer_auto_dl: &HashMap<String, u32>,
     gossip_overlays: &mut HashMap<String, gossip::GossipOverlay>,
+    own_albums: &mut super::slow_mode::OwnAlbums,
     db_path: &str,
     db_passphrase: &str,
 ) {
@@ -645,7 +646,7 @@ pub(crate) async fn handle_send_file(
     // Channel moderation gates, asked before the read so that a refused file is still
     // the caller's to send again (a composer deletes what the node has read).
     if let Some(reason) = channel_file_send_rejection(
-        server_states, &server_id, &channel_id, local_peer_str, &original_ext,
+        server_states, &server_id, &channel_id, local_peer_str, &original_ext, own_albums, album.as_deref(),
         db_path, db_passphrase,
     ).await {
         read.answer(not_sent(event_tx, &message_id, reason).await);
@@ -1034,24 +1035,22 @@ fn convert_image_arms(
 }
 
 /// Channel moderation gates for a file send (posting permission, mute, media-only,
-/// slow mode). Returns Some(reason) when the send must be rejected with FileFailed.
-/// Async: the slow-mode check reads the MessageStore on the blocking pool, and the
-/// store lives entirely inside that closure, because a Connection is !Sync.
+/// slow mode, where an album is one post). Returns Some(reason) when the send must be
+/// rejected with FileFailed.
+#[allow(clippy::too_many_arguments)]
 async fn channel_file_send_rejection(
     server_states: &HashMap<String, ServerState>,
     server_id: &Option<String>,
     channel_id: &Option<String>,
     local_peer_str: &str,
     original_ext: &str,
+    own_albums: &mut super::slow_mode::OwnAlbums,
+    album: Option<&str>,
     db_path: &str,
     db_passphrase: &str,
 ) -> Option<String> {
     let (Some(sid), Some(cid)) = (server_id, channel_id) else { return None; };
     let server = server_states.get(sid)?;
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
     if !server.can_post_in_channel(local_peer_str, cid) {
         return Some("You don't have permission to post in this channel".to_string());
     }
@@ -1068,32 +1067,7 @@ async fn channel_file_send_rejection(
             );
         }
     }
-    slow_mode_rejection(server, sid, cid, local_peer_str, now_ms, db_path, db_passphrase).await
-}
-
-/// Slow-mode gate for a channel file send. The Mod+ exemption short-circuits BEFORE
-/// any store access; the sender's own latest channel ts is read on the blocking
-/// pool via the shared message_ops helper. Store-open failure allows.
-async fn slow_mode_rejection(
-    server: &ServerState,
-    sid: &str,
-    cid: &str,
-    local_peer_str: &str,
-    now_ms: u128,
-    db_path: &str,
-    db_passphrase: &str,
-) -> Option<String> {
-    let slow = server.channel_slow_mode(cid);
-    if slow == 0 || server.bypasses_slow_mode(local_peer_str) {
-        return None;
-    }
-    let last_ts = super::message_ops::latest_own_channel_ts_blocking(sid, cid, db_path, db_passphrase).await?;
-    let next_allowed = last_ts + (slow as i64) * 1000;
-    if (now_ms as i64) < next_allowed {
-        let wait_s = ((next_allowed - now_ms as i64) + 999) / 1000;
-        return Some(format!("Slow mode is on. Wait {wait_s}s before sending again"));
-    }
-    None
+    super::slow_mode::file_send_refusal(own_albums, server, local_peer_str, sid, cid, album, db_path, db_passphrase).await
 }
 
 /// The step-4 conversion dispatch: read the user's quality tier, hop the CPU-heavy
@@ -1260,15 +1234,11 @@ pub(crate) async fn finish_send_file(
         .and_then(|sid| server_states.get(sid))
         .zip(channel_id.as_deref())
         .is_some_and(|(s, cid)| left_to_vault(s, cid, is_image));
-    // A file the vault will not hold stays here whole, and a voice note, which plays
-    // only from a file on disk and is never vaulted (#181); members pull either from here.
-    let keeps_copy = !use_vault_only || is_voice_note_exempt(file_size, &original_name, &final_ext, voice);
 
-    hollow_log!("[HOLLOW-FILE] File {file_id}: {file_size} bytes (streamed={keeps_copy})");
+    hollow_log!("[HOLLOW-FILE] File {file_id}: {file_size} bytes (vault={use_vault_only})");
 
-    // 6. Store file locally. One left to the vault too, until the vault has it
-    // (`release_vaulted_copy`): the upload follows the post, and may fail or be cut
-    // short by a quit.
+    // 6. Store file locally. One left to the vault too: its upload may fail or be cut short
+    // by a quit, too few holders may be online later, and members then get it from here.
     let final_path = file_transfer::final_file_path(&file_id, &final_ext);
     let dest = final_path.clone();
     let bytes = final_data.clone();
@@ -1312,17 +1282,20 @@ pub(crate) async fn finish_send_file(
     )
     .unzip();
 
+    if let Some(video) = &vthumb
+        && let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase)
+    {
+        super::vault_ops::note_kept_video(&store, &file_id, &video.cid, db_path, db_passphrase);
+    }
+
     // Emit FileCompleted on the sender side too, so the sender's UI reloads from the
     // DB and picks up the real width/height/videoThumb Rust wrote. Without it the
     // optimistic FileAttachment, built without dimensions, keeps the wrong size.
-    // Receivers already get this via the stream-receive path. Not for a copy the vault
-    // is about to replace: the card would name a file that goes in a moment.
-    if keeps_copy {
-        let _ = event_tx.send(NetworkEvent::FileCompleted {
-            file_id: file_id.clone(),
-            disk_path: final_path.to_string_lossy().to_string(),
-        }).await;
-    }
+    // Receivers already get this via the stream-receive path.
+    let _ = event_tx.send(NetworkEvent::FileCompleted {
+        file_id: file_id.clone(),
+        disk_path: final_path.to_string_lossy().to_string(),
+    }).await;
 
     let signing_payload_text = if message_text.is_empty() {
         format!("[file:{}]", file_id)
@@ -1432,14 +1405,14 @@ pub(crate) async fn finish_send_file(
     Ok(())
 }
 
-/// Whether a channel file is left to the vault: streamed to nobody, and kept whole by
-/// nobody once the vault has it. Never a restricted channel's, which the vault refuses.
+/// Whether a channel file is left to the vault: streamed to nobody, and kept whole by its
+/// sender alone. Never a restricted channel's, which the vault refuses.
 fn left_to_vault(server: &ServerState, channel_id: &str, is_image: bool) -> bool {
     server.members.len() >= 6 && !is_image && !server.channel_uses_subgroup(channel_id)
 }
 
-/// `message_id`'s files that `us` holds whole only until the vault has them.
-pub(crate) fn copies_until_vaulted(
+/// `message_id`'s files the vault takes that `us`, their sender, holds whole.
+pub(crate) fn whole_copies(
     store: &crate::storage::MessageStore,
     server: &ServerState,
     channel_id: &str,
@@ -1456,25 +1429,6 @@ pub(crate) fn copies_until_vaulted(
             && super::resolver::same_identity(&card.sender_id, us)
     });
     cards
-}
-
-/// Deletes the copies [`copies_until_vaulted`] names: the vault has the file.
-pub(crate) fn release_vaulted_copy(
-    store: &crate::storage::MessageStore,
-    server: &ServerState,
-    channel_id: &str,
-    message_id: &str,
-    us: &str,
-) {
-    for card in copies_until_vaulted(store, server, channel_id, message_id, us) {
-        let path = file_transfer::final_file_path(&card.file_id, &card.file_ext);
-        match crate::node::at_rest::remove(&path) {
-            Ok(()) => {
-                let _ = store.forget_file_copy(&card.file_id);
-            }
-            Err(e) => hollow_log!("[HOLLOW-FILE] Kept the whole copy of vaulted {}: {e}", card.file_id),
-        }
-    }
 }
 
 /// Keep our own sealed post's ref and its placement row (one transaction, before the DM row).
@@ -3236,11 +3190,35 @@ pub(crate) fn handle_webrtc_send_complete(
     pending_webrtc_sends: &mut WebrtcSends,
 ) {
     hollow_log!("[HOLLOW-WEBRTC] Send complete: {transfer_id}");
-    if let Some(WebrtcSend { path, .. }) = pending_webrtc_sends.remove(&transfer_id)
-        && (is_shard_send_temp(&path) || path.file_name().map(|n| n.to_string_lossy().starts_with(".stream_send_")).unwrap_or(false))
-    {
-        let _ = std::fs::remove_file(&path);
+    if let Some(send) = pending_webrtc_sends.remove(&transfer_id) {
+        remove_send_temp(&send.path);
     }
+}
+
+fn remove_send_temp(path: &std::path::Path) {
+    if is_shard_send_temp(path) || path.file_name().is_some_and(|n| n.to_string_lossy().starts_with(".stream_send_")) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// How long a data-channel send may stand with no word of its end: Dart waits as long as a
+/// channel takes nothing. A device that asked for a shard gave up on it long before; a send we
+/// started may rightly wait its turn behind others.
+const ASKED_SHARD_SEND_KEPT: std::time::Duration = std::time::Duration::from_secs(600);
+const WEBRTC_SEND_KEPT: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// Forget the data-channel sends nobody will report ended any more, temps and all: each
+/// counts against its asker's share for as long as it stands.
+pub(crate) fn drop_outlived_sends(pending_webrtc_sends: &mut WebrtcSends) {
+    pending_webrtc_sends.retain(|id, send| {
+        let kept = if send.answers_shard_ask() { ASKED_SHARD_SEND_KEPT } else { WEBRTC_SEND_KEPT };
+        let stands = send.since.elapsed() < kept;
+        if !stands {
+            hollow_log!("[HOLLOW-WEBRTC] No end of {id} to {} was ever reported: dropped", send.target);
+            remove_send_temp(&send.path);
+        }
+        stands
+    });
 }
 
 /// Handle NodeCommand::WebRtcTransferFailed — failed transfer with retry.
@@ -3261,7 +3239,7 @@ pub(crate) async fn handle_webrtc_transfer_failed(
     hollow_log!("[HOLLOW-WEBRTC] Transfer failed: {transfer_id} to/from {peer_id}: {error}");
     webrtc_peers.remove(&peer_id);
     // Sender-side retry: the same transfer over the relay, from its own temp.
-    if let Some(WebrtcSend { target, kind, path, total_size, rank }) = pending_webrtc_sends.remove(&transfer_id) {
+    if let Some(WebrtcSend { target, kind, path, total_size, rank, .. }) = pending_webrtc_sends.remove(&transfer_id) {
         hollow_log!("[HOLLOW-WEBRTC] Sender fallback: retrying {transfer_id} via WSS relay");
         webrtc_peers.remove(&target);
         stream_to_peer(
@@ -3970,7 +3948,9 @@ async fn handle_shard_stream_complete(
             }
             // The envelope that registered the stream was judged before its size was known.
             let used = content_store.total_storage_used(&pss.server_id).unwrap_or(0);
-            if super::vault_ops::pledge_refused(pss.pledge, used, shard_bytes.len() as u64) {
+            // One a download of ours waits for only opens a file here (`release_pulled`).
+            let for_us = pss.asked && pending_vault_downloads.contains_key(&content_id);
+            if !for_us && super::vault_ops::pledge_refused(pss.pledge, used, shard_bytes.len() as u64) {
                 hollow_log!("[HOLLOW-VAULT] Shard {shard_index} of {content_id} from {sender_peer} dropped: our storage pledge for the server is full");
                 let _ = tokio::fs::remove_file(&request.temp_path).await;
                 return None;
@@ -4138,6 +4118,14 @@ pub(crate) struct WebrtcSend {
     pub(crate) path: PathBuf,
     pub(crate) total_size: u64,
     pub(crate) rank: ws_stream_transfer::RelayRank,
+    pub(crate) since: std::time::Instant,
+}
+
+impl WebrtcSend {
+    /// Whether it carries a shard its target asked us for.
+    pub(crate) fn answers_shard_ask(&self) -> bool {
+        self.rank == ws_stream_transfer::RelayRank::Member && matches!(self.kind, ws_stream_transfer::StreamKind::Shard { .. })
+    }
 }
 
 /// Data-channel sends in flight, by transfer id.
@@ -4203,6 +4191,7 @@ pub(crate) async fn stream_to_peer(
         };
         pending_webrtc_sends.insert(id.to_string(), WebrtcSend {
             target: peer_str.to_string(), kind: kind.clone(), path: staged.clone(), total_size, rank,
+            since: std::time::Instant::now(),
         });
         let _ = event_tx.send(NetworkEvent::WebRtcSendFile {
             peer_id: peer_str.to_string(),
@@ -4262,6 +4251,7 @@ pub(crate) async fn stream_to_peer_bytes(
         };
         pending_webrtc_sends.insert(id.to_string(), WebrtcSend {
             target: peer_str.to_string(), kind: kind.clone(), path: temp_path.to_path_buf(), total_size, rank,
+            since: std::time::Instant::now(),
         });
         let _ = event_tx.send(NetworkEvent::WebRtcSendFile {
             peer_id: peer_str.to_string(),

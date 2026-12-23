@@ -324,6 +324,21 @@ pub fn decrypt_content(manifest: &VaultManifest, ciphertext: &[u8]) -> Result<Ve
     aes_decrypt(ciphertext, &key, &nonce)
 }
 
+/// The ciphertext of `manifest`'s content, from its `plaintext`. The key and nonce are used
+/// a second time, which is safe over the same bytes only: any other plaintext gives nothing.
+pub fn encrypt_again(manifest: &VaultManifest, plaintext: &[u8]) -> Result<Vec<u8>, &'static str> {
+    let sized = |hex_text: &str| hex::decode(hex_text).map_err(|_| "its record is damaged");
+    let key: [u8; 32] = sized(&manifest.encryption_key)?.try_into().map_err(|_| "its record is damaged")?;
+    let nonce: [u8; 12] = sized(&manifest.nonce)?.try_into().map_err(|_| "its record is damaged")?;
+    let ciphertext = Aes256Gcm::new(&Key::<Aes256Gcm>::from(key))
+        .encrypt(&Nonce::from(nonce), plaintext)
+        .map_err(|_| "it cannot be encrypted")?;
+    if content_id(&ciphertext) != manifest.content_id {
+        return Err("our copy is not the file we uploaded");
+    }
+    Ok(ciphertext)
+}
+
 // ── Vault cache ──────────────────────────────────────────────
 
 use std::path::PathBuf;

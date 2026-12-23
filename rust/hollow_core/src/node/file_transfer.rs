@@ -21,6 +21,12 @@ pub fn files_dir() -> PathBuf {
     dir
 }
 
+/// A transfer's reassembly or send temp (`.ws_recv_*.tmp`, `.stream_send_*.tmp`, ...),
+/// never content.
+pub(crate) fn is_transfer_temp(leaf: &str) -> bool {
+    leaf.starts_with('.') && leaf.ends_with(".tmp")
+}
+
 /// SECURITY: Sanitize file ID / extension to prevent path traversal.
 /// Only allows alphanumeric characters (strips path separators, dots, etc.).
 fn sanitize_path_component(s: &str) -> String {

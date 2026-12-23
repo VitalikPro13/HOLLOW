@@ -56,6 +56,9 @@ class _Db implements RustLibApi {
   final files = <int>{};
   int fileReads = 0;
 
+  /// The album a row is a file of.
+  final albums = <int, String>{};
+
   /// While set, every page read waits for it (a read in flight).
   Completer<void>? gate;
 
@@ -86,6 +89,7 @@ class _Db implements RustLibApi {
         timestamp: _t0 + i * 1000,
         messageId: 'mid$i',
         fileId: files.contains(i) ? 'file$i' : null,
+        albumId: albums[i],
       );
 
   int _at(String? mid) => rows.indexWhere((r) => r.messageId == mid);
@@ -328,6 +332,7 @@ void main() {
     _db.pages = 0;
     _db.mine.clear();
     _db.files.clear();
+    _db.albums.clear();
     _db.fileReads = 0;
     _db.gate = null;
     _db.olderAsks = 0;
@@ -824,6 +829,30 @@ void main() {
       expect(_rows(c).any((m) => m.isMe), isFalse);
       expect(chats.newestOwnAt(kServerId1, kChannelId1), own,
           reason: 'the own post let go no longer counts');
+    });
+
+    testWidgets('$where: slow mode counts an own album from its first file',
+        (tester) async {
+      for (var i = 2990; i < 2994; i++) {
+        _db.mine.add(i);
+        _db.albums[i] = 'album';
+      }
+      _db.fill(3000);
+      final c = await _pump(tester, phone: phone);
+      final chats = c.read(channelChatProvider.notifier);
+      final began = DateTime.fromMillisecondsSinceEpoch(_t0 + 2990 * 1000);
+      expect(chats.newestOwnAt(kServerId1, kChannelId1), began);
+      // The window's bottom ends up between the album's files.
+      final rows = _rows(c);
+      chats.trim(kServerId1, kChannelId1, 0,
+          rows.indexWhere((m) => m.messageId == 'mid2992'));
+      expect(_window(c).detached, isTrue);
+      expect(chats.newestOwnAt(kServerId1, kChannelId1), began,
+          reason: 'an album split by the bottom of the window');
+      chats.trim(kServerId1, kChannelId1, 0, 10);
+      expect(_rows(c).any((m) => m.isMe), isFalse);
+      expect(chats.newestOwnAt(kServerId1, kChannelId1), began,
+          reason: 'an album let go');
     });
 
     testWidgets('$where: a merge mid-read never undoes a trim or a reset',

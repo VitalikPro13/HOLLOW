@@ -649,13 +649,6 @@ Provider: `autoDownloadOverridesProvider` -- `AsyncNotifierProvider<AutoDownload
 - Helpers `effectiveAutoDownloadMb(WidgetRef, key)` / `effectiveAutoDownloadMbRead(Ref, key)` return `kAutoDownloadOnMb` or 0 (a not-yet-loaded setting counts as ON) and mirror Rust's `effective_auto_download_mb` — keep in sync.
 - `pushAutoDownloadConfig(on:, overrides:)` → `set_auto_download_config` FFI (threshold 34 or 0); pushed explicitly in `_bootstrap` next to `setRelayUrl` (never rely on lazy provider builds reaching Rust) and on every change.
 
-### Vault Cache Capacity
-Provider: `vaultCacheCapProvider` -- `AsyncNotifierProvider<VaultCacheCapNotifier, int>`
-- Key: `'vault_cache_cap_mb'`
-- Default: `1024` MB (1 GB). Minimum: `256` MB. Maximum: `10240` MB (10 GB).
-- Controls LRU eviction limit for `~/.hollow/vault_cache/`. Eviction runs every 30 minutes.
-- `setCap(int mb)` -- Clamps to [256, 10240] before persisting.
-
 ### Anti-Censorship Proxy (REMOVED 2026-09-30)
 The REALITY tunnel (`proxyConfigProvider`, `ProxyConfig`, `kDefaultProxy*`, `setProxyConfig`, the bundled `shoes` client) is gone from the app and Xray from the relay VPS: it never worked for the Russian tester, whose network passed the plain relay connection. Old installs keep six orphaned `proxy_*` keys in `app_settings`; nothing reads them. See `project_anti_censorship_transport`.
 
