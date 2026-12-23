@@ -364,7 +364,7 @@ returns Member for unknown ids (1095), and no arm except MemberAdded requires
 ### B-16 StoragePledgeChanged { peer_id, pledge_bytes }
 - Arm 1340-1344 (same as B-11): self, or Owner/Admin on anyone. Authoring gate for self is `OpGate::Always` (node/sync_handler.rs:2786).
 - Non-member author: self-pledge allowed.
-- Apply 887-894 LWW. Consumers: vault placement weights node/vault_ops.rs:240-243 and node/swarm.rs:5491-5493 (restricted to `state.members` candidates), `total_pledged_bytes` crdt/server_state.rs:1136 `self.storage_pledges.values().map(|reg| *reg.read()).sum()` (u64 sum of attacker values; overflow panics in debug builds only).
+- Apply 887-894 LWW. Consumers: vault placement weights node/vault_ops.rs:240-243 and node/swarm.rs:5491-5493 (restricted to `state.members` candidates), `total_pledged_bytes` crdt/server_state.rs:1136 `self.storage_pledges.values().map(|reg| *reg.read()).sum()` (u64 sum of attacker values; overflow panics in debug builds only). CORRECTED Dec 23, 2026: the placement weights take the same sum and divide by it, in release builds too: HOL-SEC-318, fixed in 0.15.3.
 
 ### B-17 RolePermissionsChanged { role, permissions }
 - Arm 1349-1353: 1350 `let target = MemberRole::from_str(role);` 1351-1352 `(sender_perms & Permission::MANAGE_ROLES) != 0 && sender_role.outranks(&target)`.

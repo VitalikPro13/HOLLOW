@@ -145,6 +145,7 @@ fn element_op_classifies_every_payload() {
         (P::RoleChanged { peer_id: "p".into(), role: MemberRole::Admin, priority: 3 }, false),
         (P::ServerDeleted { deleted_at: 1 }, false),
         (withdrawn(), false),
+        (P::ChannelNsfwChanged { channel_id: "c".into(), nsfw: true }, false),
     ] {
         assert_eq!(element_op(&p), want, "{p:?}");
     }

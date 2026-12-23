@@ -7464,11 +7464,26 @@ mod tests {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/node/swarm.rs");
         let swarm = std::fs::read_to_string(path).expect("read swarm.rs");
         let emits: Vec<usize> = swarm.match_indices("NetworkEvent::MessageReceived {").map(|(i, _)| i).collect();
-        assert_eq!(emits.len(), 1, "swarm.rs shows a DM from one place, the verified arm");
+        assert_eq!(emits.len(), 2, "swarm.rs shows a DM from two places, the verified arm and a photo's own header");
         let head = &swarm[..emits[0]];
         let arm = head.rfind("Ok(MessageEnvelope::DirectMessage { inner }) => {").expect("DM arm");
         let verify = head.rfind("verify_message_signature_v2(").expect("DM verification");
         assert!(verify > arm, "the DM arm verifies before it emits");
+
+        // The header's: only under the row the verified signature let in, never a
+        // sibling's, whose signature is waived.
+        let head = &swarm[..emits[1]];
+        let arm = head.rfind("Ok(MessageEnvelope::FileHeader { inner }) => {").expect("FileHeader arm");
+        let judged = head.rfind("let sentinel_sig_ok = if from_sibling {").expect("the header's signature check");
+        let verified = head.rfind(").is_acceptable()").expect("the verdict");
+        let gate = head.rfind("&& sentinel_sig_ok").expect("the row's gate");
+        let row = head.rfind("let inserted = store.insert_dm(").expect("the row");
+        let news = head.rfind("if inserted && !from_sibling {").expect("the emit's gate");
+        assert!(
+            [arm, judged, verified, gate, row, news].is_sorted(),
+            "a photo's header is announced only for the row its verified signature made"
+        );
+        assert!(!head[news..].contains("}\n"), "the emit sits inside its gate");
     }
 
     /// C2: MLS proves only that a member of THIS group sent an envelope, so it must

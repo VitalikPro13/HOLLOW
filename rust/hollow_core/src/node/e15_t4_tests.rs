@@ -337,6 +337,18 @@ fn scrub_drops_marks_and_the_window_setting() {
     assert_eq!(s.channel_held_from(SID, CID), Some(t - DAY), "the copy vouched below what it holds");
 }
 
+/// A backup or link copy carries no list of the files this device did not send: it
+/// names paths here and captions nobody was sent.
+#[test]
+fn scrub_drops_the_files_that_were_not_sent() {
+    let s = open();
+    s.save_setting("unsent_files", r#"[{"mid":"m1","path":"/home/me/scan.pdf"}]"#).unwrap();
+    s.save_setting("accent_hue", "175").unwrap();
+    s.scrub_device_secrets().unwrap();
+    assert_eq!(s.load_setting("unsent_files").unwrap(), None);
+    assert_eq!(s.load_setting("accent_hue").unwrap().as_deref(), Some("175"), "the scrub took more than the list");
+}
+
 /// Only the four choices; anything else stored reads as no window.
 #[test]
 fn set_history_window_takes_only_its_choices() {

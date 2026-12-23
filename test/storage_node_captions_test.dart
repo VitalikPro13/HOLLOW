@@ -272,21 +272,20 @@ void main() {
   });
 
   group('refusal toasts (13, 13b, 15, 19)', () {
-    test('each large-path code has its words; others none', () {
-      String? t(String code) => storageNodeSendFailureToast(code, () => 'Ada');
-      expect(t('storage_node:route_changed'),
-          "Your storage node can't take this file right now, so it wasn't sent.");
-      expect(t('storage_node:route_changed_friend'),
-          "Ada can't get this file from your storage node right now, so it wasn't sent.");
-      expect(t('storage_node:no_space'),
-          'Not enough free space to send this file.');
-      expect(t('storage_node:source_changed'),
-          "This file changed while Hollow was reading it, so it wasn't sent.");
+    test('each large-path code has its words, and they are the card\'s', () {
+      String t(String code) => notSentLine(code, friendName: () => 'Ada');
+      expect(t(kRefusedNode),
+          "This file wasn't sent. Your storage node couldn't take this.");
+      expect(t(kRefusedNodeFriend),
+          "This file wasn't sent. Ada couldn't get this from your storage node.");
+      expect(t(kRefusedNoSpace),
+          "This file wasn't sent. This device didn't have enough free space.");
+      expect(t(kRefusedSourceChanged),
+          "This file wasn't sent. The file changed while Hollow was reading it.");
       // M1: the in-memory bound has its own honest line, never "could not remove".
-      expect(t('storage_node:too_big_to_clean'),
+      expect(t(kRefusedTooBigToClean),
           "This file wasn't sent. Hollow can't remove location and camera details from photos over 256 MB.");
-      expect(t('Transfer failed'), isNull);
-      expect(t('auto_download_off'), isNull);
+      expect(t('the node stopped'), "This file wasn't sent.");
     });
   });
 

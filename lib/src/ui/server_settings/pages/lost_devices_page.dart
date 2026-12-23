@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:hollow/src/core/age_gate.dart';
 import 'package:hollow/src/core/device_proof_copy.dart';
 import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/peer_id_label.dart';
@@ -112,6 +113,7 @@ class _ReviewSectionState extends ConsumerState<_ReviewSection> {
     final channels =
         ref.watch(serverChannelsProvider(sid)).valueOrNull ?? const {};
     final labels = ref.watch(serverLabelsProvider(sid)).valueOrNull ?? const [];
+    final namesMarked = ref.watch(ageGateProvider.select((g) => g.namesMarked));
     String unnamed(String m) => memberFallback(shortPeerLabel(m));
     return RefoldNames(
       server: _server,
@@ -122,6 +124,8 @@ class _ReviewSectionState extends ConsumerState<_ReviewSection> {
         final name = channels[id]?.name;
         return name == null || name.isEmpty ? null : name;
       },
+      namesMarked: namesMarked,
+      marked: (id) => channels[id]?.nsfw ?? false,
       label: (id) {
         for (final l in labels) {
           if (l.labelId == id && l.name.isNotEmpty) return l.name;

@@ -3,10 +3,13 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:hollow/src/core/age_gate.dart';
 import 'package:hollow/src/core/models/archive_conversation.dart';
 import 'package:hollow/src/core/models/channel_chat_message.dart';
 import 'package:hollow/src/core/models/chat_message.dart';
 import 'package:hollow/src/core/models/file_attachment.dart';
+import 'package:hollow/src/core/models/channel_info.dart';
+import 'package:hollow/src/core/providers/channel_provider.dart';
 import 'package:hollow/src/core/providers/shell_tab.dart' show ProviderRead;
 import 'package:hollow/src/rust/api/archive.dart' as archive_api;
 import 'package:hollow/src/rust/api/crdt.dart' as crdt_api;
@@ -173,17 +176,15 @@ final archiveDmListProvider =
 /// All servers with their channels that have message history.
 final archiveChannelListProvider =
     FutureProvider<List<ArchiveChannelGroup>>((ref) async {
+  final gate = ref.watch(ageGateProvider);
   final servers = await crdt_api.getJoinedServers();
   final groups = <ArchiveChannelGroup>[];
   for (final server in servers) {
-    final channels =
-        await crdt_api.getServerChannels(serverId: server.serverId);
+    final channels = shownChannels(
+        gate, await ChannelListNotifier.fetchChannels(server.serverId));
     final entries = <ArchiveChannelEntry>[];
-    for (final ch in channels) {
-      if (ch.channelType == 'voice') continue;
-      // Filter by the Rust-computed access predicate (tier + label gates +
-      // grants) — same source as visibleChannelsProvider.
-      if (!ch.meCanSee) continue;
+    for (final ch in channels.values) {
+      if (ch.channelType == ChannelType.voice) continue;
       final count = await storage_api.countChannelMessagesFfi(
         serverId: server.serverId,
         channelId: ch.channelId,

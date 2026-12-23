@@ -1,4 +1,3 @@
-import 'dart:io' show File;
 import 'dart:math' show min;
 
 import 'package:flutter/material.dart';
@@ -6,7 +5,6 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/models/file_attachment.dart';
-import 'package:hollow/src/core/providers/chat_provider.dart';
 import 'package:hollow/src/core/providers/device_link_provider.dart';
 import 'package:hollow/src/core/providers/file_transfer_provider.dart';
 import 'package:hollow/src/core/providers/profile_provider.dart';
@@ -56,61 +54,6 @@ class PreparingSendLine extends ConsumerWidget {
   }
 }
 
-/// The line under our large send [attachment] that ended without a post: why,
-/// or in an album ([inAlbum]) which file, and Try again while the file it reads
-/// is still there. Nothing for any other card.
-class UnsentFileLine extends ConsumerWidget {
-  final FileAttachment attachment;
-  final bool inAlbum;
-
-  const UnsentFileLine(
-      {super.key, required this.attachment, this.inAlbum = false});
-
-  @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final id = attachment.fileId;
-    final error = ref.watch(fileTransferProvider
-        .select((t) => t[id]?.notSent == true ? t[id]!.error : null));
-    if (error == null) return const SizedBox.shrink();
-    final path = attachment.diskPath;
-    final canRetry = sendAgainCanWork(error) &&
-        path != null &&
-        File(path).existsSync();
-    return _PlacementStatusLine(
-      OwnPlacementStatus(
-        caption: inAlbum
-            ? ownSendFailedCaption(attachment.fileName)
-            : storageNodeSendFailureToast(error, () => _friendName(ref, id)) ??
-                kOwnSendFailed,
-        action:
-            canRetry ? OwnPlacementAction.tryAgain : OwnPlacementAction.none,
-        failed: true,
-      ),
-      onTryAgain: () => _sendAgain(context, ref),
-    );
-  }
-
-  String _friendName(WidgetRef ref, String messageId) {
-    final peer =
-        ref.read(fileTransferProvider.notifier).sendPeerOf(messageId);
-    return peer == null
-        ? 'Your friend'
-        : displayNameFor(ref.watch(profileProvider), peer);
-  }
-
-  Future<void> _sendAgain(BuildContext context, WidgetRef ref) async {
-    final overlay = Overlay.of(context);
-    try {
-      await ref.read(chatProvider.notifier).resendFile(attachment.fileId);
-    } catch (e) {
-      if (!overlay.mounted) return;
-      HollowToast.show(
-          overlay.context, friendlyError(e, fallback: kOwnSendFailed),
-          type: HollowToastType.error, overlayState: overlay);
-    }
-  }
-}
-
 /// The line under OUR post that says where its copy on our storage node
 /// stands (S7), and before the post exists that it is being prepared. Draws
 /// nothing for a post this device has no row for.
@@ -126,13 +69,7 @@ class OwnPlacementLine extends ConsumerWidget {
     ref.read(ownPlacementsProvider.notifier).want(fileId);
     final row = ref.watch(ownPlacementsProvider.select((m) => m[fileId]));
     // A send being prepared goes by its message id, and has no row yet.
-    if (row == null) {
-      final failed = ref.watch(fileTransferProvider
-          .select((t) => t[fileId]?.notSent ?? false));
-      return failed
-          ? UnsentFileLine(attachment: attachment)
-          : PreparingSendLine(messageIds: [fileId]);
-    }
+    if (row == null) return PreparingSendLine(messageIds: [fileId]);
 
     // Only the declined and unanswered wordings name the friend.
     String? friend;
@@ -193,11 +130,7 @@ class _PlacementStatusLine extends StatelessWidget {
     final caption = Text(
       status.caption,
       style: HollowTypography.caption.copyWith(
-        color: status.failed
-            ? hollow.error
-            : status.settled
-                ? hollow.textTertiary
-                : hollow.textSecondary,
+        color: status.settled ? hollow.textTertiary : hollow.textSecondary,
       ),
     );
     final hasActions = status.action == OwnPlacementAction.tryAgain;

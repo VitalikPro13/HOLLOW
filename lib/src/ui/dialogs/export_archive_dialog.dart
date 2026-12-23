@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:hollow/src/core/providers/channel_provider.dart';
+import 'package:hollow/src/core/age_gate.dart';
 import 'package:hollow/src/core/models/history_statement.dart';
 import 'package:hollow/src/core/providers/storage_provider.dart' show formatBytes;
 import 'package:hollow/src/rust/api/archive.dart' as archive_api;
@@ -17,6 +19,7 @@ import 'package:hollow/src/ui/archive/shared/archive_history_banner.dart';
 import 'package:hollow/src/ui/dialogs/export_to_file.dart';
 import 'package:hollow/src/ui/settings/settings_shared.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:hollow/src/ui/components/leaves_with_channel.dart';
 
 /// How long the dialog waits for its history notice before it opens, so it
 /// opens at its final size; a slower read holds the notice's place with a line.
@@ -47,18 +50,21 @@ void showExportArchiveDialog(
   _openWhenRead(
     context,
     notice,
-    () => _ExportArchiveDialogContent(
-      isDm: isDm,
-      isServer: isServer,
-      peerId: peerId,
-      serverId: serverId,
-      channelId: channelId,
-      channelName: channelName,
-      serverName: serverName,
-      channels: channels,
-      name: name,
-      messageCount: messageCount,
-      notice: notice,
+    () => LeavesWithChannel.over(
+      isDm || channelId == null ? null : '$serverId:$channelId',
+      _ExportArchiveDialogContent(
+        isDm: isDm,
+        isServer: isServer,
+        peerId: peerId,
+        serverId: serverId,
+        channelId: channelId,
+        channelName: channelName,
+        serverName: serverName,
+        channels: channels,
+        name: name,
+        messageCount: messageCount,
+        notice: notice,
+      ),
     ),
   ).catchError((_) {});
 }
@@ -269,6 +275,7 @@ class _ExportArchiveDialogContentState
             const SizedBox(height: HollowSpacing.md),
             HistoryNoticeRow(text: notice.text),
           ],
+          if (widget.isServer) _LeftOutLine(serverId: widget.serverId!),
           const SizedBox(height: HollowSpacing.lg),
           const SettingsFieldLabel(label: 'Files'),
           const SizedBox(height: HollowSpacing.sm),
@@ -314,4 +321,27 @@ String _countLabel(int count) {
   final grouped = digits.replaceAllMapped(
       RegExp(r'\B(?=(\d{3})+(?!\d))'), (_) => ',');
   return '$grouped ${count == 1 ? 'message' : 'messages'}';
+}
+
+/// That a server's export has no NSFW channels this device hides; nothing where
+/// the device may not say so.
+class _LeftOutLine extends ConsumerWidget {
+  final String serverId;
+  const _LeftOutLine({required this.serverId});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final count = hiddenChannelCount(
+        ref.watch(ageGateProvider),
+        ref.watch(serverChannelsProvider(serverId)).valueOrNull ?? const {},
+        ownRoom: ref.watch(ownVoiceRoomProvider(serverId)));
+    if (count == 0) return const SizedBox.shrink();
+    return Padding(
+      padding: const EdgeInsets.only(top: HollowSpacing.md),
+      child: HollowDialogText(count == 1
+          ? "This device hides 1 NSFW channel, so it isn't in the archive."
+          : "This device hides $count NSFW channels, so they aren't in the "
+              'archive.'),
+    );
+  }
 }

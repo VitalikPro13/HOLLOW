@@ -35,12 +35,11 @@ class ServerNotificationsPage extends ConsumerWidget {
     final notifier = ref.read(notificationSettingsProvider.notifier);
     final level = state.serverLevelOf(serverId);
     final serverName = ref.watch(serverListProvider)[serverId]?.name ?? 'This server';
-    // Only channels you can see: naming a restricted one would leak it.
+    // Only channels this device lists: naming a restricted or hidden one would
+    // leak it.
     final allAsync = ref.watch(serverChannelsProvider(serverId));
-    final all = allAsync.valueOrNull ?? {};
     final channels = [
-      for (final c in all.values)
-        if (c.meCanSee) c,
+      ...?ref.watch(shownServerChannelsProvider(serverId))?.values,
     ]..sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
 
     return SettingsPage(
@@ -70,7 +69,11 @@ class ServerNotificationsPage extends ConsumerWidget {
             else if (!allAsync.hasValue)
               const SizedBox.shrink()
             else if (channels.isEmpty)
-              const HollowEmptyState(dense: true, title: 'No channels yet')
+              HollowEmptyState(
+                  dense: true,
+                  title: allAsync.requireValue.isEmpty
+                      ? 'No channels yet'
+                      : 'No channels you can see')
             else
               for (final c in channels)
                 SettingsRow(

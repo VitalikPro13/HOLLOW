@@ -23,6 +23,8 @@ import 'package:hollow/src/rust/api/crdt.dart' as crdt_api;
 import 'package:hollow/src/theme/hollow_theme.dart';
 import 'package:hollow/src/theme/hollow_typography.dart';
 import 'package:hollow/src/ui/call/call_actions.dart';
+import 'package:hollow/src/ui/chat/channel_chat_pane.dart';
+import 'package:hollow/src/ui/chat/chat_pane.dart';
 import 'package:hollow/src/ui/components/hollow_menu.dart';
 import 'package:hollow/src/ui/components/hollow_toast.dart';
 import 'package:hollow/src/ui/components/profile_card_popup.dart';
@@ -76,6 +78,7 @@ void showUserContextMenu({
   UserMenuSurface surface = UserMenuSurface.generic,
   String? routablePeerId,
 }) {
+  final openChannel = openChannelAt(context, ref);
   showHollowMenu(
     context: context,
     anchor: anchor,
@@ -95,8 +98,25 @@ void showUserContextMenu({
       labels: labels,
       surface: surface,
       routablePeerId: routablePeerId,
+      openChannel: openChannel,
     ),
   );
+}
+
+/// The channel whose composer a menu opened at [context] types into.
+///
+/// Read when the menu opens, never from the menu's own ref: that one sits above
+/// a split and knows only the left pane. The chat pane around [context] decides
+/// first, because the left pane lives inside the right one's scope.
+({String serverId, String channelId})? openChannelAt(
+    BuildContext context, WidgetRef ref) {
+  final chat = context.findAncestorWidgetOfExactType<ChannelChatPane>();
+  if (chat != null) return (serverId: chat.serverId, channelId: chat.channelId);
+  if (context.findAncestorWidgetOfExactType<ChatPane>() != null) return null;
+  final serverId = ref.read(selectedServerProvider);
+  final channelId = ref.read(selectedChannelProvider);
+  if (serverId == null || channelId == null) return null;
+  return (serverId: serverId, channelId: channelId);
 }
 
 /// The rows, exposed for tests.
@@ -104,6 +124,7 @@ void showUserContextMenu({
 /// [menuRef] watches live state for display and dies with the menu; every action
 /// uses [ref], the caller's. [context] is the caller's too, so a dialog opened
 /// by a row is parented above the menu rather than under a closing route.
+/// [openChannel] is [openChannelAt] of where the menu opened.
 List<HollowMenuEntry> userMenuEntries({
   required BuildContext context,
   required WidgetRef menuRef,
@@ -116,6 +137,7 @@ List<HollowMenuEntry> userMenuEntries({
   List<crdt_api.LabelFfi>? labels,
   UserMenuSurface surface = UserMenuSurface.generic,
   String? routablePeerId,
+  required ({String serverId, String channelId})? openChannel,
 }) {
   final master = menuRef.watch(deviceLinkProvider).identityOf(peerId);
   final myMaster = menuRef.watch(identityProvider).peerId;
@@ -155,12 +177,15 @@ List<HollowMenuEntry> userMenuEntries({
   ));
 
   if (!isSelf) {
-    // Mention types into the composer of the channel currently on screen, so no
-    // open channel means no row.
-    final mentionScope = _openChannelScope(menuRef);
-    if (mentionScope != null) {
+    // Mention types into the composer of the channel the menu opened beside, so
+    // no open channel means no row. A voice channel has no composer.
+    if (openChannel != null &&
+        menuRef.watch(channelInfoProvider(openChannel))?.channelType !=
+            ChannelType.voice) {
+      final mentionScope = ComposerInsert.channelScope(
+          openChannel.serverId, openChannel.channelId);
       // Posted to that channel, so the name its server knows, never our nickname.
-      final openServer = menuRef.watch(selectedServerProvider) ?? '';
+      final openServer = openChannel.serverId;
       final sentName = publicNameForPeer(profile, master,
           nickname: openServer.startsWith('conf:')
               ? ''
@@ -396,18 +421,6 @@ void _report(BuildContext context, Future<void> work, String failure) {
       HollowToast.show(context, failure, type: HollowToastType.error);
     }
   });
-}
-
-/// The composer scope of the channel on screen, or null when the chat area is
-/// showing something else.
-String? _openChannelScope(WidgetRef ref) {
-  final serverId = ref.watch(selectedServerProvider);
-  final channelId = ref.watch(selectedChannelProvider);
-  if (serverId == null || channelId == null) return null;
-  // A voice channel has no composer to type into.
-  final channel = ref.watch(channelListProvider)[channelId];
-  if (channel != null && channel.channelType == ChannelType.voice) return null;
-  return ComposerInsert.channelScope(serverId, channelId);
 }
 
 void _openProfile(

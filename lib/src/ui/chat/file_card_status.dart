@@ -1,6 +1,8 @@
+import 'package:flutter/widgets.dart' show StringCharacters;
 import 'package:hollow/src/core/file_send_limit.dart';
 import 'package:hollow/src/core/models/file_attachment.dart';
 import 'package:hollow/src/core/providers/file_transfer_provider.dart';
+import 'package:hollow/src/core/providers/unsent_files_provider.dart';
 
 /// Honest file card states: the one place that turns Rust's ask walk into a
 /// caption and a control, so every surface that draws a file (generic card,
@@ -330,6 +332,112 @@ FileBarAction fileBarAction({
 
 String _asIs(String master) => master;
 
+// Our own file that was not sent, an ordinary one or a large one meant for our
+// storage node. The reasons arrive in Rust's words (`FileFailed`,
+// `file_handler.rs`, `large_send.rs`), pinned by `test/unsent_file_test.dart`.
+
+const String kFileNotSent = "This file wasn't sent.";
+
+/// On an album tile, which has no room for more.
+const String kNotSentMark = 'Not sent';
+
+const String kRefusedDetails =
+    'Could not remove the location and camera details from this file, so it was not sent';
+const String kRefusedImage =
+    "Hollow can't send this image because it is too large or damaged.";
+const String kRefusedMediaOnly =
+    'This is a media-only channel. Only images, GIFs, and videos can be posted';
+const String kRefusedTooLarge = 'File too large (';
+const String kRefusedCaption = 'This message is too long to send.';
+const String kRefusedSlowMode = 'Slow mode is on.';
+const String kRefusedPosting =
+    "You don't have permission to post in this channel";
+const String kRefusedMuted = 'You are muted on this server';
+const String kRefusedChatOff = 'Text chat is off in this voice room';
+const String kRefusedRead = 'Failed to read file';
+const String kRefusedSave = 'Failed to save the file';
+
+// The large send's own (`large_send.rs`, `file_handler::finish_large_send`).
+const String kRefusedStore = 'Failed to store file';
+const String kRefusedNode = 'storage_node:route_changed';
+const String kRefusedNodeFriend = 'storage_node:route_changed_friend';
+const String kRefusedNoSpace = 'storage_node:no_space';
+const String kRefusedSourceChanged = 'storage_node:source_changed';
+const String kRefusedTooBigToClean = 'storage_node:too_big_to_clean';
+
+/// Whether sending the same file to the same place can end otherwise: what the
+/// file itself is refused for stays.
+bool canSendAgain(String error) =>
+    error != kRefusedDetails &&
+    error != kRefusedImage &&
+    error != kRefusedMediaOnly &&
+    error != kRefusedCaption &&
+    error != kRefusedTooBigToClean &&
+    !error.startsWith(kRefusedTooLarge);
+
+/// Why a file was not sent, in one sentence that still holds days later; null
+/// when there is nothing to add to that it was not. [friendName] names the DM's
+/// other side, asked only where the reason is about them.
+String? notSentReason(String error, {String Function()? friendName}) {
+  if (error.startsWith(kRefusedTooLarge)) {
+    final mb = RegExp(r'\((\d+)MB limit\)').firstMatch(error)?.group(1);
+    return mb == null ? null : 'Files here can be up to $mb MB.';
+  }
+  if (error.startsWith(kRefusedSlowMode)) return 'Slow mode was on.';
+  if (error.startsWith(kRefusedRead)) return "Hollow couldn't open the file.";
+  if (error.startsWith(kRefusedSave) || error == kRefusedStore) {
+    return "Hollow couldn't save its own copy. This device may be out of space.";
+  }
+  return switch (error) {
+    kRefusedDetails =>
+      "Hollow couldn't remove the location and camera details from it.",
+    kRefusedImage => 'The image is too large or damaged.',
+    kRefusedMediaOnly => 'This channel only takes images, GIFs and videos.',
+    kRefusedCaption => 'The message text is too long.',
+    kRefusedPosting => "You couldn't post in this channel.",
+    kRefusedMuted => 'You were muted on this server.',
+    kRefusedChatOff => 'Text chat was off in this voice room.',
+    kRefusedNode => "Your storage node couldn't take this.",
+    kRefusedNodeFriend =>
+      "${friendName?.call() ?? 'Your friend'} couldn't get this from your "
+          'storage node.',
+    kRefusedNoSpace => "This device didn't have enough free space.",
+    kRefusedSourceChanged => 'The file changed while Hollow was reading it.',
+    kRefusedTooBigToClean => tooBigToCleanReason(),
+    _ => null,
+  };
+}
+
+/// [name] cut in the middle once it would take the line over: the start tells
+/// the file, the end its kind.
+String _shortName(String name) {
+  final chars = name.characters;
+  if (chars.length <= 36) return name;
+  return '${chars.take(22)}\u2026${chars.takeLast(12)}';
+}
+
+/// What a file that was not sent for [error] says, on its card and in a toast.
+String notSentLine(String error, {String Function()? friendName}) =>
+    _because(kFileNotSent, notSentReason(error, friendName: friendName));
+
+String _because(String what, String? reason) =>
+    reason == null ? what : '$what $reason';
+
+/// The line under [files], ours and not sent (at least one). [named] tells which
+/// file of an album it is about.
+String notSentCaption(List<UnsentFile> files,
+    {bool named = false, String Function()? friendName}) {
+  final what = files.length > 1
+      ? "${files.length} files weren't sent."
+      : named
+          ? '"${_shortName(files.single.name)}" wasn\'t sent.'
+          : kFileNotSent;
+  final reasons = {
+    for (final f in files) notSentReason(f.error, friendName: friendName)
+  };
+  return _because(what, reasons.length == 1 ? reasons.single : null);
+}
+
 /// Whether a message menu offers Download for [attachment] at all: never for a
 /// file retention removed, which no request can bring back.
 bool attachmentDownloadable(FileAttachment attachment) =>
@@ -355,14 +463,6 @@ String fileBarActionLabel(FileBarAction action,
 
 /// Our large send before its post exists: Hollow still reads and seals the file.
 const String kOwnSendPreparing = 'Preparing to send. Keep Hollow open.';
-/// A large send that ended without a post, for a reason with no words of its own.
-const String kOwnSendFailed = "This file wasn't sent.";
-
-/// The same for one file of an album, which has to say which.
-String ownSendFailedCaption(String fileName) => '"$fileName" wasn\'t sent.';
-
-/// On that file's own tile.
-const String kOwnSendFailedMark = 'Not sent';
 const String kOwnPlacementCopying = 'Copying to your storage node';
 const String kOwnPlacementCopyingNodeOnly =
     "Copying to your storage node. Keep Hollow open until it's done.";
@@ -408,15 +508,11 @@ class OwnPlacementStatus {
   /// The quiet, settled state (placed): drawn in the faded tier.
   final bool settled;
 
-  /// Nothing was sent: drawn in the error colour.
-  final bool failed;
-
   const OwnPlacementStatus({
     required this.caption,
     this.action = OwnPlacementAction.none,
     this.progress,
     this.settled = false,
-    this.failed = false,
   });
 
   @override
@@ -425,12 +521,10 @@ class OwnPlacementStatus {
       other.caption == caption &&
       other.action == action &&
       other.progress == progress &&
-      other.settled == settled &&
-      other.failed == failed;
+      other.settled == settled;
 
   @override
-  int get hashCode =>
-      Object.hash(caption, action, progress, settled, failed);
+  int get hashCode => Object.hash(caption, action, progress, settled);
 
   @override
   String toString() =>
@@ -507,24 +601,3 @@ OwnPlacementStatus? ownPlacementStatus({
   }
   return null;
 }
-
-/// Whether sending the same file again can end otherwise: a photo too large to
-/// clean stays too large.
-bool sendAgainCanWork(String error) => error != 'storage_node:too_big_to_clean';
-
-/// The toast for a send our large path refused, by Rust's `FileFailed` code;
-/// null for any other error. [friendName] names the DM's other side.
-String? storageNodeSendFailureToast(String error, String Function() friendName) =>
-    switch (error) {
-      'storage_node:route_changed' =>
-        "Your storage node can't take this file right now, so it wasn't sent.",
-      'storage_node:route_changed_friend' =>
-        "${friendName()} can't get this file from your storage node right now, "
-            "so it wasn't sent.",
-      'storage_node:no_space' => 'Not enough free space to send this file.',
-      'storage_node:source_changed' =>
-        "This file changed while Hollow was reading it, so it wasn't sent.",
-      'storage_node:too_big_to_clean' =>
-        "This file wasn't sent. ${tooBigToCleanReason()}",
-      _ => null,
-    };

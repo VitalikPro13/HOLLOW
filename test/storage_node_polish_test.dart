@@ -20,6 +20,7 @@ import 'package:hollow/src/core/providers/file_transfer_provider.dart';
 import 'package:hollow/src/core/providers/friends_provider.dart';
 import 'package:hollow/src/core/providers/node_provider.dart';
 import 'package:hollow/src/core/providers/storage_node_provider.dart';
+import 'package:hollow/src/core/providers/unsent_files_provider.dart';
 import 'package:hollow/src/core/services/attachment_export.dart';
 import 'package:hollow/src/core/services/audio_probe_service.dart';
 import 'package:hollow/src/core/services/audio_transcode_service.dart';
@@ -44,6 +45,8 @@ import 'helpers/test_app.dart';
 import 'helpers/test_data.dart';
 
 const _preparing = 'Preparing to send. Keep Hollow open.';
+const _noSpace =
+    "This file wasn't sent. This device didn't have enough free space.";
 const _placedLine = 'On your storage node';
 const _mb = 1024 * 1024;
 
@@ -568,7 +571,7 @@ void main() {
       fail(c, 'm1');
       await settle(tester);
       expect(find.text(_preparing), findsNothing);
-      expect(find.text('Not enough free space to send this file.'),
+      expect(find.text(_noSpace),
           findsOneWidget);
       expect(find.text('All the takes'), findsOneWidget);
 
@@ -595,7 +598,7 @@ void main() {
         (tester) async {
       final c = await open(tester);
       await send(tester, c, 'm1', 'takes.zip');
-      fail(c, 'm1', 'Failed to store file');
+      fail(c, 'm1', 'the pass went missing');
       await settle(tester);
       expect(find.text("This file wasn't sent."), findsOneWidget);
       expect(find.text(tryAgain), findsOneWidget);
@@ -629,7 +632,7 @@ void main() {
       File(path).deleteSync();
       fail(c, 'm1');
       await settle(tester);
-      expect(find.text('Not enough free space to send this file.'),
+      expect(find.text(_noSpace),
           findsOneWidget);
       expect(find.text(tryAgain), findsNothing);
       await done(tester);
@@ -643,7 +646,7 @@ void main() {
       expect(find.text('Not sent'), findsNothing);
       fail(c, 'b');
       await settle(tester);
-      expect(find.text('"ridge.mp4" wasn\'t sent.'), findsOneWidget);
+      expect(find.textContaining('"ridge.mp4" wasn\'t sent.'), findsOneWidget);
       expect(find.textContaining('dawn.mp4'), findsNothing);
       expect(find.text('Not sent'), findsOneWidget);
       expect(find.text(_preparing), findsOneWidget,
@@ -670,7 +673,7 @@ void main() {
           find.byWidgetPredicate((w) => w is CantShowImage && w.caption != null),
           findsNothing,
           reason: 'the picture is not replaced by the reason');
-      expect(find.text('Not enough free space to send this file.'),
+      expect(find.text(_noSpace),
           findsOneWidget);
       await done(tester);
     });
@@ -692,7 +695,7 @@ void main() {
       await done(tester);
     });
 
-    testWidgets('a file sent the ordinary way is not touched by this',
+    testWidgets('a file sent the ordinary way has the same card and is kept',
         (tester) async {
       final path = big('notes.zip', _mb);
       final c = await open(tester);
@@ -703,9 +706,12 @@ void main() {
       await settle(tester);
       fail(c, 'm1', 'Transfer failed');
       await settle(tester);
-      expect(find.text(tryAgain), findsNothing);
-      await c.read(chatProvider.notifier).deleteMessage(kFriendPeerId1, 'm1');
-      expect(api.deleted, ['m1']);
+      expect(c.read(unsentFilesProvider).keys, ['m1']);
+      expect(find.text("This file wasn't sent."), findsOneWidget);
+      expect(find.text(tryAgain), findsOneWidget);
+      await tester.runAsync(() =>
+          c.read(chatProvider.notifier).deleteMessage(kFriendPeerId1, 'm1'));
+      expect(api.deleted, isEmpty, reason: 'nobody ever had it');
       await done(tester);
     });
 

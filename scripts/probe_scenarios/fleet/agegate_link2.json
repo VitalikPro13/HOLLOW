@@ -1,7 +1,7 @@
 {
   "_": [
     "t14-agegate linked journey, part 2 of 2: a is now b's iPhone (same identity). The 18+ server b holds is hidden on a;",
-    "A freshly linked phone first asks for a lock (Not now). b allows age-restricted servers on its phones and a shows it within seconds; b turns it off and a hides it again.",
+    "A freshly linked phone first asks for a lock (Not now). b allows NSFW on its phones and a shows it within seconds; b turns it off and a hides it again.",
     "The only server named nsfwsrv-* on b is the one agegate_mobile made (fresh identities). b first makes a clean",
     "server, the positive control: a must show it before its absence of the 18+ one counts."
   ],
@@ -28,19 +28,19 @@
     { "peer": "b", "op": "tap", "target": "semantics:Settings", "index": 0 },
     { "peer": "b", "op": "wait_for", "target": "type:SettingsPlace", "timeout_ms": 20000 },
     { "peer": "b", "op": "tap", "target": "type:SettingsPlace > text:Network", "index": 0 },
-    { "peer": "b", "op": "wait_for", "target": "text:Allow age-restricted servers on my phones", "timeout_ms": 10000 },
-    { "peer": "b", "op": "reveal", "target": "text:Allow age-restricted servers on my phones", "allowMiss": true },
-    { "peer": "b", "op": "tap", "target": "semantics:Allow age-restricted servers on my phones", "index": 0 },
-    { "peer": "b", "op": "wait_for", "target": "text:Allow on your phones?", "timeout_ms": 10000 },
+    { "peer": "b", "op": "wait_for", "target": "text:Allow NSFW on my phones", "timeout_ms": 10000 },
+    { "peer": "b", "op": "reveal", "target": "text:Allow NSFW on my phones", "allowMiss": true },
+    { "peer": "b", "op": "tap", "target": "semantics:Allow NSFW on my phones", "index": 0 },
+    { "peer": "b", "op": "wait_for", "target": "text:Allow NSFW on your phones?", "timeout_ms": 10000 },
     { "peer": "b", "op": "shot", "name": "agl-03-b-confirm" },
     { "peer": "b", "op": "tap", "target": "dialog > text:Allow", "index": 0 },
-    { "peer": "b", "op": "wait_for", "gone": "text:Allow on your phones?", "timeout_ms": 10000 },
+    { "peer": "b", "op": "wait_for", "gone": "text:Allow NSFW on your phones?", "timeout_ms": 10000 },
     { "peer": "b", "op": "shot", "name": "agl-04-b-on" },
 
     { "peer": "a", "op": "wait_for", "target": "contains:nsfwsrv-", "timeout_ms": 30000 },
     { "peer": "a", "op": "shot", "name": "agl-05-a-shown" },
 
-    { "peer": "b", "op": "tap", "target": "semantics:Allow age-restricted servers on my phones", "index": 0 },
+    { "peer": "b", "op": "tap", "target": "semantics:Allow NSFW on my phones", "index": 0 },
     { "peer": "b", "op": "wait", "ms": 1000 },
     { "peer": "b", "op": "shot", "name": "agl-06-b-off" },
     { "peer": "a", "op": "wait_for", "gone": "contains:nsfwsrv-", "timeout_ms": 30000 },

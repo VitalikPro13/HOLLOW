@@ -1,5 +1,9 @@
 import 'dart:math' as math;
 
+import 'package:hollow/src/ui/components/server_name_text.dart';
+import 'package:hollow/src/ui/components/hidden_channels_line.dart';
+import 'package:hollow/src/core/providers/settings_place_provider.dart';
+import 'package:hollow/src/core/age_gate.dart';
 import 'package:hollow/src/core/providers/owner_notice_provider.dart';
 import 'package:hollow/src/ui/components/name_text.dart';
 import 'package:hollow/src/core/color_utils.dart';
@@ -119,6 +123,10 @@ class ChannelSidebar extends StatelessWidget {
 
   final ServerInfo? selectedServer;
   final Map<String, ChannelInfo> channels;
+
+  /// Every channel of the server, [channels] being what it lists: the layout is
+  /// edited by its place among all of them. Null = the same.
+  final Map<String, ChannelInfo>? allChannels;
   final String? selectedChannelId;
   final ValueChanged<String> onChannelSelected;
   final VoidCallback onCreateChannel;
@@ -154,6 +162,7 @@ class ChannelSidebar extends StatelessWidget {
     required this.formatTime,
     this.selectedServer,
     this.channels = const {},
+    this.allChannels,
     this.selectedChannelId,
     this.onChannelSelected = _noop,
     this.onCreateChannel = _noopVoid,
@@ -213,6 +222,7 @@ class ChannelSidebar extends StatelessWidget {
                             hollow: hollow,
                             serverId: selectedServer!.serverId,
                             channels: channels,
+                            allChannels: allChannels ?? channels,
                             selectedChannelId: selectedChannelId,
                             onChannelSelected: onChannelSelected,
                             onCreateChannel: onCreateChannel,
@@ -462,6 +472,7 @@ class _ServerContent extends StatefulWidget {
   final HollowTheme hollow;
   final String serverId;
   final Map<String, ChannelInfo> channels;
+  final Map<String, ChannelInfo> allChannels;
   final String? selectedChannelId;
   final ValueChanged<String> onChannelSelected;
   final VoidCallback onCreateChannel;
@@ -474,6 +485,7 @@ class _ServerContent extends StatefulWidget {
     required this.hollow,
     required this.serverId,
     required this.channels,
+    required this.allChannels,
     required this.selectedChannelId,
     required this.onChannelSelected,
     required this.onCreateChannel,
@@ -501,7 +513,8 @@ class _ServerContentState extends State<_ServerContent> {
 
   /// The rows to draw, from the EFFECTIVE layout.
   ///
-  /// Effective, never stored: [effectiveLayoutFrom] is the same normalisation
+  /// Effective over ALL channels, then without the ones not listed here
+  /// ([shownLayout]), and never stored: [effectiveLayoutFrom] is the same normalisation
   /// the context menus and the Channels editor use, so all three agree on what
   /// a category contains AND on what index it has. Rendering the stored layout
   /// strands appended channels outside the category they are drawn under, and
@@ -510,11 +523,10 @@ class _ServerContentState extends State<_ServerContent> {
   List<Widget> _buildLayoutItems() {
     final w = widget;
     final widgets = <Widget>[];
-    final layout = effectiveLayoutFrom(_getParsedLayout(), w.channels);
+    final layout = shownLayout(_getParsedLayout(), w.allChannels, w.channels);
 
     int? currentCategory;
-    for (var index = 0; index < layout.length; index++) {
-      final item = layout[index];
+    for (final (:index, :item) in layout) {
       switch (item) {
         case CategoryItem(:final name):
           currentCategory = index;
@@ -617,7 +629,7 @@ class _ServerContentState extends State<_ServerContent> {
           // target; a tile or category header wins its own right-click,
           // because the inner recognizer takes the arena.
           child: Consumer(
-            builder: (context, ref, child) => ContextMenuTarget(
+            builder: (context, ref, _) => ContextMenuTarget(
               behavior: HitTestBehavior.opaque,
               semanticLabel: 'Server actions',
               onOpen: (anchor) => showChannelSidebarMenu(
@@ -632,9 +644,28 @@ class _ServerContentState extends State<_ServerContent> {
                 },
                 anchor: anchor,
               ),
-              child: child!,
+              child: _list(items, _hiddenCount(ref),
+                  () => openSettings(ref.read,
+                      category: SettingsCategory.network)),
             ),
-            child: items.isEmpty
+          ),
+        ),
+      ],
+    );
+  }
+
+  int _hiddenCount(WidgetRef ref) => hiddenChannelCount(
+      ref.watch(ageGateProvider), widget.allChannels,
+      ownRoom: widget.allChannels.values.any((c) => c.nsfw)
+          ? ref.watch(ownVoiceRoomProvider(widget.serverId))
+          : null);
+
+  Widget _list(List<Widget> items, int hidden, VoidCallback openSetting) {
+    final w = widget;
+    final line = hidden == 0
+        ? null
+        : HiddenChannelsLine(count: hidden, compact: true, onTap: openSetting);
+    return items.isEmpty && line == null
                 ? HollowEmptyState(
                     title: 'No channels',
                     description:
@@ -651,13 +682,9 @@ class _ServerContentState extends State<_ServerContent> {
                 : ListView.builder(
                     padding:
                         const EdgeInsets.symmetric(vertical: HollowSpacing.xs),
-                    itemCount: items.length,
-                    itemBuilder: (_, i) => items[i],
-                  ),
-          ),
-        ),
-      ],
-    );
+                    itemCount: items.length + (line == null ? 0 : 1),
+                    itemBuilder: (_, i) => i < items.length ? items[i] : line,
+                  );
   }
 }
 
@@ -1264,6 +1291,12 @@ class _ChannelTile extends ConsumerWidget {
                 overflow: TextOverflow.ellipsis,
               ),
             ),
+            if (channel.nsfw) ...[
+              const SizedBox(width: HollowSpacing.sm),
+              const NsfwBadge(),
+            ],
+            if (channel.nsfw && (mentionCount > 0 || hasUnread))
+              const SizedBox(width: HollowSpacing.sm),
             if (mentionCount > 0)
               HollowCountBadge(count: mentionCount, mention: true)
             else if (hasUnread)
@@ -1408,6 +1441,12 @@ class _VoiceChannelTileState extends ConsumerState<_VoiceChannelTile> {
               ),
             ),
           ),
+          if (widget.channel.nsfw) ...[
+            const SizedBox(width: HollowSpacing.sm),
+            const NsfwBadge(),
+          ],
+          if (widget.channel.nsfw && isConnected)
+            const SizedBox(width: HollowSpacing.sm),
           if (isConnected && vcState.joinedAt != null)
             CallDurationText(
               startedAt: vcState.joinedAt!,

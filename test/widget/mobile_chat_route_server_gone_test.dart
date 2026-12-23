@@ -134,7 +134,7 @@ void main() {
       final nav = await _openPage(tester, servers: _server1);
       final c = _container(tester);
       c.read(selectedServerProvider.notifier).state = kServerId1;
-      c.read(channelListProvider.notifier).setChannels(testChannels);
+      c.read(channelListProvider.notifier).setChannels(testChannels, serverId: kServerId1);
       if (above) {
         unawaited(nav.currentState!.push(hollowMobileRoute<void>(
           builder: (_) => const Scaffold(body: Text('above')),
@@ -145,7 +145,7 @@ void main() {
       c.read(channelListProvider.notifier).setChannels({
         ...testChannels,
         kChannelId1: testChannels[kChannelId1]!.copyWith(meCanSee: false),
-      });
+      }, serverId: kServerId1);
       await _settle(tester);
 
       expect(find.byType(MobileChatRoute, skipOffstage: false), findsNothing);

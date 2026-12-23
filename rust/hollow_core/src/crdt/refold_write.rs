@@ -71,6 +71,7 @@ fn op_keys(p: &CrdtPayload) -> Vec<ElementKey> {
         P::ChannelSlowModeChanged { channel_id, .. } => vec![field(channel_id, ChannelField::Slow)],
         P::ChannelMediaOnlyChanged { channel_id, .. } => vec![field(channel_id, ChannelField::Media)],
         P::ChannelVoiceChatChanged { channel_id, .. } => vec![field(channel_id, ChannelField::Voice)],
+        P::ChannelNsfwChanged { channel_id, .. } => vec![K::Setting(super::limits::nsfw_key(channel_id))],
         P::ChannelPostingChanged { channel_id, .. } => vec![field(channel_id, ChannelField::Posting)],
         P::ChannelPostingLabelsChanged { channel_id, .. } => vec![field(channel_id, ChannelField::PostLabels)],
         P::ChannelVisibilityChanged { channel_id, .. } => vec![field(channel_id, ChannelField::Visibility)],
@@ -527,6 +528,10 @@ impl ServerState {
                 label_name = label(l).map(|x| x.name.clone());
                 false
             }
+            K::Setting(k) if super::limits::nsfw_key_channel(k).is_some() => {
+                channel_name = super::limits::nsfw_key_channel(k).and_then(chan).map(|x| x.name.clone());
+                false
+            }
             K::Setting(k) => k == "is_private" || k == "max_members" || k.starts_with("twitch_"),
             K::JoinSecret => true,
             _ => false,
@@ -728,6 +733,7 @@ fn reopen_registers(snap: &mut ServerState, r: &ServerState, m: &str) {
 
 /// R33-10 / R34-7 for one channel.
 fn revert_channel_existence(snap: &mut ServerState, r: &ServerState, c: &str, lane: &Lane<'_>, held: &[CrdtOp]) -> bool {
+    let nsfw_key = super::limits::nsfw_key(c);
     let Some(was) = r.channels.get(c) else {
         snap.channels.remove(c);
         snap.stamps.channels.remove(c);
@@ -735,6 +741,7 @@ fn revert_channel_existence(snap: &mut ServerState, r: &ServerState, c: &str, la
         snap.pinned_by.remove(c);
         snap.pinned_post_author.remove(c);
         snap.stamps.pins.remove(c);
+        snap.settings.remove(&nsfw_key);
         return true;
     };
     let deleted = !snap.channels.contains_key(c);
@@ -752,6 +759,12 @@ fn revert_channel_existence(snap: &mut ServerState, r: &ServerState, c: &str, la
     }
     snap.channels.insert(c.to_string(), ch);
     snap.stamps.channels.insert(c.to_string(), st);
+    // The deletion took the mark along: a channel brought back comes back marked.
+    if !snap.settings.contains_key(&nsfw_key)
+        && let Some(mark) = r.settings.get(&nsfw_key)
+    {
+        snap.settings.insert(nsfw_key.clone(), mark.clone());
+    }
     let mut keys: Vec<ElementKey> =
         [ChannelField::Name, ChannelField::Slow, ChannelField::Media, ChannelField::Voice].into_iter().map(|f| ElementKey::ChannelField(c.to_string(), f)).collect();
     if !deleted {
@@ -761,6 +774,7 @@ fn revert_channel_existence(snap: &mut ServerState, r: &ServerState, c: &str, la
                 .map(|f| ElementKey::ChannelField(c.to_string(), f)),
         );
     }
+    keys.push(ElementKey::Setting(nsfw_key));
     fold_held_onto(snap, &keys, lane, held);
     true
 }

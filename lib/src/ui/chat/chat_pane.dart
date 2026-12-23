@@ -37,6 +37,7 @@ import 'package:hollow/src/core/providers/link_preview_settings_provider.dart';
 import 'package:hollow/src/core/providers/identity_provider.dart';
 import 'package:hollow/src/core/models/file_attachment.dart';
 import 'package:hollow/src/core/providers/file_transfer_provider.dart';
+import 'package:hollow/src/core/providers/unsent_files_provider.dart';
 import 'package:hollow/src/core/providers/member_panel_provider.dart';
 import 'package:hollow/src/core/providers/layout_provider.dart';
 import 'package:hollow/src/core/providers/split_view_provider.dart';
@@ -684,6 +685,8 @@ class _ChatPaneState extends ConsumerState<ChatPane>
               isVoice: item.name == 'Voice message.ogg',
               album: albumId,
               viaNode: item.viaNode,
+              name: item.name,
+              isImage: item.isImage,
             );
         // Only once the node has read it: a recording deleted first never
         // sends (#181).
@@ -1474,7 +1477,7 @@ class _ChatPaneState extends ConsumerState<ChatPane>
       onEditCancel: _endEdit,
       onDelete: _deleteFor(msg),
       onReply: _replyFor(msg),
-      onReaction: msg.messageId != null
+      onReaction: msg.messageId != null && !_notSent(msg)
           ? (emoji) => _toggleReaction(msg, emoji)
           : null,
       // An album row's file actions would act on its first item only; the
@@ -1485,7 +1488,7 @@ class _ChatPaneState extends ConsumerState<ChatPane>
       fileAttachment: isAlbum ? null : msg.fileAttachment,
       onCopy: _copyFor(context, msg),
       onCopyImage: isAlbum ? null : _copyImageFor(context, msg),
-      onInfo: _infoFor(context, msg),
+      onInfo: _notSent(msg) ? null : _infoFor(context, msg),
       onReport: reportMessageAction(context,
           isMe: msg.isMe,
           senderMaster: ref.read(deviceLinkProvider).identityOf(widget.peerId),
@@ -1706,8 +1709,13 @@ class _ChatPaneState extends ConsumerState<ChatPane>
     }
   }
 
+  /// Whether [msg] is a file of ours that was not sent: with no post anywhere,
+  /// it can only be sent again or deleted.
+  bool _notSent(ChatMessage msg) =>
+      ref.read(notSentIdsProvider).contains(msg.messageId);
+
   VoidCallback? _replyFor(ChatMessage msg) {
-    if (msg.messageId == null) return null;
+    if (msg.messageId == null || _notSent(msg)) return null;
     return () {
       final localPeerId = ref.read(identityProvider).peerId ?? '';
       final senderId = msg.isMe ? localPeerId : widget.peerId;
@@ -1725,6 +1733,7 @@ class _ChatPaneState extends ConsumerState<ChatPane>
   }
 
   Future<void> _toggleReaction(ChatMessage msg, String emoji) async {
+    if (_notSent(msg)) return;
     // A click outside the composer drops its focus on desktop; reacting is not
     // leaving the conversation, so the next keystroke still lands in it.
     if (_editingMessageId == null) _focusNode.requestFocus();

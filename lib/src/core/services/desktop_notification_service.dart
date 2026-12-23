@@ -446,7 +446,14 @@ class DesktopNotificationService {
   }
 
   /// Takes back the DM toasts posted for any of [sourceKeys], for a block.
-  Future<void> withdrawDm(Set<String> sourceKeys) async {
+  Future<void> withdrawDm(Set<String> sourceKeys) => _withdraw(sourceKeys);
+
+  /// Takes back a channel's toasts, once this device hides the channel.
+  Future<void> withdrawChannel(String serverId, String channelId) =>
+      _withdraw({'channel:$serverId:$channelId'}, dm: false);
+
+  /// [sourceKeys] are payloads; a Linux toast goes by `dm:` or `ch:` and the id.
+  Future<void> _withdraw(Set<String> sourceKeys, {bool dm = true}) async {
     if (!_initialized) return;
     try {
       for (final key in sourceKeys) {
@@ -457,10 +464,11 @@ class DesktopNotificationService {
             await _mac.cancel(id);
           }
         }
-        await _closeNative('dm:$key');
+        await _closeNative(
+            dm ? 'dm:$key' : 'ch:${key.substring('channel:'.length)}');
       }
     } catch (e) {
-      notifLog('withdrawing DM toasts FAILED: $e');
+      notifLog('withdrawing toasts FAILED: $e');
     }
   }
 

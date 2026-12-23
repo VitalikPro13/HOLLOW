@@ -365,13 +365,15 @@ class OsCallService {
     }
   }
 
-  /// Whether [mirror] is a room whose server this phone hides (18+): it is
-  /// never named or pictured, whatever began.
+  /// Whether [mirror] is a room whose server this phone hides (18+), or a room it
+  /// hides as NSFW: it is never named or pictured, whatever began.
   bool _serverHidden(_Mirror mirror) {
     final sid = mirror.serverId;
     if (sid == null) return false;
     try {
-      return _read(serverAgeHiddenProvider(sid));
+      final room = _read(voiceChannelProvider).currentChannelId;
+      return _read(serverAgeHiddenProvider(sid)) ||
+          (room != null && _read(ageGateProvider).hidesChannel(sid, room));
     } catch (_) {
       return true;
     }

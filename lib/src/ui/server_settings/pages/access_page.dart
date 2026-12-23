@@ -302,11 +302,10 @@ class _AccessPageState extends ConsumerState<AccessPage>
                   : null,
             ),
             SettingsSwitchRow(
-              title: 'Adult content',
+              title: 'NSFW server',
               // What the switch costs every phone member stays in view.
               subtitle: "People confirm they're 18 or older before they join. "
-                  'Phones hide it until each person allows age-restricted '
-                  'servers.',
+                  'Phones hide it until each person allows NSFW on them.',
               value: _flag('is_nsfw'),
               onChanged: _loaded
                   ? (v) => _write({'is_nsfw': v ? 'true' : 'false'})

@@ -25,6 +25,8 @@ import 'package:hollow/src/core/providers/storage_node_provider.dart';
 import 'package:hollow/src/core/services/attachment_export.dart';
 import 'package:hollow/src/core/services/audio_probe_service.dart';
 import 'package:hollow/src/core/services/audio_transcode_service.dart';
+import 'package:hollow/src/core/services/keep_alive_controller.dart';
+import 'package:hollow/src/core/services/video_thumbnail_service.dart';
 import 'package:hollow/src/rust/api/network.dart' show NetworkEvent;
 import 'package:hollow/src/rust/api/storage.dart' as storage_api;
 import 'package:hollow/src/rust/api/storage_node.dart' as node_api;
@@ -33,6 +35,7 @@ import 'package:hollow/src/theme/hollow_spacing.dart';
 import 'package:hollow/src/theme/hollow_theme_data.dart';
 import 'package:hollow/src/ui/chat/chat_pane.dart';
 import 'package:hollow/src/ui/chat/file_attachment_widget.dart';
+import 'package:hollow/src/ui/chat/file_card_status.dart';
 import 'package:hollow/src/ui/chat/message_text_parser.dart'
     show debugTouchFormOverride;
 import 'package:hollow/src/ui/components/hollow_toast.dart';
@@ -518,6 +521,74 @@ void main() {
       await settle(t);
       await capture(t, '8_not_sent_$look');
       await finish(t);
+    }, variant: variant);
+
+    // Ordinary files and ones for our storage node, refused side by side.
+    testWidgets('9 one card for both ways to fail, $look', (t) async {
+      // No posters: a real decoder's timeout outlives the test.
+      VideoThumbnailService.debugNativeFrames = false;
+      VideoThumbnailService.debugFfmpegPath = '/no/ffmpeg';
+      addTearDown(() {
+        VideoThumbnailService.debugNativeFrames = null;
+        VideoThumbnailService.debugFfmpegPath = null;
+      });
+      Future<void> shoot(String name,
+          List<(String, String, int, String?, String?)> files) async {
+        final paths = {
+          for (final (id, file, mb, _, _) in files) id: big(file, mb * _mb)
+        };
+        final c = await dm(t, phone, light, overrides([
+          for (final (id, file, mb, _, album) in files)
+            _msg(id, true, 40,
+                text: id == 'l1' ? 'All the takes, unedited.' : '',
+                file: _file(id, file, mb * _mb, path: paths[id]),
+                album: album),
+        ]));
+        final n = c.read(fileTransferProvider.notifier);
+        for (final (id, _, mb, _, album) in files) {
+          unawaited(n.sendFile(
+              peerId: _maya,
+              filePath: paths[id]!,
+              messageId: id,
+              album: album,
+              viaNode: mb > 34));
+        }
+        await settle(t);
+        final events = c.read(eventStreamProvider.notifier);
+        for (final (id, _, _, error, _) in files) {
+          events.debugDispatch(error == null
+              ? NetworkEvent.largePass(
+                  messageId: id,
+                  name: 'x',
+                  sent: BigInt.from(62),
+                  total: BigInt.from(100),
+                  done: false)
+              : NetworkEvent.fileFailed(fileId: id, error: error));
+        }
+        HollowToast.dismissCurrent();
+        await settle(t);
+        await capture(t, '9_${name}_$look');
+        KeepAliveController.instance.resetForTest();
+        await finish(t);
+      }
+
+      await shoot('single', [
+        ('l1', 'Studio session raw takes.zip', 860, kRefusedNodeFriend, null),
+        ('o1', 'passport scan.heic', 2, kRefusedDetails, null),
+        ('l2', 'Panorama, full size.tif', 300, kRefusedTooBigToClean, null),
+        ('l3', 'dawn over the lake.mp4', 700, null, null),
+      ]);
+      await shoot('album', [
+        ('a1', 'dawn.mp4', 400, null, 'al'),
+        ('a2', 'ridge.mp4', 700, kRefusedNoSpace, 'al'),
+        ('a3', 'beach.mp4', 4, 'Image conversion failed', 'al'),
+        ('a4', 'notes.pdf', 2, kRefusedDetails, 'al'),
+      ]);
+      await shoot('album_one', [
+        ('a1', 'dawn.mp4', 400, null, 'al'),
+        ('a2', 'ridge at the very end of the valley.mp4', 700,
+            kRefusedSourceChanged, 'al'),
+      ]);
     }, variant: variant);
 
     testWidgets('2 a node nobody looked at yet, $look', (t) async {

@@ -23,20 +23,18 @@ import 'package:lucide_icons_flutter/lucide_icons.dart';
       ref.watch(voiceChannelProvider.select((s) => s.participants[serverId]));
   if (rooms == null) return null;
   final links = ref.watch(deviceLinkProvider);
+  final shown = ref.watch(shownServerChannelsProvider(serverId));
+  if (shown == null) return null;
   MapEntry<String, int>? busiest;
   for (final MapEntry(key: channelId, value: devices) in rooms.entries) {
+    if (!shown.containsKey(channelId)) continue;
     final count = {for (final d in devices) links.identityOf(d)}.length;
     if (count > 0 && (busiest == null || count > busiest.value)) {
       busiest = MapEntry(channelId, count);
     }
   }
   if (busiest == null) return null;
-  final name = ref
-          .watch(serverChannelsProvider(serverId))
-          .valueOrNull?[busiest.key]
-          ?.name ??
-      '';
-  return (people: busiest.value, room: name);
+  return (people: busiest.value, room: shown[busiest.key]!.name);
 }
 
 /// The line under a server's name: "Muted", "3 in Lounge" while a voice room

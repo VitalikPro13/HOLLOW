@@ -2,6 +2,8 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:hollow/src/core/models/channel_info.dart';
+import 'package:hollow/src/core/age_gate.dart';
 import 'package:hollow/src/core/fold_text.dart';
 import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/label_channels.dart';
@@ -153,8 +155,19 @@ class _ServerProfilePageState extends ConsumerState<ServerProfilePage> {
   /// is something the switch opens; for the rest it says what is so, since a
   /// role, a grant or another label may let you in as well. [off] is a switch
   /// that is off and settled: just switched off, its channels are still closing.
-  String _optInLine(LabelChannels opens, {required bool off}) {
+  /// A channel this device hides as NSFW is counted, never named: a label opens it,
+  /// and the device still will not show it.
+  String _optInLine(LabelChannels all, AgeGateState gate, {required bool off}) {
     final already = off ? 'already ' : '';
+    bool marked(ChannelInfo c) => c.nsfw && !gate.showNsfwChannels;
+    final opens = LabelChannels(
+      see: [for (final c in all.see) if (!marked(c)) c],
+      post: [for (final c in all.post) if (!marked(c)) c],
+    );
+    String hidden(int count) =>
+        '$count NSFW channel${count == 1 ? '' : 's'}, hidden on this device';
+    final hiddenSee = all.see.where(marked).length;
+    final hiddenPost = all.post.where(marked).length;
     return [
       for (final (lead, channels) in [
         ('Opens', opens.see.where((c) => !c.meCanSee)),
@@ -163,6 +176,8 @@ class _ServerProfilePageState extends ConsumerState<ServerProfilePage> {
         ('You can ${already}post in', opens.post.where((c) => c.meCanPost)),
       ])
         if (channels.isNotEmpty) '$lead ${nameChannels(channels.toList())}',
+      if (hiddenSee > 0) 'Opens ${hidden(hiddenSee)}',
+      if (hiddenPost > 0) 'Lets you post in ${hidden(hiddenPost)}',
     ].join('. ');
   }
 
@@ -190,12 +205,14 @@ class _ServerProfilePageState extends ConsumerState<ServerProfilePage> {
     // selected one hears its updates too.
     final channelsAsync = ref.watch(serverChannelsProvider(_sid));
     final channels = channelsAsync.valueOrNull;
+    final gate = ref.watch(ageGateProvider);
     final optIn = <(crdt_api.LabelFfi, LabelChannels)>[];
     final others = <crdt_api.LabelFfi>[];
     for (final l in labels ?? const <crdt_api.LabelFfi>[]) {
       final opens = l.access || channels == null
           ? const LabelChannels()
-          : _nameable(LabelChannels.of(l.labelId, channels.values));
+          : _nameable(LabelChannels.of(l.labelId, channels.values)
+              .sayable(gate.namesMarked));
       opens.isEmpty ? others.add(l) : optIn.add((l, opens));
     }
     final loading =
@@ -259,7 +276,7 @@ class _ServerProfilePageState extends ConsumerState<ServerProfilePage> {
                 SettingsRow(
                   key: ValueKey(l.labelId),
                   title: l.name,
-                  subtitle: _optInLine(opens,
+                  subtitle: _optInLine(opens, gate,
                       off: !has(l.labelId) && !_taps.containsKey(l.labelId)),
                   leading: LabelDot(color: parseLabelColor(l.color)),
                   trailing: HollowToggle(
@@ -340,6 +357,6 @@ LabelChannels _nameable(LabelChannels opens) => LabelChannels(
       see: opens.see,
       post: [
         for (final c in opens.post)
-          if (c.meCanSee) c,
+          if (c.hasAccess) c,
       ],
     );

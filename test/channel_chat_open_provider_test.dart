@@ -19,7 +19,7 @@ void main() {
           channelType: ChannelType.voice,
           chatOpen: false),
       'tx': const ChannelInfo(channelId: 'tx', name: 'tx'),
-    });
+    }, serverId: 'srv');
     final pane = ProviderContainer(
       parent: root,
       overrides: [selectedServerProvider.overrideWith((ref) => 'srv')],

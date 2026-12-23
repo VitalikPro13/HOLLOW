@@ -3,6 +3,7 @@ import 'dart:io' show Platform;
 
 import 'package:flutter/foundation.dart' show kIsWeb, visibleForTesting;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:hollow/src/core/age_gate.dart';
 import 'package:hollow/src/core/providers/device_link_provider.dart';
 import 'package:hollow/src/rust/api/network.dart' as network_api;
 import 'package:hollow/src/rust/api/storage.dart' as storage_api;
@@ -196,15 +197,24 @@ class NotificationSettingsNotifier
   }
 
   /// The level a channel NOTIFIES at (toast, sound, banner, push): its own
-  /// override, else its server's.
+  /// override, else its server's, and nothing while this device hides it as NSFW.
+  /// Only answered here: writing it into [state] would tell the relay which
+  /// channel is NSFW ([pushPrefsForRelay]).
   NotificationLevel effectiveChannelLevel(
       String serverId, String channelId) =>
-      state.notifyLevel(serverId, channelId);
+      _hidden(serverId, channelId)
+          ? NotificationLevel.nothing
+          : state.notifyLevel(serverId, channelId);
+
+  bool _hidden(String serverId, String channelId) =>
+      ref.read(ageGateProvider).hidesChannel(serverId, channelId);
 
   /// The level a channel's unread badge counts at: as [effectiveChannelLevel],
   /// except that a never-set server counts every post.
   NotificationLevel effectiveUnreadLevel(String serverId, String channelId) =>
-      state.unreadLevel(serverId, channelId);
+      _hidden(serverId, channelId)
+          ? NotificationLevel.nothing
+          : state.unreadLevel(serverId, channelId);
 
   /// Get the raw channel override (may be inherit).
   ChannelNotificationLevel channelOverride(

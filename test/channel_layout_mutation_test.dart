@@ -1,5 +1,6 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/models/channel_info.dart';
 import 'package:hollow/src/core/models/channel_layout.dart';
 import 'package:hollow/src/core/providers/channel_provider.dart';
@@ -23,12 +24,6 @@ import 'package:hollow/src/core/providers/channel_provider.dart';
 /// These run with no FFI: the bridge is uninitialised, so the write throws and
 /// the reload fails, which is exactly the hostile case the guards must survive.
 void main() {
-  ProviderContainer container() {
-    final c = ProviderContainer();
-    addTearDown(c.dispose);
-    return c;
-  }
-
   /// Two channels whose alphabetical order is the REVERSE of their map order,
   /// so a test can tell "sorted by name" from "whatever order the map had".
   Map<String, ChannelInfo> channels() => {
@@ -36,13 +31,23 @@ void main() {
         'id-alpha': const ChannelInfo(channelId: 'id-alpha', name: 'alpha'),
       };
 
+  /// 'srv' open, with its channels and an empty stored layout read.
+  ProviderContainer container() {
+    final c = ProviderContainer();
+    addTearDown(c.dispose);
+    c
+        .read(channelListProvider.notifier)
+        .setChannels(channels(), serverId: 'srv');
+    c.read(channelLayoutProvider.notifier).setLayout('[]', serverId: 'srv');
+    return c;
+  }
+
   test('the mutator receives every channel, in sidebar order', () {
     final c = container();
     final notifier = c.read(channelLayoutProvider.notifier);
-    notifier.setLayout('[]');
 
     List<LayoutItem>? seen;
-    notifier.mutate('srv', channels(), (layout) {
+    notifier.mutate('srv', (layout) {
       seen = List.of(layout);
       return layout;
     });
@@ -57,10 +62,8 @@ void main() {
   test('a new category lands at the bottom and starts empty', () {
     final c = container();
     final notifier = c.read(channelLayoutProvider.notifier);
-    notifier.setLayout('[]');
 
-    notifier.mutate('srv', channels(),
-        (layout) => layout..add(const CategoryItem('New')));
+    notifier.mutate('srv', (layout) => layout..add(const CategoryItem('New')));
 
     final items = parseLayoutJson(c.read(channelLayoutProvider));
     expect(items.length, 3);
@@ -72,10 +75,8 @@ void main() {
   test('state is published synchronously, before the write can land', () {
     final c = container();
     final notifier = c.read(channelLayoutProvider.notifier);
-    notifier.setLayout('[]');
 
-    notifier.mutate('srv', channels(),
-        (layout) => layout..add(const CategoryItem('Instant')));
+    notifier.mutate('srv', (layout) => layout..add(const CategoryItem('Instant')));
 
     expect(c.read(channelLayoutProvider), contains('Instant'),
         reason: 'the optimistic publish must not wait on the FFI');
@@ -84,10 +85,8 @@ void main() {
   test('a reload during the pending window cannot stomp the write', () async {
     final c = container();
     final notifier = c.read(channelLayoutProvider.notifier);
-    notifier.setLayout('[]');
 
-    notifier.mutate('srv', channels(),
-        (layout) => layout..add(const CategoryItem('Survives')));
+    notifier.mutate('srv', (layout) => layout..add(const CategoryItem('Survives')));
     final afterWrite = c.read(channelLayoutProvider);
 
     // What a server event does. With no bridge this resolves to '[]', which is
@@ -101,10 +100,9 @@ void main() {
   test('a reload for a DIFFERENT server is not blocked by the guard', () async {
     final c = container();
     final notifier = c.read(channelLayoutProvider.notifier);
-    notifier.setLayout('[{"type":"category","name":"Old"}]');
+    notifier.setLayout('[{"type":"category","name":"Old"}]', serverId: 'srv');
 
-    notifier.mutate('srv', channels(),
-        (layout) => layout..add(const CategoryItem('Mine')));
+    notifier.mutate('srv', (layout) => layout..add(const CategoryItem('Mine')));
 
     // Switching to another server must still be able to load, or the sidebar
     // would show the previous server's layout.
@@ -117,8 +115,7 @@ void main() {
     final c = container();
     final notifier = c.read(channelLayoutProvider.notifier);
 
-    notifier.mutate('srv', channels(),
-        (layout) => layout..add(const CategoryItem('Mine')));
+    notifier.mutate('srv', (layout) => layout..add(const CategoryItem('Mine')));
     final afterWrite = c.read(channelLayoutProvider);
 
     // Every setLayout caller is a "navigate to server X" flow that just read
@@ -134,8 +131,7 @@ void main() {
     final c = container();
     final notifier = c.read(channelLayoutProvider.notifier);
 
-    notifier.mutate('srv', channels(),
-        (layout) => layout..add(const CategoryItem('Mine')));
+    notifier.mutate('srv', (layout) => layout..add(const CategoryItem('Mine')));
 
     // Switching away must always win, or the sidebar would show the previous
     // server's layout.
@@ -153,8 +149,7 @@ void main() {
     final c = container();
     final notifier = c.read(channelLayoutProvider.notifier);
 
-    notifier.mutate('srv', channels(),
-        (layout) => layout..add(const CategoryItem('Kept')));
+    notifier.mutate('srv', (layout) => layout..add(const CategoryItem('Kept')));
     final afterWrite = c.read(channelLayoutProvider);
 
     // Past the guard window. The state we published IS what we wrote, so the
@@ -170,9 +165,10 @@ void main() {
     final notifier = c.read(channelLayoutProvider.notifier);
     notifier.setLayout(
         '[{"type":"channel","channel_id":"id-alpha"},'
-        '{"type":"channel","channel_id":"deleted-id"}]');
+        '{"type":"channel","channel_id":"deleted-id"}]',
+        serverId: 'srv');
 
-    notifier.mutate('srv', channels(), (layout) => layout);
+    notifier.mutate('srv', (layout) => layout);
 
     final ids = parseLayoutJson(c.read(channelLayoutProvider))
         .whereType<ChannelItem>()
@@ -180,6 +176,80 @@ void main() {
         .toList();
     expect(ids, ['id-alpha', 'id-beta']);
     expect(ids, isNot(contains('deleted-id')));
+  });
+
+  // A write reaches every member of the server it names, so what it edits must be
+  // that server's: split view once wrote the left server's list into the right one.
+  group("a write is refused unless both the list and the layout are the server's",
+      () {
+    const town = '[{"type":"category","name":"Town"}]';
+    for (final (what, set) in <(String, void Function(ProviderContainer))>[
+      (
+        "another server's list",
+        (c) => c
+            .read(channelListProvider.notifier)
+            .setChannels(channels(), serverId: 'other')
+      ),
+      (
+        "another server's layout",
+        (c) => c
+            .read(channelLayoutProvider.notifier)
+            .setLayout(town, serverId: 'other')
+      ),
+      ('a cleared list', (c) => c.read(channelListProvider.notifier).clear()),
+      ('a cleared layout', (c) => c.read(channelLayoutProvider.notifier).clear()),
+      ('a list never read', (c) => c.invalidate(channelListProvider)),
+      ('a layout never read', (c) => c.invalidate(channelLayoutProvider)),
+    ]) {
+      test(what, () {
+        final c = container();
+        set(c);
+        final before = c.read(channelLayoutProvider);
+        var ran = false;
+        expect(
+            () => c.read(channelLayoutProvider.notifier).mutate('srv', (l) {
+                  ran = true;
+                  return l;
+                }),
+            throwsA(isA<FriendlyException>()));
+        expect(ran, isFalse);
+        expect(c.read(channelLayoutProvider), before);
+      });
+    }
+
+    test('a layout that could not be read is not an empty one', () async {
+      final c = container();
+      final notifier = c.read(channelLayoutProvider.notifier);
+      notifier.setLayout(town, serverId: 'other');
+      await notifier.loadForServer('srv');
+      expect(() => notifier.mutate('srv', (l) => l),
+          throwsA(isA<FriendlyException>()));
+    });
+
+    test('a failed re-read keeps the layout we hold', () async {
+      final c = container();
+      final notifier = c.read(channelLayoutProvider.notifier);
+      notifier.setLayout(town, serverId: 'srv');
+      await notifier.loadForServer('srv');
+      expect(c.read(channelLayoutProvider), town);
+    });
+  });
+
+  test('a row left out keeps the places of the rows below it', () {
+    final base = parseLayoutJson('[{"type":"category","name":"One"},'
+        '{"type":"channel","channel_id":"id-alpha"},'
+        '{"type":"category","name":"Two"},'
+        '{"type":"channel","channel_id":"id-beta"}]');
+    final rows = shownLayout(
+        base, channels(), {'id-beta': channels()['id-beta']!});
+    expect([
+      for (final r in rows)
+        (r.index, r.item is CategoryItem ? 'category' : 'channel')
+    ], [
+      (0, 'category'),
+      (2, 'category'),
+      (3, 'channel'),
+    ]);
   });
 
   // The two properties the SIDEBAR depends on. It renders the effective layout

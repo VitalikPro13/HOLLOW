@@ -109,7 +109,10 @@ Future<void> openMobileChannelOn(
 }) async {
   final container = ProviderScope.containerOf(nav.context, listen: false);
   if (container.read(appLockedProvider)) return;
-  if (container.read(serverAgeHiddenProvider(serverId))) return;
+  if (container.read(serverAgeHiddenProvider(serverId)) ||
+      _channelHidden(container, serverId, channelId)) {
+    return;
+  }
   var name = channelName ?? '';
   if (name.isEmpty) {
     // The header needs a name, which only the local DB has.
@@ -122,6 +125,13 @@ Future<void> openMobileChannelOn(
   _openChannel(nav, container,
       serverId: serverId, channelId: channelId, channelName: name);
 }
+
+/// Whether this phone hides the channel as NSFW, unless it is the room it sits in.
+bool _channelHidden(
+        ProviderContainer container, String serverId, String channelId) =>
+    container.read(ageGateProvider).hidesChannel(serverId, channelId) &&
+    !(container.read(ageGateProvider).allowedHere &&
+        container.read(ownVoiceRoomProvider(serverId)) == channelId);
 
 /// Pops down to [serverId]'s page (pushing one, instantly, when none is on
 /// the stack) or to [keep], a page of that channel already open above it.
@@ -244,7 +254,10 @@ Future<void> openMobileVoiceChannel(
 ) async {
   final container = ProviderScope.containerOf(context, listen: false);
   if (container.read(appLockedProvider)) return;
-  if (container.read(serverAgeHiddenProvider(serverId))) return;
+  if (container.read(serverAgeHiddenProvider(serverId)) ||
+      _channelHidden(container, serverId, channel.channelId)) {
+    return;
+  }
   // Nothing opens: a room pushed here would bury the refusal's toast and sit
   // on "Joining the room" until its deadline.
   if (container.read(serverRelayDeniedProvider(serverId))) {

@@ -332,12 +332,12 @@ void main() {
         friendName: 'Ada Lovelace'),
     'refused_several': filesTooLargeNotice(3),
     'refused_several_node': nodeFilesRefusedNotice(3),
-    'toast_too_big_to_clean': storageNodeSendFailureToast(
-        'storage_node:too_big_to_clean', () => 'Ada Lovelace')!,
-    'toast_13': storageNodeSendFailureToast(
-        'storage_node:route_changed', () => 'Ada Lovelace')!,
-    'toast_13b': storageNodeSendFailureToast(
-        'storage_node:route_changed_friend', () => 'Ada Lovelace')!,
+    'toast_too_big_to_clean': notSentLine(
+        'storage_node:too_big_to_clean', friendName: () => 'Ada Lovelace'),
+    'toast_13': notSentLine(
+        'storage_node:route_changed', friendName: () => 'Ada Lovelace'),
+    'toast_13b': notSentLine(
+        'storage_node:route_changed_friend', friendName: () => 'Ada Lovelace'),
   };
   for (final (look, light, phone) in [
     ('desktop_dark', false, false),

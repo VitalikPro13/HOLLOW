@@ -44,6 +44,15 @@ class MentionPreviewNotifier extends Notifier<Map<String, MentionPreview>> {
         if (!serverIds.contains(e.value.serverId)) e.key: e.value,
     };
   }
+
+  /// The same for channels, as `"serverId:channelId"`.
+  void dropChannels(Set<String> channels) {
+    if (!state.keys.any(channels.contains)) return;
+    state = {
+      for (final e in state.entries)
+        if (!channels.contains(e.key)) e.key: e.value,
+    };
+  }
 }
 
 final mentionPreviewProvider =

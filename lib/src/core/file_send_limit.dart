@@ -9,6 +9,11 @@ const int kMaxShownImageBytes = 128 * 1024 * 1024;
 
 bool fileTooLargeToSend(int sizeBytes) => sizeBytes > kMaxFileSendBytes;
 
+/// Rust's words for a file over the limit (`file_handler::handle_send_file`),
+/// for one refused before Rust sees it.
+const String kFileTooLargeError =
+    'File too large (${kMaxFileSendBytes ~/ (1024 * 1024)}MB limit)';
+
 /// The notice for one file left out for its size.
 String fileTooLargeNotice(String name) =>
     '"$name" is too big to send. Hollow sends files up to 34 MB.';

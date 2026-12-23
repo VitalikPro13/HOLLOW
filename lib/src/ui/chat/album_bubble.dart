@@ -16,6 +16,7 @@ import 'package:hollow/src/theme/hollow_typography.dart';
 import 'package:hollow/src/ui/chat/file_attachment_widget.dart';
 import 'package:hollow/src/ui/chat/own_placement_line.dart';
 import 'package:hollow/src/ui/chat/sticker_pack_card.dart';
+import 'package:hollow/src/ui/chat/unsent_file_line.dart';
 import 'package:hollow/src/ui/components/hollow_button.dart';
 import 'package:hollow/src/ui/components/hollow_dialog.dart';
 import 'package:hollow/src/ui/media/media_item.dart';
@@ -145,9 +146,10 @@ class AlbumBubble extends StatelessWidget {
             for (final m in media)
               if (m.isMine) m.attachment.fileId,
           ]),
-          for (final m in media)
-            if (m.isMine)
-              UnsentFileLine(attachment: m.attachment, inAlbum: true),
+          UnsentFilesLine(named: true, files: [
+            for (final m in media)
+              if (m.isMine) m.attachment,
+          ]),
         ],
         for (final f in files)
           Padding(

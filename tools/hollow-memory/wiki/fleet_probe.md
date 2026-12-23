@@ -2031,3 +2031,16 @@ on hollowsrv (LAN address) serves the owner's devices only; a friend journey nee
   kills the app), `xcrun simctl addmedia` puts a video in the library; Photos keeps a saved file's
   bytes, so its SHA-256 under `Media/DCIM` proves the Save.
 - A simulator does not freeze a backgrounded app the way an iPhone does: an upload went on there, slower.
+
+## NSFW channels (`nsfw_channels_*.json`, #137, Dec 23)
+
+- `nsfw_channels_desktop` (macOS a=u, b=v): a mark while b reads the channel, the line, the setting, split view with the
+  marked server on the right, a room marked while b sits in it. `nsfw_channels_android` (one sideloaded emulator, its own
+  permission; not yet run to its end, Dec 23). `nsfw_channels_iphone1` + `2` (an empty simulator linked by a computer: locked, unlocked, locked again):
+  b `-Live`, the phone `-Live -Empty -KeepOthers`, part 1 with `-Attach`, the phone again with `-Live -ReuseData
+  -KeepOthers`, part 2 with `-Attach`. All need FRESH identities.
+- `wait_for` with `provider: showsNsfw | ageGateAllowed` reads the switch and the phone's 18+ gate by state.
+- `expect_no_text` reads `value` only. With a `target` it looks for the word "null" and always passes: a target that must
+  be absent is `expect_count` with `value: 0`.
+- The phone's Settings list is lazy and Network sits below the fold: `reveal` finds nothing there. Drag to the top, then
+  a slow `drag_at` (1500 ms, no fling).

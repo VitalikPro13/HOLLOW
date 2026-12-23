@@ -27,6 +27,7 @@ import 'package:hollow/src/ui/components/hollow_menu.dart';
 import 'package:hollow/src/ui/components/hollow_sheet.dart';
 import 'package:hollow/src/ui/components/hollow_toast.dart';
 import 'package:hollow/src/ui/components/overlay_anchor.dart';
+import 'package:hollow/src/ui/components/leaves_with_channel.dart';
 import 'package:hollow/src/ui/components/overlay_hosts.dart';
 import 'package:hollow/src/ui/media/fullscreen_media_chrome.dart';
 import 'package:hollow/src/ui/shell/window_chrome_insets.dart';
@@ -74,24 +75,31 @@ Future<void> openMediaViewer(
     mediaContext: scope?.mediaContext,
     actions: scope?.actions ?? MediaViewerActions.none,
     enterFullscreen: enterFullscreen,
+    channelKey: ChannelSurface.keyOf(context),
   ));
 }
 
 /// The route the viewer lives on: opaque and full bleed, because a dialog's
-/// blur barrier and inset box are the opposite of a viewer.
+/// blur barrier and inset box are the opposite of a viewer. It leaves with the
+/// channel of [mediaContext], or with [channelKey] where the host has none.
 Route<void> mediaViewerRoute({
   required MediaItem item,
   MediaContext? mediaContext,
   MediaViewerActions actions = MediaViewerActions.none,
   bool enterFullscreen = false,
+  String? channelKey,
 }) {
   const fade = Duration(milliseconds: 150);
-  Widget page(BuildContext _) => MediaViewerView(
+  Widget page(BuildContext _) => LeavesWithChannel.over(
+      mediaContext?.contextType == 'channel'
+          ? mediaContext!.contextId
+          : channelKey,
+      MediaViewerView(
         item: item,
         mediaContext: mediaContext,
         actions: actions,
         enterFullscreen: enterFullscreen,
-      );
+      ));
   if (isMobileMediaPlatform) {
     return hollowMobileRoute<void>(
       builder: page,

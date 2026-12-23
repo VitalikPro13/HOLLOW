@@ -65,9 +65,10 @@ adds the surface-specific rows.
 Profile, Mention, Message, Start a call, Set nickname, Verify contact, Manage member, Mute member, Kick member,
 Ban member, Block, Report, Copy user ID. Yourself gets Profile and Copy user ID only.
 
-- **Mention** appears only while a TEXT channel is on screen, and posts a scoped `composerInsertProvider`
-  request (`serverId:channelId`) that the matching channel pane applies. The scope is what keeps it out of the
-  other pane in split view.
+- **Mention** appears only beside an open TEXT channel, and posts a scoped `composerInsertProvider`
+  request (`serverId:channelId`) that the matching channel pane applies. `openChannelAt` picks that channel when
+  the menu opens: the chat pane around the row, else the caller's selection. The menu's own ref only knows the
+  left pane of a split (0.15.2 typed a mention from the right pane into the left server's composer).
 - **Start a call** appears only when the identity is online and no call is already up.
 - **The `dmTile` surface** adds Mark as read, Mute conversation, the favourite toggle and Remove friend.
 - **The `voice` surface** puts the per-peer volume slider in as the menu's FIRST row (a `HollowMenuCustom(alignToRows: true)`: icon and percentage on the items' content edges, `user_context_menu_test`).

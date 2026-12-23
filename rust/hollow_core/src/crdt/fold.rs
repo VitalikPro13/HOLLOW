@@ -31,8 +31,9 @@ pub(super) const CHECKPOINT_MIN_GAP_MS: u64 = 3600 * 1000;
 /// first start of a build with new rules refolds every anchored server from its log once.
 /// 1 = HOL-SEC-258 (pins). 2 = a pin's post author (T5b F1). 3 = HOL-SEC-260..266 (caps,
 /// bounds, records, sanctions) and 0.14.4's rules (271 withdrawals, 272 openings, 275
-/// assignments), whose release line had no generation of its own.
-pub(crate) const FOLD_RULES: u32 = 3;
+/// assignments), whose release line had no generation of its own. 4 = NSFW channel marks
+/// (#137), which also brings back a mark an older owner device trimmed.
+pub(crate) const FOLD_RULES: u32 = 4;
 
 fn rules_print(print: String) -> String {
     format!("r{FOLD_RULES}/{print}")
@@ -279,8 +280,8 @@ const DAY_MS: u64 = 86_400_000;
 
 /// The stored mark of a `RowKind::Unfit` row: no parked row is ever marked at epoch 0.
 pub(crate) const UNFIT_MARK: u64 = 0;
-/// Refused companions kept as rows, per server: the bound a 0.14 replica keeps its unread
-/// ops within (`node::crdt_resync`).
+/// Refused companions kept as rows, per server, and as many refused NSFW marks: the bound
+/// an older build keeps the ops it cannot read within (`node::crdt_resync`).
 pub(crate) const UNFIT_OPS: usize = if cfg!(test) { 16 } else { crate::node::crdt_resync::KEPT_OPS };
 pub(crate) const UNFIT_BYTES: usize = crate::node::crdt_resync::KEPT_BYTES;
 
@@ -2984,10 +2985,12 @@ impl ServerState {
         })
     }
 
-    /// Whether a refused op is a member's companion kept as a `RowKind::Unfit` row: one
-    /// refused for what it names, not for who signed it, as a 0.14 replica would keep it.
+    /// Whether a refused op is a member's companion, or its NSFW mark, kept as a
+    /// `RowKind::Unfit` row: one refused for what it names, not for who signed it, as a
+    /// build that cannot read it (0.14 the first, 0.15.2 the second) keeps it. Dropped here,
+    /// that build would hand it over again at every meeting.
     fn keeps_unfit(&self, op: &CrdtOp) -> bool {
-        matches!(op.payload, CrdtPayload::PinnedPostAuthor { .. })
+        matches!(op.payload, CrdtPayload::PinnedPostAuthor { .. } | CrdtPayload::ChannelNsfwChanged { .. })
             && self.refused_for_its_payload(op)
             && op_size(op) <= crate::node::crdt_resync::KEPT_OP_BYTES
     }
@@ -3014,15 +3017,45 @@ impl ServerState {
         }
     }
 
-    /// Keep the `RowKind::Unfit` rows within `UNFIT_OPS` and `UNFIT_BYTES` as a 0.14 replica
-    /// keeps its unread ops: the author holding the most of what is over (ops or bytes)
-    /// gives up its oldest first. The rows given up.
+    /// Keep the `RowKind::Unfit` rows within their bounds. The rows given up.
+    ///
+    /// Companions and NSFW marks are bounded apart, as 0.15.2 bounds them (it reads a
+    /// companion and keeps a mark unread): under one bound such a replica would hold more
+    /// than this one and hand the rest over at every meeting.
     pub(super) fn cap_unfit(&mut self) -> Vec<CrdtOp> {
-        let mut rows: Vec<(usize, usize)> =
-            self.stored.iter().enumerate().filter(|(_, (_, k))| *k == RowKind::Unfit).map(|(i, (o, _))| (i, op_size(o))).collect();
-        let (mut count, mut bytes) = (rows.len(), rows.iter().map(|r| r.1).sum::<usize>());
-        if count <= UNFIT_OPS && bytes <= UNFIT_BYTES {
+        let mut gone = self.unfit_over(false);
+        gone.extend(self.unfit_over(true));
+        if gone.is_empty() {
             return Vec::new();
+        }
+        let mut out = Vec::new();
+        for (i, (op, kind)) in std::mem::take(&mut self.stored).into_iter().enumerate() {
+            if gone.contains(&i) {
+                self.op_log_dedup.remove(&(op.author.clone(), op.hlc.clone()));
+                out.push(op);
+            } else {
+                self.stored.push((op, kind));
+            }
+        }
+        out
+    }
+
+    /// The refused marks (`marks`) or companions past `UNFIT_OPS` and `UNFIT_BYTES`, by their
+    /// place in `stored`: the author holding the most of what is over (ops or bytes) gives up
+    /// its oldest first.
+    fn unfit_over(&self, marks: bool) -> HashSet<usize> {
+        let is_mark = |o: &CrdtOp| matches!(o.payload, CrdtPayload::ChannelNsfwChanged { .. });
+        let mut rows: Vec<(usize, usize)> = self
+            .stored
+            .iter()
+            .enumerate()
+            .filter(|(_, (o, k))| *k == RowKind::Unfit && is_mark(o) == marks)
+            .map(|(i, (o, _))| (i, op_size(o)))
+            .collect();
+        let (mut count, mut bytes) = (rows.len(), rows.iter().map(|r| r.1).sum::<usize>());
+        let mut gone: HashSet<usize> = HashSet::new();
+        if count <= UNFIT_OPS && bytes <= UNFIT_BYTES {
+            return gone;
         }
         // One sort and a heap of shares: a rebuild can find many more rows than the bound
         // keeps, and one pass over every row per row given up would be quadratic.
@@ -3036,7 +3069,6 @@ impl ServerState {
             share.1 += 1;
             share.2 += size;
         }
-        let mut gone: HashSet<usize> = HashSet::new();
         for by_count in [true, false] {
             let weight = |&(_, n, b): &Share| if by_count { (n, b) } else { (b, n) };
             let mut heaviest: std::collections::BTreeSet<((usize, usize), &str)> =
@@ -3055,19 +3087,7 @@ impl ServerState {
                 }
             }
         }
-        if gone.is_empty() {
-            return Vec::new();
-        }
-        let mut out = Vec::new();
-        for (i, (op, kind)) in std::mem::take(&mut self.stored).into_iter().enumerate() {
-            if gone.contains(&i) {
-                self.op_log_dedup.remove(&(op.author.clone(), op.hlc.clone()));
-                out.push(op);
-            } else {
-                self.stored.push((op, kind));
-            }
-        }
-        out
+        gone
     }
 
     /// Drop held ops past their time.
@@ -5125,10 +5145,30 @@ mod tests {
     /// the whole set.
     #[test]
     fn rebase_equals_a_clone_and_apply_oracle() {
+        let compared = oracle_cases(0x9e37_79b9_7f4a_7c15, 160);
+        assert!(compared > 100, "too few cases compared: {compared}");
+    }
+
+    /// The same over many streams, about a minute of them. Run by hand with `--run-ignored
+    /// only` after a change to the fold, to what dominates, or to the generator.
+    #[test]
+    #[ignore]
+    fn rebase_equals_the_oracle_over_many_streams() {
+        let (started, mut streams, mut compared) = (std::time::Instant::now(), 0u64, 0);
+        while started.elapsed() < std::time::Duration::from_secs(60) {
+            streams += 1;
+            compared += oracle_cases(streams.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1, 20);
+        }
+        println!("ORACLE {compared} of {} random histories compared over {streams} streams, no difference", streams * 20);
+        assert!(compared as u64 > streams * 12, "too few cases compared: {compared}");
+    }
+
+    /// `cases` random histories of one stream, each compared with the oracle. How many
+    /// ended in a comparison.
+    fn oracle_cases(mut rng: u64, cases: usize) -> usize {
         // Device tests map these same keys in the process-global resolver.
         let _g = crate::node::resolver::test_lock();
         crate::node::resolver::clear_all();
-        let mut rng = 0x9e37_79b9_7f4a_7c15u64;
         let mut next = move |n: u64| {
             rng ^= rng << 13;
             rng ^= rng >> 7;
@@ -5136,7 +5176,7 @@ mod tests {
             rng % n
         };
         let mut compared = 0;
-        for _case in 0..160 {
+        for _case in 0..cases {
             let (owner0, history, t) = staffed();
             let sid = owner0.server_id.clone();
             let ch = general(&owner0);
@@ -5170,9 +5210,10 @@ mod tests {
                 let judge = r.base.clone().unwrap();
                 let in_log = |s: &ServerState, o: &CrdtOp| s.op_log.iter().any(|x| x.author == o.author && x.hlc == o.hlc);
                 // The verdict an op got where it was decided (the owner's fold for what the
-                // base holds, the rebase for the rest) against the one history gives it.
-                let differ = kept.iter().position(|(o, seen)| {
-                    let decided = if judge.judge().dominates(o, true) || *seen {
+                // base decides, the rebase for the rest) against the one history gives it. An op
+                // the owner refused leaves no trace in its base, so the base judges it anew.
+                let differ = kept.iter().position(|(o, _)| {
+                    let decided = if judge.judge().dominates(o, true) {
                         owner_folded.contains(&(o.author.clone(), o.hlc.clone()))
                     } else {
                         in_log(&r, o)
@@ -5204,7 +5245,7 @@ mod tests {
                 }
             }
         }
-        assert!(compared > 100, "too few cases compared: {compared}");
+        compared
     }
 
     /// One random payload of U10's generator: every kind the fold can take on top of a base.
@@ -5213,7 +5254,7 @@ mod tests {
         let c = chans[next(2) as usize].clone();
         let label = ["l1", "l2"][next(2) as usize].to_string();
         let roles = [MemberRole::Admin, MemberRole::Moderator, MemberRole::Member];
-        match next(36) {
+        match next(37) {
             0 => P::ServerRenamed { new_name: format!("n{}", next(4)) },
             1 => P::ServerSettingChanged { key: "is_private".into(), value: ["true", "false"][next(2) as usize].into() },
             2 => P::RolePermissionsChanged { role: "member".into(), permissions: crate::crdt::operations::Permission::MANAGE_CHANNELS * next(2) as u32 },
@@ -5254,6 +5295,7 @@ mod tests {
             32 => P::LabelUnassigned { label_id: label, peer_id: id(target) },
             33 => P::EmojiAdded { name: format!("e{}", next(3)), hash: format!("{:064x}", next(3)), animated: false },
             34 => P::EmojiRemoved { name: format!("e{}", next(3)) },
+            35 => P::ChannelNsfwChanged { channel_id: c, nsfw: next(2) == 0 },
             _ => match next(9) {
                 8 => P::PinnedPostAuthor {
                     channel_id: c,
@@ -6587,6 +6629,7 @@ mod tests {
             P::ChannelPostingChanged { channel_id: "nope-c9".into(), posting: "moderator".into() },
             P::ChannelSlowModeChanged { channel_id: "nope-c9".into(), seconds: 5 },
             P::ChannelMediaOnlyChanged { channel_id: "nope-c9".into(), media_only: true },
+            P::ChannelNsfwChanged { channel_id: "nope-c9".into(), nsfw: true },
             P::ChannelVisibilityChanged { channel_id: "nope-c9".into(), visibility: "moderator".into() },
             P::ChannelVisibilityLabelsChanged { channel_id: "nope-c9".into(), labels: vec![] },
             P::ChannelPostingLabelsChanged { channel_id: "nope-c9".into(), labels: vec![] },

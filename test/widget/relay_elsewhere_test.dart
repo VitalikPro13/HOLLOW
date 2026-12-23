@@ -40,6 +40,8 @@ class _PendingApi implements RustLibApi {
           meCanPost: true,
           chatOpen: true,
           voiceChat: 'server',
+          nsfw: false,
+          nsfwHidden: false,
         ),
       ];
 

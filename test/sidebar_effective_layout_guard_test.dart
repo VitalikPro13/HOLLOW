@@ -25,7 +25,9 @@ import 'package:flutter_test/flutter_test.dart';
 ///    them against the normalised list.
 ///
 /// Rule: ONE normalisation, `effectiveLayoutFrom`, and a list renders the
-/// layout its indices will be resolved against.
+/// layout its indices will be resolved against. A list that leaves channels out
+/// goes through `shownLayout`, which normalises over ALL channels and hands each
+/// row its index there (#137: indices over the shown rows named the wrong one).
 void main() {
   // Desktop and mobile both render a channel list from the layout, and the
   // hand-rolled version shipped on both.
@@ -35,14 +37,14 @@ void main() {
   ];
 
   for (final path in surfaces) {
-    test('$path builds its rows from effectiveLayoutFrom', () {
+    test('$path builds its rows from shownLayout', () {
       final file = File(path);
       expect(file.existsSync(), isTrue,
           reason: 'expected to run from the project root');
       final source = file.readAsStringSync();
 
-      expect(source.contains('effectiveLayoutFrom('), isTrue,
-          reason: '$path must build its rows from effectiveLayoutFrom, the '
+      expect(source.contains('shownLayout('), isTrue,
+          reason: '$path must build its rows from shownLayout, over the '
               'same normalisation the context menus and the Channels settings '
               'editor resolve indices against');
 

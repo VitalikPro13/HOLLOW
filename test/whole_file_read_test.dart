@@ -246,6 +246,8 @@ void main() {
       'lib/src/core/services/attachment_export.dart': 1,
       'lib/src/core/services/audio_probe_service.dart': 2,
       'lib/src/core/services/audio_transcode_service.dart': 1,
+      // At most the send limit: a larger file that was not sent is never copied.
+      'lib/src/core/services/unsent_copies.dart': 1,
       'lib/src/core/services/video_thumbnail_service.dart': 1,
       'lib/src/core/services/webrtc_service.dart': 1,
       'lib/src/ui/call/call_ringtone.dart': 1,

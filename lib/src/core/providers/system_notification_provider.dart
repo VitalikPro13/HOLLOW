@@ -164,6 +164,12 @@ class OsNotificationSink {
       ? push.withdrawPersonNotifications(ids)
       : DesktopNotificationService.instance.withdrawDm(ids);
 
+  /// Takes back what a channel posted.
+  Future<void> withdrawChannel(String serverId, String channelId) => isMobile
+      ? push.dismissChannelNotification(serverId, channelId)
+      : DesktopNotificationService.instance
+          .withdrawChannel(serverId, channelId);
+
   /// The one notification App Lock allows: no name, no text, no reply.
   Future<void> hidden() => isMobile
       ? push.showHiddenNotification()
@@ -472,6 +478,14 @@ class SystemNotificationNotifier extends Notifier<List<NotificationCard>> {
   /// Dismiss the pending card for a channel the user just opened.
   void dismissChannel(String serverId, String channelId) =>
       dismissCard('$serverId:$channelId');
+
+  /// A channel this device hides now: its card, toast and banner leave.
+  Future<void> withdrawChannel(String serverId, String channelId) async {
+    dismissChannel(serverId, channelId);
+    await ref
+        .read(osNotificationSinkProvider)
+        .withdrawChannel(serverId, channelId);
+  }
 
   /// Dismiss all cards.
   void dismissAll() {

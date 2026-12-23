@@ -38,15 +38,11 @@ class ServerNameText extends StatelessWidget {
   }
 }
 
-/// The one mark of a server its owner flagged 18+. Screen readers hear the
-/// phone's own word for it, never the letters.
+/// The one mark of a server or a channel marked NSFW.
 class NsfwBadge extends StatelessWidget {
   const NsfwBadge({super.key});
 
   @override
-  Widget build(BuildContext context) => Semantics(
-        label: 'Age-restricted',
-        excludeSemantics: true,
-        child: const HollowBadge('NSFW', kind: HollowBadgeKind.error),
-      );
+  Widget build(BuildContext context) =>
+      const HollowBadge('NSFW', kind: HollowBadgeKind.error);
 }

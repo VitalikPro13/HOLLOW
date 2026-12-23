@@ -6,6 +6,7 @@ import 'package:hollow/src/core/providers/deleted_messages_provider.dart';
 import 'package:hollow/src/core/providers/file_transfer_provider.dart';
 import 'package:hollow/src/core/providers/service_providers.dart';
 import 'package:hollow/src/core/providers/unread_provider.dart';
+import 'package:hollow/src/core/providers/unsent_files_provider.dart';
 import 'package:hollow/src/core/services/picked_copies.dart';
 import 'package:hollow/src/rust/api/network.dart' as network_api;
 import 'package:hollow/src/rust/api/storage.dart' as storage_api;
@@ -179,10 +180,11 @@ class ChatNotifier extends Notifier<Map<String, List<ChatMessage>>> {
 
   /// Delete (hide) a message we sent.
   Future<void> deleteMessage(String peerId, String messageId) async {
+    // One that was not sent has no post to delete anywhere, only its card.
+    final unsent = ref.read(unsentFilesProvider.notifier);
+    if (unsent.has(messageId)) return unsent.discard(messageId);
     if (ref.read(fileTransferProvider.notifier).isNotSent(messageId)) {
-      // There is no post to delete anywhere, only this card.
-      await _dropUnsent(peerId, messageId);
-      return;
+      return _dropUnsent(peerId, messageId);
     }
     await network_api.deleteDmMessage(
       peerId: peerId,
@@ -286,14 +288,90 @@ class ChatNotifier extends Notifier<Map<String, List<ChatMessage>>> {
     );
   }
 
+  /// The rows of our files that were not sent to [peerId], which no store holds,
+  /// from [from] on and before [before].
+  List<ChatMessage> _unsentRows(String peerId,
+          {DateTime? from, DateTime? before}) =>
+      [
+        for (final f in ref.read(unsentFilesProvider).values)
+          if (f.peerId == peerId &&
+              (from == null || !f.at.isBefore(from)) &&
+              (before == null || f.at.isBefore(before)))
+            _unsentRow(f),
+      ];
+
+  static ChatMessage _unsentRow(UnsentFile f) => ChatMessage(
+        text: f.text,
+        isMe: true,
+        timestamp: f.at,
+        messageId: f.messageId,
+        albumId: f.albumId,
+        fileAttachment: f.attachment,
+      );
+
+  /// Redraws the card in memory as [file] and puts it where a restart will: a
+  /// sent row's time is the node's, later than the card's own.
+  void placeUnsent(UnsentFile file) {
+    final peer = file.peerId!;
+    final rows = state[peer] ?? const <ChatMessage>[];
+    final others = [
+      for (final m in rows)
+        if (m.messageId != file.messageId) m,
+    ];
+    if (others.length == rows.length) return;
+    state = {...state, peer: _joined(others, [_unsentRow(file)])};
+  }
+
+  static List<ChatMessage> _joined(
+          List<ChatMessage> rows, List<ChatMessage> unsent) =>
+      withUnsent(rows, unsent,
+          idOf: (m) => m.messageId, atOf: (m) => m.timestamp);
+
+  /// The unsent files of [peers] were read after their rows: they join the
+  /// conversations already in memory.
+  void showUnsent(Set<String> peers) {
+    final updated = Map.of(state);
+    for (final peer in peers) {
+      final rows = state[peer];
+      if (rows == null) continue;
+      updated[peer] = _joined(
+          rows,
+          _unsentRows(peer,
+              from: rows.length < _maxMessages || _olderDone.contains(peer)
+                  ? null
+                  : rows.first.timestamp));
+    }
+    state = updated;
+  }
+
+  /// Whether [messageId] is the card of a file of ours no store has a row for: it
+  /// was not sent, or is a large one still being prepared.
+  bool hasNoPost(String messageId) =>
+      ref.read(unsentFilesProvider).containsKey(messageId) ||
+      ref.read(fileTransferProvider.notifier).hasNoPost(messageId);
+
+  bool _isCardOnly(ChatMessage m) =>
+      m.messageId != null && hasNoPost(m.messageId!);
+
+  /// The newest message of [peerId] in memory that was sent, which is what a
+  /// read marker may name.
+  String? newestSentId(String peerId) {
+    final rows = state[peerId] ?? const <ChatMessage>[];
+    for (final m in rows.reversed) {
+      if (m.messageId != null && !_isCardOnly(m)) return m.messageId;
+    }
+    return null;
+  }
+
   /// Load chat history from SQLCipher for a peer.
   /// False when the local read failed, so the pane can offer a retry.
   Future<bool> loadHistory(String peerId) async {
     try {
       final storageService = ref.read(storageServiceProvider);
+      ref.read(unsentFilesProvider.notifier).ensureLoaded().catchError((_) {});
       final stored = await storageService.loadMessages(
         peerId: peerId,
-        limit: 200,
+        limit: _maxMessages,
       );
       final messages = await _toChatMessages(stored);
 
@@ -305,13 +383,29 @@ class ChatNotifier extends Notifier<Map<String, List<ChatMessage>>> {
           .where((m) => m.messageId != null)
           .map((m) => m.messageId!)
           .toSet();
+      final unsent = ref.read(unsentFilesProvider);
       final carryOver = existing
-          .where((m) => m.messageId != null && !loadedIds.contains(m.messageId))
+          .where((m) =>
+              m.messageId != null &&
+              !loadedIds.contains(m.messageId) &&
+              !unsent.containsKey(m.messageId))
           .toList();
       // STABLE sort: List.sort is unstable and timestamps are millisecond
       // wall-clock, so rapid messages share a millisecond and an unstable resort
       // shuffles them. Tie-break by pre-sort index instead.
-      final merged = _stableSortByTimestamp([...messages, ...carryOver]);
+      final sent = _stableSortByTimestamp([
+        ...messages,
+        for (final m in carryOver)
+          if (!_isCardOnly(m)) m,
+      ]);
+      // Our unsent files older than every row in memory come with the page they
+      // belong to. A large send's card stays wherever it stands: only memory
+      // holds it.
+      final merged = _joined(sent, [
+        ..._unsentRows(peerId,
+            from: messages.length < _maxMessages ? null : sent.first.timestamp),
+        ...carryOver.where(_isCardOnly),
+      ]);
       // Rows may have landed below the oldest one read (the history fill), so a
       // pane at its top may read again.
       _olderDone.remove(peerId);
@@ -366,7 +460,9 @@ class ChatNotifier extends Notifier<Map<String, List<ChatMessage>>> {
         list.length >= hardCap) {
       return 0;
     }
-    final top = list.firstWhere((m) => m.messageId != null,
+    // Never read from a card without a post: it may stand far above the oldest
+    // row in memory.
+    final top = list.firstWhere((m) => m.messageId != null && !_isCardOnly(m),
         orElse: () => list.first);
     _loadingOlder.add(peerId);
     try {
@@ -386,11 +482,25 @@ class ChatNotifier extends Notifier<Map<String, List<ChatMessage>>> {
         for (final m in page)
           if (m.messageId == null || !held.contains(m.messageId)) m
       ];
-      if (stored.length < olderPage) _olderDone.add(peerId);
-      if (fresh.isEmpty) return 0;
+      final done = stored.length < olderPage;
+      if (done) _olderDone.add(peerId);
+      final rows = _joined(
+          fresh,
+          _unsentRows(peerId,
+              from: done || page.isEmpty ? null : page.first.timestamp,
+              before: top.timestamp)
+            ..removeWhere((m) => held.contains(m.messageId)));
+      if (rows.isEmpty) return 0;
       _paged.add(peerId);
-      state = {...state, peerId: [...fresh, ...now]};
-      return fresh.length;
+      state = {
+        ...state,
+        peerId: _joined([
+          ...rows,
+          for (final m in now)
+            if (!_isCardOnly(m)) m,
+        ], now.where(_isCardOnly).toList()),
+      };
+      return rows.length;
     } catch (e) {
       debugPrint('[HOLLOW] Failed to load older messages for $peerId: $e');
       return 0;
@@ -555,6 +665,8 @@ class ChatNotifier extends Notifier<Map<String, List<ChatMessage>>> {
       messageText: failed.text,
       album: failed.albumId,
       viaNode: true,
+      name: file.fileName,
+      isImage: file.isImage,
     );
   }
 
@@ -670,9 +782,13 @@ class LastDmMessageNotifier extends Notifier<Map<String, ChatMessage>> {
   @override
   Map<String, ChatMessage> build() {
     final history = ref.watch(chatProvider);
+    // A file that was not sent is not the conversation's last word.
+    final unsent = ref.watch(notSentIdsProvider);
     return {
       for (final entry in history.entries)
-        if (entry.value.isNotEmpty) entry.key: entry.value.last,
+        entry.key: ?entry.value.reversed
+            .where((m) => !unsent.contains(m.messageId))
+            .firstOrNull,
     };
   }
 

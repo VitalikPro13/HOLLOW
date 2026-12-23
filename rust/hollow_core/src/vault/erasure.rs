@@ -67,7 +67,7 @@ pub fn packed_shard_len(total_data_size: u64, k: usize, m: usize, content_id: &s
         total_data_size,
         shard_sha256: shard_hash(&[]),
     };
-    (std::mem::size_of::<u32>() + header_json(&metadata).len()) as u64 + shard_size
+    ((std::mem::size_of::<u32>() + header_json(&metadata).len()) as u64).saturating_add(shard_size)
 }
 
 /// Extract ShardMetadata and raw shard data from a packed shard.
@@ -78,7 +78,7 @@ pub fn unpack_shard(packed: &[u8]) -> Result<(ShardMetadata, Vec<u8>), String> {
     let header_len = u32::from_le_bytes(
         packed[..4].try_into().map_err(|_| "Failed to read header length")?,
     ) as usize;
-    if packed.len() < 4 + header_len {
+    if packed.len() - 4 < header_len {
         return Err(format!(
             "Packed shard too short: need {} bytes for header, have {}",
             header_len,
@@ -153,7 +153,8 @@ pub fn decode_raw(
     r.reconstruct_data(shards)
         .map_err(|e| format!("Reed-Solomon reconstruct failed: {e}"))?;
 
-    let mut result = Vec::with_capacity(total_data_size);
+    let held = shards.iter().take(k).flatten().map(Vec::len).sum();
+    let mut result = Vec::with_capacity(total_data_size.min(held));
     for shard in shards.iter().take(k) {
         if let Some(data) = shard {
             result.extend_from_slice(data);
@@ -280,7 +281,14 @@ pub fn decode(packed_shards: &[Option<Vec<u8>>], k: usize, m: usize) -> Result<V
         ));
     }
 
-    let tds = total_data_size.ok_or("No shards present to determine total_data_size")? as usize;
+    // A header's size counts only when it is one these shards were made of: the bytes that
+    // arrived are what the size gates judged, never a header.
+    let total = total_data_size.ok_or("No shards present to determine total_data_size")?;
+    let shard_len = total.div_ceil(k.max(1) as u64);
+    if raw_shards.iter().flatten().any(|shard| shard.len() as u64 != shard_len) {
+        return Err(format!("A shard names {total} bytes, which its own size does not make"));
+    }
+    let tds = total as usize;
     decode_raw(&mut raw_shards, k, m, tds)
 }
 
@@ -776,5 +784,55 @@ mod tests {
             decode_mbps > 100.0,
             "Decode too slow: {decode_mbps:.1} MB/s (target >100 MB/s)"
         );
+    }
+
+    /// The size in a shard's header is its sender's word, refused unless the shards are
+    /// as long as a file of that size makes them.
+    fn decode_claiming(total: u64) -> Result<Vec<u8>, String> {
+        let data = vec![7u8; 90];
+        let shards: Vec<Option<Vec<u8>>> = encode(&data, 3, 2, "cid")
+            .unwrap()
+            .iter()
+            .map(|packed| {
+                let (mut meta, bytes) = unpack_shard(packed).unwrap();
+                meta.total_data_size = total;
+                Some(pack_shard(&meta, &bytes))
+            })
+            .collect();
+        decode(&shards, 3, 2)
+    }
+
+    #[test]
+    fn a_shard_claiming_more_than_can_exist_breaks_no_decode() {
+        assert!(decode_claiming(u64::MAX).is_err());
+    }
+
+    #[test]
+    fn a_shard_claiming_more_than_there_is_memory_breaks_no_decode() {
+        assert!(decode_claiming(1 << 60).is_err());
+    }
+
+    #[test]
+    fn a_shard_claiming_another_size_than_its_own_is_refused() {
+        for total in [0, 1, 87, 91, 180] {
+            assert!(decode_claiming(total).is_err(), "90 bytes in 3 shards of 30, claimed {total}");
+        }
+        assert_eq!(decode_claiming(90).unwrap(), vec![7u8; 90]);
+        assert_eq!(decode_claiming(88).unwrap().len(), 88, "a size these shards can hold, left to the content's hash");
+    }
+
+    #[test]
+    fn a_raw_decode_makes_room_only_for_its_shards() {
+        let mut shards: Vec<Option<Vec<u8>>> = encode_raw(&[7u8; 90], 3, 2).unwrap().into_iter().map(Some).collect();
+        assert_eq!(decode_raw(&mut shards, 3, 2, usize::MAX).unwrap().len(), 90);
+    }
+
+    #[test]
+    fn a_shard_naming_a_header_longer_than_itself_is_refused() {
+        for len in [3u32, u32::MAX, u32::MAX - 3] {
+            let mut packed = len.to_le_bytes().to_vec();
+            packed.extend_from_slice(b"{}");
+            assert!(unpack_shard(&packed).is_err(), "header length {len}");
+        }
     }
 }

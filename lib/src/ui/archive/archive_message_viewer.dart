@@ -23,6 +23,7 @@ import 'package:hollow/src/ui/components/saved_messages_avatar.dart';
 import 'package:hollow/src/ui/dialogs/export_archive_dialog.dart';
 import 'package:hollow/src/ui/dialogs/message_proof_dialog.dart';
 import 'package:hollow/src/ui/media/media_viewer_scope.dart';
+import 'package:hollow/src/ui/components/leaves_with_channel.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
 /// Opens the jump-to-date picker over [timestamps] (oldest first) and hands the
@@ -74,10 +75,13 @@ class ArchiveMessageViewer extends ConsumerWidget {
     }
     if (selectedChannel != null) {
       final parts = selectedChannel.split(':');
-      return _ArchiveChannelViewer(
-        key: ValueKey('ch:$selectedChannel'),
-        serverId: parts[0],
-        channelId: parts.sublist(1).join(':'),
+      return ChannelSurface(
+        channelKey: selectedChannel,
+        child: _ArchiveChannelViewer(
+          key: ValueKey('ch:$selectedChannel'),
+          serverId: parts[0],
+          channelId: parts.sublist(1).join(':'),
+        ),
       );
     }
     return const HollowEmptyState(

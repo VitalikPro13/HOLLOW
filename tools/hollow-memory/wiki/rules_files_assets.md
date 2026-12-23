@@ -105,7 +105,7 @@ Gates and tests: `security_write_gates.md` section 107 (the streaming strip it c
 - A full disk reads in the at-rest writer's own words (`at_rest::write_error`/`is_disk_full`); every matcher of disk-full text (`blob_fill::disk_full`, Dart `friendly_error`) asks for those words as well as the OS's.
 - The send call answers "kept, not read" at once for a large file (`SendRead::keep`): never make it wait on the pass (the composer sends an album one file at a time).
 - The large copy keeps its temp name until `finish_large_send` has written its rows (`PassCopy::keep`); a `LargeSealed` dropped before that removes its copy, so never hold one past a refusal expecting the file to stay.
-- The large pass reports `NetworkEvent::LargePass` (start, once a second, done) for the keep-alive (`KeepAliveController.onLargePassEvent`) and for the card. Until the post is stored the chat shows only Dart's optimistic card, whose file id IS the message id: `FileTransferState.preparing` on that id draws "Preparing to send. Keep Hollow open." (`PreparingSendLine`; one line for an album's mosaic) from the press until `FileFailed` or the stored card. `FileCompleted` comes BEFORE the DM row, so a reload on it can miss the post; the first node-only `FilePlacement` reloads the chat for sure (`_largeSendStored`). Nothing of such a send is on disk but a temp the next start sweeps: a kill loses the file, its caption and its place in an album, and a phone's picker copy goes at the next launch. One that fails instead keeps its card (`FileTransferState.notSent`, only for `viaNode` sends): `UnsentFileLine` says why, or in an album which file (plus "Not sent" on its tile), with Try again (`ChatNotifier.resendFile`: the same file, caption and album under a FRESH message id, never the old one, whose half-written rows Rust still clears). Deleting such a card is local: never a deletion on the wire for a post nobody has. A node started again inside the app settles what the last one was preparing (`settleInterruptedSends`, from `NodeNotifier.start` before it listens): stored by now, or not sent.
+- The large pass reports `NetworkEvent::LargePass` (start, once a second, done) for the keep-alive (`KeepAliveController.onLargePassEvent`) and for the card. Until the post is stored the chat shows only Dart's optimistic card, whose file id IS the message id: `FileTransferState.preparing` on that id draws "Preparing to send. Keep Hollow open." (`PreparingSendLine`; one line for an album's mosaic) from the press until `FileFailed` or the stored card. `FileCompleted` comes BEFORE the DM row, so a reload on it can miss the post; the first node-only `FilePlacement` reloads the chat for sure (`_largeSendStored`). Nothing of such a send is on disk but a temp the next start sweeps: a kill loses the file, its caption and its place in an album, and a phone's picker copy goes at the next launch. One that fails instead keeps its card (`FileTransferState.notSent`, only for `viaNode` sends), the same as any file that was not sent ("One card" below), with Try again (`ChatNotifier.resendFile`: the same file, caption and album under a FRESH message id, never the old one, whose half-written rows Rust still clears). Deleting such a card is local: never a deletion on the wire for a post nobody has. A node started again inside the app settles what the last one was preparing (`settleInterruptedSends`, from `NodeNotifier.start` before it listens): stored by now, or not sent.
 - Both `stop_for_wipe` only SIGNAL. In the large pass check STOPPED before anything names the files folder (`files_dir()` creates it).
 - Clear downloads keeps what our placement still needs (`NOT_COPYING`, built from the one `copying_ids!` query); a new disk-path helper there must keep the clause. The Storage Manager names what it kept from `storage_node_kept_files` (the same query, read after the clear). A node-only post's line reads the friend's answer from `blob_send::friend_answer_of` (declined = string 18 with no action: nothing can bring it to them; unanswered = waits for their accept, string 16). That answer comes only with a read, never with a `FilePlacement` event, so `OwnPlacementsNotifier.friendsAnswered` reads it again on every `storageNodeRevisionProvider` change and takes ONLY the answer (the stored row runs behind the events). Unanswered also covers "no offer at all", so the line asks `nodeOfferedToProvider` too: with Nobody, a left-out or unpicked friend it says our node isn't offered to them.
 - Calls THROTTLE uploads (`blob_pace`), never pause them; the cap reads call STATE only, and Dart's call-load report is fire-and-forget on samples the stats loops already take. While throttled ONE body runs per device (`body_turn`): a new upload path must call the observer's `before_body` before each body request and `between_bodies` after each body that lands, or two bodies split the bucket under the node's floor and both get cut. The line's speed is learned from every body the node took with no call slowing it (`free_since`), so a call can start inside the first large file. With nothing learned yet, the call's own estimate counts only when the call comes near it (`blob_pace::estimate`): WebRTC raises it little past what it sends, so a voice call reads about 300 kbit/s on any line, and taken as the uplink that held an upload at the floor for the whole call (S9 J8). The other way round, a guess or a speed measured on another network is corrected by the call itself: as trouble begins, what call and upload really got through becomes the line's speed (`Throttle::found`), won back by 0.5 % a clean sample. Without it the upload ramps back into the same trouble every few seconds.
@@ -180,16 +180,50 @@ Gates and tests: `security_write_gates.md` section 103 (connect, health reads), 
   start (`blob_ref::ingest_held_refs`, the live sync rules, after the resolver warms) and erased;
   bind, node-only mark and erasure are one transaction (`bind_held_blob_ref`);
   0.15's `node_pinned` mark grants nothing. Wiki `security_write_gates` §94.
-- FFI `send_file` answers whether the node has READ the file (`send_file_after_read`, the
-  waiter rides `SendFilePayload.read`; a dropped command or 15 s = `false`). A caller
+- **A file of ours the node did not send** (metadata that cannot be removed, a broken photo,
+  slow mode, mute, media-only, no permission, unreadable, no room for our own copy) has NO row
+  anywhere and nobody heard of it. For a file up to the send limit `unsentFilesProvider` (`unsent_files_provider.dart`) is its only record: one
+  setting `unsent_files` (max 100, dropped from every database copy by `scrub_device_secrets`,
+  since it names local paths), written by `FileTransferNotifier._notSent` from the call's `Err`
+  or the `FileFailed` event, whichever comes first. A card deleted while its photo converts, or
+  whose server, channel or days went meanwhile, is not recorded. `loadHistory` / `loadOlder` / `loadNewer` weave its
+  rows in by time from that record alone (`placeUnsent` redraws the one in memory), never above the
+  oldest SENT row in memory (a scroll-up would page from it past the rows between). It is not a post: `deleteMessage` discards it locally, no reply, reaction,
+  pin or proof, never a read marker (`newestSentId`), no slow-mode start, not a DM's last
+  message. Try again (`sendAgain`) mints a NEW id, and only where `canSendAgain(error)` and the
+  file still exists; the old entry stays stored until the send is answered. A file only Hollow has
+  (a recording or pasted picture in `temp/`, a phone picker's copy) moves at the refusal into
+  `files/unsent/<n>/`, SEALED (`UnsentCopies`), since every launch empties where it lay; it goes
+  with its card or once sent, and a launch deletes what no entry names. A subfolder of `files/`,
+  so players may read it while backups, the storage cap and the cache clear skip it; stored
+  relative to the data root, which a phone's update moves. The reasons are
+  matched on Rust's exact words (guard `test/unsent_file_test.dart`): a reworded or new refusal
+  in `file_handler.rs` or `large_send.rs` updates `file_card_status.dart`.
+- **One card for every file that was not sent, two stores behind it.** A large send through our own
+  node is never in that list and never copied to `files/unsent/` (nor is any other file over the
+  send limit): `FileTransferNotifier` follows it (`FileTransferState.notSent`, for `viaNode` sends
+  only), so its card ends with the run. `sendFile` puts a
+  send in exactly ONE of the two (`large`). Ask `notSentIdsProvider`, never one store, whether a
+  card has no post; `UnsentFilesLine` draws both, `notSentCaption`/`notSentLine` word both (the
+  toast too), `canSendAgain` answers for both, `UnsentFilesNotifier.sendAgain` sends both (a large
+  one through `ChatNotifier.resendFile`) and `ChatNotifier.deleteMessage` deletes both. In
+  `ChatNotifier`, `hasNoPost` also counts a large send still being prepared: neither is a read
+  marker, nor the row `loadOlder` reads from, and its card is woven in by time at every read.
+- FFI `send_file` answers whether the node is done with the file (`send_file_after_read`, the
+  waiter rides `SendFilePayload.read`; a dropped command, a large send or 15 s = `false`; refused = `Err`). A caller
   deletes a temp it sent ONLY on `true` (the three composers' voice recording, the vault
   video's poster): a queued send that lost that race failed silently (#181) A large
   send through our node (0.16) answers `false` at once and reads its source until
   `LargePass { done: true }`; the upload, its retries and its resume after a restart read the
   at-rest copy the pass wrote (`files.disk_path`), never the source.
 - Vault-only is decided ONCE (`finish_send_file`, passed to `send_channel_file`); the
-  sender keeps whole every file the vault will not hold (`store_full_file =
-  !use_vault_only || voice note`). A restricted channel's file and a genuine voice note
+  sender keeps whole every file the vault will not hold (`keeps_copy =
+  !use_vault_only || voice note`), and any other one until its shards are QUEUED (not stored: no holder confirms one): the post goes out
+  before the upload, which can fail or be cut short by a quit, and members then pull the copy from
+  the sender. `release_vaulted_copy` deletes it then; an upload too few members are here for (the
+  `fallback_info` whole copies nobody who was away can find, or `lands_whole`) fails instead, so the
+  copy stays and the file opens while its sender is online. A row that cannot be written refuses the
+  send as a copy that cannot be written does. A restricted channel's file and a genuine voice note
   (`is_voice_note_exempt` = Dart `isGenuineVoiceNote`, never vaulted by Dart either: nothing
   plays one from the vault) are pulled from the sender. Two decisions in two places once
   left a restricted file on a 6+ server held by nobody.
@@ -220,7 +254,7 @@ Gates and tests: `security_write_gates.md` section 103 (connect, health reads), 
 - `get_missing_file_ids()` checks DISK, not just the DB: files can exist without
   `completed_at`.
 - A file only the vault holds (a content id, not a picture) is never ASKED of a person: from
-  six members on its sender keeps no whole copy either, so every ask ends as "gone". Manual
+  six members on its sender keeps no whole copy once it is uploaded, so every ask ends as "gone". Manual
   downloads go through `startManualAttachmentDownload`, which picks vault or holder; the
   viewport sweep skips such files (`sweepTakes(vaulted:)`). A landed plain file offers Save on
   its own card: it is ciphertext under its file id, so nobody can find it on disk (#206).
@@ -258,8 +292,9 @@ Gates and tests: `security_write_gates.md` section 103 (connect, health reads), 
   slot race the one-copy rule.
 - A vault upload asks `channel_uses_subgroup` twice: when it starts and in
   `handle_vault_upload_prepared`, because the encode runs off the loop. Refused there, nothing
-  leaves and the local shards go; the sender reads "Members can't open ..." when no whole copy
-  is left here for members to pull (`UPLOAD_LOST`, matched by Dart's `kVaultUploadLost`).
+  leaves and the local shards go. FFI `vault_upload_file` answers only once the upload left this
+  device or failed (`VaultUploadFilePayload.ended`, 60 s), so a video, whose post names the
+  upload, is refused BEFORE its post and its card says it wasn't sent.
 - Every Save goes through `saveAttachment` (the desktop DM pane too since 0.16). A step that takes over
   a second says so (`sayingWhenSlow`): a toast for a few seconds, never for the whole write since it
   sits over the composer, and a spinner in place of the file card's Save (`savingFileProvider`). The media viewer's

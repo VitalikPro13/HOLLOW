@@ -692,3 +692,79 @@ fn measure_the_upgrade_refold_of_a_large_server() {
     );
     std::fs::write(std::path::Path::new(&dir).join("sec258_refold.txt"), line).unwrap();
 }
+
+/// What the first start under a new `FOLD_RULES` costs on a large anchored server, next to
+/// the start after it: 1,000 members and `$HOLLOW_BIG_OPS` (30,000) ops of the owner's, whose
+/// share no test-sized quota cuts, folded from nothing (a server that never checkpointed)
+/// and under two checkpoints. Reads, parses and folds as `swarm::load_server_states` does.
+/// Run by hand with `--run-ignored only --no-capture`.
+#[test]
+#[ignore]
+fn measure_the_first_start_of_a_large_server() {
+    use crate::crdt::testkeys::keys_n;
+    let ops_n: u64 = std::env::var("HOLLOW_BIG_OPS").ok().and_then(|v| v.parse().ok()).unwrap_or(30_000);
+    let (mut owner, _, t0) = staffed();
+    let sid = owner.server_id.clone();
+    let ch = general(&owner);
+    let (kp, _, pk) = keys(OWNER);
+    let by_owner = |at: u64, payload: P| {
+        let mut op = op_at(OWNER, &sid, at / 1_000, payload);
+        op.hlc.counter = (at % 1_000) as u32;
+        op.sign(&kp, &pk);
+        op
+    };
+    let mut at = (t0 + 100) * 1_000;
+    let mut ops = Vec::new();
+    for n in 0..1_000u32 {
+        let ask = JoinAsk::sign(&sid, 1, &keys_n(n).0);
+        at += 1;
+        ops.push(by_owner(at, P::MemberAdded { peer_id: keys_n(n).1, display_name: format!("m{n}"), follow: None, ask: Some(ask) }));
+    }
+    for l in 0..20 {
+        at += 1;
+        ops.push(by_owner(at, P::LabelCreated { label_id: format!("l{l}"), name: format!("L{l}"), color: "#fff".into(), access: false }));
+    }
+    for i in 0..ops_n {
+        at += 1;
+        let (label_id, peer_id) = (format!("l{}", i % 20), keys_n((i % 1_000) as u32).1);
+        ops.push(by_owner(at, match i % 4 {
+            0 | 1 => P::LabelAssigned { label_id, peer_id },
+            2 => P::LabelUnassigned { label_id, peer_id },
+            _ => P::ChannelRenamed { channel_id: ch.clone(), new_name: format!("r{i}") },
+        }));
+    }
+    // The newest first, so the rest folds in one rebuild.
+    let newest = ops.pop().expect("ops");
+    owner.ingest_remote(&[newest]);
+    assert!(owner.ingest_remote(&ops).rebuilt);
+    let tmp = crate::test_tmp::tempdir().unwrap();
+    let start = |s: &ServerState, what: &str| {
+        let store = crate::storage::MessageStore::open(tmp.path().join(format!("{what}.db")).to_str().unwrap(), &"ab".repeat(32)).unwrap();
+        let rows = s.op_log.iter().map(|o| (o.clone(), None)).chain(s.stored.iter().map(|(o, k)| (o.clone(), k.parked_until()))).collect();
+        let delta = crate::crdt::fold::OpDelta { server_id: sid.clone(), rows, dropped: Vec::new(), seen_keep: None, own_since: Vec::new(), base: None, recovery: None };
+        store.persist_op_delta(&delta).unwrap();
+        let mut took = Vec::new();
+        let mut log = 0;
+        // The last release's print, then the one this build saved after folding.
+        let current = crate::crdt::fold::FOLD_RULES;
+        for rules in [current - 1, current] {
+            let mut saved = s.lean_snapshot();
+            saved.retained_print = Some(format!("r{rules}/{}", pre_rules_print(s)));
+            store.save_server_state(&sid, &serde_json::to_string(&saved).unwrap()).unwrap();
+            let clock = std::time::Instant::now();
+            let json = store.load_server_state(&sid).unwrap().unwrap();
+            let mut back: ServerState = serde_json::from_str(&json).unwrap();
+            back.set_hlc(Hlc::new(id(9)));
+            let refolded = back.restore_op_log(store.load_op_rows(&sid).unwrap()).refolded;
+            took.push(clock.elapsed().as_millis());
+            assert_eq!(refolded, rules != current, "{what}: rules {rules}");
+            assert_eq!(back.members.len(), s.members.len());
+            log = back.op_log.len();
+        }
+        println!("FIRST-START {what}: members={} op_log={log} stored={} with_bump_ms={} without_ms={}", s.members.len(), s.stored.len(), took[0], took[1]);
+    };
+    start(&owner, "never-checkpointed");
+    checkpoint(&mut owner);
+    checkpoint(&mut owner);
+    start(&owner, "two-checkpoints");
+}

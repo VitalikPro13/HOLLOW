@@ -31,7 +31,7 @@ import 'package:lucide_icons_flutter/lucide_icons.dart';
 const double _kAvatar = 48;
 
 const kAgeHoldNoticeText =
-    'Age-restricted servers appear once Hollow connects.';
+    'NSFW servers appear once Hollow connects.';
 
 /// Adds a server from the phone: the dialog opens over the Servers tab, where
 /// the new server shows up (it no longer appears in Chats).

@@ -4,6 +4,8 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:hollow/src/core/providers/hidden_channels_provider.dart';
+import 'package:hollow/src/core/age_gate.dart';
 import 'package:hollow/src/core/services/engine_gone_hang_up.dart';
 import 'package:hollow/src/core/services/android_version.dart';
 import 'package:hollow/src/core/hollow_data_dir.dart';
@@ -1899,6 +1901,7 @@ class _HollowShellState extends ConsumerState<HollowShell>
       formatTime: _formatTime,
       selectedServer: selectedServer,
       channels: channels,
+      allChannels: ref.watch(channelListProvider),
       selectedChannelId: selectedChannelId,
       onChannelSelected: (channelId) {
         ref.read(selectedChannelProvider.notifier).state = channelId;
@@ -2120,7 +2123,7 @@ class _HollowShellState extends ConsumerState<HollowShell>
     // The channel being viewed can stop being visible in real time: a raised
     // tier, a demotion, its opt-in label switched off.
     ref.listen<Map<String, ChannelInfo>>(
-        visibleChannelsProvider, (_, _) => _leaveHiddenChannel());
+        visibleChannelsProvider, (before, _) => _leaveHiddenChannel(before));
     // Server settings hold that back while they are open, so closing them looks
     // again. A microtask later: a server switch closes them mid-batch, with the
     // new selection beside the old channel list.
@@ -2369,16 +2372,19 @@ class _HollowShellState extends ConsumerState<HollowShell>
   }
 
   /// Moves off a selected channel we can no longer see, to the next visible text
-  /// channel, else to the server's home.
-  void _leaveHiddenChannel() {
+  /// channel, else to the server's home. [before] is the list that still had it.
+  void _leaveHiddenChannel([Map<String, ChannelInfo>? before]) {
     if (!mounted) return;
     final selectedChannel = ref.read(selectedChannelProvider);
     final serverId = ref.read(selectedServerProvider);
     if (selectedChannel == null || serverId == null) return;
-    // Do not yank the user out of the settings panel; it owns its own state.
-    if (ref.read(serverSettingsOpenProvider)) return;
     final visible = ref.read(visibleChannelsProvider);
     if (visible.containsKey(selectedChannel)) return;
+    sayChannelHidden(ref.read,
+        before: before?[selectedChannel],
+        now: ref.read(channelListProvider)[selectedChannel]);
+    // Do not yank the user out of the settings panel; it owns its own state.
+    if (ref.read(serverSettingsOpenProvider)) return;
     final fallback =
         firstTextChannelInLayout(visible, ref.read(channelLayoutProvider));
     ref.read(selectedChannelProvider.notifier).state = fallback;
@@ -2431,9 +2437,11 @@ class _HollowShellState extends ConsumerState<HollowShell>
           final layout = await ChannelLayoutNotifier.fetchLayout(
               migration.serverId!);
           ref.read(selectedPeerProvider.notifier).state = null;
-          ref.read(channelListProvider.notifier).setChannels(channels);
+          ref
+              .read(channelListProvider.notifier)
+              .setChannels(channels, serverId: migration.serverId!);
           ref.read(channelLayoutProvider.notifier)
-              .setLayout(layout, serverId: migration.serverId);
+              .setLayout(layout, serverId: migration.serverId!);
           ref.read(selectedServerProvider.notifier).state =
               migration.serverId;
           ref.read(selectedChannelProvider.notifier).state =
@@ -2687,6 +2695,10 @@ class _SplitChatAreaState extends ConsumerState<_SplitChatArea> {
             .overrideWith((ref) => rightPane.channelId),
         selectedPeerProvider
             .overrideWith((ref) => rightPane.peerId),
+        // One answer for the window, over both panes: read from in here it would
+        // hang on the overridden selection, which Riverpod refuses (debug builds).
+        channelsOnScreenProvider
+            .overrideWithValue(ref.watch(channelsOnScreenProvider)),
       ],
       child: Row(
         children: [
@@ -2739,7 +2751,9 @@ class _SplitChatAreaState extends ConsumerState<_SplitChatArea> {
             },
           ),
 
-          _RightPaneSidebar(hollow: hollow),
+          if (rightPane.serverId case final serverId?)
+            ForeignServerSettingsScope(
+                serverId: serverId, child: const _RightPaneSidebar()),
 
           Flexible(
             flex: rightFlex,
@@ -2800,32 +2814,24 @@ class _SplitChatAreaState extends ConsumerState<_SplitChatArea> {
   }
 }
 
-/// Channel sidebar for the right pane in split view, loading channels from FFI
-/// independently of the global channelListProvider.
-class _RightPaneSidebar extends ConsumerStatefulWidget {
-  final HollowTheme hollow;
-  const _RightPaneSidebar({required this.hollow});
+/// Channel sidebar for the right pane in split view, over the channel list and
+/// layout its [ForeignServerSettingsScope] holds: its menus edit those.
+class _RightPaneSidebar extends ConsumerWidget {
+  const _RightPaneSidebar();
 
   @override
-  ConsumerState<_RightPaneSidebar> createState() =>
-      _RightPaneSidebarState();
-}
-
-class _RightPaneSidebarState extends ConsumerState<_RightPaneSidebar> {
-  Map<String, ChannelInfo> _channels = {};
-  String _channelLayoutJson = '[]';
-  String? _loadedServerId;
-
-  @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     final selectedServerId = ref.watch(selectedServerProvider);
 
     if (selectedServerId == null) return const SizedBox.shrink();
 
-    if (selectedServerId != _loadedServerId) {
-      _loadChannels(selectedServerId);
-    }
-
+    // After the frame: this scope works its list out while it builds, when no
+    // selection may move.
+    ref.listen(
+        visibleChannelsProvider,
+        (before, _) => WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (context.mounted) _leaveHidden(ref, selectedServerId, before);
+            }));
     final selectedChannelId = ref.watch(selectedChannelProvider);
     final servers = ref.watch(serverListProvider);
     final selectedServer = servers[selectedServerId];
@@ -2839,7 +2845,8 @@ class _RightPaneSidebarState extends ConsumerState<_RightPaneSidebar> {
       lastMessage: (_) => null,
       formatTime: (_) => '',
       selectedServer: selectedServer,
-      channels: _channels,
+      channels: ref.watch(visibleChannelsProvider),
+      allChannels: ref.watch(channelListProvider),
       selectedChannelId: selectedChannelId,
       onChannelSelected: (channelId) {
         ref.read(splitViewProvider.notifier).setRightChannel(channelId);
@@ -2862,39 +2869,29 @@ class _RightPaneSidebarState extends ConsumerState<_RightPaneSidebar> {
                       data: (perms) =>
                           (perms & Permission.manageChannels) != 0) ??
               false),
-      channelLayoutJson: _channelLayoutJson,
+      channelLayoutJson: ref.watch(channelLayoutProvider),
       width: 200,
       dockMode: true,
       showUserBar: false,
     );
   }
 
-  Future<void> _loadChannels(String serverId) async {
-    _loadedServerId = serverId;
-    try {
-      // A full mapping, not a name-only rebuild, so meCanSee filters here too
-      // and the right pane hides restricted channels like the main sidebar.
-      final all = await ChannelListNotifier.fetchChannels(serverId);
-      final map = <String, ChannelInfo>{
-        for (final e in all.entries)
-          if (e.value.meCanSee) e.key: e.value,
-      };
-      final layoutJson =
-          await crdt_api.getChannelLayout(serverId: serverId);
-      if (mounted) {
-        setState(() {
-          _channels = map;
-          _channelLayoutJson = layoutJson;
-        });
-      }
-    } catch (_) {
-      if (mounted) {
-        setState(() {
-          _channels = {};
-          _channelLayoutJson = '[]';
-        });
-      }
-    }
+  /// The pane leaves a channel it no longer lists, as the main one does.
+  void _leaveHidden(
+      WidgetRef ref, String serverId, Map<String, ChannelInfo>? before) {
+    final open = ref.read(splitViewProvider).rightPane;
+    final channelId = open?.channelId;
+    if (open?.serverId != serverId || channelId == null) return;
+    // Empty because it is not read yet, which says nothing of the channel.
+    if (ref.read(channelListProvider.notifier).serverId != serverId) return;
+    final shown = ref.read(visibleChannelsProvider);
+    if (shown.containsKey(channelId)) return;
+    sayChannelHidden(ref.read,
+        before: before?[channelId],
+        now: ref.read(channelListProvider)[channelId]);
+    ref
+        .read(splitViewProvider.notifier)
+        .setRightChannel(channelToOpen(shown, ref.read(channelLayoutProvider)));
   }
 }
 
@@ -2909,7 +2906,13 @@ class _RightPaneChatContent extends ConsumerWidget {
     final selectedPeerId = ref.watch(selectedPeerProvider);
     final selectedServerId = ref.watch(selectedServerProvider);
 
-    if (selectedChannelId != null && selectedServerId != null) {
+    // The sidebar moves the pane on; until it has, nothing of a hidden channel shows.
+    final hidden = selectedChannelId != null &&
+        selectedServerId != null &&
+        ref.watch(ageGateProvider
+            .select((g) => g.hidesChannel(selectedServerId, selectedChannelId))) &&
+        ref.watch(ownVoiceRoomProvider(selectedServerId)) != selectedChannelId;
+    if (selectedChannelId != null && selectedServerId != null && !hidden) {
       return _RightChannelChat(
         serverId: selectedServerId,
         channelId: selectedChannelId,

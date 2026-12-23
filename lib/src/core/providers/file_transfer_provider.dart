@@ -2,6 +2,8 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_rust_bridge/flutter_rust_bridge.dart'
+    show AnyhowException;
 import 'package:hollow/src/core/file_send_limit.dart';
 import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/hollow_data_dir.dart';
@@ -10,9 +12,12 @@ import 'package:hollow/src/rust/api/network.dart' as network_api;
 import 'package:path/path.dart' as p;
 
 import '../services/at_rest.dart';
+import '../services/unsent_copies.dart';
 import '../services/video_thumbnail_service.dart';
 import 'channel_provider.dart';
 import 'settings_provider.dart' show isGenuineVoiceNote;
+import 'unread_provider.dart';
+import 'unsent_files_provider.dart';
 
 /// Why the bytes of a file are not here yet, as Rust's pending-ask walk sees it.
 ///
@@ -233,6 +238,35 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
   /// Video file extensions handled by the Phase 6.75 video preview path.
   static const _videoExtensions = {'mp4', 'webm', 'mov', 'mkv', 'avi', 'm4v'};
 
+  /// The sends handed to Rust, by message id, newest last: what a refusal needs
+  /// to keep the file's card. Rust reports no "sent" by message id, so the
+  /// oldest simply go.
+  final _sends = <String, UnsentFile>{};
+  static const _maxSends = 200;
+
+  void _noteSend(UnsentFile send) {
+    _sends[send.messageId] = send;
+    if (_sends.length > _maxSends) _sends.remove(_sends.keys.first);
+  }
+
+  /// The sends [which] names that may still be refused.
+  Iterable<String> sendsUnderWay(bool Function(UnsentFile) which) => [
+        for (final s in _sends.values)
+          if (which(s)) s.messageId,
+      ];
+
+  /// The ordinary send [messageId] ended without a post, for [error]; a large one
+  /// says so in its own state ([FileTransferState.notSent]). A refusal comes both
+  /// as the call's answer and as an event; the first one counts.
+  void _notSent(String messageId, String error) {
+    final send = _sends.remove(messageId);
+    if (send == null) return;
+    ref
+        .read(unsentFilesProvider.notifier)
+        .add(send.because(error))
+        .catchError((_) {});
+  }
+
   /// Initiate a file send. [memberCount] >= 6 also triggers a vault upload.
   /// [isVoice] marks a recorded voice message: the FileHeader carries a `voice`
   /// flag exempting it from the receiver's auto-download gate (the wire name is
@@ -240,7 +274,10 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
   /// item of one album shares, null for a lone file.
   ///
   /// Returns true only once nothing will read [filePath] again, so the caller
-  /// may delete it; false (not read yet, or the send failed) means keep it.
+  /// may delete it; false (not read yet, or the send failed) means keep it. A
+  /// failed send is also kept as an [UnsentFile], under [name] when the file is
+  /// shown by another than its own; one meant for our storage node ([viaNode])
+  /// is not.
   Future<bool> sendFile({
     String? peerId,
     String? serverId,
@@ -252,6 +289,8 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
     bool isVoice = false,
     String? album,
     bool viaNode = false,
+    String? name,
+    bool isImage = false,
   }) async {
     final parts = filePath.replaceAll('\\', '/').split('/');
     final fileName = parts.isNotEmpty ? parts.last : 'file';
@@ -266,14 +305,36 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
     // cannot be stat'ed fails below, as before.
     int? size;
     try {
-      size = await File(filePath).length();
+      size = UnsentCopies.holds(filePath)
+          ? await AtRest.plainLength(filePath)
+          : await File(filePath).length();
     } catch (_) {}
-    if (size != null && fileTooLargeToSend(size) && !(viaNode && peerId != null)) {
+    final large = viaNode &&
+        peerId != null &&
+        (size == null || fileTooLargeToSend(size));
+    // Never a record of a large one: its file may be gigabytes, and the list
+    // keeps a copy of what only Hollow has.
+    if (!large) {
+      _noteSend(UnsentFile(
+        messageId: messageId,
+        peerId: peerId,
+        serverId: serverId,
+        channelId: channelId,
+        path: filePath,
+        name: name ?? fileName,
+        sizeBytes: size ?? 0,
+        isImage: isImage,
+        isVoice: isVoice,
+        text: messageText,
+        albumId: album,
+        atMs: DateTime.now().millisecondsSinceEpoch,
+      ));
+    }
+    if (!large && size != null && fileTooLargeToSend(size)) {
+      _notSent(messageId, kFileTooLargeError);
       throw FriendlyException(fileTooLargeNotice(fileName));
     }
 
-    final large =
-        viaNode && peerId != null && (size == null || fileTooLargeToSend(size));
     final updated = Map<String, FileTransferState>.from(state);
     updated[messageId] = FileTransferState(
       fileId: messageId,
@@ -285,14 +346,19 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
       viaNode: large,
     );
     state = updated;
+    // Its post is minutes away, so the chat is read up to the one before it.
+    if (large) {
+      ref.read(unreadProvider.notifier).unmarkUnposted(peerId, messageId);
+    }
 
     final ext = p.extension(filePath).toLowerCase().replaceFirst('.', '');
     final isVideo = _videoExtensions.contains(ext);
     // A restricted channel stays out of the vault: its manifest carries the
     // file's key to every member of the server. Rust refuses one too.
     final restricted =
+        serverId != null &&
         channelId != null &&
-        (ref.read(channelListProvider)[channelId]?.usesSubgroup ?? false);
+        (ref.read(channelInfoProvider((serverId: serverId, channelId: channelId)))?.usesSubgroup ?? false);
     // A genuine voice note is never vaulted either: its sender keeps it whole
     // and members pull it from there (Rust `is_voice_note_exempt`, the same
     // test), and nothing plays a voice note from the vault (#181).
@@ -310,18 +376,18 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
     // SOURCE pixel dimensions and receivers size the bubble without their own
     // probe. The vault path reuses the same result to avoid a second extraction.
     VideoThumbnailResult? videoThumb;
-    if (isVideo) {
-      videoThumb = await VideoThumbnailService.extractVideoThumbnail(
-        videoPath: filePath,
-      );
-      if (videoThumb != null) {
-        debugPrint(
-          '[HOLLOW] Pre-extracted video dimensions: ${videoThumb.sourceWidth}x${videoThumb.sourceHeight}',
-        );
-      }
-    }
-
     try {
+      if (isVideo) {
+        videoThumb = await VideoThumbnailService.extractVideoThumbnail(
+          videoPath: filePath,
+        );
+        if (videoThumb != null) {
+          debugPrint(
+            '[HOLLOW] Pre-extracted video dimensions: ${videoThumb.sourceWidth}x${videoThumb.sourceHeight}',
+          );
+        }
+      }
+
       if (isVideo && isVaultMode) {
         await _sendVaultVideo(
           serverId: serverId,
@@ -359,7 +425,9 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
 
       // 6+ member servers (non-video) also trigger a vault upload: P2P streaming
       // delivers to online peers now, the vault lets offline peers reconstruct
-      // later. Videos are skipped because _sendVaultVideo does its own.
+      // later. Videos are skipped because _sendVaultVideo does its own. The post
+      // is out by now, so until the vault has a file Rust keeps it whole here,
+      // where members ask for it.
       if (isVaultMode) {
         try {
           final contentId = await crdt_api.vaultUploadFile(
@@ -376,11 +444,13 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
           }
           debugPrint('[HOLLOW] Vault upload started: $contentId');
         } catch (e) {
-          debugPrint('[HOLLOW] Vault upload failed (P2P still ok): $e');
+          debugPrint('[HOLLOW] Vault upload failed (members ask us for it): $e');
         }
       }
       return read;
     } catch (e) {
+      final why = e is AnyhowException ? e.message : e.toString();
+      _notSent(messageId, why);
       final err = Map<String, FileTransferState>.from(state);
       err[messageId] = FileTransferState(
         fileId: messageId,
@@ -388,7 +458,7 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
         sizeBytes: 0,
         totalChunks: 0,
         isSending: true,
-        error: e.toString(),
+        error: why,
         viaNode: large,
       );
       state = err;
@@ -399,7 +469,8 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
   /// Vault video send pipeline.
   ///
   /// Order matters: extract the thumbnail, vault-upload the video for its
-  /// content_id (which emits no FileHeader broadcast), then send the thumbnail
+  /// content_id (which emits no FileHeader broadcast, and whose failure ends the
+  /// send before anyone holds a card), then send the thumbnail
   /// through the image P2P path pointing at that id, so the recipient sees ONE
   /// bubble. A thumbnail failure falls back to the legacy dual-call path.
   Future<void> _sendVaultVideo({
@@ -596,6 +667,10 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
   /// Whether [messageId] is a large send of ours that ended without a post.
   bool isNotSent(String messageId) => state[messageId]?.notSent ?? false;
 
+  /// Whether [messageId] is a large send of ours with no post, now or ever.
+  bool hasNoPost(String messageId) =>
+      isPreparing(messageId) || isNotSent(messageId);
+
   /// The large send [messageId] is over for this card: its post is stored and
   /// has a card of its own, or it is sent again or deleted.
   void forgetSend(String messageId) {
@@ -767,6 +842,8 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
   }
 
   void onFileFailed(String fileId, String error) {
+    // Only a send of ours that has no post yet goes by its message id.
+    _notSent(fileId, error);
     final current = state[fileId];
     final updated = Map<String, FileTransferState>.from(state);
     updated[fileId] = FileTransferState(

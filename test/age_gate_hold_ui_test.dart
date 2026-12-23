@@ -89,14 +89,13 @@ void main() {
     expect(copies, isEmpty, reason: 'use NsfwBadge from server_name_text.dart');
   });
 
-  testWidgets('screen readers hear the badge as age-restricted',
+  testWidgets('screen readers hear the badge as NSFW',
       (tester) async {
     final handle = tester.ensureSemantics();
     await tester.pumpWidget(MaterialApp(
         theme: HollowThemeData.dark(),
         home: const Center(child: NsfwBadge())));
-    expect(find.bySemanticsLabel('Age-restricted'), findsOneWidget);
-    expect(find.bySemanticsLabel('NSFW'), findsNothing);
+    expect(find.bySemanticsLabel('NSFW'), findsOneWidget);
     handle.dispose();
   });
 

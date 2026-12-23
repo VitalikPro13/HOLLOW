@@ -46,6 +46,11 @@ class RefoldNames {
   final String? Function(String labelId) label;
   final String Function(String role) role;
 
+  /// Whether a channel is marked NSFW, and whether this device may say so: a phone
+  /// with 18+ closed names no marked channel, not by the name the op held either.
+  final bool Function(String channelId) marked;
+  final bool namesMarked;
+
   const RefoldNames({
     required this.server,
     required this.member,
@@ -54,7 +59,11 @@ class RefoldNames {
     required this.channel,
     required this.label,
     required this.role,
+    this.marked = _unmarked,
+    this.namesMarked = true,
   });
+
+  static bool _unmarked(String _) => false;
 }
 
 /// The heading of each group, in appendix A order.
@@ -86,7 +95,11 @@ String _roleNoun(String role, RefoldNames n) =>
       ? n.member
       : n.person(target) ?? _named(item.targetName) ?? n.unnamedPerson(target);
   final chId = item.channelId;
-  final chName = chId == null ? null : n.channel(chId) ?? item.channelName;
+  final hush = !n.namesMarked &&
+      (item.kind == dp.RefoldItemKind.channelNsfw ||
+          (chId != null && n.marked(chId)));
+  final chName =
+      chId == null || hush ? null : n.channel(chId) ?? item.channelName;
   final ch = chName == null || chName.isEmpty ? _channelFallback : '#$chName';
   final labId = item.labelId;
   final labName = labId == null ? null : n.label(labId) ?? item.labelName;
@@ -149,7 +162,11 @@ String _roleNoun(String role, RefoldNames n) =>
         '$theLabel was deleted',
         'Undoing brings it back. When it controls access, nobody has it until '
             'you give it again.'),
-    dp.RefoldItemKind.other => t(
+    // Which way it went is not in the item, and undoing it puts the other back.
+    dp.RefoldItemKind.channelNsfw when !hush => t(
+        'The NSFW mark on $ch was changed',
+        'Undoing puts it back as it was.'),
+    dp.RefoldItemKind.channelNsfw || dp.RefoldItemKind.other => t(
         'The lost device made another change',
         'Undoing puts it back as it was.',
         item.opens ? 'More people can then see, post or join.' : null),

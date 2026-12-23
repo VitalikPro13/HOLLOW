@@ -543,7 +543,10 @@ class GifRatingRow extends ConsumerWidget {
     ];
     return SettingsChoiceRow<String>(
       title: 'GIF rating',
-      subtitle: 'Servers not marked NSFW stay at PG-13',
+      // A phone that shows no NSFW server says nothing of one.
+      subtitle: ref.watch(ageGateProvider.select((g) => g.namesMarked))
+          ? 'Servers not marked NSFW stay at PG-13'
+          : 'Servers stay at PG-13',
       value: ratings.contains(rating) ? rating : ratings.first,
       options: [for (final r in ratings) (r, _ratingLabel(r))],
       onChanged: (r) => _saveSetting(
@@ -641,43 +644,67 @@ class _LinkPreviewsRowState extends ConsumerState<LinkPreviewsRow> {
   }
 }
 
-/// Age-restricted servers: on a computer the identity's choice for its phones, on a
-/// sideloaded Android phone its own toggle. Absent on an iPhone and a store Android.
-class AgeRestrictedSection extends ConsumerWidget {
-  const AgeRestrictedSection({super.key});
+/// What is marked NSFW: this device's own switch for channels, and what our phones
+/// may show, set on a computer or on the sideloaded Android phone itself. A phone
+/// with 18+ closed has no switch for channels, and an iPhone or a store Android has
+/// no section until a computer opened it ([shows]).
+class NsfwSection extends ConsumerWidget {
+  const NsfwSection({super.key});
+
+  static bool shows(AgeGateMode mode, AgeGateState gate) =>
+      mode != AgeGateMode.phoneRemote || gate.namesMarked;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final mode = ref.watch(ageGateModeProvider);
-    if (mode == AgeGateMode.phoneRemote) return const SizedBox.shrink();
     final gate = ref.watch(ageGateProvider);
+    if (!shows(mode, gate)) return const SizedBox.shrink();
     final notifier = ref.read(ageGateProvider.notifier);
     final desktop = mode == AgeGateMode.desktop;
-    final value = desktop ? gate.phonesAllow : gate.localAllow;
-    Future<void> set(bool v) =>
-        desktop ? notifier.setForPhones(v) : notifier.setOnThisPhone(v);
+    final show = gate.namesMarked
+        ? SettingsSwitchRow(
+            title: 'Show NSFW channels',
+            subtitle: 'On this device, in every server',
+            value: gate.showNsfwChannels,
+            onChanged: (v) => v
+                ? confirmShowNsfwChannels(
+                    context, () => notifier.setShowNsfwChannels(true))
+                : _saveSetting(context, notifier.setShowNsfwChannels(false)),
+          )
+        : null;
+    final allow = mode == AgeGateMode.phoneRemote
+        ? null
+        : SettingsSwitchRow(
+            title: desktop ? 'Allow NSFW on my phones' : 'Allow NSFW on this phone',
+            subtitle: desktop
+                ? gate.phonesAllow
+                    ? 'Your phones can show NSFW servers and channels.'
+                    : 'Your phones hide NSFW servers and channels until you '
+                        'allow them here.'
+                : gate.localAllow
+                    ? 'This phone can show NSFW servers and channels.'
+                    : 'This phone hides NSFW servers and channels until you do.',
+            value: desktop ? gate.phonesAllow : gate.localAllow,
+            onChanged: (v) {
+              if (!v) {
+                _saveSetting(
+                    context,
+                    desktop
+                        ? notifier.setForPhones(false)
+                        : notifier.setOnThisPhone(false));
+              } else if (desktop) {
+                confirmAllowOnPhones(context, () => notifier.setForPhones(true));
+              } else {
+                confirmAllowOnThisPhone(
+                    context, () => notifier.setOnThisPhone(true));
+              }
+            },
+          );
     return SettingsSection(
-      title: 'Age-restricted servers',
+      title: 'NSFW',
+      // A phone's own permission comes before what it unlocks.
       children: [
-        SettingsSwitchRow(
-          title: desktop
-              ? 'Allow age-restricted servers on my phones'
-              : 'Allow age-restricted servers',
-          subtitle: desktop
-              ? 'Your phones hide servers marked for adults until you allow '
-                  'them here.'
-              : 'Show and join servers marked for adults on this phone.',
-          value: value,
-          onChanged: (v) {
-            if (!v) {
-              _saveSetting(context, set(false));
-            } else if (desktop) {
-              confirmAllowOnPhones(context, () => set(true));
-            } else {
-              confirmAllowOnThisPhone(context, () => set(true));
-            }
-          },
-        ),
+        if (desktop) ...[?show, ?allow] else ...[?allow, ?show],
       ],
     );
   }

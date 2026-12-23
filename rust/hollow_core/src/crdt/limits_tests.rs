@@ -56,23 +56,23 @@ enum Owner {
 const FAMILIES: &[(&str, f64, Owner, &[&str])] = &[
     ("channels", 2.75, Owner::Here, &["channels", "stamps.channels"]),
     ("layout", 0.3, Owner::Here, &["channel_layout", "stamps.layout"]),
-    ("pins", 1.32, Owner::Here, &["pinned_messages", "pinned_by", "pinned_post_author", "stamps.pins", "stamps.pin_floor"]),
+    ("pins", 1.31, Owner::Here, &["pinned_messages", "pinned_by", "pinned_post_author", "stamps.pins", "stamps.pin_floor"]),
     ("grants", 0.5, Owner::Here, &["channel_grants"]),
-    ("labels and assignments", 1.8, Owner::Here, &["labels", "label_assignments", "stamps.labels", "stamps.assigned"]),
+    ("labels and assignments", 1.76, Owner::Here, &["labels", "label_assignments", "stamps.labels", "stamps.assigned"]),
     (
         "emotes and stickers",
-        0.1,
+        0.09,
         Owner::Here,
         &["emotes", "stickers", "stamps.emotes", "stamps.stickers", "stamps.emote_floor", "stamps.sticker_floor"],
     ),
-    ("settings", 0.3, Owner::Here, &["settings"]),
+    ("settings", 0.41, Owner::Here, &["settings"]),
     (
         "512 live members and records",
-        2.5,
+        2.46,
         Owner::Here,
         &["members", "roles", "nicknames", "twitch_usernames", "storage_pledges", "muted_members", "member_record", "member_events"],
     ),
-    ("bans", 0.58, Owner::Here, &["banned_members"]),
+    ("bans", 0.57, Owner::Here, &["banned_members"]),
     ("withdrawn asks", 0.28, Owner::Here, &["stamps.withdrawn"]),
     (
         "server name and lineage",
@@ -455,6 +455,8 @@ fn state_at_every_cap() -> ServerState {
         .collect();
     let newer = "a_newer_builds_setting";
     st.settings.insert(newer.into(), reg(quotes(MAX_UNKNOWN_SETTING_BYTES - newer.len())));
+    // Every live channel's NSFW mark.
+    st.settings.extend((0..MAX_CHANNELS).map(|c| (nsfw_key(&channel(c)), reg("false".to_string()))));
 
     st.name = reg(wide(MAX_SERVER_NAME_CHARS));
     st.role_permissions = ["admin", "moderator", "member"].iter().map(|r| (r.to_string(), reg(u32::MAX))).collect();
@@ -616,7 +618,7 @@ fn ids_of_keys_are_52_characters() {
 
 /// This track's families at their caps, each within its share. Measured Dec 5 at the
 /// worst bytes: channels 2.75, layout 0.29, pins 1.31, grants 0.50, labels 1.75, emotes
-/// 0.08, settings 0.29, 512 live members 2.45, bans 0.56, withdrawn asks 0.28 MiB; the
+/// 0.08, settings 0.40 (0.11 of it the NSFW marks of every live channel, Dec 22), 512 live members 2.45, bans 0.56, withdrawn asks 0.28 MiB; the
 /// 3.48 MiB the 12.5 MiB budget leaves hold 3571 typical departed identities (7.1 days of
 /// full pace) or 540 at their worst single span.
 #[test]
@@ -644,7 +646,7 @@ fn the_state_at_every_cap_fits_one_checkpoint_and_one_settling() {
 
 /// The whole state, session A's families included, at the 12.5 MiB budget. Measured Dec 6
 /// with session A's caps after its review fixes: join key and lock 0.407, carried retires
-/// and re-folds 1.367, the settling 0.266 MiB; the whole state 12.299 MiB.
+/// and re-folds 1.367, the settling 0.266 MiB; the whole state 12.299 MiB (12.415 with the NSFW marks).
 #[test]
 fn the_whole_state_at_every_cap_fits_the_budget() {
     let m = measure();

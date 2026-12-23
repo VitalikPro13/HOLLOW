@@ -271,6 +271,12 @@ String? _roomName(ProviderRead read) {
   }
   // An 18+ server this phone hides is never named on any surface.
   if (read(serverAgeHiddenProvider(serverId))) return null;
+  // Nor a room it hides as NSFW, the one we stay in included: a lock screen
+  // names it to whoever looks.
+  final room = voice.currentChannelId;
+  if (room != null && read(ageGateProvider).hidesChannel(serverId, room)) {
+    return null;
+  }
   final server = read(keptServersProvider)[serverId]?.name.trim() ?? '';
   return server.isEmpty ? channel : '$channel · $server';
 }

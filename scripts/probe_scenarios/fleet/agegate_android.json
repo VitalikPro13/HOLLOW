@@ -1,7 +1,7 @@
 {
   "_": [
     "Age-restricted servers on a sideloaded Android phone (t14-agegate): c (computer) owns a server and flags it 18+.",
-    "a (Android, toggle off) joins by invite: the age-restricted message with Open settings, which lands on the toggle;",
+    "a (Android, toggle off) joins by invite: the NSFW message with Open settings, which lands on the toggle;",
     "turning it on asks first; then the same invite asks the 18+ consent and the join lands. Needs FRESH identities.",
     "run: FLEET_BACKEND=macos pwsh -NoProfile -File scripts/fleet.ps1 -Scenario agegate_android -Peers a=android:<x>,c=<z>"
   ],
@@ -20,8 +20,8 @@
     { "peer": "c", "op": "tap", "target": "semantics:Server settings", "index": 0 },
     { "peer": "c", "op": "wait_for", "target": "type:ServerSettingsPlace > type:SettingsRailItem > text:Access", "timeout_ms": 15000 },
     { "peer": "c", "op": "tap", "target": "type:ServerSettingsPlace > type:SettingsRailItem > text:Access", "index": 0 },
-    { "peer": "c", "op": "wait_for", "target": "semantics:Adult content", "timeout_ms": 10000 },
-    { "peer": "c", "op": "tap", "target": "semantics:Adult content", "index": 0 },
+    { "peer": "c", "op": "wait_for", "target": "semantics:NSFW server", "timeout_ms": 10000 },
+    { "peer": "c", "op": "tap", "target": "semantics:NSFW server", "index": 0 },
     { "peer": "c", "op": "wait", "ms": 2000 },
     { "peer": "c", "op": "key", "value": "escape" },
     { "peer": "c", "op": "wait", "ms": 1000 },
@@ -38,19 +38,19 @@
     { "peer": "a", "op": "wait", "ms": 1000 },
     { "peer": "a", "op": "enter_text", "target": "hint:Invite link", "value": "${INVITE}" },
     { "peer": "a", "op": "tap", "target": "text:Join", "index": 0 },
-    { "peer": "a", "op": "wait_for", "target": "text:Age-restricted server", "timeout_ms": 90000 },
+    { "peer": "a", "op": "wait_for", "target": "text:NSFW server", "timeout_ms": 90000 },
     { "peer": "a", "op": "wait_for", "target": "text:Open settings", "timeout_ms": 5000 },
     { "peer": "a", "op": "expect_no_text", "value": "Sensitive content warning" },
     { "peer": "a", "op": "shot", "name": "agd-01-a-blocked" },
     { "peer": "a", "op": "tap", "target": "text:Open settings", "index": 0 },
-    { "peer": "a", "op": "wait_for", "target": "text:Allow age-restricted servers", "timeout_ms": 15000 },
-    { "peer": "a", "op": "reveal", "target": "text:Allow age-restricted servers", "allowMiss": true },
+    { "peer": "a", "op": "wait_for", "target": "text:Allow NSFW on this phone", "timeout_ms": 15000 },
+    { "peer": "a", "op": "reveal", "target": "text:Allow NSFW on this phone", "allowMiss": true },
     { "peer": "a", "op": "shot", "name": "agd-02-a-toggle-off" },
-    { "peer": "a", "op": "tap", "target": "semantics:Allow age-restricted servers", "index": 0 },
-    { "peer": "a", "op": "wait_for", "target": "text:Allow age-restricted servers?", "timeout_ms": 10000 },
+    { "peer": "a", "op": "tap", "target": "semantics:Allow NSFW on this phone", "index": 0 },
+    { "peer": "a", "op": "wait_for", "target": "text:Allow NSFW on this phone?", "timeout_ms": 10000 },
     { "peer": "a", "op": "shot", "name": "agd-03-a-confirm" },
     { "peer": "a", "op": "tap", "target": "dialog > text:Allow", "index": 0 },
-    { "peer": "a", "op": "wait_for", "gone": "text:Allow age-restricted servers?", "timeout_ms": 10000 },
+    { "peer": "a", "op": "wait_for", "gone": "text:Allow NSFW on this phone?", "timeout_ms": 10000 },
     { "peer": "a", "op": "wait", "ms": 1000 },
     { "peer": "a", "op": "shot", "name": "agd-04-a-toggle-on" },
 
@@ -66,7 +66,7 @@
     { "peer": "a", "op": "shot", "name": "agd-05-a-consent" },
     { "peer": "a", "op": "tap", "target": "text:I am 18 or older, join", "index": 0 },
     { "peer": "a", "op": "wait_for", "target": "text:agd-${RUN}", "timeout_ms": 90000 },
-    { "peer": "a", "op": "expect_no_text", "value": "Show age-restricted servers on your phones?" },
+    { "peer": "a", "op": "expect_no_text", "value": "Allow NSFW on your phones?" },
     { "peer": "a", "op": "shot", "name": "agd-06-a-joined" }
   ]
 }

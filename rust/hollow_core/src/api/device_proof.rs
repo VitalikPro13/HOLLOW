@@ -34,6 +34,8 @@ pub enum RefoldItemKind {
     JoinRules,
     ChannelDeleted,
     ChannelCreated,
+    /// A channel was marked NSFW, or the mark was taken off.
+    ChannelNsfw,
     LabelChanged,
     LabelDeleted,
     Other,
@@ -183,6 +185,7 @@ pub(crate) fn reviews_of(state: &crate::crdt::server_state::ServerState, me: &st
 }
 
 fn item_of(state: &crate::crdt::server_state::ServerState, i: &crate::crdt::refold_write::ShownItem) -> RefoldItem {
+    use crate::crdt::limits::nsfw_key_channel;
     use crate::crdt::refold::{ChannelField as F, ElementKey as K};
     use RefoldGroup as G;
     use RefoldItemKind as T;
@@ -228,6 +231,10 @@ fn item_of(state: &crate::crdt::server_state::ServerState, i: &crate::crdt::refo
             (G::Things, if state.labels.contains_key(l) { T::Other } else { T::LabelDeleted })
         }
         K::Setting(k) if k == "is_private" || k == "max_members" || k.starts_with("twitch_") => (G::Joining, T::JoinRules),
+        K::Setting(k) if nsfw_key_channel(k).is_some() => {
+            channel_id = nsfw_key_channel(k).map(str::to_string);
+            (G::Other, T::ChannelNsfw)
+        }
         K::JoinSecret => (G::Joining, T::JoinRules),
         K::Emote(_) | K::Sticker(_) => (G::Things, T::Other),
         K::ChannelField(c, _) => {
@@ -371,4 +378,27 @@ pub struct ServerRecovery {
 pub fn server_recovery(server_id: String) -> Result<ServerRecovery, String> {
     let snap = crate::node::floor::snapshot(&server_id);
     Ok(ServerRecovery { stepped_back: snap.stepped_back, removed_by: snap.removed_by })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crdt::refold::ElementKey;
+
+    /// The review names a mark for what it is and for its channel; another setting stays
+    /// "other change".
+    #[test]
+    fn nsfwch_the_review_line_of_a_mark_names_it_and_its_channel() {
+        let (state, _) = crate::crdt::testkeys::owned_state("srv", "Crew", 1);
+        let line = |setting: String| {
+            let key = ElementKey::Setting(setting);
+            item_of(&state, &crate::crdt::refold_write::ShownItem {
+                raw: key.to_key(), key, r_role: None, opens: false, channel_name: None, label_name: None,
+            })
+        };
+        let mark = line(crate::crdt::limits::nsfw_key("c1"));
+        assert_eq!((mark.kind, mark.channel_id.as_deref()), (RefoldItemKind::ChannelNsfw, Some("c1")));
+        let other = line("is_nsfw".into());
+        assert_eq!((other.kind, other.channel_id), (RefoldItemKind::Other, None));
+    }
 }

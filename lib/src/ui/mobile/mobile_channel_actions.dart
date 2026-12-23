@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:hollow/src/ui/server_settings/nsfw_channel.dart';
 import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/label_channels.dart';
 import 'package:hollow/src/core/models/channel_info.dart';
@@ -194,6 +195,16 @@ class _ChannelActionsSheetState extends ConsumerState<_ChannelActionsSheet> {
               channelName: channel.name,
             );
           }),
+          _closingRow(
+            LucideIcons.eyeOff,
+            channel.nsfw ? 'Remove NSFW mark' : 'Mark as NSFW',
+            () => toggleChannelNsfw(
+                _host,
+                ProviderScope.containerOf(_host, listen: false).read,
+                widget.serverId,
+                channel,
+                onChanged: widget.onChanged),
+          ),
           const HollowDivider(),
           _closingRow(LucideIcons.trash2, 'Delete channel', _delete),
         ],
@@ -207,7 +218,9 @@ class _ChannelActionsSheetState extends ConsumerState<_ChannelActionsSheet> {
         .latestIdOf(widget.serverId, widget.channel.channelId);
     ref
         .read(unreadProvider.notifier)
-        .markChannelSeen(widget.serverId, widget.channel.channelId, latestId);
+        .markChannelSeenLatest(
+            widget.serverId, widget.channel.channelId, latestId)
+        .catchError((Object _) {});
   }
 
   Future<void> _delete() async {
