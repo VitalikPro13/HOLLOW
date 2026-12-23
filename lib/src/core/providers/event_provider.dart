@@ -81,6 +81,7 @@ import 'package:hollow/src/core/providers/room_budget_provider.dart';
 import 'package:hollow/src/core/providers/temporary_nickname_provider.dart';
 import 'package:hollow/src/core/album_notification_gate.dart';
 import 'package:hollow/src/core/message_preview.dart';
+import 'package:hollow/src/core/message_tokens.dart';
 import 'package:hollow/src/core/models/file_attachment.dart';
 import 'package:hollow/src/core/models/pending_join_info.dart';
 import 'package:hollow/src/rust/api/storage.dart' as storage_api;
@@ -578,14 +579,8 @@ class EventStreamNotifier extends Notifier<bool> {
         // ACTIVE: alt-tabbed away or backgrounded is not reading, and without the
         // active check a backgrounded open chat suppressed its OS notification.
         final windowVisible = ref.read(windowVisibleProvider);
-        final appActive = (Platform.isAndroid || Platform.isIOS)
-            ? !ref.read(appLifecycleProvider).isBackground
-            : ref.read(windowFocusedProvider);
-        final isViewingDm = windowVisible &&
-            appActive &&
-            ref.read(selectedPeerProvider) == dmMaster &&
-            ref.read(selectedServerProvider) == null &&
-            ref.read(chatAtBottomProvider);
+        final appActive = _appActive;
+        final isViewingDm = _isViewingDm(dmMaster);
         // Landed in front of the person (scrolled up or not): never "new".
         if (windowVisible && appActive) {
           ref
@@ -608,13 +603,7 @@ class EventStreamNotifier extends Notifier<bool> {
               for (final m in ref.read(chatProvider)[fromPeer] ?? const [])
                 if (m.albumId == albumId) m.fileAttachment,
             ]),
-            fire: (body) =>
-                ref.read(systemNotificationProvider.notifier).notifyDm(
-                      fromPeerId: dmMaster,
-                      text: body,
-                      replyToMid: replyToMid,
-                      messageId: messageId,
-                    ),
+            fire: (body) => _notifyDm(dmMaster, body, replyToMid, messageId),
           );
         } else if (isViewingDm && !Platform.isAndroid && !Platform.isIOS) {
           // The one path that produces NO notification and NO log downstream. If this
@@ -2166,6 +2155,75 @@ class EventStreamNotifier extends Notifier<bool> {
       }
     } catch (e) {
       debugPrint('[HOLLOW] Failed to reload chat for file $fileId: $e');
+    }
+  }
+
+  bool get _appActive => (Platform.isAndroid || Platform.isIOS)
+      ? !ref.read(appLifecycleProvider).isBackground
+      : ref.read(windowFocusedProvider);
+
+  bool _isViewingDm(String dmMaster) =>
+      ref.read(windowVisibleProvider) &&
+      _appActive &&
+      ref.read(selectedPeerProvider) == dmMaster &&
+      ref.read(selectedServerProvider) == null &&
+      ref.read(chatAtBottomProvider);
+
+  /// Per person, the words of the newest DM banner still being read.
+  final _dmBannerWords = <String, Future<String>>{};
+
+  /// Notify a DM. Banners of one person keep the order of their messages, because the
+  /// last one is what a collapsed banner shows.
+  Future<void> _notifyDm(String peerId, String body, String replyToMid,
+      String messageId) async {
+    final before = _dmBannerWords[peerId];
+    if (before != null || _loneFileId(body) != null) {
+      final words = Future.wait([?before, _bannerWords(body)])
+          .then((all) => all.last);
+      _dmBannerWords[peerId] = words;
+      body = await words;
+      if (identical(_dmBannerWords[peerId], words)) {
+        _dmBannerWords.remove(peerId);
+      }
+      // Opened while the card was read.
+      if (_isViewingDm(peerId)) return;
+    }
+    await ref.read(systemNotificationProvider.notifier).notifyDm(
+          fromPeerId: peerId,
+          text: body,
+          replyToMid: replyToMid,
+          messageId: messageId,
+        );
+  }
+
+  String? _loneFileId(String body) {
+    final file = fileTokenRegex.matchAsPrefix(body);
+    return file != null && file.end == body.length ? file.group(1) : null;
+  }
+
+  /// A lone photo reads "Photo", as a push wake's banner does: the event names only the
+  /// file, and its card is on disk by then for a photo sent while this device slept.
+  /// Never throws, and a slow read gives up: neither may cost a banner.
+  Future<String> _bannerWords(String body) async {
+    final fileId = _loneFileId(body);
+    if (fileId == null) return body;
+    try {
+      final info = await storage_api
+          .getFileMetadata(fileId: fileId)
+          .timeout(const Duration(seconds: 2));
+      if (info == null || !info.isImage) return body;
+      return messagePreviewText(body,
+          attachment: FileAttachment(
+            fileId: info.fileId,
+            fileName: info.fileName,
+            fileExt: info.fileExt,
+            mimeType: info.mimeType,
+            sizeBytes: info.sizeBytes.toInt(),
+            isImage: true,
+            totalChunks: info.chunkCount,
+          ));
+    } catch (_) {
+      return body;
     }
   }
 

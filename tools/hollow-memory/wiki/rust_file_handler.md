@@ -200,7 +200,7 @@ The gate applies to PUSHED streams only (metadata always lands so the card rende
 `swarm.rs` -- Handles `MessageEnvelope::FileHeader` received via Olm decryption in the DM path, mirroring the MLS path:
 
 1. **Size check:** `header_size_refused` against the server setting (`file_size_limit`: the send limit for a DM, the server's limit where lower; the send limit for an explicit pull).
-2. **Auto-download gate** (context key `dm:{master}` / `server:{sid}`), mirroring the MLS arm; the inline-image (0x08 relay-buffered) branch stores the sentinel MESSAGE row regardless but drops the ciphertext when gated (manual download re-pulls from the sender).
+2. **Auto-download gate** (context key `dm:{master}` / `server:{sid}`), mirroring the MLS arm; the inline-image (0x08 relay-buffered) branch stores the sentinel MESSAGE row regardless but drops the ciphertext when gated (manual download re-pulls from the sender). No companion DM announces that row, so the arm emits `MessageReceived` itself, after `FileHeaderReceived`, only when its insert made the row and never for a sibling's copy (filed as ours).
 3. **PendingFileStream registration:** `if auto_ok && let (Some(ak), Some(an)) = (aes_key, aes_nonce)`.
 4. Emits `FileHeaderReceived`.
 

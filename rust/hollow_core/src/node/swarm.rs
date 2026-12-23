@@ -11753,6 +11753,12 @@ async fn handle_incoming_request_inner(
                 // -- File transfer receive handlers --
                 Ok(MessageEnvelope::FileHeader { inner }) => {
                     let FileHeaderPayload { fid, name, ext, mime, size, chunks, img, w, h, mid, sid, cid, ts, sig, pk, aes_key, aes_nonce, vthumb, order_us, album, inline_bytes, thumb, voice, author, sha256, meta_dev, blob_pin, msg_ext, held_ref, .. } = *inner;
+                    // Its DMs are dropped (PHANTOM-CHAT GUARD), so its photo makes no chat
+                    // and no alert either.
+                    if sid.is_none() && super::resolver::is_revoked(peer_str) {
+                        hollow_log!("[HOLLOW-REVOKE] Dropped DM file from revoked-but-alive device {peer_str}");
+                        return;
+                    }
                     // Envelope-borne thumb: image blur placeholder or video
                     // poster, size-capped — see accept_header_thumb.
                     let thumb = file_handler::accept_header_thumb(thumb, img, &mime);
@@ -11969,6 +11975,8 @@ async fn handle_incoming_request_inner(
 
                     // Only a DM header inlines bytes (an offline image).
                     let mut inline_done = false;
+                    // The DM this header itself brought, told to the app once its card is.
+                    let mut new_dm: Option<Box<NetworkEvent>> = None;
                     if !already_complete && !card_only && ctx_type == "dm" {
                         if let (Some(b64), Some(ak), Some(an)) =
                             (inline_bytes.as_ref(), aes_key.as_ref(), aes_nonce.as_ref())
@@ -12029,12 +12037,32 @@ async fn handle_incoming_request_inner(
                                             .map(|m| store.dm_message_exists(m))
                                             .unwrap_or(false)
                                     {
-                                        let _ = store.insert_dm(
-                                            master_peer_str, &dm_convo, &sentinel_text, false, ts,
+                                        let inserted = store.insert_dm(
+                                            master_peer_str, &dm_convo, &sentinel_text, from_sibling, ts,
                                             sig.as_deref(), pk.as_deref(),
                                             mid.as_deref(), None, Some(&fid), order_us,
                                             album.as_deref(), crate::storage::messages::RowV4::new(blob_pin.as_deref().map(String::as_str), msg_ext.as_deref()),
-                                        );
+                                        ).is_ok_and(|row| row > 0);
+                                        // No companion DM announces this message, so the
+                                        // header does, for the copy that made the row only: a
+                                        // held row was announced, or read, already. A
+                                        // sibling's is our own words under a waived
+                                        // signature, never news.
+                                        if inserted && !from_sibling {
+                                            new_dm = Some(Box::new(NetworkEvent::MessageReceived {
+                                                from_peer: dm_convo.clone(),
+                                                text: sentinel_text,
+                                                timestamp: ts,
+                                                message_id: mid.clone().unwrap_or_default(),
+                                                reply_to_mid: String::new(),
+                                                link_preview: None,
+                                                signature: sig.clone(),
+                                                public_key: pk.clone(),
+                                                album_id: album.clone().map(Box::new),
+                                                is_own: false,
+                                                duplicate: false,
+                                            }));
+                                        }
                                     }
                                 }
                                 if !auto_ok {
@@ -12172,6 +12200,9 @@ async fn handle_incoming_request_inner(
                         video_thumb: vthumb,
                         thumb_b64: thumb,
                     }).await;
+                    if let Some(dm) = new_dm {
+                        let _ = event_tx.send(*dm).await;
+                    }
                 }
 
                 // -- Vault shard receive handlers --

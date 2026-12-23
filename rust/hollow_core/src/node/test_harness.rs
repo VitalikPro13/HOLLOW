@@ -92175,3 +92175,330 @@ async fn nsfwch_a_hidden_channel_fetches_no_older_history() {
     assert!(!page.rows.is_empty(), "control: shown, its older posts come");
     drop(t);
 }
+
+// b-photo-alert
+
+/// One DM a node told its app of: id, text, album, whether as our own words, whether as a
+/// second copy.
+type PaTold = (String, String, Option<String>, bool, bool);
+
+/// A photo DM from the app itself; an empty `caption` leaves the picture alone.
+async fn pa_send_photo(from: &TestNode, to: &TestNode, dir: &std::path::Path, mid: &str, caption: &str, album: Option<&str>) {
+    let src = dir.join(format!("{mid}.png"));
+    std::fs::write(&src, album_test_png()).unwrap();
+    from.cmd_tx
+        .send(NodeCommand::SendFile(Box::new(super::types::SendFilePayload {
+            peer_id: Some(to.master_id.clone()), server_id: None, channel_id: None,
+            file_path: src.to_str().unwrap().to_string(), message_id: mid.to_string(), message_text: caption.to_string(),
+            vthumb: None, override_width: None, override_height: None, voice: false, poster: None, album: album.map(str::to_owned), read: None,
+        })))
+        .await
+        .unwrap();
+}
+
+/// Every DM `to` told its app of before the text DM `marker` that `from` sends now.
+async fn pa_told(from: &TestNode, to: &mut TestNode, marker: &str) -> Vec<PaTold> {
+    send_dm_burst(from, to, marker, 1).await;
+    let mut told = Vec::new();
+    let last = format!("{marker}-0");
+    assert!(
+        wait_event(to, std::time::Duration::from_secs(20), |ev| {
+            let NetworkEvent::MessageReceived { from_peer, message_id, text, album_id, is_own, duplicate, .. } = ev else { return false };
+            if *message_id == last {
+                return true;
+            }
+            assert_eq!(*from_peer, from.master_id, "{message_id}: told in the person's conversation, never a device's");
+            told.push((message_id.clone(), text.clone(), album_id.as_deref().cloned(), *is_own, *duplicate));
+            false
+        })
+        .await,
+        "premise: the DM behind them arrives"
+    );
+    told
+}
+
+/// A photo's header as an offline photo sends it: bytes inside, signed by `kp` over
+/// `words`, or over the photo's own marker when None. Returns it with that marker and
+/// the caption DM an app would send behind it.
+fn pa_header(kp: &NativeKeypair, to_master: &str, mid: &str, words: Option<&str>) -> (super::types::FileHeaderPayload, String, super::types::MessageEnvelope) {
+    use base64::Engine as _;
+    let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+    let (author, plain, ts) = (kp.peer_id(), format!("photo {mid}").into_bytes(), super::types::now_ms());
+    let sha = super::file_commit::sha256_hex(&plain);
+    let fid = super::file_commit::file_id_for(&super::file_commit::FileCommit {
+        author: &author, mid, size: plain.len() as u64, sha256: &sha, name: "p.png", ext: "png", vthumb: None,
+    });
+    let marker = format!("[file:{fid}]");
+    let text = words.unwrap_or(&marker);
+    let x = super::crypto_handler::SignedExtras { mid: Some(mid), file_id: Some(&fid), order_us: Some(ts * 1000), ..Default::default() };
+    let (sig, pk) = super::crypto_handler::sign_message_versioned(kp, &b64(&kp.public_key_protobuf()), "dm", to_master, &author, ts, &x, text);
+    assert!(sig.is_some(), "the test signs the photo");
+    let sealed = crate::vault::pipeline::aes_encrypt(&plain).expect("seal");
+    let header = serde_json::from_value(serde_json::json!({
+        "fid": fid, "name": "p.png", "ext": "png", "mime": "image/png", "size": plain.len(), "chunks": 0, "img": true,
+        "mid": mid, "ts": ts, "sig": sig, "pk": pk, "order_us": ts * 1000, "author": author, "sha256": sha,
+        "aes_key": hex::encode(sealed.key), "aes_nonce": hex::encode(sealed.nonce), "inline_bytes": b64(&sealed.ciphertext),
+    }))
+    .expect("header");
+    let dm = serde_json::from_value(serde_json::json!({
+        "text": text, "ts": ts, "sig": sig, "pk": pk, "mid": mid, "file_id": fid, "order_us": ts * 1000,
+    }))
+    .expect("dm");
+    (header, marker, super::types::MessageEnvelope::DirectMessage { inner: Box::new(dm) })
+}
+
+async fn pa_send_header(from: &TestNode, to: &TestNode, header: &super::types::FileHeaderPayload) {
+    olm_envelope_as(from, to, super::types::MessageEnvelope::FileHeader { inner: Box::new(header.clone()) }).await;
+}
+
+/// A photo sent while the phone's socket sleeps is told to the app once, as news, with
+/// or without a caption, in an album, and with auto-download off (which holds back only
+/// the bytes). Without a caption no DM follows the photo, and its row lands silently:
+/// a push wake that finds the row stays quiet, so nobody was ever told.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests vs the global resolver
+async fn photo_alert_a_photo_without_a_caption_is_announced_to_a_phone_that_slept() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (mut a, mut b) = friend_pair(&relay, 187, 188).await;
+    dm_read(&a, &mut b, "awake").await;
+    dm_read(&b, &mut a, "back").await;
+    let gate = format!("dm:{}", a.master_id);
+    let mut wrong = Vec::new();
+    for (mid, caption, album, gated) in [
+        ("pa-captioned", "look", None, false),
+        ("pa-bare", "", None, false),
+        ("pa-album", "", Some("9f1c2a34-5b6d-4e7f-8a9b-0c1d2e3f4a5b"), false),
+        ("pa-gated", "", None, true),
+    ] {
+        relay.suspend(&b.device_id);
+        assert!(wait_until(10, async || !a.sees_peer(&b.device_id).await).await, "{mid}: premise, A sees B gone");
+        drain_events(&mut b);
+        if gated {
+            super::file_handler::set_auto_download_conf(169, HashMap::from([(gate.clone(), false)]));
+        }
+        pa_send_photo(&a, &b, global_tmp.path(), mid, caption, album).await;
+        assert!(
+            wait_until(20, async || a.store().get_dm_message_sig_row(mid).is_some()).await,
+            "{mid}: premise, A sent it"
+        );
+        relay.resume(&b.device_id);
+        assert!(wait_until(20, async || b.store().get_dm_message_sig_row(mid).is_some()).await, "{mid}: premise, the row lands");
+        assert!(wait_until(10, async || a.sees_peer(&b.device_id).await).await, "{mid}: premise, B is back");
+        let row = b.store().get_dm_message_sig_row(mid).unwrap();
+        let fid = row.file_id.clone().expect("a photo's row names its file");
+        let words = if caption.is_empty() { format!("[file:{fid}]") } else { caption.to_string() };
+        let told = pa_told(&a, &mut b, &format!("after-{mid}")).await;
+        if told != [(mid.to_string(), words, album.map(str::to_owned), false, false)] {
+            wrong.push((mid, told));
+        }
+        let landed = b.file_meta(&fid).is_some_and(|m| m.completed_at.is_some());
+        assert_eq!(landed, !gated, "{mid}: only the gate holds the bytes back");
+    }
+    super::file_handler::set_auto_download_conf(169, HashMap::new());
+    assert!(wrong.is_empty(), "each photo is told to the app exactly once, as new: {wrong:?}");
+}
+
+/// Only the copy that made the row is news. A header sent again, one whose row a sync
+/// brought first, one the store refuses and one unsigned tell the app nothing; beside a
+/// companion DM the photo still raises one alert, whichever of the two says it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests vs the global resolver
+async fn photo_alert_only_the_copy_that_made_the_row_is_announced() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    // A writes from a device that is not its master, as every fresh install does.
+    let (a_master, a_dev) = (tag_kp(189).peer_id(), tag_kp(199).peer_id());
+    super::resolver::seed_self(&a_master, std::slice::from_ref(&a_dev));
+    let a = spawn_node_with_friends(&relay, 189, 199, &[&tag_kp(190).peer_id()]).await;
+    let mut b = spawn_node_with_friends(&relay, 190, 190, &[&a_master]).await;
+    expect_dm_pair_ready(&relay, &a, &b, 20).await;
+    dm_read(&a, &mut b, "awake").await;
+    let kp = NativeKeypair::from_secret_bytes(&seed_bytes(189));
+    // No bytes land, so every copy reaches the row and none stops at "already on disk".
+    super::file_handler::set_auto_download_conf(169, HashMap::from([(format!("dm:{}", a.master_id), false)]));
+
+    let (twice, twice_words, _) = pa_header(&kp, &b.master_id, "pa-twice", None);
+    pa_send_header(&a, &b, &twice).await;
+    pa_send_header(&a, &b, &twice).await;
+
+    let (synced, synced_words, _) = pa_header(&kp, &b.master_id, "pa-synced", None);
+    b.store()
+        .insert_dm(
+            &b.master_id, &a.master_id, &synced_words, false, synced.ts, synced.sig.as_deref(), synced.pk.as_deref(),
+            Some("pa-synced"), None, Some(&synced.fid), synced.order_us, None, crate::storage::messages::RowV4::NONE,
+        )
+        .expect("the row a sync brought");
+    pa_send_header(&a, &b, &synced).await;
+
+    // A channel post holds the id, so the store refuses the row.
+    b.store()
+        .insert_channel_message("srv", "ch", &a.master_id, "post", false, 1_000, None, None, Some("pa-taken"), None, None, None, None, crate::storage::messages::RowV4::NONE)
+        .expect("the channel post");
+    let (taken, ..) = pa_header(&kp, &b.master_id, "pa-taken", None);
+    pa_send_header(&a, &b, &taken).await;
+
+    let (mut unsigned, ..) = pa_header(&kp, &b.master_id, "pa-unsigned", None);
+    (unsigned.sig, unsigned.pk) = (None, None);
+    pa_send_header(&a, &b, &unsigned).await;
+
+    // As an app sends a captioned photo: the header signs the caption, the DM follows.
+    let (captioned, _, caption) = pa_header(&kp, &b.master_id, "pa-words", Some("look at this"));
+    pa_send_header(&a, &b, &captioned).await;
+    olm_envelope_as(&a, &b, caption).await;
+
+    let (both, both_words, companion) = pa_header(&kp, &b.master_id, "pa-both", None);
+    pa_send_header(&a, &b, &both).await;
+    olm_envelope_as(&a, &b, companion).await;
+
+    let told = pa_told(&a, &mut b, "after-copies").await;
+    super::file_handler::set_auto_download_conf(169, HashMap::new());
+    assert!(b.store().get_dm_message_sig_row("pa-unsigned").is_none(), "an unsigned photo builds no row");
+    let new = |mid: &str, text: &str| (mid.to_string(), text.to_string(), None, false, false);
+    assert_eq!(
+        told,
+        [
+            new("pa-twice", &twice_words),
+            new("pa-words", "look at this"),
+            new("pa-both", &both_words),
+            // The companion found the row: an open chat may redraw, nobody is alerted.
+            ("pa-both".to_string(), both_words.clone(), None, false, true),
+        ],
+        "one alert a photo, and only for the copy that made its row"
+    );
+}
+
+/// A blocked person's photo is dropped whole: no row, and the app hears nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests vs the global resolver
+async fn photo_alert_a_blocked_senders_photo_is_never_announced() {
+    let _g = test_guard();
+    super::blocklist::clear_for_test();
+    let _block_guard = BlocklistClearGuard;
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    relay.start_wiretap();
+    let kp = NativeKeypair::from_secret_bytes(&seed_bytes(191));
+    relay.set_recording(&kp.peer_id(), true);
+    let (a, mut b) = friend_pair(&relay, 191, 192).await;
+    dm_read(&a, &mut b, "awake").await;
+
+    super::blocklist::block(&a.master_id);
+    let sent = olm_frames_for(&relay, &a.device_id, &b).len();
+    let (blocked, ..) = pa_header(&kp, &b.master_id, "pa-blocked", None);
+    pa_send_header(&a, &b, &blocked).await;
+    assert!(wait_until(10, async || olm_frames_for(&relay, &a.device_id, &b).len() > sent).await, "premise: it reached B");
+    let told = seen_before_flush(&relay, &mut b, |ev| matches!(ev, NetworkEvent::MessageReceived { .. })).await;
+    assert!(!told, "a blocked person's photo alerted");
+    assert!(b.store().get_dm_message_sig_row("pa-blocked").is_none(), "a blocked person's photo was kept");
+
+    super::blocklist::unblock(&a.master_id);
+    let (after, words, _) = pa_header(&kp, &b.master_id, "pa-unblocked", None);
+    pa_send_header(&a, &b, &after).await;
+    assert_eq!(
+        pa_told(&a, &mut b, "after-unblock").await,
+        [("pa-unblocked".to_string(), words, None, false, false)],
+        "control: the same photo from someone not blocked is announced"
+    );
+}
+
+/// A sibling's copy of a photo we sent is our own message: filed as ours, never told to
+/// the app as news.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests vs the global resolver
+async fn photo_alert_a_siblings_photo_is_ours_and_no_news() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let friend = tag_kp(196).peer_id();
+    super::resolver::seed_self(&tag_kp(193).peer_id(), &[tag_kp(194).peer_id(), tag_kp(195).peer_id()]);
+    let mut b = spawn_node_with_friends(&relay, 193, 194, &[&friend]).await;
+    let c = spawn_node_with_friends(&relay, 193, 195, &[&friend]).await;
+    expect_siblings_ready(&relay, &b, &c, 20).await;
+    drain_events(&mut b);
+
+    let (own, ..) = pa_header(&NativeKeypair::from_secret_bytes(&seed_bytes(193)), &b.master_id, "pa-sibling", None);
+    pa_send_header(&c, &b, &own).await;
+    let mut news = false;
+    assert!(
+        wait_event(&mut b, std::time::Duration::from_secs(15), |ev| {
+            news |= matches!(ev, NetworkEvent::MessageReceived { .. });
+            matches!(ev, NetworkEvent::FileHeaderReceived { message_id, .. } if message_id == "pa-sibling")
+        })
+        .await,
+        "premise: the sibling's photo arrives"
+    );
+    news |= seen_before_flush(&relay, &mut b, |ev| matches!(ev, NetworkEvent::MessageReceived { .. })).await;
+    assert!(!news, "our own photo was announced to us");
+    assert_eq!(b.store().get_dm_message_is_mine("pa-sibling"), Some(true), "our own photo is filed as ours");
+}
+
+/// A photo the push fetch read while the app slept already had its banner: the app that
+/// comes back and hears the same frame says nothing more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests vs the global resolver
+async fn photo_alert_a_photo_the_push_fetch_read_is_not_announced_again() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    relay.start_wiretap();
+    for tag in [197, 198] {
+        relay.set_recording(&tag_kp(tag).peer_id(), true);
+    }
+    let (mut a, mut b) = friend_pair(&relay, 197, 198).await;
+    dm_read(&a, &mut b, "awake").await;
+    dm_read(&b, &mut a, "back").await;
+
+    relay.suspend(&b.device_id);
+    assert!(wait_until(10, async || !a.sees_peer(&b.device_id).await).await, "premise: A sees B gone");
+    let mut fetch = push_fetch_of(&b);
+    let since = olm_frames_for(&relay, &a.device_id, &b).len();
+    pa_send_photo(&a, &b, global_tmp.path(), "pa-fetched", "", None).await;
+    assert!(wait_until(20, async || olm_frames_for(&relay, &a.device_id, &b).len() > since).await, "premise: A sent it");
+    assert!(push_fetch_reads(&relay, &a, &b, &mut fetch, since).await >= 1, "premise: the push fetch reads the photo");
+    drop(fetch);
+    assert!(b.store().get_dm_message_sig_row("pa-fetched").is_some(), "premise: the push fetch files the photo");
+    drain_events(&mut b);
+    relay.resume(&b.device_id);
+    assert!(wait_until(10, async || a.sees_peer(&b.device_id).await).await, "premise: B is back");
+    assert_eq!(pa_told(&a, &mut b, "after-fetch").await, [], "the photo was announced twice");
+}
+
+/// A device its owner removed files no photo here and raises no alert, as its
+/// text DMs already do not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests vs the global resolver
+async fn photo_alert_a_removed_devices_photo_tells_nothing() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (a_master, a_dev) = (tag_kp(189).peer_id(), tag_kp(199).peer_id());
+    super::resolver::seed_self(&a_master, std::slice::from_ref(&a_dev));
+    let a = spawn_node_with_friends(&relay, 189, 199, &[&tag_kp(190).peer_id()]).await;
+    let mut b = spawn_node_with_friends(&relay, 190, 190, &[&a_master]).await;
+    expect_dm_pair_ready(&relay, &a, &b, 20).await;
+    dm_read(&a, &mut b, "awake").await;
+
+    super::resolver::mark_revoked(std::slice::from_ref(&a_dev));
+    let dev_kp = tag_kp(199);
+    let (_, _, text) = pa_header(&dev_kp, &b.master_id, "rv-text", None);
+    olm_envelope_as(&a, &b, text).await;
+    let (photo, ..) = pa_header(&dev_kp, &b.master_id, "rv-photo", None);
+    pa_send_header(&a, &b, &photo).await;
+    let mut told = Vec::new();
+    wait_event(&mut b, std::time::Duration::from_secs(6), |ev| {
+        if let NetworkEvent::MessageReceived { from_peer, message_id, .. } = ev { told.push((from_peer.clone(), message_id.clone())); }
+        false
+    }).await;
+    let rows = (b.store().dm_message_exists("rv-text"), b.store().dm_message_exists("rv-photo"));
+    super::resolver::unmark_revoked(std::slice::from_ref(&a_dev));
+    assert_eq!((rows, told), ((false, false), vec![]), "(text row, photo row), told");
+}
