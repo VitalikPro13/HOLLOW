@@ -813,8 +813,12 @@ fn to_ffi_event(event: node::NetworkEvent) -> NetworkEvent {
         node::NetworkEvent::SessionEstablished { peer_id } => {
             hollow_log!("[HOLLOW] Session established: {peer_id}");
         }
-        node::NetworkEvent::MessageReceived { from_peer, .. } => {
+        node::NetworkEvent::MessageReceived { from_peer, is_own, duplicate, .. } => {
             hollow_log!("[HOLLOW] Message received from: {from_peer}");
+            // Only these does Dart post a banner for.
+            if !is_own && !duplicate {
+                node::live_dm::note(&node::resolver::resolve(from_peer), node::types::now_ms());
+            }
         }
         node::NetworkEvent::ChannelMessageReceived { server_id, channel_id, from_peer, .. } => {
             hollow_log!("[HOLLOW] Channel message from {from_peer} in {channel_id} ({server_id})");
@@ -2941,6 +2945,13 @@ pub fn nudge_live_dm_fetch(sender_peer_id: String) -> Result<bool, String> {
     Ok(true)
 }
 
+/// Whether the live node handed the app a new DM of `peer_id` in the last `within_ms`: its
+/// banner is then the app's to post, and a push wake posts none.
+#[frb(sync)]
+pub fn dm_landed_live_within(peer_id: String, within_ms: i64) -> bool {
+    node::live_dm::landed_within(&node::resolver::resolve(&peer_id), within_ms, node::types::now_ms())
+}
+
 /// Channel-wake sibling of [`nudge_live_dm_fetch`]: ask the LIVE full node to
 /// (re)join the server room for a channel push so the relay replays its buffered
 /// ciphertext. Returns Ok(false) when no node runs.
@@ -4780,6 +4791,21 @@ mod link_preview_ffi_tests {
             })
             .collect();
         node::NetworkEvent::ChannelOlderPage(Box::new(PeekPage { server_id: "s".into(), channel_id: "c".into(), request: 1, dir: PeekDir::Older, rows, next: None, end: PeekEnd::More, missing: Vec::new() }))
+    }
+
+    /// A push wake stays silent only for a DM Dart was told is new: not for our own echo, nor
+    /// for one a catch-up page had stored without a word.
+    #[test]
+    fn p2_only_a_new_dm_of_the_friend_counts_as_landed() {
+        let dm = |from: &str, is_own: bool, duplicate: bool| node::NetworkEvent::MessageReceived {
+            from_peer: from.into(), text: "x".into(), timestamp: 1, message_id: "m".into(), reply_to_mid: String::new(), link_preview: None,
+            signature: None, public_key: None, album_id: None, is_own, duplicate,
+        };
+        for (from, is_own, duplicate, landed) in [("p2-new", false, false, true), ("p2-own", true, false, false), ("p2-dup", false, true, false)] {
+            assert!(!dm_landed_live_within(from.into(), 60_000), "premise");
+            to_ffi_event(dm(from, is_own, duplicate));
+            assert_eq!(dm_landed_live_within(from.into(), 60_000), landed, "{from}");
+        }
     }
 
     /// T5: a peeked card's thumb crosses to Dart through the same conversion.

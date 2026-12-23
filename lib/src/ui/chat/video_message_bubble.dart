@@ -189,10 +189,14 @@ class _VideoMessageBubbleState extends ConsumerState<VideoMessageBubble> {
   }
 
   Future<void> _maybeExtractLocalThumb() async {
-    if (_thumbExtractStarted) return;
     if (_vthumb != null) return;
     final videoPath = _resolveVideoPath();
-    if (videoPath == null) return;
+    if (videoPath == null) {
+      // Gone from this device: bytes that land anew get a try of their own.
+      _thumbExtractStarted = false;
+      return;
+    }
+    if (_thumbExtractStarted) return;
 
     final cached = VideoThumbnailService.cachedThumbFor(videoPath);
     if (cached != null) {

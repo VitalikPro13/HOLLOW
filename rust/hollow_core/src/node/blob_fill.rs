@@ -55,6 +55,8 @@ pub(crate) enum NoPlan {
     Legacy,
     NoRef,
     Dead,
+    /// Our own post, and no storage node of ours is set.
+    NoOwnNode,
     NoNode,
     NeedsAccept,
     Changed,
@@ -174,7 +176,7 @@ pub(crate) fn target_for(
     r: &BlobRef,
 ) -> Result<NodeTarget, NoPlan> {
     if author == local_master {
-        let addr = super::node_offer::own_node(store, local_master).ok_or(NoPlan::NoNode)?;
+        let addr = super::node_offer::own_node(store, local_master).ok_or(NoPlan::NoOwnNode)?;
         let hinted = addr.node_id().is_some_and(|id| r.nodes.contains(&id));
         return if hinted { Ok(NodeTarget { addr, own: true }) } else { Err(NoPlan::NoNode) };
     }
@@ -1047,7 +1049,7 @@ fn complete_locked(ctx: &FillCtx, p: &Plan) -> Result<PathBuf, Outcome> {
     let final_path = super::file_transfer::final_file_path(&p.fid, &p.ext);
     super::at_rest::rename(&p.partial, &final_path).map_err(|_| Outcome::Local)?;
     with(|b| b.partials.remove(&p.partial));
-    let _ = s.mark_file_complete(&p.fid, &final_path.to_string_lossy());
+    let _ = super::blob_ref::complete_proven(&s, &p.fid, &final_path.to_string_lossy(), &p.tag);
     #[cfg(test)]
     run_after_mark_hook(&s);
     // A hide that landed while we hashed found no bytes to unlink: the ref no longer binds.
@@ -1057,8 +1059,6 @@ fn complete_locked(ctx: &FillCtx, p: &Plan) -> Result<PathBuf, Outcome> {
         super::blob_stream::revoke_file(&p.fid);
         return Err(Outcome::Stopped);
     }
-    // These bytes hash to the file id, so a ref a friend lent us is as good as our own now.
-    let _ = s.prove_lent_blob(&p.fid);
     Ok(final_path)
 }
 

@@ -10,7 +10,11 @@ import 'package:hollow/src/theme/hollow_spacing.dart';
 import 'package:hollow/src/theme/hollow_theme.dart';
 import 'package:hollow/src/theme/hollow_typography.dart';
 import 'package:hollow/src/ui/components/hollow_button.dart';
+import 'package:hollow/src/ui/components/hollow_dialog.dart'
+    show HollowDialogSurface;
 import 'package:hollow/src/ui/components/hollow_toast.dart';
+import 'package:hollow/src/ui/media/fullscreen_media_chrome.dart'
+    show isMobileMediaPlatform;
 import 'package:hollow/src/ui/mobile/tabs/mobile_settings_tab.dart'
     show openMobileSettingsPage;
 import 'package:hollow/src/ui/storage_node/storage_node_copy.dart';
@@ -99,6 +103,16 @@ VoidCallback? openNodeSettingFrom(WidgetRef ref, String peerId,
   return () => openSettings(read,
       category: SettingsCategory.security,
       target: SettingsTarget.whoMayUseMyNode);
+}
+
+/// Settings > Storage node: the desktop's pane, or the phone's page over the chat.
+void openStorageNodeSettings(BuildContext context, WidgetRef ref) {
+  // Where the shell is the phone's (a narrow desktop window too).
+  if (isMobileMediaPlatform || HollowDialogSurface.isCompact(context)) {
+    openMobileSettingsPage(context, SettingsCategory.storageNode);
+  } else {
+    openSettings(ref.read, category: SettingsCategory.storageNode);
+  }
 }
 
 /// The node-link actions.

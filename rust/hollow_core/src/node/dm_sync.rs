@@ -146,9 +146,10 @@ pub(crate) fn dm_sync_request(store: &MessageStore, asks: &mut impl Book, device
 
 /// The message ids of the large posts held here without the storage-node ref their author
 /// pinned, that a device could give us: our own devices any (a friend's word included, which
-/// theirs replaces), the friend `partner` only for our own posts to them, once. Whether we count
-/// the device is judged when its answer lands, not here: a sibling just met is asked before its
-/// roster reaches us.
+/// theirs replaces), the friend `partner` only for our own posts to them, until they handed one
+/// back that names our node (one that does not is never tried: they may have a better one).
+/// Whether we count the device is judged when its answer lands, not here: a sibling just met is
+/// asked before its roster reaches us.
 fn posts_without_ref(store: &MessageStore, partner: Option<&str>) -> Vec<String> {
     let lacking = match store.dm_posts_without_ref(super::file_transfer::DEFAULT_MAX_FILE_SIZE, REFS_READ_MAX) {
         Ok(lacking) => lacking,
@@ -157,9 +158,15 @@ fn posts_without_ref(store: &MessageStore, partner: Option<&str>) -> Vec<String>
             return Vec::new();
         }
     };
+    let mut ours: Option<Option<String>> = None;
+    let mut led_elsewhere = |m: &crate::storage::messages::MissingRef| {
+        let ours = ours.get_or_insert_with(|| super::node_offer::own_node(store, &m.author).and_then(|n| n.node_id()));
+        ours.as_deref().is_some_and(|id| !super::blob_ref::held_names_node(store, &m.fid, id))
+    };
     lacking
         .into_iter()
-        .filter(|m| partner.is_none_or(|p| m.mine && !m.lent && m.convo == p) && !super::blocklist::is_blocked(&m.convo))
+        .filter(|m| !super::blocklist::is_blocked(&m.convo))
+        .filter(|m| partner.is_none_or(|p| m.mine && m.convo == p && !m.lent_failed && (!m.lent || led_elsewhere(m))))
         .map(|m| m.mid)
         .collect()
 }

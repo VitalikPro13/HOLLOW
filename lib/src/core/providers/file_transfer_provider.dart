@@ -64,6 +64,10 @@ class FileAvailabilityState {
   static const String nodeChanged = 'node_changed';
   static const String ownNodeChanged = 'own_node_changed';
 
+  /// Our own post lies on a storage node, and none is set on this identity now
+  /// (after a restore from the recovery phrase, say).
+  static const String ownNodeUnset = 'own_node_unset';
+
   /// Only the author's node holds it and we have not accepted their offer.
   static const String nodeOffer = 'node_offer';
 

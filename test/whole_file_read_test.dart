@@ -141,6 +141,18 @@ void main() {
     });
   });
 
+  test('a poster that failed is tried again on the same video downloaded anew',
+      () async {
+    final path = stored('again.mp4', 1000);
+    expect(await VideoThumbnailService.ensureCachedThumb(path), isNull);
+    expect(reads, hasLength(1));
+    File(path).deleteSync();
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(stored('again.mp4', 1000), path);
+    expect(await VideoThumbnailService.ensureCachedThumb(path), isNull);
+    expect(reads, hasLength(2));
+  });
+
   test('a cached poster cleared from disk is cut again', () async {
     const channel = MethodChannel(VideoThumbnailService.nativeChannelName);
     final messenger =

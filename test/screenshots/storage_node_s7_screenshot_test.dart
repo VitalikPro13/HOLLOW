@@ -271,9 +271,14 @@ void main() {
   testWidgets('receiver lines', (tester) async {
     await pump(
         tester,
-        const Size(720, 200),
+        const Size(720, 340),
         grid([
-          for (final label in ['10 node pending', '11 own node pending'])
+          for (final label in [
+            '10 node pending',
+            '11 own node pending',
+            '12 our node waits for a friend',
+            '13 our node is not set',
+          ])
             (
               label,
               FileAttachmentWidget(
@@ -294,7 +299,11 @@ void main() {
       ..onFileAvailability(
           'r10 node pending', FileAvailabilityState.nodePending, _friend)
       ..onFileAvailability(
-          'r11 own node pending', FileAvailabilityState.ownNodePending, '');
+          'r11 own node pending', FileAvailabilityState.ownNodePending, '')
+      ..onFileAvailability('r12 our node waits for a friend',
+          FileAvailabilityState.waiting, _friend)
+      ..onFileAvailability('r13 our node is not set',
+          FileAvailabilityState.ownNodeUnset, _friend);
     await settle(tester);
     await capture(tester, 'receiver_lines');
   });

@@ -2922,16 +2922,20 @@ async fn request_file_inner(
     // this path (the same inline-open pattern the FileRequest responder uses),
     // and cached in the ask entry from here on. A storage-node leg (S6) is read
     // in the same lease; the heavy planning runs in the fill task.
-    let (meta, node_only, has_ref, post_ms) = crate::storage::MessageStore::lease(db_path, db_passphrase)
+    let our_node_gen = super::blob_fill::node_gen(local_peer);
+    let (meta, node_only, has_ref, post_ms, unset) = crate::storage::MessageStore::lease(db_path, db_passphrase)
         .ok()
         .map(|store| {
             let meta = store.get_file_metadata(&file_id).ok().flatten();
             let post_ms = meta.as_ref().and_then(|m| m.message_id.as_deref()).and_then(|mid| store.dm_post_time_ms(mid));
+            let unset = meta.as_ref().is_some_and(|m| super::blob_ref::wants_own_node(&store, local_peer, m));
             (
                 meta,
                 super::blob_ref::node_only(&store, &file_id),
                 super::blob_ref::bound_blob(&store, local_peer, &file_id).is_some(),
                 post_ms,
+                // Read before the store: a node set meanwhile moves it, and the ask goes again.
+                unset.then_some(our_node_gen),
             )
         })
         .unwrap_or_default();
@@ -2945,6 +2949,8 @@ async fn request_file_inner(
             explicit,
             own: author == local_peer,
             young_until: super::file_asks::young_until(m.created_at, post_ms, super::types::now_ms()),
+            large: m.size_bytes > super::file_transfer::DEFAULT_MAX_FILE_SIZE,
+            unset,
             fill: super::blob_fill::FillCtx {
                 local_master: local_peer.to_string(),
                 device: device_peer_id.to_string(),

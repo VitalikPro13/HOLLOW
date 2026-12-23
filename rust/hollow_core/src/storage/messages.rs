@@ -1120,7 +1120,15 @@ pub(crate) struct BlobBind<'a> {
     pub from_author: bool,
     /// The friend handing us back the ref of a post of ours (R-SN-27): it binds only to our
     /// own row in the conversation with exactly them, and as LENT.
-    pub lender: Option<&'a str>,
+    pub lender: Option<Lender<'a>>,
+}
+
+/// See [`BlobBind::lender`].
+#[derive(Clone, Copy)]
+pub(crate) struct Lender<'a> {
+    pub master: &'a str,
+    /// The unproven lent ref this one may take the place of, as stored; nothing else gives way.
+    pub over: Option<&'a str>,
 }
 
 /// `files.blob_lent`: the held ref is a friend's word no fetch has proven, so a ref from one of
@@ -1156,8 +1164,44 @@ pub(crate) struct MissingRef {
     pub mid: String,
     pub convo: String,
     pub mine: bool,
-    /// A friend's word was taken already (held unproven, or failed): only our own devices help.
+    pub fid: String,
+    /// The card's owner as stored.
+    pub author: String,
+    /// A friend's word is held unproven.
     pub lent: bool,
+    /// A friend's word failed: only our own devices help.
+    pub lent_failed: bool,
+}
+
+/// [`MessageStore::dm_posts_without_ref`]'s query: `?1` size over, `?2` limit.
+pub(crate) fn dm_posts_without_ref_sql() -> String {
+    format!(
+        "SELECT m.message_id, m.peer_id, m.is_mine, f.file_id, f.sender_id, f.blob_lent
+           FROM files f JOIN messages m ON m.message_id = f.message_id AND m.file_id = f.file_id
+          WHERE f.context_type = 'dm' AND f.size_bytes > ?1 AND f.completed_at IS NULL
+            AND (f.blob_json IS NULL OR f.blob_lent = {BLOB_LENT})
+            AND f.blob_dead IS NULL AND f.expired_at IS NULL
+            AND m.blob_pin IS NOT NULL AND m.hidden_at IS NULL
+          ORDER BY m.timestamp DESC, m.message_id DESC LIMIT ?2"
+    )
+}
+
+/// `fid`'s row holds its bytes, at `disk_path`.
+fn mark_complete_row(conn: &Connection, fid: &str, disk_path: &str) -> Result<(), String> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64;
+    // Bytes that landed again are no longer the budget's; their length on disk is
+    // what the budget counts (S10).
+    let disk_bytes = std::fs::metadata(disk_path).ok().map(|m| m.len() as i64);
+    conn.execute(
+        "UPDATE files SET completed_at = ?1, disk_path = ?2, evicted_at = NULL, disk_bytes = ?4
+         WHERE file_id = ?3",
+        params![now, disk_path, fid, disk_bytes],
+    )
+    .map(|_| ())
+    .map_err(|e| format!("Failed to mark file complete: {e}"))
 }
 
 /// `fid`'s ref and placement job go and no ref binds again.
@@ -2370,6 +2414,10 @@ impl MessageStore {
              "CREATE INDEX IF NOT EXISTS idx_files_message ON files (message_id)"),
             ("files context index",
              "CREATE INDEX IF NOT EXISTS idx_files_context ON files (context_type, context_id)"),
+            // `dm_posts_without_ref`: a row leaves it as its bytes land, so it stays small.
+            ("files DM unfetched index",
+             "CREATE INDEX IF NOT EXISTS idx_files_dm_unfetched ON files (context_type, size_bytes)
+              WHERE context_type = 'dm' AND completed_at IS NULL"),
         ];
         for (what, sql) in PHASE35_SCHEMA {
             if what.is_empty() {
@@ -11465,19 +11513,24 @@ impl MessageStore {
     /// only for the DM card of `fid` whose committed mid, author and size it names, never over
     /// a held or dead ref or an expired file, and only when the author's own v4 row for that mid
     /// (not hidden) pins exactly this ref, or, before any row exists, when the author supplies it.
-    /// A ref with a `lender` binds only over nothing, once, to our own row in the conversation
-    /// with them; anyone else's also takes the place of a lent one no fetch has proven.
+    /// A ref with a `lender` binds only to our own row in the conversation with them, over
+    /// nothing or over exactly the unproven lent ref it names; anyone else's takes the place of
+    /// any lent one no fetch has proven.
     pub(crate) fn set_file_blob(&self, b: &BlobBind<'_>) -> Result<bool, String> {
         let slot = match b.lender {
-            None => format!("blob_lent = NULL WHERE {SET_FILE_BLOB_RULE} AND (blob_json IS NULL OR blob_lent = {BLOB_LENT}) AND ?9 IS NULL"),
+            None => format!("blob_lent = NULL WHERE {SET_FILE_BLOB_RULE} AND (blob_json IS NULL OR blob_lent = {BLOB_LENT}) AND ?9 IS NULL AND ?10 IS NULL"),
             Some(_) => format!(
-                "blob_lent = {BLOB_LENT} WHERE {SET_FILE_BLOB_RULE} AND blob_json IS NULL AND blob_lent IS NULL
+                "blob_lent = {BLOB_LENT} WHERE {SET_FILE_BLOB_RULE}
+                    AND ((blob_json IS NULL AND blob_lent IS NULL) OR (blob_lent = {BLOB_LENT} AND blob_json = ?10))
                     AND EXISTS (SELECT 1 FROM messages m WHERE m.message_id = ?4 AND m.is_mine = 1 AND m.peer_id = ?9)"
             ),
         };
         let n = self.conn.execute(
             &format!("UPDATE files SET blob_json = ?1, {slot}"),
-            params![b.json, b.fid, b.size as i64, b.mid, b.author, b.pin, b.local_master, b.from_author as i64, b.lender],
+            params![
+                b.json, b.fid, b.size as i64, b.mid, b.author, b.pin, b.local_master, b.from_author as i64,
+                b.lender.map(|l| l.master), b.lender.and_then(|l| l.over)
+            ],
         ).map_err(|e| format!("Failed to set blob ref: {e}"))?;
         Ok(n > 0)
     }
@@ -11491,32 +11544,59 @@ impl MessageStore {
             == Some(BLOB_LENT)
     }
 
-    /// `fid`'s bytes came through its lent ref and hash to the file id: the ref is proven.
-    pub(crate) fn prove_lent_blob(&self, fid: &str) -> Result<(), String> {
+    /// `fid`'s bytes came through a blob ref and hash to the file id: the file is complete and,
+    /// when the lent ref held is the one `used`, that ref is proven. One transaction: a crash
+    /// between the two would leave a good ref lent for ever, as a complete file is not fetched again.
+    pub(crate) fn complete_from_blob(&self, fid: &str, disk_path: &str, used: impl FnOnce(&str) -> bool) -> Result<(), String> {
+        let rearmed = self.placement_rearm_local(fid);
+        in_write_tx(&self.conn, |conn| {
+            mark_complete_row(conn, fid, disk_path)?;
+            let lent: Option<zeroize::Zeroizing<String>> = conn
+                .query_row(
+                    &format!("SELECT blob_json FROM files WHERE file_id = ?1 AND blob_lent = {BLOB_LENT} AND blob_json IS NOT NULL"),
+                    params![fid],
+                    |r| r.get(0).map(zeroize::Zeroizing::new),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if lent.is_some_and(|json| used(&json)) {
+                conn.execute("UPDATE files SET blob_lent = NULL WHERE file_id = ?1", params![fid]).map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        })
+        .map_err(|e| format!("Failed to complete a file from its blob: {e}"))?;
+        if rearmed {
+            crate::node::blob_place::wake_all();
+        }
+        media_budget::note_completion();
+        Ok(())
+    }
+
+    /// Whether our own DM post `mid` (not hidden) pins a storage-node blob.
+    pub(crate) fn own_post_pins_blob(&self, mid: &str) -> bool {
         self.conn
-            .execute(&format!("UPDATE files SET blob_lent = NULL WHERE file_id = ?1 AND blob_lent = {BLOB_LENT}"), params![fid])
-            .map(|_| ())
-            .map_err(|e| format!("Failed to prove a lent blob ref: {e}"))
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM messages WHERE message_id = ?1 AND is_mine = 1 AND blob_pin IS NOT NULL AND hidden_at IS NULL)",
+                params![mid],
+                |r| r.get(0),
+            )
+            .unwrap_or(false)
     }
 
     /// Our DM file posts and their partners' held here over `over` bytes whose author pinned a
-    /// storage-node blob while this device holds neither the bytes nor a ref it can trust, as
-    /// (message id, conversation, ours, a lent ref is held or failed), newest first.
+    /// storage-node blob while this device holds neither the bytes nor a ref it can trust, newest
+    /// first. Asked at every connect, once per device: `idx_files_dm_unfetched` keeps it off the
+    /// cards (each up to tens of KB of thumbnail).
     pub(crate) fn dm_posts_without_ref(&self, over: u64, limit: usize) -> Result<Vec<MissingRef>, String> {
         let err = |e: rusqlite::Error| format!("dm_posts_without_ref: {e}");
-        let mut st = self
-            .conn
-            .prepare_cached(&format!(
-                "SELECT m.message_id, m.peer_id, m.is_mine, f.blob_lent IS NOT NULL
-                   FROM files f JOIN messages m ON m.message_id = f.message_id AND m.file_id = f.file_id
-                  WHERE f.context_type = 'dm' AND f.size_bytes > ?1 AND f.completed_at IS NULL
-                    AND (f.blob_json IS NULL OR f.blob_lent = {BLOB_LENT})
-                    AND f.blob_dead IS NULL AND f.expired_at IS NULL
-                    AND m.blob_pin IS NOT NULL AND m.hidden_at IS NULL
-                  ORDER BY m.timestamp DESC, m.message_id DESC LIMIT ?2"
-            ))
-            .map_err(err)?;
-        st.query_map(params![over as i64, limit as i64], |r| Ok(MissingRef { mid: r.get(0)?, convo: r.get(1)?, mine: r.get(2)?, lent: r.get(3)? }))
+        let mut st = self.conn.prepare_cached(&dm_posts_without_ref_sql()).map_err(err)?;
+        st.query_map(params![over as i64, limit as i64], |r| {
+            let lent: Option<i64> = r.get(5)?;
+            Ok(MissingRef {
+                mid: r.get(0)?, convo: r.get(1)?, mine: r.get(2)?, fid: r.get(3)?, author: r.get(4)?,
+                lent: lent == Some(BLOB_LENT), lent_failed: lent == Some(BLOB_LENT_FAILED),
+            })
+        })
             .map_err(err)?
             .collect::<Result<_, _>>()
             .map_err(err)
@@ -11653,24 +11733,11 @@ impl MessageStore {
         file_id: &str,
         disk_path: &str,
     ) -> Result<(), String> {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as i64;
-        // Bytes that landed again are no longer the budget's; their length on disk is
-        // what the budget counts (S10).
-        let disk_bytes = std::fs::metadata(disk_path).ok().map(|m| m.len() as i64);
         // Our own file's bytes are back: a job that failed for want of them goes again (F6).
         if self.placement_rearm_local(file_id) {
             crate::node::blob_place::wake_all();
         }
-        self.conn
-            .execute(
-                "UPDATE files SET completed_at = ?1, disk_path = ?2, evicted_at = NULL, disk_bytes = ?4
-                 WHERE file_id = ?3",
-                params![now, disk_path, file_id, disk_bytes],
-            )
-            .map_err(|e| format!("Failed to mark file complete: {e}"))?;
+        mark_complete_row(&self.conn, file_id, disk_path)?;
         media_budget::note_completion();
         Ok(())
     }

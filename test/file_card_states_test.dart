@@ -7,10 +7,14 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:hollow/src/core/models/file_attachment.dart';
 import 'package:hollow/src/core/providers/file_transfer_provider.dart';
 import 'package:hollow/src/core/providers/profile_provider.dart';
+import 'package:hollow/src/core/providers/settings_place_provider.dart';
 import 'package:hollow/src/theme/hollow_theme_data.dart';
 import 'package:hollow/src/ui/chat/file_attachment_widget.dart';
 import 'package:hollow/src/ui/chat/file_card_status.dart';
 import 'package:hollow/src/ui/chat/message_action_bar.dart';
+import 'package:hollow/src/ui/media/fullscreen_media_chrome.dart'
+    show debugMobileMediaPlatform;
+import 'package:hollow/src/ui/storage_node/storage_node_settings.dart';
 
 import 'helpers/test_app.dart';
 
@@ -617,6 +621,49 @@ void main() {
       handle.dispose();
     });
 
+    testWidgets('our storage node is not set: a tap on a phone opens its page',
+        (tester) async {
+      debugMobileMediaPlatform = true;
+      addTearDown(() => debugMobileMediaPlatform = null);
+      await pumpCard(
+        tester,
+        row: transfer(
+          availability: const FileAvailabilityState(
+              state: FileAvailabilityState.ownNodeUnset, peerId: holder),
+        ),
+      );
+      final container =
+          ProviderScope.containerOf(tester.element(find.text('report.pdf')));
+      await tester.tap(find.bySemanticsLabel('Open settings to download report.pdf'));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      expect(find.byType(StorageNodeSettingsPage), findsOneWidget);
+      expect(container.read(settingsTabOpenProvider), isFalse,
+          reason: 'the desktop pane is not in the phone shell');
+    });
+
+    testWidgets(
+        'our storage node is not set: a tap opens Settings at it', (tester) async {
+      final handle = tester.ensureSemantics();
+      await pumpCard(
+        tester,
+        row: transfer(
+          availability: const FileAvailabilityState(
+              state: FileAvailabilityState.ownNodeUnset, peerId: holder),
+        ),
+      );
+      expect(find.text('Connect your storage node to download this file.'),
+          findsOneWidget);
+      final container =
+          ProviderScope.containerOf(tester.element(find.text('report.pdf')));
+      expect(container.read(settingsTabOpenProvider), isFalse);
+      await tester.tap(find.bySemanticsLabel('Open settings to download report.pdf'));
+      await tester.pump();
+      expect(container.read(settingsTabOpenProvider), isTrue);
+      expect(container.read(settingsCategoryProvider),
+          SettingsCategory.storageNode);
+      handle.dispose();
+    });
   });
 
   group('S6 storage node states', () {
@@ -639,6 +686,7 @@ void main() {
       ('own_node_unreachable', FileCardControl.retry, "Your storage node isn't answering", FileBarAction.tryAgain),
       ('node_changed', FileCardControl.none, "probe-a's storage node has a new key. Hollow stopped downloading from it.", FileBarAction.none),
       ('own_node_changed', FileCardControl.none, 'Your storage node has a new key. Check it in Settings.', FileBarAction.none),
+      ('own_node_unset', FileCardControl.nodeSettings, 'Connect your storage node to download this file.', FileBarAction.tryAgain),
       ('node_offer', FileCardControl.none, "This file is on probe-a's storage node. To download it, accept their storage offer.", FileBarAction.none),
       ('broken', FileCardControl.none, "This file is damaged, so Hollow won't download it", FileBarAction.none),
       ('no_space', FileCardControl.retry, 'Not enough free space to download this file', FileBarAction.tryAgain),

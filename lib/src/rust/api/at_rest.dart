@@ -6,7 +6,7 @@
 import '../frb_generated.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `image_shown`, `prepare_node_stream`, `resolved_under_root`, `under_data_root`, `write_plain`, `write_whole`
+// These functions are ignored because they are not marked as `pub`: `prepare_node_stream`, `resolved_under_root`, `under_data_root`, `write_plain`, `write_whole`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `Prepared`
 
 Future<Uint8List> readAtRest({required String path}) =>

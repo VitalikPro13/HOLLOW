@@ -73,19 +73,12 @@ pub(crate) const IMAGE_NOT_YET: &str = "Hollow is still checking this image";
 #[frb]
 pub fn read_at_rest_image(path: String) -> Result<Vec<u8>, String> {
     let p = std::path::Path::new(&path);
-    let bytes = crate::node::image_gate::file_bytes(p)?.ok_or(IMAGE_REFUSED)?;
+    let shown = crate::node::image_gate::file_for_ffi(p)?;
     crate::node::media_budget::note_view(p);
-    image_shown(bytes)
-}
-
-/// `bytes` once the image check passed them, else the error Dart shows or waits on.
-#[frb(ignore)]
-pub(crate) fn image_shown(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
-    use crate::node::image_gate::{judge_for_ffi, Verdict};
-    match judge_for_ffi(&bytes) {
-        Verdict::Pass => Ok(bytes),
-        Verdict::Refused => Err(IMAGE_REFUSED.to_string()),
-        Verdict::NotYet => Err(IMAGE_NOT_YET.to_string()),
+    match shown {
+        crate::node::image_gate::Shown::Yes(bytes) => Ok(bytes),
+        crate::node::image_gate::Shown::Refused => Err(IMAGE_REFUSED.to_string()),
+        crate::node::image_gate::Shown::NotYet => Err(IMAGE_NOT_YET.to_string()),
     }
 }
 
@@ -339,13 +332,17 @@ mod tests {
         assert!(!out.exists());
         assert_eq!(crate::api::network::convert_image_format(name, "png".into()).unwrap_err(), unsafe_err);
         // Each of the three answers the same after a full read, so the door is pinned too.
-        for (file, func) in [("at_rest.rs", "read_at_rest_image"), ("at_rest.rs", "export_at_rest_converted"), ("network.rs", "convert_image_format")] {
+        for (file, func, door) in [
+            ("at_rest.rs", "read_at_rest_image", "image_gate::file_for_ffi("),
+            ("at_rest.rs", "export_at_rest_converted", "image_gate::file_bytes("),
+            ("network.rs", "convert_image_format", "image_gate::file_bytes("),
+        ] {
             let src = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/api").join(file))
                 .expect("read source")
                 .replace("\r\n", "\n");
             let start = src.find(&format!("pub fn {func}(")).expect("the function");
             let body = &src[start..start + src[start..].find("\n}").expect("its end")];
-            assert!(body.contains("image_gate::file_bytes(") && !body.contains("read_all("), "{func} reads a picture of any size");
+            assert!(body.contains(door) && !body.contains("read_all("), "{func} reads a picture of any size");
         }
     }
 

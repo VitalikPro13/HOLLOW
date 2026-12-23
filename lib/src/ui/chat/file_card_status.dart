@@ -22,6 +22,9 @@ enum FileCardControl {
 
   /// Tap to try again: a storage-node fill that failed and may work now.
   retry,
+
+  /// Tap to open Settings > Storage node: only a node of ours brings the file.
+  nodeSettings,
 }
 
 /// The caption under the file name, and what the control does.
@@ -90,6 +93,8 @@ String fileCardNodeChangedCaption(String name) =>
     "$name's storage node has a new key. Hollow stopped downloading from it.";
 const String kFileCardOwnNodeChangedCaption =
     'Your storage node has a new key. Check it in Settings.';
+const String kFileCardOwnNodeUnsetCaption =
+    'Connect your storage node to download this file.';
 String fileCardNodeOfferCaption(String name) =>
     "This file is on $name's storage node. To download it, accept their storage offer.";
 String fileCardNodePendingCaption(String name) =>
@@ -220,6 +225,11 @@ FileCardStatus fileCardStatus({
           control: FileCardControl.none,
           caption: kFileCardOwnNodeChangedCaption,
         );
+      case FileAvailabilityState.ownNodeUnset:
+        return const FileCardStatus(
+          control: FileCardControl.nodeSettings,
+          caption: kFileCardOwnNodeUnsetCaption,
+        );
       case FileAvailabilityState.nodeOffer:
         // S8 adds the control that opens the offer.
         return FileCardStatus(
@@ -294,6 +304,9 @@ FileBarAction fileBarAction({
       return transfer?.availability == null
           ? FileBarAction.download
           : FileBarAction.tryAgain;
+    case FileCardControl.nodeSettings:
+      // The card itself opens the setting; from here the holders are asked again.
+      return FileBarAction.tryAgain;
     case FileCardControl.busy:
       return FileBarAction.stopWaiting;
     case FileCardControl.none:

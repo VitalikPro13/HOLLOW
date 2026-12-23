@@ -1214,7 +1214,9 @@ fn e16rb_a_lent_ref_never_stands_in_the_way_of_our_own() {
     let mid = "c3".repeat(16);
     let (fid, good) = rb_dm(s, &me, &bm, &mid, true);
     take(&b.dev(0), &fid, &good);
-    s.prove_lent_blob(&fid).unwrap();
+    complete_proven(s, &fid, "/x", &part_tag(&falsed(&good))).unwrap();
+    assert!(s.file_blob_lent(&fid), "bytes that came through another ref prove nothing of this one");
+    complete_proven(s, &fid, "/x", &part_tag(&good)).unwrap();
     assert_eq!(rb_served(s, &me, &bm, &mid, &w.me.dev(1)).as_ref(), Some(&good), "proven by its bytes, it is ours to hand on");
 }
 
@@ -1320,4 +1322,113 @@ fn e16rb_an_ask_names_the_large_posts_without_a_ref_and_not_at_every_connect() {
     crate::node::blocklist::block(&bm);
     assert!(from_sib(&w.me.dev(1)).is_empty(), "nor anything of a conversation we blocked");
     crate::node::blocklist::clear_for_test();
+}
+
+/// Our own storage node, as this identity's settings name it from `at` on.
+fn our_node(w: &crate::node::node_offer::tests::World, key: u8, at: i64) -> String {
+    use crate::node::node_offer::{self, NodeAddr, OwnBody};
+    let addr = NodeAddr { key: format!("{key:02x}").repeat(32), endpoint: "https://own.test/".into() };
+    let me = w.me.master();
+    let s = node_offer::sign_own(&w.me.d[0], &me, OwnBody::Node { endpoint: addr.endpoint.clone(), key: addr.key.clone(), removed: false }, at);
+    node_offer::ingest_own(&w.store, &me, &w.me.dev(0), &s, at);
+    assert_eq!(node_offer::own_node(&w.store, &me), Some(addr.clone()), "premise: our node is set");
+    addr.node_id().unwrap()
+}
+
+/// A lent ref that names no node of ours is never tried, so it never fails: the friend's one
+/// that does name ours takes its place, and the friend is asked for it. Nothing else of a
+/// friend's gives way, and with no node of ours set nothing does.
+#[test]
+fn p2_a_lent_ref_leading_to_no_node_of_ours_gives_way_to_one_that_does() {
+    use crate::node::dm_change_asks::DmChangeAsks;
+    use crate::node::node_offer::tests::{now, Ident};
+    let _g = crate::node::node_offer::tests::guard();
+    let b = Ident::new(10, 1);
+    let w = identity_world(&[&b]);
+    let (s, me, bm) = (&w.store, w.me.master(), b.master());
+    let mid = "e2".repeat(16);
+    let (fid, r) = rb_dm(s, &me, &bm, &mid, true);
+    let ours = crate::node::node_offer::NodeAddr { key: "21".repeat(32), endpoint: "https://own.test/".into() }.node_id().unwrap();
+    let naming = |ids: &[&str], key: &str| BlobRef { nodes: ids.iter().map(|i| i.to_string()).collect(), key: Zeroizing::new(key.repeat(32)), ..r.clone() };
+    let (astray, astray2, good, good2) = (naming(&["00".repeat(16).as_str()], "11"), naming(&["01".repeat(16).as_str()], "12"), naming(&[&ours], "13"), naming(&[&ours], "14"));
+    let lend = |r: &BlobRef| ingest_synced(s, &me, &b.dev(0), &synced(&fid, &me, r.size, r));
+    let held = || bound_blob(s, &me, &fid);
+    let asked = || match crate::node::dm_sync::dm_sync_request(s, &mut DmChangeAsks::default(), &b.dev(0), &bm, true, std::time::Instant::now()) {
+        Some(crate::node::types::HavenMessage::DmSyncRequest { refs, .. }) => refs.contains(&mid),
+        _ => unreachable!(),
+    };
+
+    assert!(asked(), "premise: a post without its ref is asked for");
+    lend(&astray);
+    assert_eq!(held().as_ref(), Some(&astray), "premise: it binds, untried");
+    lend(&good);
+    assert_eq!(held().as_ref(), Some(&astray), "with no node of ours set neither is known to be the right one");
+    assert!(!asked(), "nor is the friend asked again");
+    let t = now();
+    assert_eq!(our_node(&w, 0x21, t), ours);
+    assert!(asked(), "the friend may have a better one");
+    lend(&astray2);
+    assert_eq!(held().as_ref(), Some(&astray), "one as useless changes nothing");
+    lend(&good);
+    assert_eq!(held().as_ref(), Some(&good), "the friend's right one was kept out");
+    assert!(s.file_blob_lent(&fid), "it is a friend's word all the same");
+    assert!(!asked());
+    lend(&good2);
+    assert_eq!(held().as_ref(), Some(&good), "one a fetch can try stands until it fails");
+    // Ours, whatever it names, is never replaced by a friend's.
+    ingest_synced(s, &me, &w.me.dev(1), &synced(&fid, &me, r.size, &astray2));
+    assert!(held().as_ref() == Some(&astray2) && !s.file_blob_lent(&fid), "premise: our own device's word");
+    lend(&good);
+    assert_eq!(held().as_ref(), Some(&astray2), "a friend's word replaced our own");
+    // A failed one ends the friend's say, however the next one is addressed.
+    let (fid, r) = rb_dm(s, &me, &bm, &"e3".repeat(16), true);
+    let at = |id: &str| BlobRef { nodes: vec![id.into()], ..r.clone() };
+    ingest_synced(s, &me, &b.dev(0), &synced(&fid, &me, r.size, &at(&ours)));
+    assert_eq!(strip_blob(s, &fid, &crate::node::blob_fill::part_tag(&r), "the key"), Stripped::Lent);
+    ingest_synced(s, &me, &b.dev(0), &synced(&fid, &me, r.size, &at(&ours)));
+    assert_eq!(bound_blob(s, &me, &fid), None);
+    match crate::node::dm_sync::dm_sync_request(s, &mut DmChangeAsks::default(), &b.dev(0), &bm, true, std::time::Instant::now()) {
+        Some(crate::node::types::HavenMessage::DmSyncRequest { refs, .. }) => assert!(refs.is_empty(), "a friend whose word failed is asked again: {refs:?}"),
+        _ => unreachable!(),
+    }
+}
+
+/// The store gives way only to the lender that names exactly the lent ref it holds.
+#[test]
+fn p2_the_store_replaces_only_the_lent_ref_the_lender_names() {
+    use crate::storage::messages::Lender;
+    let s = store();
+    card(&s, "fid1", 5, MID, ME);
+    let r = sized_ref(5);
+    let pin = r.pin().unwrap();
+    row(&s, MID, "friend", true, Some(&pin));
+    let refs = ["1a", "1b", "1c"].map(|k| ref_json(&BlobRef { key: Zeroizing::new(k.repeat(32)), ..r.clone() }).unwrap());
+    let set = |json: &str, over: Option<&str>| {
+        s.set_file_blob(&BlobBind { lender: Some(Lender { master: "friend", over }), ..bind(&r, json, &pin, "fid1", ME, false) }).unwrap()
+    };
+    let held = || s.blob_candidate("fid1").map(|c| c.json.to_string());
+    assert!(set(&refs[0], None), "premise: a lent ref binds over nothing");
+    assert!(!set(&refs[1], None), "unnamed, it gives way to no other lent one");
+    assert!(!set(&refs[1], Some(&refs[2])), "nor to one that judged another ref");
+    assert!(set(&refs[1], Some(&refs[0])));
+    assert_eq!(held().as_deref(), Some(refs[1].as_str()));
+    assert!(s.set_file_blob(&bind(&r, &refs[2], &pin, "fid1", ME, true)).unwrap(), "premise: our own device's takes its place");
+    assert!(!set(&refs[0], Some(&refs[2])), "never ours");
+    assert_eq!(held().as_deref(), Some(refs[2].as_str()));
+}
+
+/// The read behind every connect's ask stays on its index: 200,000 messages with 20,000 file
+/// cards took a table read per card.
+#[test]
+fn p2_the_lacking_posts_read_uses_its_index() {
+    let s = store();
+    let plan: Vec<String> = s
+        .conn_for_test()
+        .prepare(&format!("EXPLAIN QUERY PLAN {}", crate::storage::messages::dm_posts_without_ref_sql()))
+        .unwrap()
+        .query_map(rusqlite::params![1, 1], |r| r.get::<_, String>(3))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert!(plan.iter().any(|p| p.contains("USING INDEX idx_files_dm_unfetched (context_type=? AND size_bytes>?)")), "{plan:?}");
 }

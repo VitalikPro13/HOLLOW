@@ -142,11 +142,27 @@ pub(crate) struct NodeAsk {
     pub(crate) fill_gen: u64,
     /// Local ms until which a 404 reads as "not there yet" (0: never).
     pub(crate) young_until: i64,
+    /// Over the send limit: no peer serves it, whoever holds it.
+    pub(crate) large: bool,
+    /// Our own post on a node we have not set: our node's generation then. The tick clears it
+    /// once one is set, and the ask goes again.
+    pub(crate) unset: Option<u64>,
 }
 
 impl Default for NodeAsk {
     fn default() -> Self {
-        NodeAsk { leg: NodeLeg::Off, node_only: false, explicit: false, own: false, waits_slot: false, fill: None, tries: 0, fill_gen: 0, young_until: 0 }
+        NodeAsk {
+            leg: NodeLeg::Off, node_only: false, explicit: false, own: false, waits_slot: false, fill: None, tries: 0, fill_gen: 0, young_until: 0,
+            large: false, unset: None,
+        }
+    }
+}
+
+impl NodeAsk {
+    /// Whether we said anything about our node since this ask found none set: a removal too, so
+    /// only the store tells whether one is set now.
+    fn node_moved_since(&self, sender: &str) -> bool {
+        self.unset.is_some_and(|generation| super::blob_fill::node_gen(sender) != generation)
     }
 }
 
@@ -245,6 +261,10 @@ pub(crate) struct NodePull {
     pub(crate) fill: super::blob_fill::FillCtx,
     /// See [`NodeAsk::young_until`].
     pub(crate) young_until: i64,
+    /// See [`NodeAsk::large`].
+    pub(crate) large: bool,
+    /// See [`NodeAsk::unset`].
+    pub(crate) unset: Option<u64>,
 }
 
 enum NodeStep {
@@ -336,6 +356,12 @@ impl PendingFileAsk {
         let own = self.node.own;
         let pick = |mine: &'static str, theirs: &'static str| Some(if own { mine } else { theirs });
         match &self.node.leg {
+            // Peers can still bring a smaller one, so it reads as they say until one denies it.
+            NodeLeg::Off | NodeLeg::NoPlan(_)
+                if self.node.unset.is_some() && (self.node.large || !self.negatives.is_empty()) =>
+            {
+                Some("own_node_unset")
+            }
             NodeLeg::Off | NodeLeg::Ready | NodeLeg::Running | NodeLeg::Queued => None,
             NodeLeg::NoPlan(note) => *note,
             NodeLeg::Gone if self.node.node_only => pick("own_node_gone", "node_gone"),
@@ -736,6 +762,8 @@ fn new_node(pull: &NodePull) -> NodeAsk {
         tries: 0,
         fill_gen: 0,
         young_until: pull.young_until,
+        large: pull.large,
+        unset: pull.unset,
     }
 }
 
@@ -748,6 +776,8 @@ fn refresh_node(n: &mut NodeAsk, pull: &NodePull) {
     n.own = pull.own;
     n.fill = Some(pull.fill.clone());
     n.young_until = pull.young_until;
+    n.large = pull.large;
+    n.unset = pull.unset;
     if !pull.leg {
         return;
     }
@@ -1067,6 +1097,22 @@ pub(crate) async fn retry_stale_asks(
         )
         .await;
     }
+    for file_id in rearm_node_legs(pending, local_master, db_path, db_passphrase) {
+        advance(
+            ws_cmd_tx, ws_room_peers, server_states, event_tx, pending, requested_file_receipts,
+            declined_file_ids, &file_id, None, local_master, local_device, true,
+        )
+        .await;
+        // What `advance` leaves unsaid would keep the old reason on the card.
+        let unsaid = pending.get(&file_id).filter(|a| a.in_flight.is_none()).and_then(|a| match a.node.leg {
+            NodeLeg::Queued => Some(("requesting", a.sender.clone())),
+            NodeLeg::Off if a.node.node_only => Some(a.dead_end()),
+            _ => None,
+        });
+        if let Some((state, peer_id)) = unsaid {
+            let _ = event_tx.send(NetworkEvent::FileAvailability { file_id, state: state.to_string(), peer_id }).await;
+        }
+    }
     if stale.is_empty() {
         return;
     }
@@ -1110,6 +1156,49 @@ pub(crate) async fn retry_stale_asks(
         )
         .await;
     }
+}
+
+/// Re-arms the settled asks whose node leg may go again, and names them: our storage node was
+/// set since they found none, or the ref of a file a tap asked for landed since (R-SN-22: never
+/// of one only a sweep asked for).
+fn rearm_node_legs(pending: &mut HashMap<String, PendingFileAsk>, local_master: &str, db_path: &str, db_passphrase: &str) -> Vec<String> {
+    let settled = |a: &PendingFileAsk| a.in_flight.is_none();
+    let refless = |a: &PendingFileAsk| {
+        a.node.leg == NodeLeg::Off && a.node.explicit && a.node.fill.as_ref().is_some_and(|f| super::blob_fill::available_for(&f.device))
+    };
+    let mut moved: HashSet<String> =
+        pending.iter().filter(|(_, a)| settled(a) && a.node.node_moved_since(&a.sender)).map(|(f, _)| f.clone()).collect();
+    if moved.is_empty() && !pending.values().any(|a| settled(a) && refless(a)) {
+        return Vec::new();
+    }
+    // Read before the store: a node set meanwhile moves it again, and the next tick sees it.
+    let generation = super::blob_fill::node_gen(local_master);
+    let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) else { return Vec::new() };
+    if !moved.is_empty() && super::node_offer::own_node(&store, local_master).is_none() {
+        // What moved was a removal: the cause stands.
+        for f in moved.drain() {
+            if let Some(ask) = pending.get_mut(&f) {
+                ask.node.unset = Some(generation);
+            }
+        }
+    }
+    let landed: HashSet<String> = pending
+        .iter()
+        .filter(|(f, a)| settled(a) && refless(a) && (a.node.unset.is_none() || moved.contains(*f)))
+        .filter(|(f, _)| super::blob_ref::bound_blob(&store, local_master, f).is_some())
+        .map(|(f, _)| f.clone())
+        .collect();
+    drop(store);
+    let again = sweep_order(pending, moved.union(&landed).cloned().collect());
+    for f in &again {
+        if let Some(ask) = pending.get_mut(f) {
+            ask.node.unset = None;
+            if landed.contains(f) || matches!(ask.node.leg, NodeLeg::NoPlan(_)) {
+                ask.node.leg = NodeLeg::Ready;
+            }
+        }
+    }
+    again
 }
 
 /// A new socket means a fresh set of holders: keep every ask, drop only what the
@@ -1218,6 +1307,10 @@ pub(crate) async fn node_fill_ended(
             Outcome::NoPlan(NoPlan::Down) => {
                 let due = super::blob_fill::author_down(&ask.sender).unwrap_or_else(|| backoff(tries.max(1)));
                 n.leg = NodeLeg::Failed { tries, due, no_space: false };
+            }
+            Outcome::NoPlan(NoPlan::NoOwnNode) => {
+                n.unset = Some(super::blob_fill::node_gen(&ask.sender));
+                n.leg = NodeLeg::NoPlan(None);
             }
             Outcome::NoPlan(NoPlan::NeedsAccept) => n.leg = NodeLeg::NoPlan(Some("node_offer")),
             Outcome::NoPlan(NoPlan::NoRef) if n.node_only => {

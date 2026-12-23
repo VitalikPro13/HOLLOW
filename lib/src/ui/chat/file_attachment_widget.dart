@@ -5,6 +5,7 @@ import 'dart:typed_data' show Uint8List;
 import 'dart:ui' show ImageFilter;
 
 import 'package:hollow/src/core/byte_size_format.dart';
+import 'package:hollow/src/core/file_send_limit.dart' show kNodeOpenSettings;
 import 'package:hollow/src/core/friendly_error.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -37,6 +38,8 @@ import 'package:hollow/src/ui/media/media_viewer_route.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:hollow/src/ui/components/hollow_spinner.dart';
 import 'package:hollow/src/ui/components/hollow_tooltip.dart';
+import 'package:hollow/src/ui/storage_node/node_link_status.dart'
+    show openStorageNodeSettings;
 
 /// File extensions that route to the video bubble.
 const _videoExtensions = kMediaVideoExtensions;
@@ -157,7 +160,13 @@ class FileAttachmentWidget extends ConsumerWidget {
     void onDownload() => startManualAttachmentDownload(context, ref, attachment);
 
     if (status.control == FileCardControl.retry) {
-      return _buildUnavailableCard(hollow, status, onDownload);
+      return _buildUnavailableCard(hollow, status, onDownload,
+          tapLabel: 'Retry download of ${attachment.fileName}');
+    }
+    if (status.control == FileCardControl.nodeSettings) {
+      return _buildUnavailableCard(
+          hollow, status, () => openStorageNodeSettings(context, ref),
+          tapLabel: '$kNodeOpenSettings to download ${attachment.fileName}');
     }
 
     // The video bubble owns EVERY state, poster through download and progress
@@ -271,10 +280,11 @@ class FileAttachmentWidget extends ConsumerWidget {
   }
 
   Widget _buildUnavailableCard(
-      HollowTheme hollow, FileCardStatus status, VoidCallback onDownload) {
+      HollowTheme hollow, FileCardStatus status, VoidCallback onTap,
+      {required String tapLabel}) {
     return HollowPressable(
-      onTap: onDownload,
-      semanticLabel: 'Retry download of ${attachment.fileName}',
+      onTap: onTap,
+      semanticLabel: tapLabel,
       borderRadius: BorderRadius.circular(HollowSpacing.sm),
       child: Container(
         constraints: const BoxConstraints(maxWidth: 280),

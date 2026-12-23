@@ -368,10 +368,12 @@ fn ingest_refused(
         mark_node_only(store, fid);
     }
     let (Some(json), Some(pin)) = (ref_json(r), r.pin()) else { return Some("unwritable") };
+    let elsewhere = (who == Supplier::Partner).then(|| lent_led_elsewhere(store, local_master, fid, r)).flatten();
     let bind = crate::storage::messages::BlobBind {
         fid, json: &json, size: r.size, mid: &mid, author: &row.sender_id,
         pin: &pin, local_master, from_author: who == Supplier::Author,
-        lender: (who == Supplier::Partner).then_some(identity.as_str()),
+        lender: (who == Supplier::Partner)
+            .then_some(crate::storage::messages::Lender { master: &identity, over: elsewhere.as_ref().map(|j| j.as_str()) }),
     };
     let bound = match carrier {
         Carrier::Held => store.bind_held_blob_ref(&bind, super::file_transfer::DEFAULT_MAX_FILE_SIZE),
@@ -387,6 +389,39 @@ fn ingest_refused(
         Ok(false) => Some("it binds to no row the author signed, or one is held"),
         Err(_) => Some(STORE_REFUSED),
     }
+}
+
+/// The ref held for `fid` (as stored) that `r`, lent, may take the place of if it is lent and
+/// unproven too (`set_file_blob` judges that): it names no node of ours, so no fetch will ever
+/// try it, and `r` does. With no node of ours set neither can be told from the other, so the
+/// held one stays.
+fn lent_led_elsewhere(store: &crate::storage::MessageStore, local_master: &str, fid: &str, r: &BlobRef) -> Option<Zeroizing<String>> {
+    let ours = super::node_offer::own_node(store, local_master)?.node_id()?;
+    if !r.nodes.contains(&ours) {
+        return None;
+    }
+    let held = store.blob_candidate(fid)?.json;
+    (!names_node(&held, &ours)).then_some(held)
+}
+
+/// Whether the stored ref `json` names the node `id`.
+fn names_node(json: &str, id: &str) -> bool {
+    let mut de = serde_json::Deserializer::from_str(json);
+    lenient(&mut de).ok().flatten().is_some_and(|r| r.nodes.iter().any(|n| n == id))
+}
+
+/// Whether the ref held for `fid` names the node `id`: a lent one that does not leads nowhere,
+/// so its friend may be asked for it again.
+pub(crate) fn held_names_node(store: &crate::storage::MessageStore, fid: &str, id: &str) -> bool {
+    store.blob_candidate(fid).is_some_and(|c| names_node(&c.json, id))
+}
+
+/// Whether the DM file `row` waits for a storage node of ours to be set: our own post pinned a
+/// node blob and this identity has no node now (after a phrase restore, say).
+pub(crate) fn wants_own_node(store: &crate::storage::MessageStore, local_master: &str, row: &crate::storage::StoredFile) -> bool {
+    row.context_type == "dm"
+        && row.message_id.as_deref().is_some_and(|mid| store.own_post_pins_blob(mid))
+        && super::node_offer::own_node(store, local_master).is_none()
 }
 
 /// Why [`ingest_refused`] failed when the fault was the store's, not the ref's.
@@ -473,11 +508,7 @@ pub(crate) fn bound_blob(store: &crate::storage::MessageStore, local_master: &st
 /// word is never taken for this file again while our own devices' still is. A ref that took its
 /// place meanwhile stays.
 pub(crate) fn strip_blob(store: &crate::storage::MessageStore, fid: &str, tag: &str, why: &str) -> Stripped {
-    let failed = |json: &str| {
-        let mut de = serde_json::Deserializer::from_str(json);
-        lenient(&mut de).ok().flatten().is_none_or(|r| super::blob_fill::part_tag(&r) == tag)
-    };
-    let done = store.strip_file_blob(fid, failed);
+    let done = store.strip_file_blob(fid, |json| tag_of(json).is_none_or(|t| t == tag));
     match done {
         Ok(Stripped::Dead) => hollow_log!("[HOLLOW-SECURITY] STRIPPED blob ref for {fid} for good: {why}"),
         Ok(Stripped::Lent) => hollow_log!("[HOLLOW-SECURITY] STRIPPED the blob ref a friend handed back for {fid}: {why}"),
@@ -485,6 +516,19 @@ pub(crate) fn strip_blob(store: &crate::storage::MessageStore, fid: &str, tag: &
         Err(_) => hollow_log!("[HOLLOW-STORAGE] The failed blob ref of {fid} was not stripped: the store refused it"),
     }
     done.unwrap_or(Stripped::Replaced)
+}
+
+/// The partial tag of the stored ref `json`, `None` when it is no ref.
+fn tag_of(json: &str) -> Option<String> {
+    let mut de = serde_json::Deserializer::from_str(json);
+    lenient(&mut de).ok().flatten().map(|r| super::blob_fill::part_tag(&r))
+}
+
+/// `fid` is complete at `disk_path`: its bytes came through the ref of partial `tag` and hash to
+/// the file id, so that ref, if a friend lent it and it is still the one held, is as good as our
+/// own now. One write.
+pub(crate) fn complete_proven(store: &crate::storage::MessageStore, fid: &str, disk_path: &str, tag: &str) -> Result<(), String> {
+    store.complete_from_blob(fid, disk_path, |json| tag_of(json).is_some_and(|t| t == tag))
 }
 
 /// What [`strip_blob`] did.

@@ -731,7 +731,7 @@ impl Table {
                 negatives: Vec::new(),
                 first_asked_at: now,
                 last_asked_at: Since::At(now),
-                node: NodeAsk { leg, node_only, explicit: true, own: false, waits_slot: false, fill: Some(f.ctx.clone()), tries: 0, fill_gen: 0, young_until: 0 },
+                node: NodeAsk { leg, node_only, explicit: true, own: false, waits_slot: false, fill: Some(f.ctx.clone()), tries: 0, fill_gen: 0, young_until: 0, large: false, unset: None },
                 tapped: false,
             },
         );
@@ -746,7 +746,7 @@ impl Table {
     }
 
     async fn upsert(&mut self, f: &Fix, explicit: bool) {
-        let pull = file_asks::NodePull { leg: true, node_only: false, explicit, own: false, fill: f.ctx.clone(), young_until: 0 };
+        let pull = file_asks::NodePull { leg: true, node_only: false, explicit, own: false, fill: f.ctx.clone(), young_until: 0, large: false, unset: None };
         file_asks::upsert_and_advance(
             &self.ws_tx, &self.peers, &self.servers, &f.ctx.event_tx, &mut self.pending, &mut self.receipts, &mut self.declined,
             &f.fid, FileAskContext::Dm { peer: f.friend.master() }, f.author.clone(), None, &f.ctx.local_master, &f.ctx.device, Some(pull), explicit,
@@ -902,11 +902,17 @@ async fn s6_the_last_failed_try_offers_retry() {
     let mut t = Table::new(&f);
     t.peers.clear();
     t.ask(&f, NodeLeg::Ready, true);
+    // The test backoff is 200 ms, and a machine that stalls longer would start the next try
+    // here. A node down for an hour holds it off (`own`, so the failures below, which set the
+    // friend's node's backoff, leave it alone).
+    let down = NodeTarget { own: true, ..f.plan().expect("plan").target };
+    mark_down(&down, &f.author, Duration::from_secs(3600));
     for want in 1..=MAX_TRIES {
         t.fill_ended(&f, Outcome::Unreachable).await;
         assert!(matches!(t.leg(&f), NodeLeg::Failed { tries, .. } if tries == want));
     }
     assert_eq!(t.pending[&f.fid].dead_end_for_test().0, "node_unreachable");
+    note_node_changed(&f.author); // the node is up again
     // Nothing retries it by itself; a tap does.
     if let NodeLeg::Failed { due, .. } = &mut t.pending.get_mut(&f.fid).unwrap().node.leg {
         *due = Instant::now();
@@ -914,7 +920,6 @@ async fn s6_the_last_failed_try_offers_retry() {
     t.retries(&f).await;
     assert!(!is_running(&f.ctx.device, &f.fid));
     t.pending.get_mut(&f.fid).unwrap().node.node_only = false;
-    note_node_changed(&f.author); // clears the breaker
     t.upsert(&f, true).await;
     assert!(is_running(&f.ctx.device, &f.fid), "Try again starts it");
     cancel(&f.ctx.device, &f.fid);
@@ -1413,7 +1418,7 @@ async fn s7_pending_retries_to_one_node_are_coalesced() {
                 negatives: Vec::new(),
                 first_asked_at: later,
                 last_asked_at: Since::At(later),
-                node: NodeAsk { leg: NodeLeg::Pending, node_only: true, explicit: true, own: false, waits_slot: false, fill: Some(f.ctx.clone()), tries: 0, fill_gen: 0, young_until: now + 60_000 },
+                node: NodeAsk { leg: NodeLeg::Pending, node_only: true, explicit: true, own: false, waits_slot: false, fill: Some(f.ctx.clone()), tries: 0, fill_gen: 0, young_until: now + 60_000, large: false, unset: None },
                 tapped: false,
             },
         );
@@ -1602,4 +1607,306 @@ async fn e16rb_a_handed_back_ref_never_leads_to_another_node() {
     let both = BlobRef { nodes: vec![id, f.addr.node_id().unwrap()], ..good };
     f.hand_back(&f.w.me.dev(0), &both, false);
     assert_eq!(f.plan().expect("a plan").target.addr, f.addr);
+}
+
+/// The completion and the proof of a lent ref are one write: whatever sees the file complete
+/// (a restart after a crash right there) sees the ref proven.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p2_a_lent_ref_is_proven_in_the_write_that_completes_its_file() {
+    let mut f = Fix::new(Opts { whose: Whose::Ours, ..Opts::default() }).await;
+    let good = f.held_ref();
+    f.hand_back(&f.friend.dev(0), &good, true);
+    assert!(f.lent(), "premise");
+    let seen = Arc::new(Mutex::new(None));
+    let (at_mark, fid) = (seen.clone(), f.fid.clone());
+    set_after_mark_hook(Some(Box::new(move |s| {
+        let complete = s.get_file_metadata(&fid).unwrap().unwrap().completed_at.is_some();
+        *at_mark.lock().unwrap() = Some((complete, s.file_blob_lent(&fid)));
+    })));
+    assert_eq!(f.fill().await, Outcome::Complete);
+    assert_eq!(*seen.lock().unwrap(), Some((true, false)), "(complete, still lent) in the first state after the write");
+}
+
+impl Fix {
+    /// The state of this file's card once a real pull of it has nobody left to ask, and
+    /// again after the friend answered that it has no such file.
+    async fn pulled(&mut self, t: &mut Table, explicit: bool) {
+        while self.events.try_recv().is_ok() {}
+        crate::node::file_handler::handle_request_file(
+            self.fid.clone(), self.friend.master(), Vec::new(), &t.ws_tx, &t.peers, &t.servers, &self.ctx.event_tx, &mut t.pending,
+            &mut t.receipts, &mut t.declined, &self.ctx.local_master, &self.ctx.device, &self.ctx.db_path, &self.ctx.db_passphrase,
+            explicit, Some(&self.ctx.cmd_tx),
+        )
+        .await;
+    }
+
+    fn state(&mut self) -> Option<String> {
+        let mut out = None;
+        while let Ok(e) = self.events.try_recv() {
+            if let NetworkEvent::FileAvailability { file_id, state, .. } = e
+                && file_id == self.fid
+            {
+                out = Some(state);
+            }
+        }
+        out
+    }
+
+    fn set_own_node(&self, removed: bool) {
+        let (me, t) = (self.ctx.local_master.clone(), off::now() + 1);
+        let body = OwnBody::Node { endpoint: self.addr.endpoint.clone(), key: self.addr.key.clone(), removed };
+        let s = node_offer::sign_own(&self.w.me.d[0], &me, body, t);
+        node_offer::ingest_own(&self.w.store, &me, &self.w.me.dev(0), &s, t);
+        assert_eq!(node_offer::own_node(&self.w.store, &me).is_none(), removed, "premise");
+    }
+
+    fn resize(&self, size: u64) {
+        self.w.store.conn_for_test().execute("UPDATE files SET size_bytes = ?2 WHERE file_id = ?1", rusqlite::params![self.fid, size as i64]).unwrap();
+    }
+}
+
+const OVER: u64 = crate::node::file_transfer::DEFAULT_MAX_FILE_SIZE + 1;
+
+/// A large file of ours whose node is not set on this identity (a phrase restore) says so, with
+/// a ref in hand or none; once the node is set the card stops asking for it by itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p2_our_large_file_without_our_node_asks_for_the_node() {
+    let mut f = Fix::new(Opts { whose: Whose::Ours, ..Opts::default() }).await;
+    f.set_own_node(true);
+    f.resize(OVER);
+    super::super::blob_ref::tests::empty_slot(&f.w.store, &f.fid);
+    let mut t = Table::new(&f);
+    t.peers.clear();
+    f.pulled(&mut t, true).await;
+    assert_eq!(f.state().as_deref(), Some("own_node_unset"), "no ref held, nobody online");
+    t.retries(&f).await;
+    assert_eq!(f.state(), None, "nothing changed: nothing said");
+    tokio::time::sleep(Duration::from_millis(3)).await;
+    f.set_own_node(false);
+    t.retries(&f).await;
+    assert_eq!(f.state().as_deref(), Some("waiting"), "the node is set: the card asks for it no more");
+    t.retries(&f).await;
+    assert_eq!(f.state(), None, "said once");
+}
+
+/// The same with the ref in hand: a tap learns there is no node, and the file comes by itself
+/// once the node is set.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p2_setting_our_node_starts_the_file_that_waited_for_it() {
+    let mut f = Fix::new(Opts { whose: Whose::Ours, ..Opts::default() }).await;
+    f.set_own_node(true);
+    let mut t = Table::new(&f);
+    t.peers.clear();
+    f.pulled(&mut t, true).await;
+    let o = f.ended().await;
+    assert_eq!(o, Outcome::NoPlan(NoPlan::NoOwnNode));
+    t.pending.get_mut(&f.fid).unwrap().node.large = true;
+    let generation = t.pending[&f.fid].node.fill_gen;
+    t.ended_gen(&f, o, generation).await;
+    assert_eq!(f.state().as_deref(), Some("own_node_unset"));
+    tokio::time::sleep(Duration::from_millis(3)).await;
+    f.set_own_node(false);
+    t.retries(&f).await;
+    assert_eq!(f.ended().await, Outcome::Complete, "the file waited for the node, and it is here");
+}
+
+/// Only when the missing node is the cause: our own post, pinned to a node blob, no node set,
+/// and nobody else who could bring it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p2_a_card_asks_for_our_node_only_when_that_is_the_cause() {
+    // (ours, node unset, pinned, over the limit, the friend denied it, state)
+    let cases = [
+        (true, true, true, true, false, "own_node_unset"),
+        (true, true, true, false, true, "own_node_unset"),
+        (true, true, true, false, false, "waiting"),
+        (true, false, true, true, false, "waiting"),
+        (true, true, false, true, false, "waiting"),
+        (false, true, true, true, false, "waiting"),
+        (true, true, false, false, true, "gone"),
+    ];
+    for case @ (ours, unset, pinned, large, denied, want) in cases {
+        let mut f = Fix::new(Opts { whose: if ours { Whose::Ours } else { Whose::Friends }, ..Opts::default() }).await;
+        if ours {
+            f.set_own_node(unset);
+        }
+        if large {
+            f.resize(OVER);
+        }
+        super::super::blob_ref::tests::empty_slot(&f.w.store, &f.fid);
+        if !pinned {
+            f.w.store.conn_for_test().execute("UPDATE messages SET blob_pin = NULL WHERE message_id = ?1", [MID]).unwrap();
+        }
+        let row = f.w.store.get_file_metadata(&f.fid).unwrap().unwrap();
+        let wants = super::super::blob_ref::wants_own_node(&f.w.store, &f.ctx.local_master, &row);
+        assert_eq!(wants, ours && unset && pinned, "{case:?}");
+        let mut t = Table::new(&f);
+        t.peers.clear();
+        f.pulled(&mut t, true).await;
+        let mut state = f.state();
+        if denied {
+            let a = t.pending.get_mut(&f.fid).unwrap();
+            a.negatives.push((FRIEND_DEV.to_string(), "gone".into()));
+            state = Some(a.dead_end_for_test().0.to_string());
+        }
+        assert_eq!(state.as_deref(), Some(want), "{case:?}");
+    }
+}
+
+/// The node was there when the file was asked for and gone when its fill began: the end of
+/// that fill says so too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p2_a_node_taken_away_after_the_tap_is_asked_for_too() {
+    let mut f = Fix::new(Opts { whose: Whose::Ours, ..Opts::default() }).await;
+    let mut t = Table::new(&f);
+    t.peers.clear();
+    t.ask(&f, NodeLeg::Ready, false);
+    t.pending.get_mut(&f.fid).unwrap().node.large = true;
+    t.fill_ended(&f, Outcome::NoPlan(NoPlan::NoOwnNode)).await;
+    assert_eq!(f.state().as_deref(), Some("own_node_unset"));
+}
+
+/// The node is set while both fill slots are busy: the file waits its turn, and the card says a
+/// request is under way instead of asking for the node still.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p2_a_card_behind_busy_slots_stops_asking_for_the_node_once_set() {
+    for node_only in [false, true] {
+        let mut f = Fix::new(Opts { whose: Whose::Ours, ..Opts::default() }).await;
+        f.set_own_node(true);
+        let mut t = Table::new(&f);
+        t.peers.clear();
+        f.pulled(&mut t, true).await;
+        let o = f.ended().await;
+        let n = &mut t.pending.get_mut(&f.fid).unwrap().node;
+        n.large = true;
+        n.node_only = node_only;
+        let generation = n.fill_gen;
+        t.ended_gen(&f, o, generation).await;
+        assert_eq!(f.state().as_deref(), Some("own_node_unset"), "premise");
+        let dev = f.ctx.device.clone();
+        let _a = occupy_slot_for_test(&dev, "a");
+        let _b = occupy_slot_for_test(&dev, "b");
+        tokio::time::sleep(Duration::from_millis(3)).await;
+        f.set_own_node(false);
+        t.retries(&f).await;
+        assert_eq!(t.leg(&f), NodeLeg::Queued, "premise: node_only={node_only}");
+        assert_eq!(f.state().as_deref(), Some("requesting"), "node_only={node_only}: the node is set and the card still asks for it");
+        t.retries(&f).await;
+        assert_eq!(f.state(), None, "said once");
+    }
+}
+
+/// A node-only card no tap asked for starts nothing once the node is set, and still stops
+/// asking for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p2_an_untapped_node_only_card_stops_asking_for_the_node_too() {
+    let mut f = Fix::new(Opts { whose: Whose::Ours, ..Opts::default() }).await;
+    f.set_own_node(true);
+    let mut t = Table::new(&f);
+    t.peers.clear();
+    t.ask(&f, NodeLeg::Off, true);
+    let n = &mut t.pending.get_mut(&f.fid).unwrap().node;
+    (n.explicit, n.own, n.large, n.unset) = (false, true, true, Some(node_gen(&f.author)));
+    assert_eq!(t.pending[&f.fid].dead_end_for_test().0, "own_node_unset", "premise");
+    tokio::time::sleep(Duration::from_millis(3)).await;
+    f.set_own_node(false);
+    t.retries(&f).await;
+    assert_eq!(f.state().as_deref(), Some("waiting"));
+    assert_eq!(t.leg(&f), NodeLeg::Off, "nobody tapped for it");
+}
+
+/// Another statement that leaves us without a node changes nothing on the card, not even when
+/// the friend's answer comes before our next look; a node set after it still does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p2_a_second_removal_does_not_change_the_cause() {
+    let mut f = Fix::new(Opts { whose: Whose::Ours, ..Opts::default() }).await;
+    f.set_own_node(true);
+    f.resize(OVER);
+    super::super::blob_ref::tests::empty_slot(&f.w.store, &f.fid);
+    let mut t = Table::new(&f);
+    t.peers.clear();
+    f.pulled(&mut t, true).await;
+    assert_eq!(f.state().as_deref(), Some("own_node_unset"), "premise");
+    let before = node_gen(&f.author);
+    tokio::time::sleep(Duration::from_millis(3)).await;
+    f.set_own_node(true);
+    assert_ne!(node_gen(&f.author), before, "premise: a removal moves the generation too");
+    assert_eq!(t.pending[&f.fid].dead_end_for_test().0, "own_node_unset", "before our next look");
+    t.retries(&f).await;
+    assert_eq!(f.state(), None, "still no node set: nothing to say");
+    assert_eq!(t.pending[&f.fid].dead_end_for_test().0, "own_node_unset", "after it");
+    tokio::time::sleep(Duration::from_millis(3)).await;
+    f.set_own_node(false);
+    t.retries(&f).await;
+    assert_eq!(f.state().as_deref(), Some("waiting"), "now it is set");
+}
+
+/// A friend's catch-up hands the ref back after the tap: the waiting file starts by itself, and
+/// one nobody tapped for does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p2_a_ref_that_lands_after_the_tap_starts_the_file() {
+    for tapped in [true, false] {
+        let mut f = Fix::new(Opts { whose: Whose::Ours, ..Opts::default() }).await;
+        let good = f.held_ref();
+        super::super::blob_ref::tests::empty_slot(&f.w.store, &f.fid);
+        let mut t = Table::new(&f);
+        t.peers.clear();
+        f.pulled(&mut t, tapped).await;
+        assert_eq!((t.leg(&f), f.state().as_deref()), (NodeLeg::Off, Some("waiting")), "premise");
+        t.retries(&f).await;
+        assert_eq!(t.leg(&f), NodeLeg::Off, "no ref yet: nothing starts");
+        f.hand_back(&f.friend.dev(0), &good, true);
+        assert!(f.lent(), "premise");
+        t.retries(&f).await;
+        if tapped {
+            assert_eq!(t.leg(&f), NodeLeg::Running, "the ref is here and the card still waits");
+            assert_eq!(f.ended().await, Outcome::Complete);
+        } else {
+            assert_eq!(t.leg(&f), NodeLeg::Off, "a look by itself starts no fill nobody tapped for");
+        }
+    }
+}
+
+/// A ref that lands starts nothing while it could not lead anywhere or a peer is already
+/// answering: with no node of ours set the card goes on asking for it, and the file comes once
+/// the node is set.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p2_a_landed_ref_starts_only_what_can_run() {
+    let mut f = Fix::new(Opts { whose: Whose::Ours, ..Opts::default() }).await;
+    let good = f.held_ref();
+    super::super::blob_ref::tests::empty_slot(&f.w.store, &f.fid);
+    let mut t = Table::new(&f);
+    t.peers.clear();
+    f.pulled(&mut t, true).await;
+    f.hand_back(&f.friend.dev(0), &good, true);
+    assert!(f.bound(), "premise");
+    // A peer was asked and may still answer.
+    t.pending.get_mut(&f.fid).unwrap().in_flight = Some((FRIEND_DEV.to_string(), Instant::now()));
+    t.retries(&f).await;
+    assert_eq!(t.leg(&f), NodeLeg::Off, "a peer is asked: one holder at a time");
+    // This device has no node client: nothing to start, nothing to say at every look.
+    t.pending.get_mut(&f.fid).unwrap().in_flight = None;
+    let _ = f.state();
+    let device = f.ctx.device.clone();
+    let client = client_for(&device);
+    set_client(&device, None);
+    t.retries(&f).await;
+    assert_eq!((t.leg(&f), f.state()), (NodeLeg::Off, None));
+    set_client(&device, client);
+
+    tokio::time::sleep(Duration::from_millis(3)).await;
+    f.set_own_node(true);
+    super::super::blob_ref::tests::empty_slot(&f.w.store, &f.fid);
+    f.w.store.conn_for_test().execute("UPDATE files SET blob_lent = NULL WHERE file_id = ?1", [&f.fid]).unwrap();
+    f.resize(OVER);
+    f.pulled(&mut t, true).await;
+    assert_eq!(f.state().as_deref(), Some("own_node_unset"), "premise");
+    f.resize(good.size);
+    f.hand_back(&f.friend.dev(0), &good, false);
+    assert!(f.bound() && f.lent(), "premise");
+    t.retries(&f).await;
+    assert_eq!((t.leg(&f), f.state()), (NodeLeg::Off, None), "no node to ask: the card stands");
+    tokio::time::sleep(Duration::from_millis(3)).await;
+    f.set_own_node(false);
+    t.retries(&f).await;
+    assert_eq!(f.ended().await, Outcome::Complete, "the node is set and the ref is here");
 }

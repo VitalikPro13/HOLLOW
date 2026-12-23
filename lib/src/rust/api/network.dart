@@ -572,6 +572,16 @@ Future<bool> nudgeLiveDmFetch({required String senderPeerId}) => RustLib
     .api
     .crateApiNetworkNudgeLiveDmFetch(senderPeerId: senderPeerId);
 
+/// Whether the live node handed the app a new DM of `peer_id` in the last `within_ms`: its
+/// banner is then the app's to post, and a push wake posts none.
+bool dmLandedLiveWithin({
+  required String peerId,
+  required PlatformInt64 withinMs,
+}) => RustLib.instance.api.crateApiNetworkDmLandedLiveWithin(
+  peerId: peerId,
+  withinMs: withinMs,
+);
+
 /// Channel-wake sibling of [`nudge_live_dm_fetch`]: ask the LIVE full node to
 /// (re)join the server room for a channel push so the relay replays its buffered
 /// ciphertext. Returns Ok(false) when no node runs.

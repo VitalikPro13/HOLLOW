@@ -444,6 +444,7 @@ CREATE TABLE IF NOT EXISTS files (
 Indexes:
 - `idx_files_message ON files (message_id)`
 - `idx_files_context ON files (context_type, context_id)`
+- `idx_files_dm_unfetched ON files (context_type, size_bytes) WHERE context_type = 'dm' AND completed_at IS NULL` (0.16): `dm_posts_without_ref`, read once per friend device at a reconnect; without it each file card was read whole, thumbnail included
 
 ### File Operations
 

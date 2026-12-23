@@ -69,6 +69,7 @@ pub(crate) mod lock_keeper;
 pub(crate) mod link_handler;
 pub(crate) mod link_pake;
 pub(crate) mod link_preview;
+pub(crate) mod live_dm;
 pub(crate) mod media_budget;
 pub(crate) mod media_strip;
 pub(crate) mod strip_stream;
