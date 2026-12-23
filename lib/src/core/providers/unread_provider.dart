@@ -398,10 +398,9 @@ class UnreadNotifier extends Notifier<UnreadState> {
 
   /// Mark a DM as seen.
   Future<void> markDmSeen(String peerId, String? latestMessageId) async {
-    // A file of ours that was not sent, or is still being prepared, has no row,
-    // and Rust counts unread from the row a marker names.
-    if (latestMessageId != null &&
-        ref.read(chatProvider.notifier).hasNoPost(latestMessageId)) {
+    // A file of ours without a post can be the newest row on screen: our other
+    // devices drop its id, and Rust counts unread from the row a marker names.
+    if (ref.read(notSentIdsProvider).contains(latestMessageId)) {
       latestMessageId = ref.read(chatProvider.notifier).newestSentId(peerId);
     }
     if (latestMessageId == null) return;

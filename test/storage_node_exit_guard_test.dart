@@ -20,7 +20,7 @@ const _me = '12D3KooWMeMeMeMeMeMeMeMeMeMeMeMeMeMeMeMeMeMeMe0000';
 const _friend = '12D3KooWFriendAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA0123456789';
 
 class _Api implements RustLibApi {
-  node_api.BusyFfi busy = const node_api.BusyFfi(sealing: 0, nodeOnlyCopying: 0);
+  node_api.BusyFfi busy = const node_api.BusyFfi(sealing: 0, sealingLastTry: 0, waiting: 0, nodeOnlyCopying: 0);
   Object? error;
   int reads = 0;
 
@@ -45,7 +45,7 @@ void main() {
   setUpAll(() => RustLib.initMock(api: api));
   setUp(() {
     api
-      ..busy = const node_api.BusyFfi(sealing: 0, nodeOnlyCopying: 0)
+      ..busy = const node_api.BusyFfi(sealing: 0, sealingLastTry: 0, waiting: 0, nodeOnlyCopying: 0)
       ..error = null
       ..reads = 0;
   });
@@ -56,34 +56,62 @@ void main() {
             restart: restart, ownMaster: _me, nameOf: (_) => 'Ada');
 
     test('nothing at stake, nothing said', () {
-      expect(w(const node_api.BusyFfi(sealing: 0, nodeOnlyCopying: 0)), isNull);
+      expect(w(const node_api.BusyFfi(sealing: 0, sealingLastTry: 0, waiting: 0, nodeOnlyCopying: 0)), isNull);
     });
 
     test('a pass still sealing speaks first, per exit kind', () {
       const b = node_api.BusyFfi(
-          sealing: 1, nodeOnlyCopying: 2, firstPeer: _friend);
+          sealing: 1, sealingLastTry: 0, waiting: 0, nodeOnlyCopying: 2, firstPeer: _friend);
       expect(
           w(b),
           const StorageExitWarning('Hollow is still preparing a file to send',
-              "If you quit now, it won't be sent."));
+              'If you quit now, this starts over the next time you open Hollow.'));
+      expect(w(b, restart: true)!.body,
+          'If you restart now, this starts over afterwards.');
+    });
+
+    test('one cut short too often is lost, and the warning says so', () {
+      const b = node_api.BusyFfi(
+          sealing: 2, sealingLastTry: 1, waiting: 0, nodeOnlyCopying: 0);
+      expect(w(b)!.body, "If you quit now, it won't be sent.");
       expect(w(b, restart: true)!.body,
           "If you restart now, it won't be sent.");
+    });
+
+    test('one that is ready and only waits is not being prepared', () {
+      const b = node_api.BusyFfi(
+          sealing: 0,
+          sealingLastTry: 0,
+          waiting: 1,
+          nodeOnlyCopying: 1,
+          firstPeer: _friend);
+      expect(
+          w(b),
+          const StorageExitWarning(
+              'A file is still waiting to be sent',
+              'If you quit now, Hollow prepares the file again the next time '
+                  'you open it.'));
+      expect(w(b, restart: true)!.body,
+          'If you restart now, Hollow prepares the file again afterwards.');
+      const both = node_api.BusyFfi(
+          sealing: 1, sealingLastTry: 0, waiting: 1, nodeOnlyCopying: 0);
+      expect(w(both)!.title, 'Hollow is still preparing a file to send');
     });
 
     test('a node-only copy names who waits', () {
       const title = 'Hollow is still copying a file to your storage node';
       expect(
           w(const node_api.BusyFfi(
-              sealing: 0, nodeOnlyCopying: 1, firstPeer: _friend)),
+              sealing: 0, sealingLastTry: 0, waiting: 0, nodeOnlyCopying: 1, firstPeer: _friend)),
           const StorageExitWarning(
               title, "Ada can't get it until the copy is done."));
       expect(
           w(const node_api.BusyFfi(
-                  sealing: 0, nodeOnlyCopying: 1, firstPeer: _me))!
+                  sealing: 0, sealingLastTry: 0, waiting: 0, nodeOnlyCopying: 1, firstPeer: _me))!
               .body,
           "Your other devices can't get it until the copy is done.");
       expect(
-          w(const node_api.BusyFfi(sealing: 0, nodeOnlyCopying: 1))!.body,
+          w(const node_api.BusyFfi(sealing: 0, sealingLastTry: 0, waiting: 0, nodeOnlyCopying: 1))!.body,
           "It can't be downloaded until the copy is done.");
     });
   });
@@ -123,7 +151,7 @@ void main() {
 
     testWidgets('locked: nothing routes above the cover', (tester) async {
       await pump(tester, locked: true);
-      api.busy = const node_api.BusyFfi(sealing: 1, nodeOnlyCopying: 0);
+      api.busy = const node_api.BusyFfi(sealing: 1, sealingLastTry: 0, waiting: 0, nodeOnlyCopying: 0);
       expect(await confirmExitWhileStorageBusy(host, restart: false), isTrue);
       expect(find.text('Quit anyway'), findsNothing);
     });
@@ -133,7 +161,7 @@ void main() {
       testWidgets('busy: asks, and $anyway goes ahead', (tester) async {
         await pump(tester);
         api.busy = const node_api.BusyFfi(
-            sealing: 0, nodeOnlyCopying: 1, firstPeer: _friend);
+            sealing: 0, sealingLastTry: 0, waiting: 0, nodeOnlyCopying: 1, firstPeer: _friend);
         final pending = confirmExitWhileStorageBusy(host, restart: restart);
         await tester.pumpAndSettle();
         final name = displayNameFor(const {}, _friend);
@@ -150,7 +178,7 @@ void main() {
       testWidgets('busy: Keep Hollow open stays (${restart ? 'update' : 'quit'})',
           (tester) async {
         await pump(tester);
-        api.busy = const node_api.BusyFfi(sealing: 1, nodeOnlyCopying: 0);
+        api.busy = const node_api.BusyFfi(sealing: 1, sealingLastTry: 0, waiting: 0, nodeOnlyCopying: 0);
         final pending = confirmExitWhileStorageBusy(host, restart: restart);
         await tester.pumpAndSettle();
         expect(find.text(anyway), findsOneWidget);
@@ -161,7 +189,7 @@ void main() {
     }
 
     testWidgets('no screen to ask on goes ahead', (tester) async {
-      api.busy = const node_api.BusyFfi(sealing: 1, nodeOnlyCopying: 0);
+      api.busy = const node_api.BusyFfi(sealing: 1, sealingLastTry: 0, waiting: 0, nodeOnlyCopying: 0);
       expect(await confirmExitWhileStorageBusy(null, restart: true), isTrue);
     });
   });
@@ -173,6 +201,8 @@ void main() {
         .hasMatch(main), isTrue);
     expect(RegExp(r'Future<void> _linuxQuit\(\) async \{\s*if \(!await _mayQuit\(\)\) return;')
         .hasMatch(main), isTrue);
+    expect(main.contains('busy.waiting == 0'), isTrue,
+        reason: 'a file that only waits brings the window back too');
     final updates = _read('lib/src/ui/settings/updates_section.dart');
     expect(updates.contains('confirmExitWhileStorageBusy(context, restart: true)'),
         isTrue);

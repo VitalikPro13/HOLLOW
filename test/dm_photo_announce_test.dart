@@ -21,12 +21,13 @@ import 'package:hollow/src/rust/api/network.dart';
 import 'package:hollow/src/rust/api/storage.dart' as storage_api;
 import 'package:hollow/src/rust/frb_generated.dart';
 
+import 'helpers/large_send_rows.dart';
 import 'helpers/test_app.dart';
 
 const _peer = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 String _file(String id) => '[file:$id]';
 
-class _Api implements RustLibApi {
+class _Api with LargeSendRows implements RustLibApi {
   /// Files whose card is on disk; false = not an image.
   static final cards = <String, bool>{};
   static final rows = <storage_api.StoredMessage>[];

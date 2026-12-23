@@ -455,7 +455,7 @@
               "text": "Attach the file as usual. If it can't go, Hollow tells you why before anything is sent. A large file reaches a friend only through your node, so they have to accept your offer to use it first."
             },
             {
-              "text": "Under the file you first see that Hollow is preparing it, then how much of it has been copied to your node. Keep Hollow open until the copy is done, because nobody can download the file before that. If you quit in the middle, Hollow asks first, and the copy continues from where it stopped the next time you open the app. Android keeps copying in the background and shows a notification. An iPhone copies only while Hollow is open, and a file you leave before Hollow has prepared it is sent the next time you open the app."
+              "text": "Under the file you first see that Hollow is preparing it, then how much of it has been copied to your node. Keep Hollow open until the copy is done, because nobody can download the file before that. If you quit in the middle, Hollow asks first. The next time you open the app, a copy continues from where it stopped, and a file that was still being prepared starts over. Android keeps copying in the background and shows a notification. An iPhone copies only while Hollow is open, and a file you leave before Hollow has prepared it is sent the next time you open the app."
             },
             {
               "text": "A call slows the copy down so that you can still hear each other. It speeds up again when the call ends."

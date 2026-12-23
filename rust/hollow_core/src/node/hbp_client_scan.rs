@@ -31,6 +31,8 @@ const STORAGE_FILES: &[&str] = &[
     "node/blob_place.rs",
     "node/blob_pace.rs",
     "node/large_send.rs",
+    "node/large_resume.rs",
+    "storage/messages/large_sends.rs",
     "storage/messages/placements.rs",
     "node/hbp_client.rs",
     "node/hbp_auth.rs",

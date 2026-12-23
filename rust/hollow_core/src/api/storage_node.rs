@@ -363,10 +363,18 @@ pub struct OwnNodeHealthFfi {
 /// A signed status this old still gives Settings its space figures.
 const FIGURES_FRESH_MS: i64 = 24 * 60 * 60 * 1000;
 
+/// One extracted frame is a few hundred KB at most.
+const POSTER_MAX_BYTES: usize = 8 * 1024 * 1024;
+
 /// What the quit and update guards ask.
 pub struct BusyFfi {
-    /// Large sends still in their one pass: a quit loses them.
+    /// Large sends still in their one pass: they start over at the next start.
     pub sealing: u32,
+    /// Those of them a quit loses for good: too many of their passes were cut short.
+    pub sealing_last_try: u32,
+    /// Large sends whose file is ready and waits for the relay or our node: they start over
+    /// at the next start too.
+    pub waiting: u32,
     /// Node-only posts not yet on our node: nobody gets them until they are.
     pub node_only_copying: u32,
     /// The conversation of the first such post (a master id; ours for Saved messages).
@@ -503,6 +511,101 @@ pub fn storage_node_kept_files(context_type: Option<String>, context_id: Option<
     with_store(|s| s.files_kept_for_node(context))
 }
 
+/// A large send of ours whose post does not exist: still being prepared, or not sent.
+pub struct LargeSendFfi {
+    pub message_id: String,
+    /// The conversation, as the send named it.
+    pub peer_id: String,
+    pub text: String,
+    pub file_name: String,
+    pub file_ext: String,
+    pub is_image: bool,
+    pub size_bytes: u64,
+    pub album: Option<String>,
+    /// Where its card stands (ms): when it was sent, or when it failed so the person finds it
+    /// at the end of the chat. An album's file always keeps its place in the album.
+    pub timestamp: i64,
+    /// The file it reads, there or not; `None` when its folder is not known in this run.
+    pub path: Option<String>,
+    /// Why it was not sent (a `FileFailed` code); `None` while it may still go.
+    pub failed: Option<String>,
+    /// A pass runs now; a pending send without one waits for the connection or its turn, its
+    /// file sealed already or not.
+    pub running: bool,
+    /// The movie's preview is still to come (`storage_node_large_send_preview`), and is cut
+    /// once its pass says it runs.
+    pub preview_due: bool,
+}
+
+/// This device's large sends whose post does not exist, oldest first. Needs no running node.
+#[frb]
+pub fn storage_node_large_sends() -> Result<Vec<LargeSendFfi>, String> {
+    let rows = with_store(|s| s.large_sends())?;
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            let sent_at = r.order_us / 1000;
+            LargeSendFfi {
+                timestamp: if r.album.is_some() { sent_at } else { r.failed_at.unwrap_or(sent_at).max(sent_at) },
+                is_image: node::file_transfer::is_image_mime(&node::file_transfer::mime_from_ext(&r.ext)),
+                path: node::large_resume::source_path(&r).map(|p| p.to_string_lossy().into_owned()),
+                running: node::large_send::is_working(&r.mid),
+                preview_due: r.preview_due,
+                message_id: r.mid,
+                peer_id: r.peer,
+                text: r.text,
+                file_name: r.name,
+                file_ext: r.ext,
+                size_bytes: r.size,
+                album: r.album,
+                failed: r.failed,
+            }
+        })
+        .collect())
+}
+
+/// End a large send whose post does not exist (its card was deleted, or its file is sent
+/// again under a new id): nothing sends it after this. False = there was none, so its post
+/// may be stored.
+#[frb]
+pub fn storage_node_end_large_send(message_id: String) -> Result<bool, String> {
+    with_store(|s| s.large_send_end(&message_id))
+}
+
+/// Whether the post of the large send `message_id` is stored here, on the page a chat shows
+/// or not. An error says nothing about it.
+#[frb]
+pub fn storage_node_large_send_stored(message_id: String) -> Result<bool, String> {
+    with_store(|s| s.large_send_stored(&message_id))
+}
+
+/// The preview the app cut of the movie `message_id` sends: its size and a still, all `None`
+/// when it could cut none. The send waits a moment for it, so it is always answered.
+#[frb]
+pub fn storage_node_large_send_preview(
+    message_id: String,
+    width: Option<u32>,
+    height: Option<u32>,
+    poster: Option<Vec<u8>>,
+) -> Result<(), String> {
+    let (width, height) = (width.filter(|v| *v > 0), height.filter(|v| *v > 0));
+    let still = poster
+        .filter(|p| !p.is_empty() && p.len() <= POSTER_MAX_BYTES)
+        .and_then(|p| node::file_handler::encode_video_poster(&p));
+    let (thumb, w, h) = still.map_or((None, None, None), |(t, w, h)| (Some(t), Some(w), Some(h)));
+    let dims = if width.is_some() && height.is_some() { (width, height) } else { (w, h) };
+    with_store(|s| s.large_send_preview(&message_id, dims, thumb.as_deref()))?;
+    node::large_resume::wake();
+    Ok(())
+}
+
+/// The folders a phone's file picker copies into, as this run finds them: a large send names
+/// its pick relative to them, since an update moves an iPhone app's container.
+#[frb(sync)]
+pub fn storage_node_pick_folders(documents: Option<String>, temp: Option<String>) {
+    node::large_resume::set_pick_folders(documents.map(Into::into), temp.map(Into::into));
+}
+
 /// Whether quitting or restarting now would cost a send (Q5).
 #[frb(sync)]
 pub fn storage_node_busy() -> Result<BusyFfi, String> {
@@ -510,7 +613,8 @@ pub fn storage_node_busy() -> Result<BusyFfi, String> {
     with_store(|s| {
         let open: Vec<_> = s.placements_open(&device).into_iter().filter(|r| r.kind == "place" && r.node_only).collect();
         let first_peer = open.first().and_then(|r| s.get_file_metadata(&r.fid).ok().flatten()).map(|f| node::resolver::resolve(&f.context_id));
-        Ok(BusyFfi { sealing: node::large_send::sealing() as u32, node_only_copying: open.len() as u32, first_peer })
+        let (sealing, last_try, waiting) = node::large_send::sealing();
+        Ok(BusyFfi { sealing: sealing as u32, sealing_last_try: last_try as u32, waiting: waiting as u32, node_only_copying: open.len() as u32, first_peer })
     })
 }
 

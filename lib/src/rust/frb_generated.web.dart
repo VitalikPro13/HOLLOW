@@ -317,6 +317,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   LabelFfi dco_decode_label_ffi(dynamic raw);
 
   @protected
+  LargeSendFfi dco_decode_large_send_ffi(dynamic raw);
+
+  @protected
   LinkPreviewRef dco_decode_link_preview_ref(dynamic raw);
 
   @protected
@@ -403,6 +406,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<LabelFfi> dco_decode_list_label_ffi(dynamic raw);
+
+  @protected
+  List<LargeSendFfi> dco_decode_list_large_send_ffi(dynamic raw);
 
   @protected
   List<Uint8List> dco_decode_list_list_prim_u_8_strict(dynamic raw);
@@ -1311,6 +1317,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   LabelFfi sse_decode_label_ffi(SseDeserializer deserializer);
 
   @protected
+  LargeSendFfi sse_decode_large_send_ffi(SseDeserializer deserializer);
+
+  @protected
   LinkPreviewRef sse_decode_link_preview_ref(SseDeserializer deserializer);
 
   @protected
@@ -1425,6 +1434,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<LabelFfi> sse_decode_list_label_ffi(SseDeserializer deserializer);
+
+  @protected
+  List<LargeSendFfi> sse_decode_list_large_send_ffi(
+    SseDeserializer deserializer,
+  );
 
   @protected
   List<Uint8List> sse_decode_list_list_prim_u_8_strict(
@@ -2583,6 +2597,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_label_ffi(LabelFfi self, SseSerializer serializer);
 
   @protected
+  void sse_encode_large_send_ffi(LargeSendFfi self, SseSerializer serializer);
+
+  @protected
   void sse_encode_link_preview_ref(
     LinkPreviewRef self,
     SseSerializer serializer,
@@ -2734,6 +2751,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_list_label_ffi(List<LabelFfi> self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_list_large_send_ffi(
+    List<LargeSendFfi> self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_list_list_prim_u_8_strict(

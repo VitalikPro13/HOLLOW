@@ -17,6 +17,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:hollow/src/core/file_send_limit.dart';
 import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/hollow_data_dir.dart';
+import 'package:hollow/src/core/models/chat_message.dart';
 import 'package:hollow/src/core/models/file_attachment.dart';
 import 'package:hollow/src/core/providers/channel_chat_provider.dart';
 import 'package:hollow/src/core/providers/channel_provider.dart';
@@ -27,6 +28,7 @@ import 'package:hollow/src/core/providers/storage_provider.dart';
 import 'package:hollow/src/core/providers/unread_provider.dart';
 import 'package:hollow/src/core/providers/unsent_files_provider.dart';
 import 'package:hollow/src/core/services/picked_copies.dart';
+import 'package:hollow/src/core/services/stored_picks.dart';
 import 'package:hollow/src/core/services/video_thumbnail_service.dart';
 import 'package:hollow/src/rust/api/crdt.dart' as crdt_api;
 import 'package:hollow/src/rust/api/storage.dart' as storage_api;
@@ -34,6 +36,7 @@ import 'package:hollow/src/rust/frb_generated.dart';
 import 'package:hollow/src/ui/chat/file_card_status.dart';
 import 'package:path/path.dart' as p;
 
+import 'helpers/large_send_rows.dart';
 import 'helpers/test_app.dart';
 
 const _friend = 'friend';
@@ -43,7 +46,7 @@ const _t0 = 1700000000000;
 
 /// This device's store and node, as far as a send touches them. Everything else
 /// stays pending.
-class _Api implements RustLibApi {
+class _Api with LargeSendRows implements RustLibApi {
   final settings = <String, String>{};
   final sent = <Map<String, Object?>>[];
   final vaulted = <String>[];
@@ -91,8 +94,12 @@ class _Api implements RustLibApi {
     });
     if (hold case final h?) return h.future;
     if (refusal case final why?) throw why;
-    return true;
+    return !takeLarge(
+        peer: peerId, mid: messageId, path: filePath, text: messageText, album: album);
   }
+
+  @override
+  bool postStored(String messageId) => dm.any((m) => m.messageId == messageId);
 
   @override
   Future<String> crateApiCrdtVaultUploadFile({
@@ -276,7 +283,8 @@ void main() {
       ..refusal = null
       ..hold = null
       ..vaultRefusal = null
-      ..gate = null;
+      ..gate = null
+      ..forgetLarge();
     c = launch();
   });
   tearDown(() {
@@ -779,8 +787,10 @@ void main() {
       api.refusal = why;
     }
 
-    void fail(String mid, [String error = kRefusedNoSpace]) =>
-        c.read(fileTransferProvider.notifier).onFileFailed(mid, error);
+    void fail(String mid, [String error = kRefusedNoSpace]) {
+      api.settleLarge(mid, failed: error);
+      c.read(fileTransferProvider.notifier).onFileFailed(mid, error);
+    }
 
     test('a large file that was not sent is kept nowhere', () async {
       final temp = p.join(hollowDataDir, 'temp');
@@ -805,6 +815,9 @@ void main() {
           throwsA(isA<FriendlyException>()));
       await settle();
       expect(c.read(notSentIdsProvider), {'big', 'big2', 'm1'});
+      await c.read(unsentFilesProvider.notifier).discard('m1');
+      expect(c.read(notSentIdsProvider), {'big', 'big2'},
+          reason: 'it no longer waits for its turn either');
       expect(Directory(kept).existsSync(), isFalse,
           reason: 'a second copy of a file this size');
       expect(File(film).existsSync(), isTrue);
@@ -835,8 +848,8 @@ void main() {
           unorderedEquals([(small, 'look', 'al'), (big, 'the film', 'al')]));
       expect(ids(), hasLength(2));
       expect(ids(), isNot(anyOf(contains('m1'), contains('big'))));
-      expect(c.read(notSentIdsProvider), isEmpty);
       final again = api.sent.firstWhere((s) => s['path'] == big)['mid'] as String;
+      expect(c.read(notSentIdsProvider), {again});
       expect(c.read(fileTransferProvider.notifier).isPreparing(again), isTrue);
       await unsent.sendAgain('never');
       await unsent.sendAgain(again);
@@ -871,7 +884,7 @@ void main() {
       await sendLarge(path);
       await settle();
       expect(marker(), 'mid2', reason: 'its post does not exist for minutes');
-      expect(last(), 'big', reason: 'on its way, as any other send');
+      expect(last(), 'mid2', reason: 'and it says so nowhere else either');
       await unread.markDmSeen(_friend, 'big');
       expect(marker(), 'mid2');
       fail('big');
@@ -907,7 +920,10 @@ void main() {
         kRefusedNode: "Your storage node couldn't take this.",
         kRefusedNodeFriend: "Ada couldn't get this from your storage node.",
         kRefusedNoSpace: "This device didn't have enough free space.",
-        kRefusedSourceChanged: 'The file changed while Hollow was reading it.',
+        kRefusedSourceChanged: 'The file changed before Hollow could send it.',
+        kRefusedSourceGone: "Hollow can't find the file any more.",
+        kRefusedTooOld: 'It waited for more than a day.',
+        kRefusedInterrupted: 'Hollow kept closing before it was ready.',
         kRefusedTooBigToClean: tooBigToCleanReason(),
         kRefusedStore: notSentReason('$kRefusedSave: full'),
         '$kRefusedRead: gone': "Hollow couldn't open the file.",
@@ -922,7 +938,216 @@ void main() {
             notSentLine(error, friendName: () => 'Ada'));
         expect(notSentCaption([film], named: true, friendName: () => 'Ada'),
             '"film.mkv" wasn\'t sent. $why');
+        expect(notSentLine(error, name: 'film.mkv', friendName: () => 'Ada'),
+            '"film.mkv" wasn\'t sent. $why',
+            reason: 'the toast for one an earlier run left');
       }
+    });
+  });
+
+  // The two stores after a restart, side by side in one chat.
+  group('both kinds over a restart', () {
+    late String temp;
+    setUp(() {
+      temp = p.join(hollowDataDir, 'temp');
+      Directory(temp).createSync(recursive: true);
+    });
+    tearDown(() {
+      for (final d in [temp, kept]) {
+        if (Directory(d).existsSync()) Directory(d).deleteSync(recursive: true);
+      }
+    });
+
+    Future<void> restart() async {
+      await settle();
+      c.dispose();
+      api.large.keys.toList().forEach(api.settleLarge);
+      c = launch();
+      await open();
+      await settle();
+    }
+
+    /// The node refuses [mid], a file only Hollow has a copy of.
+    Future<void> refuse(String mid, {String? album, String text = 'look'}) async {
+      api.refusal = AnyhowException(kRefusedRead);
+      await send(file(p.join(temp, '$mid.ogg')), mid: mid, album: album, text: text);
+      api.refusal = null;
+      await settle();
+    }
+
+    Future<void> sendLarge(String mid, {String? album, String? failed}) async {
+      await send(bigFile('$mid.mkv'), mid: mid, text: 'film $mid', album: album, viaNode: true);
+      if (failed == null) return;
+      api.settleLarge(mid, failed: failed);
+      c.read(fileTransferProvider.notifier).onFileFailed(mid, failed);
+    }
+
+    List<ChatMessage> rows() => c.read(chatProvider)[_friend]!;
+
+    test('an album of each kind reads right, and each is sent again once',
+        () async {
+      api.dm = [_dmRow(1)];
+      await open();
+      await send(file('sent.txt'), mid: 'sent', album: 'al', text: 'the trip');
+      api.dm = [
+        ...api.dm,
+        storage_api.StoredMessage(
+          id: 2,
+          peerId: _friend,
+          text: 'the trip',
+          isMine: true,
+          timestamp: DateTime.now().millisecondsSinceEpoch,
+          messageId: 'sent',
+          albumId: 'al',
+        ),
+      ];
+      await refuse('small', album: 'al', text: '');
+      await sendLarge('waits', album: 'al');
+      await sendLarge('failed', album: 'al', failed: kRefusedTooOld);
+      for (var launches = 0; launches < 2; launches++) {
+        await restart();
+        await open();
+        await settle();
+        expect(ids(), ['mid1', 'sent', 'small', 'waits', 'failed'],
+            reason: 'each once, in the album as it was sent');
+        expect([for (final m in rows().skip(1)) m.albumId], everyElement('al'));
+        expect([for (final m in rows().skip(1)) m.text],
+            ['the trip', '', 'film waits', 'film failed']);
+        expect(c.read(notSentIdsProvider), {'small', 'waits', 'failed'});
+        expect(c.read(unsentFilesProvider).keys, ['small'],
+            reason: 'never one in both');
+        expect(c.read(unsentFilesProvider)['small']!.error, kRefusedRead);
+        final transfers = c.read(fileTransferProvider);
+        expect(transfers.keys, unorderedEquals(['waits', 'failed']));
+        expect(transfers['waits']!.waiting, isTrue);
+        expect(transfers['failed']!.error, kRefusedTooOld);
+      }
+
+      final own = rows()[2].fileAttachment!.diskPath!;
+      expect(File(own).existsSync(), isTrue);
+      final big = rows()[4].fileAttachment!.diskPath!;
+      api.sent.clear();
+      final unsent = c.read(unsentFilesProvider.notifier);
+      for (final id in ['small', 'failed']) {
+        await unsent.sendAgain(id);
+      }
+      await settle();
+      expect([for (final s in api.sent) (s['path'], s['text'], s['album'])],
+          [(own, '', 'al'), (big, 'film failed', 'al')]);
+      final again = api.sent.last['mid'] as String;
+      expect(api.largeEnded, ['failed'], reason: 'only the large one had a row');
+      expect(api.large.keys, ['waits', again]);
+      expect(jsonDecode(api.settings[kUnsentFilesKey]!), isEmpty);
+      expect(File(own).existsSync(), isFalse, reason: 'read, so its copy goes');
+      await restart();
+      expect(ids(), ['mid1', 'sent', 'waits', again]);
+    });
+
+    test('neither is a read marker, a page to read above, or the last word',
+        () async {
+      api.dm = [for (var i = 0; i < 10; i++) _dmRow(i)];
+      await refuse('small');
+      await sendLarge('waits');
+      await sendLarge('failed', failed: kRefusedInterrupted);
+      final later = DateTime.now().millisecondsSinceEpoch + 1000 - _t0;
+      api.dm = [
+        ...api.dm,
+        for (var i = 10; i < 260; i++) _dmRow(i, after: later),
+      ];
+      await restart();
+      expect(ids(), hasLength(202),
+          reason: 'the newest page, and the two only Rust knows');
+      final chats = c.read(chatProvider.notifier);
+      while (await chats.loadOlder(_friend) > 0) {}
+      final all = [
+        for (var i = 0; i < 10; i++) 'mid$i',
+        'small',
+        'waits',
+        'failed',
+        for (var i = 10; i < 260; i++) 'mid$i',
+      ];
+      expect(ids(), all, reason: 'no stretch between them was skipped');
+      await open();
+      expect(ids(), all);
+
+      // What the pane marks is the newest row it shows.
+      api.dm = [for (var i = 0; i < 3; i++) _dmRow(i)];
+      await restart();
+      final unread = c.read(unreadProvider.notifier);
+      for (final id in ['small', 'waits', 'failed']) {
+        await unread.markDmSeen(_friend, id);
+        expect(c.read(unreadProvider).dmLastSeen[_friend], 'mid2', reason: id);
+      }
+      expect(c.read(lastDmMessageProvider)[_friend]?.messageId, 'mid2');
+    });
+
+    test('each is deleted where it lives, and a stored one for the friend too',
+        () async {
+      api.dm = [_dmRow(1)];
+      await refuse('small');
+      for (final id in ['waits', 'posted']) {
+        await sendLarge(id);
+      }
+      await sendLarge('failed', failed: kRefusedNoSpace);
+      await restart();
+      expect(ids(), ['mid1', 'small', 'waits', 'posted', 'failed']);
+      final own = c.read(unsentFilesProvider)['small']!.path;
+      // Stored a moment ago, and the chat has not heard of it.
+      api.large.remove('posted');
+      api.dm = [_dmRow(0), _dmRow(1), const storage_api.StoredMessage(
+          id: 9, peerId: _friend, text: '', isMine: true, timestamp: _t0 + 5000,
+          messageId: 'posted')];
+      final chats = c.read(chatProvider.notifier);
+      await chats.deleteMessage(_friend, 'small');
+      expect(api.largeEnded, isEmpty, reason: 'Rust never had this one');
+      expect(File(own).existsSync(), isFalse);
+      for (final id in ['waits', 'failed']) {
+        await chats.deleteMessage(_friend, id);
+      }
+      expect(api.largeEnded, ['waits', 'failed']);
+      expect(api.deletes, isEmpty, reason: 'nobody ever had these');
+      expect(ids(), ['mid1', 'posted']);
+      await chats.deleteMessage(_friend, 'posted');
+      expect(api.deletes, ['posted']);
+      api.dm = [_dmRow(1)];
+      await restart();
+      expect(ids(), ['mid1']);
+      expect(c.read(notSentIdsProvider), isEmpty);
+    });
+
+    test('one deleted while it waits for its turn leaves nothing in either',
+        () async {
+      final small = file('a.txt'), big = bigFile('film.mkv');
+      final chats = c.read(chatProvider.notifier);
+      final transfers = c.read(fileTransferProvider.notifier);
+      for (final (id, path) in [('m1', small), ('big', big)]) {
+        chats.addFileMessage(_friend, id, p.basename(path), 1, 'x', false, path);
+        expect(c.read(notSentIdsProvider), {id});
+        await chats.deleteMessage(_friend, id);
+        api.refusal = AnyhowException(kRefusedRead);
+        expect(
+            await transfers.sendFile(
+                peerId: _friend, filePath: path, messageId: id, viaNode: id == 'big'),
+            isTrue,
+            reason: 'nothing reads it, so a pick behind it may go');
+      }
+      await settle();
+      expect(api.sent, isEmpty);
+      expect(api.deletes, isEmpty);
+      expect(c.read(notSentIdsProvider), isEmpty);
+      expect(c.read(fileTransferProvider), isEmpty);
+      expect(ids(), isEmpty);
+
+      // Once the node was asked, only the node can say what became of it.
+      api
+        ..refusal = null
+        ..hold = Completer<bool>();
+      final sending = send(small, mid: 'm2');
+      await settle();
+      await chats.deleteMessage(_friend, 'm2');
+      expect(api.deletes, ['m2']);
+      api.hold!.complete(true);
+      expect(await sending, isTrue);
     });
   });
 
@@ -1067,6 +1292,61 @@ void main() {
     }
   }, skip: Platform.isWindows);
 
+  test("a launch sweeps a phone's folders around what either kind needs",
+      () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    final tmp = Directory(p.join(dir.path, 'tmp'))..createSync();
+    PickedCopies.debugIosTemp = tmp;
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(
+            const MethodChannel('plugins.flutter.io/path_provider'),
+            (call) async => p.join(dir.path,
+                call.method == 'getApplicationSupportDirectory' ? 'support' : 'docs'));
+    try {
+      await PickedCopies.markStoredPicksKept();
+      String pick(String name) {
+        Directory(p.join(tmp.path, name)).createSync();
+        return p.join(tmp.path, name, '$name.mkv');
+      }
+
+      final small = pick('small'), film = pick('film'), stray = pick('stray');
+      File(small).writeAsStringSync('x');
+      api.refusal = AnyhowException(kRefusedRead);
+      await send(small);
+      await settle();
+      api.refusal = null;
+      bigFile('film.mkv', at: p.dirname(film));
+      await PickedCopies.noteLargeSend('big', film);
+      await send(film, mid: 'big', viaNode: true);
+      final sealed = c.read(unsentFilesProvider)['m1']!.path;
+      final orphan = File(p.join(kept, '1_0', 'old.pdf'))
+        ..createSync(recursive: true);
+
+      c.dispose();
+      api.settleLarge('big');
+      PickedCopies.debugForgetPicked();
+      File(stray).writeAsStringSync('x');
+      await sweepAtLaunch();
+      await settleStoredPicks();
+      c = launch();
+      await open();
+      await settle();
+      expect(ids(), ['m1', 'big']);
+      expect([small, stray, orphan.path].where((f) => File(f).existsSync()),
+          isEmpty, reason: 'nothing names these');
+      expect(File(film).existsSync(), isTrue, reason: 'its row reads it again');
+      expect(File(sealed).existsSync(), isTrue);
+
+      await c.read(chatProvider.notifier).deleteMessage(_friend, 'big');
+      expect(File(film).existsSync(), isFalse);
+      expect(File(sealed).existsSync(), isTrue, reason: "the other card's");
+    } finally {
+      debugDefaultTargetPlatformOverride = null;
+      PickedCopies.debugIosTemp = null;
+      if (Directory(kept).existsSync()) Directory(kept).deleteSync(recursive: true);
+    }
+  }, skip: Platform.isWindows);
+
   group('forgotten with', () {
     setUp(() async {
       api.refusal = AnyhowException(kRefusedRead);
@@ -1154,6 +1434,7 @@ void main() {
         kRefusedCaption,
         kFileTooLargeError,
         kRefusedTooBigToClean,
+        kRefusedSourceGone,
       ]) {
         expect(canSendAgain(never), isFalse, reason: never);
       }
@@ -1169,6 +1450,8 @@ void main() {
         kRefusedNodeFriend,
         kRefusedNoSpace,
         kRefusedSourceChanged,
+        kRefusedTooOld,
+        kRefusedInterrupted,
         'Image conversion failed',
         'Node is not running',
       ]) {
@@ -1217,7 +1500,8 @@ void main() {
       expect(large, contains('"$kRefusedRead: '));
       expect(
           {
-            for (final m in RegExp('ERR_[A-Z_]+: &str = "([^"]+)"').allMatches(large))
+            for (final m in RegExp('ERR_[A-Z_]+: &str = "([^"]+)"')
+                .allMatches(large + rust('large_resume.rs')))
               m[1],
           },
           {
@@ -1226,6 +1510,9 @@ void main() {
             kRefusedNoSpace,
             kRefusedSourceChanged,
             kRefusedTooBigToClean,
+            kRefusedSourceGone,
+            kRefusedTooOld,
+            kRefusedInterrupted,
           },
           reason: 'a new one needs its words');
       expect(rust('../api/network.rs'), contains('"$kRefusedCaption"'));

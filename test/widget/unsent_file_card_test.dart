@@ -35,12 +35,13 @@ import 'package:hollow/src/ui/mobile/mobile_chat_route.dart';
 import 'package:hollow/src/ui/mobile/mobile_page_route.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
+import '../helpers/large_send_rows.dart';
 import '../helpers/test_app.dart';
 import '../helpers/test_data.dart';
 
 const _line = "This file wasn't sent.";
 
-class _Api implements RustLibApi {
+class _Api with LargeSendRows implements RustLibApi {
   final settings = <String, String>{};
   final sent = <String>[];
 
@@ -112,7 +113,8 @@ class _Api implements RustLibApi {
     String? album,
   }) async {
     sent.add(filePath);
-    return File(filePath).lengthSync() <= kMaxFileSendBytes;
+    return !takeLarge(
+        peer: peerId, mid: messageId, path: filePath, text: messageText, album: album);
   }
 
   @override
@@ -142,7 +144,8 @@ void main() {
     dir = Directory.systemTemp.createTempSync('hollow_unsent_card');
     api
       ..settings.clear()
-      ..sent.clear();
+      ..sent.clear()
+      ..forgetLarge();
     AtRest.debugReadImage = (_) async => throw Exception('no picture');
   });
   tearDown(() {
@@ -279,6 +282,7 @@ void main() {
           viaNode: true));
       await Future<void>.delayed(const Duration(milliseconds: 300));
     });
+    api.settleLarge(name, failed: error);
     c.read(fileTransferProvider.notifier).onFileFailed(name, error);
     await tester.pump();
     return c.read(chatProvider)[kFriendPeerId1]!.last.fileAttachment!;
@@ -319,7 +323,8 @@ void main() {
     });
     await tester.pump();
     expect(api.sent, [a.path, '${dir.path}/film.mkv']);
-    expect(c.read(notSentIdsProvider), isEmpty);
+    expect(c.read(unsentFilesProvider), isEmpty);
+    expect(c.read(fileTransferProvider).values.where((t) => t.notSent), isEmpty);
     await tester.pumpWidget(const SizedBox());
     await tester.pump(const Duration(minutes: 1));
   });

@@ -673,7 +673,7 @@ class _ChatPaneState extends ConsumerState<ChatPane>
       },
       send: (item, messageId, text, albumId) async {
         if (item.viaNode && item.picked) {
-          PickedCopies.noteLargeSend(messageId, item.path);
+          await PickedCopies.noteLargeSend(messageId, item.path);
         }
         final read = await ref.read(fileTransferProvider.notifier).sendFile(
               peerId: widget.peerId,
@@ -1709,8 +1709,8 @@ class _ChatPaneState extends ConsumerState<ChatPane>
     }
   }
 
-  /// Whether [msg] is a file of ours that was not sent: with no post anywhere,
-  /// it can only be sent again or deleted.
+  /// Whether [msg] is a file of ours that has no post, not sent or on its way:
+  /// nobody else knows its id, so it can only be sent again or deleted.
   bool _notSent(ChatMessage msg) =>
       ref.read(notSentIdsProvider).contains(msg.messageId);
 

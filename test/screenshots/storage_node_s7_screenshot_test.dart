@@ -34,7 +34,7 @@ const _friend = '12D3KooWFriendAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHx7Q2mPa';
 
 class _Api implements RustLibApi {
   Map<String, node_api.PlacementFfi> rows = {};
-  node_api.BusyFfi busy = const node_api.BusyFfi(sealing: 0, nodeOnlyCopying: 0);
+  node_api.BusyFfi busy = const node_api.BusyFfi(sealing: 0, sealingLastTry: 0, waiting: 0, nodeOnlyCopying: 0);
 
   @override
   List<node_api.PlacementFfi> crateApiStorageNodeStorageNodePlacements(
@@ -360,11 +360,12 @@ void main() {
   }
 
   for (final (name, busy, restart, phone) in [
-    ('quit_copying', const node_api.BusyFfi(sealing: 0, nodeOnlyCopying: 1, firstPeer: _friend), false, false),
-    ('quit_saved', const node_api.BusyFfi(sealing: 0, nodeOnlyCopying: 1, firstPeer: 'me'), false, false),
-    ('quit_sealing', const node_api.BusyFfi(sealing: 1, nodeOnlyCopying: 0), false, false),
-    ('update_sealing', const node_api.BusyFfi(sealing: 1, nodeOnlyCopying: 0), true, false),
-    ('update_copying_narrow', const node_api.BusyFfi(sealing: 0, nodeOnlyCopying: 1, firstPeer: _friend), true, true),
+    ('quit_copying', const node_api.BusyFfi(sealing: 0, sealingLastTry: 0, waiting: 0, nodeOnlyCopying: 1, firstPeer: _friend), false, false),
+    ('quit_saved', const node_api.BusyFfi(sealing: 0, sealingLastTry: 0, waiting: 0, nodeOnlyCopying: 1, firstPeer: 'me'), false, false),
+    ('quit_sealing', const node_api.BusyFfi(sealing: 1, sealingLastTry: 0, waiting: 0, nodeOnlyCopying: 0), false, false),
+    ('quit_waiting', const node_api.BusyFfi(sealing: 0, sealingLastTry: 0, waiting: 1, nodeOnlyCopying: 0), false, false),
+    ('update_sealing', const node_api.BusyFfi(sealing: 1, sealingLastTry: 0, waiting: 0, nodeOnlyCopying: 0), true, false),
+    ('update_copying_narrow', const node_api.BusyFfi(sealing: 0, sealingLastTry: 0, waiting: 0, nodeOnlyCopying: 1, firstPeer: _friend), true, true),
   ]) {
     testWidgets('exit guard $name', (tester) async {
       api.busy = busy;

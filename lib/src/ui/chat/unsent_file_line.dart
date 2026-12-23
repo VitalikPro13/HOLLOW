@@ -18,6 +18,27 @@ import 'package:hollow/src/ui/media/fullscreen_media_chrome.dart'
     show isMobileMediaPlatform;
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
+/// [card] as a file that was not sent, from whichever store knows it; null for
+/// any other, one still on its way included.
+UnsentFile? unsentFileOf(WidgetRef ref, FileAttachment card) {
+  final id = card.fileId;
+  final kept = ref.watch(unsentFilesProvider.select((f) => f[id]));
+  if (kept != null) return kept;
+  final error = ref.watch(fileTransferProvider
+      .select((t) => t[id]?.notSent == true ? t[id]!.error : null));
+  if (error == null) return null;
+  return UnsentFile(
+    messageId: id,
+    peerId: ref.read(fileTransferProvider.notifier).sendPeerOf(id),
+    path: card.diskPath ?? '',
+    name: card.fileName,
+    sizeBytes: card.sizeBytes,
+    isImage: card.isImage,
+    atMs: 0,
+    error: error,
+  );
+}
+
 /// The line under our own files that were not sent: why, and Try again while a
 /// second try can end otherwise and the file is still there. Draws nothing when
 /// every one of [files] was sent or is on its way.
@@ -32,7 +53,7 @@ class UnsentFilesLine extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final files = [for (final card in this.files) ?_notSent(ref, card)];
+    final files = [for (final card in this.files) ?unsentFileOf(ref, card)];
     if (files.isEmpty) return const SizedBox.shrink();
     final hollow = HollowTheme.of(context);
     final again = [
@@ -63,27 +84,6 @@ class UnsentFilesLine extends ConsumerWidget {
           ],
         ],
       ),
-    );
-  }
-
-  /// [card] as a file that was not sent, from whichever store knows it; null for
-  /// any other.
-  static UnsentFile? _notSent(WidgetRef ref, FileAttachment card) {
-    final id = card.fileId;
-    final kept = ref.watch(unsentFilesProvider.select((f) => f[id]));
-    if (kept != null) return kept;
-    final error = ref.watch(fileTransferProvider
-        .select((t) => t[id]?.notSent == true ? t[id]!.error : null));
-    if (error == null) return null;
-    return UnsentFile(
-      messageId: id,
-      peerId: ref.read(fileTransferProvider.notifier).sendPeerOf(id),
-      path: card.diskPath ?? '',
-      name: card.fileName,
-      sizeBytes: card.sizeBytes,
-      isImage: card.isImage,
-      atMs: 0,
-      error: error,
     );
   }
 

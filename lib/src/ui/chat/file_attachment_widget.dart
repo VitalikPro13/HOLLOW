@@ -12,7 +12,6 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/models/file_attachment.dart';
 import 'package:hollow/src/core/providers/file_transfer_provider.dart';
 import 'package:hollow/src/core/providers/profile_provider.dart';
-import 'package:hollow/src/core/providers/unsent_files_provider.dart';
 import 'package:hollow/src/core/providers/vault_status_provider.dart';
 import 'package:hollow/src/rust/api/network.dart' as network_api;
 import 'package:hollow/src/rust/api/storage.dart' as storage_api;
@@ -86,9 +85,7 @@ class FileAttachmentWidget extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     // Our own file that was not sent goes by its message id.
-    final notSent = isMine &&
-        ref.watch(notSentIdsProvider
-            .select((ids) => ids.contains(attachment.fileId)));
+    final notSent = isMine && unsentFileOf(ref, attachment) != null;
     final body = _buildBody(context, ref, notSent: notSent);
     if (tileSize != null) {
       if (!isMine) return body;

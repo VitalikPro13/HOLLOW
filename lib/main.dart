@@ -170,6 +170,7 @@ Future<void> main(List<String> args) async {
   if (Platform.isAndroid || Platform.isIOS || isPortableMode || isPinnedProfile) {
     await identity_api.setDataDir(path: hollowDataDir);
   }
+  if (Platform.isAndroid || Platform.isIOS) await namePickFolders();
   // The portable verdict into hollow_debug.log, so a "marker not picked up"
   // report is diagnosable from the log alone.
   if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
@@ -310,7 +311,9 @@ Future<void> _quitApp() async {
 Future<bool> _mayQuit() async {
   try {
     final busy = node_api.storageNodeBusy();
-    if (busy.sealing == 0 && busy.nodeOnlyCopying == 0) return true;
+    if (busy.sealing == 0 && busy.waiting == 0 && busy.nodeOnlyCopying == 0) {
+      return true;
+    }
     await TrayService.instance.restoreWindow();
   } catch (_) {
     return true;

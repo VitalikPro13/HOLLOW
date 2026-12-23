@@ -281,7 +281,7 @@ void main() {
       expect(t(kRefusedNoSpace),
           "This file wasn't sent. This device didn't have enough free space.");
       expect(t(kRefusedSourceChanged),
-          "This file wasn't sent. The file changed while Hollow was reading it.");
+          "This file wasn't sent. The file changed before Hollow could send it.");
       // M1: the in-memory bound has its own honest line, never "could not remove".
       expect(t(kRefusedTooBigToClean),
           "This file wasn't sent. Hollow can't remove location and camera details from photos over 256 MB.");

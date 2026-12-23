@@ -124,6 +124,47 @@ int storageNodeKeptFiles({String? contextType, String? contextId}) =>
       contextId: contextId,
     );
 
+/// This device's large sends whose post does not exist, oldest first. Needs no running node.
+Future<List<LargeSendFfi>> storageNodeLargeSends() =>
+    RustLib.instance.api.crateApiStorageNodeStorageNodeLargeSends();
+
+/// End a large send whose post does not exist (its card was deleted, or its file is sent
+/// again under a new id): nothing sends it after this. False = there was none, so its post
+/// may be stored.
+Future<bool> storageNodeEndLargeSend({required String messageId}) => RustLib
+    .instance
+    .api
+    .crateApiStorageNodeStorageNodeEndLargeSend(messageId: messageId);
+
+/// Whether the post of the large send `message_id` is stored here, on the page a chat shows
+/// or not. An error says nothing about it.
+Future<bool> storageNodeLargeSendStored({required String messageId}) => RustLib
+    .instance
+    .api
+    .crateApiStorageNodeStorageNodeLargeSendStored(messageId: messageId);
+
+/// The preview the app cut of the movie `message_id` sends: its size and a still, all `None`
+/// when it could cut none. The send waits a moment for it, so it is always answered.
+Future<void> storageNodeLargeSendPreview({
+  required String messageId,
+  int? width,
+  int? height,
+  Uint8List? poster,
+}) => RustLib.instance.api.crateApiStorageNodeStorageNodeLargeSendPreview(
+  messageId: messageId,
+  width: width,
+  height: height,
+  poster: poster,
+);
+
+/// The folders a phone's file picker copies into, as this run finds them: a large send names
+/// its pick relative to them, since an update moves an iPhone app's container.
+void storageNodePickFolders({String? documents, String? temp}) =>
+    RustLib.instance.api.crateApiStorageNodeStorageNodePickFolders(
+      documents: documents,
+      temp: temp,
+    );
+
 /// Whether quitting or restarting now would cost a send (Q5).
 BusyFfi storageNodeBusy() =>
     RustLib.instance.api.crateApiStorageNodeStorageNodeBusy();
@@ -145,8 +186,15 @@ void storageNodeCallLoad({
 
 /// What the quit and update guards ask.
 class BusyFfi {
-  /// Large sends still in their one pass: a quit loses them.
+  /// Large sends still in their one pass: they start over at the next start.
   final int sealing;
+
+  /// Those of them a quit loses for good: too many of their passes were cut short.
+  final int sealingLastTry;
+
+  /// Large sends whose file is ready and waits for the relay or our node: they start over
+  /// at the next start too.
+  final int waiting;
 
   /// Node-only posts not yet on our node: nobody gets them until they are.
   final int nodeOnlyCopying;
@@ -156,13 +204,19 @@ class BusyFfi {
 
   const BusyFfi({
     required this.sealing,
+    required this.sealingLastTry,
+    required this.waiting,
     required this.nodeOnlyCopying,
     this.firstPeer,
   });
 
   @override
   int get hashCode =>
-      sealing.hashCode ^ nodeOnlyCopying.hashCode ^ firstPeer.hashCode;
+      sealing.hashCode ^
+      sealingLastTry.hashCode ^
+      waiting.hashCode ^
+      nodeOnlyCopying.hashCode ^
+      firstPeer.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -170,6 +224,8 @@ class BusyFfi {
       other is BusyFfi &&
           runtimeType == other.runtimeType &&
           sealing == other.sealing &&
+          sealingLastTry == other.sealingLastTry &&
+          waiting == other.waiting &&
           nodeOnlyCopying == other.nodeOnlyCopying &&
           firstPeer == other.firstPeer;
 }
@@ -206,6 +262,89 @@ class IncomingOfferFfi {
           host == other.host &&
           state == other.state &&
           atMs == other.atMs;
+}
+
+/// A large send of ours whose post does not exist: still being prepared, or not sent.
+class LargeSendFfi {
+  final String messageId;
+
+  /// The conversation, as the send named it.
+  final String peerId;
+  final String text;
+  final String fileName;
+  final String fileExt;
+  final bool isImage;
+  final BigInt sizeBytes;
+  final String? album;
+
+  /// Where its card stands (ms): when it was sent, or when it failed so the person finds it
+  /// at the end of the chat. An album's file always keeps its place in the album.
+  final PlatformInt64 timestamp;
+
+  /// The file it reads, there or not; `None` when its folder is not known in this run.
+  final String? path;
+
+  /// Why it was not sent (a `FileFailed` code); `None` while it may still go.
+  final String? failed;
+
+  /// A pass runs now; a pending send without one waits for the connection or its turn, its
+  /// file sealed already or not.
+  final bool running;
+
+  /// The movie's preview is still to come (`storage_node_large_send_preview`), and is cut
+  /// once its pass says it runs.
+  final bool previewDue;
+
+  const LargeSendFfi({
+    required this.messageId,
+    required this.peerId,
+    required this.text,
+    required this.fileName,
+    required this.fileExt,
+    required this.isImage,
+    required this.sizeBytes,
+    this.album,
+    required this.timestamp,
+    this.path,
+    this.failed,
+    required this.running,
+    required this.previewDue,
+  });
+
+  @override
+  int get hashCode =>
+      messageId.hashCode ^
+      peerId.hashCode ^
+      text.hashCode ^
+      fileName.hashCode ^
+      fileExt.hashCode ^
+      isImage.hashCode ^
+      sizeBytes.hashCode ^
+      album.hashCode ^
+      timestamp.hashCode ^
+      path.hashCode ^
+      failed.hashCode ^
+      running.hashCode ^
+      previewDue.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is LargeSendFfi &&
+          runtimeType == other.runtimeType &&
+          messageId == other.messageId &&
+          peerId == other.peerId &&
+          text == other.text &&
+          fileName == other.fileName &&
+          fileExt == other.fileExt &&
+          isImage == other.isImage &&
+          sizeBytes == other.sizeBytes &&
+          album == other.album &&
+          timestamp == other.timestamp &&
+          path == other.path &&
+          failed == other.failed &&
+          running == other.running &&
+          previewDue == other.previewDue;
 }
 
 class NodeGrantsFfi {

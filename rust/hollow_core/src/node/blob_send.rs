@@ -17,36 +17,65 @@ use super::node_offer::NodeAddr;
 /// The first minor version every peer must run before a post may sign v4 (W1 verifies it).
 pub(crate) const V4_FLOOR: u64 = 15;
 
-fn floors() -> &'static Mutex<HashMap<String, u64>> {
-    static F: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+/// What each device's relay said at login; no entry = no relay session.
+fn floors() -> &'static Mutex<HashMap<String, Option<u64>>> {
+    static F: OnceLock<Mutex<HashMap<String, Option<u64>>>> = OnceLock::new();
     F.get_or_init(Default::default)
 }
 
 /// What the relay `device` is logged in to stated on this session: the oldest build it lets in
-/// (`floor`, a `relay_session::version_rank`), or `None` (an older relay, `OLD_CLIENTS=admit`,
-/// or no session). The node loop writes it from `WsEvent::RelayFloor` on every login and
-/// resume, and `None` on `SessionLost` and at its start. Only the main node's loop writes it:
-/// the push fetch logs in as the SAME device, so a call from the shared login
-/// (`ws_client::connect_and_auth`) or the fetch would flip the main node's switch (source
+/// (`floor`, a `relay_session::version_rank`), or `None` (an older relay, `OLD_CLIENTS=admit`).
+/// The node loop writes it from `WsEvent::RelayFloor` on every login and resume. Only the main
+/// node's loop writes it: the push fetch logs in as the SAME device, so a call from the shared
+/// login (`ws_client::connect_and_auth`) or the fetch would flip the main node's switch (source
 /// guard `s5_only_the_main_nodes_session_writes_the_relay_floor`).
 pub(crate) fn note_relay_floor(device: &str, floor: Option<u64>) {
-    let mut f = floors().lock().unwrap_or_else(|e| e.into_inner());
-    match floor {
-        Some(v) => f.insert(device.to_owned(), v),
-        None => f.remove(device),
-    };
+    floors().lock().unwrap_or_else(|e| e.into_inner()).insert(device.to_owned(), floor);
+}
+
+/// `device` has no relay session (`SessionLost`, and a node's start): what the last relay said
+/// no longer holds, and nothing is known until the next login.
+pub(crate) fn forget_relay_floor(device: &str) {
+    floors().lock().unwrap_or_else(|e| e.into_inner()).remove(device);
 }
 
 /// The floor `device`'s relay last told it, for tests.
 #[cfg(test)]
 pub(crate) fn relay_floor_of(device: &str) -> Option<u64> {
-    floors().lock().unwrap_or_else(|e| e.into_inner()).get(device).copied()
+    floors().lock().unwrap_or_else(|e| e.into_inner()).get(device).copied().flatten()
 }
 
 /// Whether a new post of `device` may sign v4: false until its relay says it keeps pre-0.15
 /// builds out (fail closed). Any task reads it, the staging FFI included.
 pub(crate) fn sends_allowed(device: &str) -> bool {
-    floors().lock().unwrap_or_else(|e| e.into_inner()).get(device).is_some_and(|f| *f >= V4_FLOOR)
+    floors().lock().unwrap_or_else(|e| e.into_inner()).get(device).is_some_and(|f| f.is_some_and(|f| f >= V4_FLOOR))
+}
+
+/// Whether `device`'s relay said on this session what it lets in, whatever it said.
+pub(crate) fn relay_answered(device: &str) -> bool {
+    floors().lock().unwrap_or_else(|e| e.into_inner()).contains_key(device)
+}
+
+/// Whether `own` is a silence and no refusal: `device` has no relay session, or our node did
+/// not answer at all. A large send, which has a row, waits for either; what a relay or node
+/// that DID answer refuses (no floor, another key, a node that turned us away) stands. A
+/// device its owner removed waits too: nobody takes its posts, and a removal can be taken back.
+pub(crate) fn unanswered(
+    store: &crate::storage::MessageStore,
+    local_master: &str,
+    device: &str,
+    own: &Result<Lane, OwnWhy>,
+) -> bool {
+    if super::roster_book::own_removal(store).is_some() {
+        return true;
+    }
+    match own {
+        Err(OwnWhy::NoFloor) => !relay_answered(device),
+        Err(OwnWhy::NodeDown) => super::node_offer::own_node(store, local_master).is_some_and(|addr| {
+            !super::hbp_client::turned_away(&super::hbp_client::NodeTarget { addr, own: true })
+        }),
+        _ => false,
+    }
 }
 
 /// The floor a login told, as the node loop notes it.

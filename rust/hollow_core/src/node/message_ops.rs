@@ -2266,8 +2266,10 @@ pub(crate) async fn handle_delete_dm_message(
     // from "dm" to prevent replay; v2 also binds the row's structural fields.
     let mut sig = None;
     let mut pk = None;
+    let mut never_sent = false;
     {
         if let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) {
+            never_sent = store.large_send_end(&message_id).unwrap_or(false);
             let row = RowExtras::load_dm(&store, &message_id);
             let current_text = row.text.clone().unwrap_or_default();
             (sig, pk) = sign_message_versioned(
@@ -2279,6 +2281,16 @@ pub(crate) async fn handle_delete_dm_message(
                 sig.as_deref(), pk.as_deref(), StampLimit::stored_now(),
             );
         }
+    }
+
+    // A large send ended before its post: nobody has it, so nobody is told to delete it.
+    if never_sent {
+        let _ = event_tx.send(NetworkEvent::DmMessageDeleted {
+            peer_id: super::resolver::resolve(&peer_id_str),
+            message_id,
+            deleted_at: delete_timestamp,
+        }).await;
+        return;
     }
 
     let envelope = MessageEnvelope::DeleteMessage {

@@ -497,8 +497,9 @@ pub(crate) fn synced_card_claim_refused(
 const SEND_READ_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// The send call waiting for its file, answered on every way out of
-/// [`handle_send_file`]. A command dropped before that (the node stopped) drops it
-/// unanswered, which the call reads as "not read".
+/// [`handle_send_file`] but one: a large send whose row stands drops it unanswered, as
+/// does a command dropped before that (the node stopped), and the call reads that as
+/// "not read".
 struct SendRead(Option<tokio::sync::oneshot::Sender<Result<(), String>>>);
 
 impl SendRead {
@@ -507,9 +508,6 @@ impl SendRead {
             let _ = tx.send(outcome);
         }
     }
-
-    /// Says now that the file is not read and the caller keeps it (the call returns `false`).
-    fn keep(self) {}
 }
 
 /// Reports that the file of `message_id` was not sent, and why. Only for a send with
@@ -620,37 +618,22 @@ pub(crate) async fn handle_send_file(
     // whole, then re-enters below. Any other file over the limit is refused unread; a
     // file whose header cannot be read is judged by its size on disk.
     let over = file_over_limit(path, max_size);
-    if let (Some(peer), None, Some(_)) = (peer_id.as_ref(), server_id.as_ref(), over)
+    if let (Some(peer), None, Some(size)) = (peer_id.as_ref(), server_id.as_ref(), over)
         && !voice
         && super::large_send::has_own_node(db_path, db_passphrase, local_peer_str).await
     {
-        let order_us = crate::chat_clock::next_send_stamp_us();
-        let is_image = file_transfer::is_image_mime(&file_transfer::mime_from_ext(&original_ext));
-        let ask = super::large_send::LargeAsk {
-            peer_id: peer.clone(),
-            file_path: file_path.clone(),
-            message_id: message_id.clone(),
-            original_name: original_name.clone(),
-            ext: original_ext.clone(),
-            order_us,
-        };
         // The pass reads the file for minutes after this returns: the caller keeps it, and an
-        // album's next file is not held behind this one.
-        read.keep();
-        let (peer, ext) = (peer.clone(), original_ext.clone());
-        let (w, h) = (override_width.filter(|v| *v > 0), override_height.filter(|v| *v > 0));
-        let reenter = Box::new(move |l: super::large_send::LargeSealed| {
-            super::types::NodeCommand::SendFileConverted(Box::new(super::types::SendFileConvertedPayload {
-                peer_id: Some(peer), server_id: None, channel_id: None, message_id, message_text,
-                vthumb, original_name, is_image,
-                final_data: Vec::new(), final_ext: ext, width: w, height: h,
-                thumb: None, voice, album, order_us, large: Some(Box::new(l)),
-            }))
-        });
-        super::large_send::start(
-            ask, local_peer_str.to_owned(), device_peer_id.to_owned(), event_tx.clone(),
-            db_path.to_owned(), db_passphrase.to_owned(), cmd_tx.clone(), reenter,
-        );
+        // album's next file is not held behind this one. It hears so once the row stands, or
+        // that no row could be written, which leaves nothing for a restart to tell.
+        let started = start_large_send(
+            peer, &message_id, &message_text, &original_name, &original_ext, album.as_deref(),
+            (override_width.filter(|v| *v > 0), override_height.filter(|v| *v > 0)), size, path,
+            event_tx, local_peer_str, device_peer_id, db_path, db_passphrase,
+        )
+        .await;
+        if started.is_err() {
+            read.answer(started);
+        }
         return;
     }
     if let Some(len) = over {
@@ -760,6 +743,60 @@ pub(crate) async fn handle_send_file(
     read.answer(sent);
 }
 
+/// Keep a large send's row, then start its pass. The row is committed before the pass reads
+/// a byte: from here the send goes on after a restart or is told as not sent. `Err` = no row
+/// was written, so nothing is sent.
+#[allow(clippy::too_many_arguments)]
+async fn start_large_send(
+    peer: &str,
+    message_id: &str,
+    text: &str,
+    name: &str,
+    ext: &str,
+    album: Option<&str>,
+    dims: (Option<u32>, Option<u32>),
+    size: u64,
+    path: &std::path::Path,
+    event_tx: &mpsc::Sender<NetworkEvent>,
+    local_peer_str: &str,
+    device_peer_id: &str,
+    db_path: &str,
+    db_passphrase: &str,
+) -> Result<(), String> {
+    if super::large_send::stopped() {
+        return Ok(());
+    }
+    // Taken before the row shows: the restart scan must never see this send without its pass.
+    let Some(guard) = super::large_send::begin(message_id, device_peer_id, 1, false) else {
+        hollow_log!("[HOLLOW-FILE] SendFile mid={message_id}: already being prepared");
+        return Ok(());
+    };
+    let order_us = crate::chat_clock::next_send_stamp_us();
+    let row = super::large_resume::new_row(device_peer_id, peer, message_id, text, name, ext, album, dims, order_us, size, path);
+    let kept = match row {
+        Ok(row) => {
+            let mine = row.clone();
+            super::large_resume::with_store(db_path, db_passphrase, move |s| s.large_send_add(&mine))
+                .await
+                .map(|new| (new, row))
+                // The database's own words never reach a toast.
+                .map_err(|e| {
+                    hollow_log!("[HOLLOW-FILE] SendFile mid={message_id}: no row for this large send ({e})");
+                    "Failed to store file".to_string()
+                })
+        }
+        Err(e) => Err(format!("Failed to read file: {e}")),
+    };
+    match kept {
+        Ok((true, row)) => super::large_send::start(
+            row, guard, local_peer_str.to_owned(), db_path.to_owned(), db_passphrase.to_owned(),
+        ),
+        Ok((false, _)) => hollow_log!("[HOLLOW-FILE] SendFile mid={message_id}: this send is held already"),
+        Err(error) => return not_sent(event_tx, message_id, error).await,
+    }
+    Ok(())
+}
+
 /// Poster-encode hop for video sends: `encode_video_poster` decodes and re-encodes
 /// on the blocking pool, then re-enters the event loop with the UNCHANGED file
 /// bytes plus the poster thumb and its dimension fallback.
@@ -853,7 +890,7 @@ fn header_thumb_is_small_webp(b64: &str) -> bool {
 /// FileHeader, stepping down through smaller max dimensions until it fits the wire
 /// budget. The returned dimensions are aspect-true to the source video, so they
 /// double as the header w/h fallback when the ffmpeg probe yielded none.
-fn encode_video_poster(data: &[u8]) -> Option<(String, u32, u32)> {
+pub(crate) fn encode_video_poster(data: &[u8]) -> Option<(String, u32, u32)> {
     for max_dim in [400u32, 320, 256] {
         if let Ok((bytes, w, h)) = image_convert::convert_to_webp_preview(data, max_dim)
             && !bytes.is_empty()
@@ -1170,7 +1207,7 @@ pub(crate) async fn finish_send_file(
     if let (Some(l), Some(peer_str)) = (large, peer_id.as_ref()) {
         let send = LargeFinish {
             peer_str, message_id: &message_id, message_text: &message_text, original_name: &original_name,
-            final_ext: &final_ext, is_image, width, height, voice, album: album.as_deref(),
+            final_ext: &final_ext, is_image, width, height, thumb: &thumb, voice, album: album.as_deref(),
         };
         Box::pin(finish_large_send(
             *l, send, event_tx, server_states, bundle_keypair, device_keypair, pub_key_b64, local_peer_str, device_peer_id,
@@ -1495,14 +1532,16 @@ struct LargeFinish<'a> {
     is_image: bool,
     width: Option<u32>,
     height: Option<u32>,
+    thumb: &'a Option<String>,
     voice: bool,
     album: Option<&'a str>,
 }
 
 /// S7 W4, back on the loop after the pass: the route is judged once more from cached
 /// state right before signing (F5: the floor, a block, the grant, the answer or our node
-/// may have moved during a long pass). Anything but our node refuses, removes the copy,
-/// and signs nothing. Otherwise the files row, ref and job land before the DM row (S5
+/// may have moved during a long pass). With no relay session, or our node silent, nobody can
+/// judge it: the sealed pass waits for them ([`super::large_send::hold`]). Any answer but our
+/// node refuses, removes the copy, and signs nothing. Otherwise the files row, ref and job land before the DM row (S5
 /// order), and every device gets a metadata-only header; only ref targets get the ref.
 #[allow(clippy::too_many_arguments)]
 async fn finish_large_send(
@@ -1526,24 +1565,44 @@ async fn finish_large_send(
     db_path: &str,
     db_passphrase: &str,
 ) {
-    let copy = l.take_copy();
     let recipient = super::resolver::resolve(s.peer_str);
-    let judged = crate::storage::MessageStore::lease(db_path, db_passphrase).ok().map(|store| {
+    // The row is the send: deleted (its card, its friend, a block), nothing is written.
+    let judged = crate::storage::MessageStore::lease(db_path, db_passphrase).and_then(|store| {
+        if store.large_send_pending(device_peer_id, s.message_id)?.is_none() {
+            return Ok(None);
+        }
         let f = super::blob_send::route_facts(&store, local_peer_str, device_peer_id, &recipient, true, l.size, None);
-        (super::blob_send::send_route(&f), super::node_offer::own_node(&store, local_peer_str))
+        let route = super::blob_send::send_route(&f);
+        let unanswered = super::blob_send::unanswered(&store, local_peer_str, device_peer_id, &route.own);
+        Ok(Some((route, super::node_offer::own_node(&store, local_peer_str), unanswered)))
     });
+    let judged = match judged {
+        Ok(None) => {
+            hollow_log!("[HOLLOW-FILE] {}: the large send ended during its pass; nothing signed", s.message_id);
+            l.take_copy().discard().await;
+            let _ = event_tx.send(super::large_resume::over(s.message_id)).await;
+            return;
+        }
+        // A database that cannot be read has not said the send is over.
+        Err(_) | Ok(Some((_, _, true))) => {
+            return super::large_send::hold(l, device_peer_id, s.message_id, local_peer_str, db_path, db_passphrase);
+        }
+        Ok(Some((route, node, false))) => (route, node),
+    };
+    // Held to the end: until the post is stored (or given up) no other pass may start.
+    let _guard = l.take_guard();
+    let copy = l.take_copy();
     let node = match judged {
-        Some((route, Some(node))) if super::large_send::wants(&route) => node,
-        other => {
-            let own_ok = other.as_ref().is_some_and(|(r, _)| r.own.is_ok());
-            let code = if own_ok && recipient != local_peer_str {
+        (route, Some(node)) if super::large_send::wants(&route) => node,
+        (route, _) => {
+            let code = if route.own.is_ok() && recipient != local_peer_str {
                 super::large_send::ERR_ROUTE_CHANGED_FRIEND
             } else {
                 super::large_send::ERR_ROUTE_CHANGED
             };
             hollow_log!("[HOLLOW-FILE] {}: the route changed during the large pass; nothing signed", l.file_id);
             copy.discard().await;
-            let _ = event_tx.send(NetworkEvent::FileFailed { file_id: s.message_id.to_owned(), error: code.into() }).await;
+            super::large_resume::fail(device_peer_id, s.message_id, code, db_path, db_passphrase).await;
             return;
         }
     };
@@ -1552,12 +1611,13 @@ async fn finish_large_send(
     let timestamp = l.order_us / 1000;
     let row = persist_sent_file_row(
         db_path, db_passphrase, &file_id, s.original_name, s.final_ext, &final_mime, l.size, 0, s.is_image, s.width,
-        s.height, s.message_id, "dm", s.peer_str, local_peer_str, timestamp, None, None, &l.sha256, &l.at_rest_path,
+        s.height, s.message_id, "dm", s.peer_str, local_peer_str, timestamp, None, s.thumb.as_deref(), &l.sha256, &l.at_rest_path,
     );
     if let Err(e) = row {
         hollow_log!("[HOLLOW-FILE] {file_id}: the large file's row was not written ({e}); nothing signed");
         copy.discard().await;
-        let _ = event_tx.send(NetworkEvent::FileFailed { file_id: s.message_id.to_owned(), error: "Failed to store file".into() }).await;
+        undo_large_rows(s.message_id, db_path, db_passphrase).await;
+        super::large_resume::fail(device_peer_id, s.message_id, "Failed to store file", db_path, db_passphrase).await;
         return;
     }
     let Some((blob_ref, place_job)) = keep_own_blob(
@@ -1565,24 +1625,20 @@ async fn finish_large_send(
         super::blob_send::Lane::Large, true, db_path, db_passphrase,
     ) else {
         copy.discard().await;
-        let _ = event_tx
-            .send(NetworkEvent::FileFailed { file_id: s.message_id.to_owned(), error: super::large_send::ERR_ROUTE_CHANGED.into() })
-            .await;
+        undo_large_rows(s.message_id, db_path, db_passphrase).await;
+        super::large_resume::fail(device_peer_id, s.message_id, super::large_send::ERR_ROUTE_CHANGED, db_path, db_passphrase).await;
         return;
     };
     // The copy takes its file id's name only now that its rows name it: until here a lost
     // re-entry or a crash leaves a temp the boot sweep takes, never an orphan under an id.
-    // Rows left without a copy are F13's (no DM row follows): dropped with the job.
     let kept = tokio::task::spawn_blocking(move || copy.keep()).await.unwrap_or_else(|_| Err("Failed to store file".into()));
     if let Err(e) = kept {
         hollow_log!("[HOLLOW-FILE] {file_id}: the large copy could not take its name ({e}); nothing signed");
+        undo_large_rows(s.message_id, db_path, db_passphrase).await;
         // The OS's own words never reach a toast.
-        let _ = event_tx.send(NetworkEvent::FileFailed { file_id: s.message_id.to_owned(), error: "Failed to store file".into() }).await;
+        super::large_resume::fail(device_peer_id, s.message_id, "Failed to store file", db_path, db_passphrase).await;
         return;
     }
-    let _ = event_tx
-        .send(NetworkEvent::FileCompleted { file_id: file_id.clone(), disk_path: l.at_rest_path.to_string_lossy().to_string() })
-        .await;
     let signing_payload_text = if s.message_text.is_empty() { format!("[file:{file_id}]") } else { s.message_text.to_owned() };
     let (_, msg_ext) = super::signed_ext::new_send_v4(s.message_id);
     let blob_pin = blob_ref.pin();
@@ -1591,13 +1647,31 @@ async fn finish_large_send(
         &Some(s.peer_str.to_owned()), &None, &None, local_peer_str, timestamp, &signing_payload_text, s.message_id,
         &file_id, l.order_us, s.album, v4, bundle_keypair, pub_key_b64,
     );
-    persist_sent_dm_row(
-        db_path, db_passphrase, local_peer_str, s.peer_str, &signing_payload_text, timestamp, sig.as_deref(), pk.as_deref(),
-        s.message_id, &file_id, l.order_us, s.album, v4,
-    );
+    // The post and the end of its pending row are one commit: a crash before it prepares the
+    // send again, a crash after it never does. A post that was not stored never leaves.
+    let posted = crate::storage::MessageStore::lease(db_path, db_passphrase).and_then(|store| {
+        store.large_send_post(device_peer_id, s.message_id, |store| {
+            store.insert_dm(
+                local_peer_str, s.peer_str, &signing_payload_text, true, timestamp, sig.as_deref(), pk.as_deref(),
+                Some(s.message_id), None, Some(&file_id), Some(l.order_us), s.album, v4,
+            )
+        })
+    });
+    if !matches!(posted, Ok(true)) {
+        hollow_log!("[HOLLOW-FILE] {file_id}: the large post was not stored ({posted:?}); nothing sent");
+        undo_large_rows(s.message_id, db_path, db_passphrase).await;
+        if posted.is_err() {
+            super::large_resume::fail(device_peer_id, s.message_id, "Failed to store file", db_path, db_passphrase).await;
+        } else {
+            let _ = event_tx.send(super::large_resume::over(s.message_id)).await;
+        }
+        return;
+    }
+    let _ = event_tx
+        .send(NetworkEvent::FileCompleted { file_id: file_id.clone(), disk_path: l.at_rest_path.to_string_lossy().to_string() })
+        .await;
     super::blob_send::enqueue(place_job);
     super::blob_place::queued(device_peer_id);
-    let (vthumb, thumb) = (None, None);
     let msg = DmFileMsg {
         signing_payload_text: &signing_payload_text,
         timestamp,
@@ -1618,8 +1692,8 @@ async fn finish_large_send(
         is_image: s.is_image,
         width: s.width,
         height: s.height,
-        vthumb: &vthumb,
-        thumb: &thumb,
+        vthumb: &None,
+        thumb: s.thumb,
         voice: s.voice,
         message_text: s.message_text,
         local_peer_str,
@@ -1640,6 +1714,15 @@ async fn finish_large_send(
         webrtc_peers, pending_webrtc_sends, peer_auto_dl, db_path, db_passphrase,
     )
     .await;
+}
+
+/// Take back what a large send wrote before its post, which never came.
+async fn undo_large_rows(message_id: &str, db_path: &str, db_passphrase: &str) {
+    let mid = message_id.to_owned();
+    match super::large_resume::with_store(db_path, db_passphrase, move |s| s.drop_unposted_large(&mid)).await {
+        Ok(copies) => super::large_resume::remove_copies(copies).await,
+        Err(e) => hollow_log!("[HOLLOW-FILE] {message_id}: the rows of an unsent large file stay for the placer to drop: {e}"),
+    }
 }
 
 /// Sign the file message with the canonical signing payload for its context (DM =

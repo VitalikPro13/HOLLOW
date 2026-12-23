@@ -575,26 +575,32 @@ fn s7_large_send_source_guards() {
     let fh = src_of("node/file_handler.rs");
     let send = body_of(&fh, "pub(crate) async fn handle_send_file(");
     let branch = &send[send.find("Only our own storage node carries a file past the limit (MR-2)").expect("the branch")..];
-    let stamp = branch.find("next_send_stamp_us()").expect("a stamp in the branch");
-    assert!(stamp < branch.find("large_send::start(").unwrap(), "the stamp is taken at the branch, before any spawn");
-    assert!(send.find("large_send::start(").unwrap() < send.find("read_for_send").unwrap(), "the branch comes before the whole-file read");
+    let large = body_of(&fh, "async fn start_large_send(");
+    let at = |what: &str| large.find(what).unwrap_or_else(|| panic!("{what} in start_large_send"));
+    assert!(at("large_send::begin(") < at("next_send_stamp_us()"), "a send takes its place before its row can be seen");
+    assert!(at("next_send_stamp_us()") < at("large_send_add("), "the stamp is taken at the branch, before any spawn");
+    assert!(at("large_send_add(") < at("large_send::start("), "the row is committed before the pass starts");
+    assert!(send.find("start_large_send(").unwrap() < send.find("read_for_send").unwrap(), "the branch comes before the whole-file read");
     // MR-2: the size is read from the header alone, the 0.14.4 refusal follows the branch,
     // and the branch takes only a DM with a node of ours.
-    let head = &send[..send.find("large_send::start(").unwrap()];
+    let head = &send[..send.find("start_large_send(").unwrap()];
     assert!(head.contains("let over = file_over_limit(path, max_size);"), "the branch sizes by the header");
-    assert!(head.contains("(Some(peer), None, Some(_)) = (peer_id.as_ref(), server_id.as_ref(), over)"), "DMs only");
+    assert!(head.contains("(Some(peer), None, Some(size)) = (peer_id.as_ref(), server_id.as_ref(), over)"), "DMs only");
     assert!(head.contains("large_send::has_own_node("), "only with a node of ours");
     assert!(branch.contains("if let Some(len) = over {"), "everything else over the limit is refused");
     let wipe = src_of("api/wipe.rs");
     assert!(wipe.contains("blob_place::stop_for_wipe()") && wipe.contains("large_send::stop_for_wipe()"), "the wipe stops both stages");
     let fetch = src_of("node/fetch.rs");
-    assert!(!fetch.contains("blob_place") && !fetch.contains("large_send"), "the push fetch never places or seals");
+    assert!(!fetch.contains("blob_place") && !fetch.contains("large_send") && !fetch.contains("large_resume"), "the push fetch never places or seals");
     // A sealed source (a send copy) is sized by its plaintext, at the branch and in the pass.
     assert!(body_of(&ls, "async fn pass(").contains("source_len(") && !body_of(&ls, "async fn pass(").contains("metadata("), "the pass sizes by plaintext");
     let swarm = src_of("node/swarm.rs");
     assert!(swarm.contains("large_send::sweep_orphan_temps_at_boot(&files_dir)"), "the startup sweep takes the pass's orphan temps");
+    let started = swarm.find("large_resume::node_started(").expect("a loop says it runs");
+    let ticks: Vec<_> = swarm.match_indices("large_resume::tick(").collect();
+    assert!(ticks.len() == 2 && ticks.iter().all(|(at, _)| *at > started), "the main node alone takes up interrupted sends, on its timer and the floor");
     let scan = src_of("node/hbp_client_scan.rs");
-    assert!(scan.contains("blob_place.rs") && scan.contains("large_send.rs"), "both files join the log scan");
+    assert!(scan.contains("blob_place.rs") && scan.contains("large_send.rs") && scan.contains("large_resume.rs"), "all three files join the log scan");
 }
 
 /// Every non-test source file under `src/node`, as (file name, text).

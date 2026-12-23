@@ -591,6 +591,63 @@ void main() {
       ]);
     }, variant: variant);
 
+    // What a restart shows of the sends the last run left (`large_sends`).
+    testWidgets('10 after a restart, $look', (t) async {
+      VideoThumbnailService.debugNativeFrames = false;
+      VideoThumbnailService.debugFfmpegPath = '/no/ffmpeg';
+      addTearDown(() {
+        VideoThumbnailService.debugNativeFrames = null;
+        VideoThumbnailService.debugFfmpegPath = null;
+      });
+      const files = [
+        ('r1', 'Studio session raw takes.zip', 860, 'waits', null),
+        ('r2', 'dawn over the lake.zip', 700, kRefusedSourceGone, null),
+        ('r3', 'Panorama, full size.zip', 300, kRefusedTooOld, null),
+        ('a1', 'dawn.mp4', 4, 'sent', 'al'),
+        ('a2', 'beach.mp4', 4, 'Image conversion failed', 'al'),
+        ('a3', 'ridge.mp4', 700, 'waits', 'al'),
+      ];
+      final paths = {
+        for (final (id, name, mb, how, _) in files)
+          id: how == kRefusedSourceGone
+              ? '${tmp.path}/none/$name'
+              : big(name, mb * _mb)
+      };
+      final c = await dm(t, phone, light, overrides([
+        for (final (id, name, mb, _, album) in files)
+          _msg(id, true, 40,
+              text: id == 'r1' ? 'All the takes, unedited.' : '',
+              file: _file(id, name, mb * _mb, path: paths[id]),
+              album: album),
+      ]));
+      final n = c.read(fileTransferProvider.notifier);
+      for (final (id, name, mb, how, album) in files) {
+        if (mb < 34) continue;
+        n.restoreSend(node_api.LargeSendFfi(
+          messageId: id,
+          peerId: _maya,
+          text: '',
+          fileName: name,
+          fileExt: name.split('.').last,
+          isImage: false,
+          sizeBytes: BigInt.from(mb * _mb),
+          album: album,
+          timestamp: 0,
+          path: paths[id],
+          failed: how == 'waits' ? null : how,
+          running: false,
+          previewDue: false,
+        ));
+      }
+      unawaited(n.sendFile(
+          peerId: _maya, filePath: paths['a2']!, messageId: 'a2', album: 'al'));
+      await settle(t);
+      n.onFileFailed('a2', 'Image conversion failed');
+      await settle(t);
+      await capture(t, '10_after_restart_$look');
+      await finish(t);
+    }, variant: variant);
+
     testWidgets('2 a node nobody looked at yet, $look', (t) async {
       final with_ = overrides(const [], node: true);
       if (phone) {

@@ -436,14 +436,16 @@ impl MessageStore {
     }
 
     /// This device's large-send jobs still waiting for a DM row that never came (a crash
-    /// between the files row and the message row, F13), queued before `before_ms`.
+    /// between the files row and the message row, F13), queued before `before_ms`. One whose
+    /// send still goes on is that send's to clean up, right before its next pass.
     pub(crate) fn placements_unbound_large(&self, device: &str, before_ms: i64) -> Vec<(String, Option<String>)> {
         self.conn
             .prepare(
                 "SELECT p.file_id, f.disk_path FROM blob_placements p LEFT JOIN files f ON f.file_id = p.file_id
                   WHERE p.device = ?1 AND p.kind = 'place' AND p.lane = 'large' AND p.state = 'queued'
                     AND COALESCE(p.queued_at, 0) < ?2
-                    AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.message_id = f.message_id)",
+                    AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.message_id = f.message_id)
+                    AND NOT EXISTS (SELECT 1 FROM large_sends l WHERE l.message_id = f.message_id AND l.failed IS NULL)",
             )
             .and_then(|mut st| st.query_map(params![device, before_ms], |r| Ok((r.get(0)?, r.get(1)?)))?.collect())
             .unwrap_or_default()

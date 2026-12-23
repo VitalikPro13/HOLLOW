@@ -9,7 +9,8 @@
 //! source that changes during the pass is refused. The copy keeps its temp name until the
 //! post's rows are written, so a re-entry that never lands leaves nothing under a file id.
 //! A wipe only signals; the pass checks before it opens its copy, on every chunk, and
-//! before the re-entry, and deletes nothing itself (the wipe owns deletion).
+//! before the re-entry, and deletes nothing itself (the wipe owns deletion). Every send has
+//! a row that outlives the process (`large_resume`): without it a pass ends unposted.
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -18,12 +19,15 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use tokio::sync::mpsc;
-
 use super::blob::{self, CHUNK_PLAIN};
 use super::blob_send::{self, FriendPath, Lane, SealedSend};
+use super::large_resume;
 use super::types::NetworkEvent;
+use crate::storage::messages::LargeSendRow;
 
+/// A pass that found no relay session, or our node silent, before it read a byte: no refusal
+/// and never told; its row waits for the next tick that finds an answer.
+const UNANSWERED: &str = "storage_node:unanswered";
 /// Codes Dart turns into the toasts of section 7 (13, 13b, 15, 19).
 pub(crate) const ERR_ROUTE_CHANGED: &str = "storage_node:route_changed";
 pub(crate) const ERR_ROUTE_CHANGED_FRIEND: &str = "storage_node:route_changed_friend";
@@ -37,7 +41,7 @@ pub(crate) const TEMP_PREFIX: &str = ".send_";
 /// A stale status is refreshed this long at most before the branch judges.
 const REFRESH_WAIT: Duration = Duration::from_secs(5);
 /// At the end of a pass a status older than this is read again before the last judge.
-const REFRESH_AT_END_MS: i64 = 60_000;
+pub(crate) const REFRESH_AT_END_MS: i64 = 60_000;
 
 static STOPPED: AtomicBool = AtomicBool::new(false);
 
@@ -46,6 +50,12 @@ static STOPPED: AtomicBool = AtomicBool::new(false);
 struct Pass {
     cancel: Arc<AtomicBool>,
     need: Arc<AtomicU64>,
+    device: String,
+    /// Which pass of its send this is, and whether a restart started it.
+    tries: i64,
+    auto: bool,
+    /// The file is sealed and only an answer of the relay or our node is missing ([`hold`]).
+    waiting: bool,
 }
 
 fn passes() -> &'static Mutex<HashMap<String, Pass>> {
@@ -63,7 +73,69 @@ fn sum_need(map: &HashMap<String, Pass>, except: Option<&str>) -> u64 {
     map.iter().filter(|(k, _)| Some(k.as_str()) != except).map(|(_, p)| p.need.load(Ordering::SeqCst)).fold(0, u64::saturating_add)
 }
 
-fn stopped() -> bool {
+/// A send's place among the running passes, from before its row is written or taken up again
+/// until its post is stored or it gave up: while it lives nothing starts a second pass.
+pub(crate) struct PassGuard {
+    mid: String,
+    cancel: Arc<AtomicBool>,
+    need: Arc<AtomicU64>,
+}
+
+impl PassGuard {
+    /// Whether its send was ended meanwhile, or a wipe runs.
+    pub(crate) fn ended(&self) -> bool {
+        stopped() || self.cancel.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for PassGuard {
+    fn drop(&mut self) {
+        let mut map = passes().lock().unwrap_or_else(|p| p.into_inner());
+        if map.get(&self.mid).is_some_and(|p| Arc::ptr_eq(&p.cancel, &self.cancel)) {
+            map.remove(&self.mid);
+        }
+    }
+}
+
+/// Take `mid`'s place; `None` while a pass of it runs, or for a restarted send (`auto`)
+/// while another restarted one of `device` does.
+pub(crate) fn begin(mid: &str, device: &str, tries: i64, auto: bool) -> Option<PassGuard> {
+    let mut map = passes().lock().unwrap_or_else(|p| p.into_inner());
+    if map.contains_key(mid) || (auto && map.values().any(|p| p.auto && p.device == device)) {
+        return None;
+    }
+    let guard = PassGuard { mid: mid.to_owned(), cancel: Arc::new(AtomicBool::new(stopped())), need: Arc::default() };
+    map.insert(mid.to_owned(), Pass { cancel: guard.cancel.clone(), need: guard.need.clone(), device: device.to_owned(), tries, auto, waiting: false });
+    Some(guard)
+}
+
+pub(crate) fn is_running(mid: &str) -> bool {
+    passes().lock().unwrap_or_else(|p| p.into_inner()).contains_key(mid)
+}
+
+/// Whether a pass of `mid` runs and is not merely held until someone answers.
+pub(crate) fn is_working(mid: &str) -> bool {
+    passes().lock().unwrap_or_else(|p| p.into_inner()).get(mid).is_some_and(|p| !p.waiting)
+}
+
+/// Mark the pass of `mid` as held; false when it was already.
+pub(super) fn begin_wait(mid: &str) -> bool {
+    let began = passes().lock().unwrap_or_else(|p| p.into_inner()).get_mut(mid).is_some_and(|p| !std::mem::replace(&mut p.waiting, true));
+    if began {
+        hollow_log!("[HOLLOW-FILE] A large send is sealed and waits for the relay and our node");
+    }
+    began
+}
+
+/// End the running pass of `mid`, if any. Its row says what becomes of the send.
+pub(crate) fn cancel(mid: &str) {
+    if let Some(p) = passes().lock().unwrap_or_else(|p| p.into_inner()).get(mid) {
+        p.cancel.store(true, Ordering::SeqCst);
+    }
+    large_resume::wake();
+}
+
+pub(crate) fn stopped() -> bool {
     STOPPED.load(Ordering::SeqCst)
 }
 
@@ -73,17 +145,23 @@ pub(crate) fn stop_for_wipe() {
     for p in passes().lock().unwrap_or_else(|p| p.into_inner()).values() {
         p.cancel.store(true, Ordering::SeqCst);
     }
+    large_resume::wake();
 }
 
 #[cfg(test)]
 pub(crate) fn reset_for_test() {
     STOPPED.store(false, Ordering::SeqCst);
     passes().lock().unwrap_or_else(|p| p.into_inner()).clear();
+    large_resume::reset_for_test();
 }
 
-/// How many large passes run now (the quit guard: a quit loses such a send).
-pub(crate) fn sealing() -> usize {
-    passes().lock().unwrap_or_else(|p| p.into_inner()).len()
+/// How many large passes still read their file, how many of those a quit would lose for good
+/// (their last try), and how many hold a sealed file back. Any but the lost ones start over
+/// at the next start.
+pub(crate) fn sealing() -> (usize, usize, usize) {
+    let map = passes().lock().unwrap_or_else(|p| p.into_inner());
+    let (waiting, working): (Vec<&Pass>, Vec<&Pass>) = map.values().partition(|p| p.waiting);
+    (working.len(), working.iter().filter(|p| p.tries >= large_resume::MAX_TRIES).count(), waiting.len())
 }
 
 /// Removes from `dir` the temps of passes an earlier process left (a quit, crash or kill
@@ -122,9 +200,20 @@ pub(crate) struct LargeSealed {
     pub sha256: String,
     pub file_id: String,
     pub order_us: i64,
+    /// Held until the re-entry is through.
+    guard: Option<PassGuard>,
 }
 
 impl LargeSealed {
+    pub(crate) fn take_guard(&mut self) -> Option<PassGuard> {
+        self.guard.take()
+    }
+
+    /// Whether the send was ended since this pass began.
+    pub(crate) fn ended(&self) -> bool {
+        self.guard.as_ref().is_none_or(PassGuard::ended)
+    }
+
     /// The copy, apart from the sealed blob the post's rows take.
     pub(crate) fn take_copy(&mut self) -> PassCopy {
         PassCopy { temp: TempCopy(self.temp.0.take()), at: self.at_rest_path.clone() }
@@ -186,13 +275,13 @@ pub(crate) fn source_id(path: &Path) -> std::io::Result<SourceId> {
 }
 
 #[cfg(unix)]
-fn file_ident(m: &std::fs::Metadata) -> Option<(u64, u64)> {
+pub(crate) fn file_ident(m: &std::fs::Metadata) -> Option<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
     Some((m.dev(), m.ino()))
 }
 
 #[cfg(not(unix))]
-fn file_ident(_m: &std::fs::Metadata) -> Option<(u64, u64)> {
+pub(crate) fn file_ident(_m: &std::fs::Metadata) -> Option<(u64, u64)> {
     // Volume serial and file index need an open handle; length and time still decide.
     None
 }
@@ -219,76 +308,97 @@ pub(crate) async fn has_own_node(db_path: &str, db_passphrase: &str, local_maste
     .is_some()
 }
 
-/// What the branch knows of the send (everything `finish_send_file` needs later).
-pub(crate) struct LargeAsk {
-    pub peer_id: String,
-    pub file_path: String,
-    pub message_id: String,
-    pub original_name: String,
-    pub ext: String,
-    pub order_us: i64,
-}
-
 /// One pass, off the loop: judge (fresh status), check disk, seal + store, re-check the
-/// source, and re-enter through `reenter` (the copy keeps its temp name until the post's
-/// rows are written). Every refusal is a `FileFailed`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn start(
-    ask: LargeAsk,
-    local_master: String,
-    device: String,
-    event_tx: mpsc::Sender<NetworkEvent>,
-    db_path: String,
-    db_passphrase: String,
-    cmd_tx: mpsc::Sender<super::types::NodeCommand>,
-    reenter: Box<dyn FnOnce(LargeSealed) -> super::types::NodeCommand + Send>,
-) {
-    let mid = ask.message_id.clone();
-    let cancel = Arc::new(AtomicBool::new(stopped()));
-    let need = Arc::new(AtomicU64::new(0));
-    passes().lock().unwrap_or_else(|p| p.into_inner()).insert(mid.clone(), Pass { cancel: cancel.clone(), need: need.clone() });
+/// source, and re-enter the node loop that runs by then (the copy keeps its temp name until
+/// the post's rows are written). Every refusal marks the send's row and is a `FileFailed`; a
+/// pass whose send was ended, or which nobody answered, says only that it is over.
+pub(crate) fn start(row: LargeSendRow, guard: PassGuard, local_master: String, db_path: String, db_passphrase: String) {
     tokio::spawn(async move {
-        let out = pass(&ask, &local_master, &device, &db_path, &db_passphrase, cancel, need, &event_tx).await;
-        passes().lock().unwrap_or_else(|p| p.into_inner()).remove(&mid);
-        let name = ask.original_name.clone();
-        let _ = event_tx.send(NetworkEvent::LargePass { message_id: mid.clone(), name, sent: 0, total: 0, done: true }).await;
+        let device = row.device.clone();
+        let out = pass(&row, &local_master, &db_path, &db_passphrase, &guard).await;
+        // The copy is written: its bytes are no longer still to come.
+        guard.need.store(0, Ordering::SeqCst);
+        let done = NetworkEvent::LargePass { message_id: row.mid.clone(), name: row.name.clone(), sent: 0, total: 0, done: true };
+        if matches!(&out, Err(e) if e == UNANSWERED) && !guard.ended() {
+            large_resume::uncount(&device, &row.mid, &db_path, &db_passphrase).await;
+            // Before the event: the card asks whether a pass runs.
+            drop(guard);
+            return large_resume::emit(&device, done).await;
+        }
+        let out = match out {
+            Ok((sealed, asked)) => {
+                let Some(row) = large_resume::posted_row(&row, asked, &guard, &db_path, &db_passphrase).await else {
+                    return large_resume::emit(&device, done).await;
+                };
+                Ok((sealed, row))
+            }
+            Err(e) => Err(e),
+        };
+        large_resume::emit(&device, done).await;
         match out {
-            Ok(sealed) if !stopped() => {
+            _ if guard.ended() => {}
+            Ok((mut sealed, row)) => {
                 // The last judge reads the cached status: a long pass outlives the one the
                 // branch judged (F16).
                 refresh_status(&local_master, &db_path, &db_passphrase, REFRESH_AT_END_MS).await;
-                // A loop that is gone drops the command, and the pass's copy with it.
-                let _ = cmd_tx.send(reenter(sealed)).await;
+                sealed.guard = Some(guard);
+                large_resume::hand_over(&device, reentry(row, sealed)).await;
             }
-            Ok(sealed) => drop(sealed),
-            Err(e) if stopped() => drop(e),
-            Err(error) => {
-                let _ = event_tx.send(NetworkEvent::FileFailed { file_id: mid, error }).await;
-            }
+            Err(error) => large_resume::fail(&device, &row.mid, &error, &db_path, &db_passphrase).await,
         }
     });
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Keep the finished pass of `mid` while the relay or our node does not answer, or the
+/// database cannot be read, and hand it to the loop once they do. Its copy, key and index stay with this process: the file is read
+/// once and the wait spends no try. Ending the send, a day's age and the process's end still
+/// end the wait; after the last, the row starts over.
+pub(crate) fn hold(mut l: LargeSealed, device: &str, mid: &str, local_master: &str, db_path: &str, db_passphrase: &str) {
+    let (device, mid, local_master) = (device.to_owned(), mid.to_owned(), local_master.to_owned());
+    let (db_path, db_passphrase) = (db_path.to_owned(), db_passphrase.to_owned());
+    tokio::spawn(async move {
+        if begin_wait(&mid) {
+            large_resume::uncount(&device, &mid, &db_path, &db_passphrase).await;
+        }
+        large_resume::emit(&device, large_resume::over(&mid)).await;
+        match large_resume::answered(&device, &mid, &local_master, &l, &db_path, &db_passphrase).await {
+            Ok(Some(row)) => return large_resume::hand_over(&device, reentry(row, l)).await,
+            Ok(None) => large_resume::emit(&device, large_resume::over(&mid)).await,
+            Err(why) => large_resume::fail(&device, &mid, why, &db_path, &db_passphrase).await,
+        }
+        l.take_copy().discard().await;
+    });
+}
+
+/// The command that writes, signs and fans out the post of `row` from its finished pass.
+fn reentry(row: LargeSendRow, sealed: LargeSealed) -> super::types::NodeCommand {
+    let is_image = super::file_transfer::is_image_mime(&super::file_transfer::mime_from_ext(&row.ext));
+    super::types::NodeCommand::SendFileConverted(Box::new(super::types::SendFileConvertedPayload {
+        peer_id: Some(row.peer), server_id: None, channel_id: None, message_id: row.mid, message_text: row.text,
+        vthumb: None, original_name: row.name, is_image,
+        final_data: Vec::new(), final_ext: row.ext, width: row.width, height: row.height,
+        thumb: row.thumb, voice: false, album: row.album, order_us: row.order_us, large: Some(Box::new(sealed)),
+    }))
+}
+
 async fn pass(
-    ask: &LargeAsk,
+    row: &LargeSendRow,
     local_master: &str,
-    device: &str,
     db_path: &str,
     db_passphrase: &str,
-    cancel: Arc<AtomicBool>,
-    need: Arc<AtomicU64>,
-    event_tx: &mpsc::Sender<NetworkEvent>,
-) -> Result<LargeSealed, String> {
-    let src_path = PathBuf::from(&ask.file_path);
+    guard: &PassGuard,
+) -> Result<(LargeSealed, std::time::Instant), String> {
+    let (cancel, need) = (guard.cancel.clone(), guard.need.clone());
+    let src = large_resume::source_path(row).ok_or(large_resume::ERR_SOURCE_GONE)?;
+    let src_path = src.clone();
     let size = tokio::task::spawn_blocking(move || source_len(&src_path))
         .await
         .map_err(|_| "Failed to read file".to_string())?
         .map_err(|e| format!("Failed to read file: {e}"))?;
     // 1. A stale status is refreshed off the loop, then the route judges (F16).
     refresh_status(local_master, db_path, db_passphrase, blob_send::STATUS_FRESH_MS).await;
-    let (route, peer) = {
-        let (m, d, p, q, peer, mid) = (local_master.to_owned(), device.to_owned(), db_path.to_owned(), db_passphrase.to_owned(), ask.peer_id.clone(), ask.message_id.clone());
+    let (route, peer, unanswered) = {
+        let (m, d, p, q, peer, mid) = (local_master.to_owned(), row.device.clone(), db_path.to_owned(), db_passphrase.to_owned(), row.peer.clone(), row.mid.clone());
         let need = need.clone();
         tokio::task::spawn_blocking(move || {
             let store = crate::storage::MessageStore::lease(&p, &q).ok()?;
@@ -305,13 +415,17 @@ async fn pass(
                 need.store(size, Ordering::SeqCst);
             }
             drop(map);
-            Some((route, peer))
+            let unanswered = blob_send::unanswered(&store, &m, &d, &route.own);
+            Some((route, peer, unanswered))
         })
         .await
         .ok()
         .flatten()
         .ok_or_else(|| ERR_ROUTE_CHANGED.to_string())?
     };
+    if unanswered {
+        return Err(UNANSWERED.into());
+    }
     if route.own == Err(blob_send::OwnWhy::NoSpace) {
         return Err(ERR_NO_SPACE.into());
     }
@@ -319,10 +433,17 @@ async fn pass(
         let friend_only = route.own.is_ok() && peer != local_master;
         return Err(if friend_only { ERR_ROUTE_CHANGED_FRIEND } else { ERR_ROUTE_CHANGED }.into());
     }
+    // The app cuts a movie's preview while the file is read, and only in a pass that is
+    // counted: a movie whose frame takes the app down stops being tried.
+    if row.preview_due {
+        let ask = NetworkEvent::LargePass { message_id: row.mid.clone(), name: row.name.clone(), sent: 0, total: size, done: false };
+        large_resume::emit(&row.device, ask).await;
+    }
+    let asked = std::time::Instant::now();
     // 2-6 on the blocking pool.
-    let (src, ext, mid, name) = (PathBuf::from(&ask.file_path), ask.ext.clone(), ask.message_id.clone(), ask.original_name.clone());
-    let (author, order_us) = (local_master.to_owned(), ask.order_us);
-    let (tx, last) = (event_tx.clone(), Mutex::new(None::<std::time::Instant>));
+    let (ext, mid, name) = (row.ext.clone(), row.mid.clone(), row.name.clone());
+    let (author, order_us) = (local_master.to_owned(), row.order_us);
+    let (device, last) = (row.device.clone(), Mutex::new(None::<std::time::Instant>));
     let progress = move |message_id: &str, name: &str, sent: u64, total: u64| {
         let mut last = last.lock().unwrap_or_else(|p| p.into_inner());
         if last.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) && sent < total {
@@ -330,7 +451,9 @@ async fn pass(
         }
         *last = Some(std::time::Instant::now());
         let ev = NetworkEvent::LargePass { message_id: message_id.to_owned(), name: name.to_owned(), sent, total, done: false };
-        let _ = tx.try_send(ev);
+        if let Some(tx) = large_resume::events_of(&device) {
+            let _ = tx.try_send(ev);
+        }
     };
     tokio::task::spawn_blocking(move || {
         let (m, n) = (mid.clone(), name.clone());
@@ -338,6 +461,7 @@ async fn pass(
     })
         .await
         .map_err(|_| "Failed to read file".to_string())?
+        .map(|sealed| (sealed, asked))
 }
 
 /// Plaintext bytes of a send's source: a sealed data-root file is larger on disk than the
@@ -347,7 +471,7 @@ pub(crate) fn source_len(path: &Path) -> Result<u64, String> {
 }
 
 /// Reads our node's status again when the cached one is older than `max_age_ms`.
-async fn refresh_status(local_master: &str, db_path: &str, db_passphrase: &str, max_age_ms: i64) {
+pub(crate) async fn refresh_status(local_master: &str, db_path: &str, db_passphrase: &str, max_age_ms: i64) {
     let (m, p, q) = (local_master.to_owned(), db_path.to_owned(), db_passphrase.to_owned());
     let node = tokio::task::spawn_blocking(move || {
         let s = crate::storage::MessageStore::lease(&p, &q).ok()?;
@@ -475,7 +599,7 @@ pub(crate) fn seal_store_rename(
     let tmp = super::file_transfer::files_dir().join(format!("{TEMP_PREFIX}{}.tmp", hex::encode(rnd)));
     let no_space = |e: String| if super::at_rest::is_disk_full(&e) { ERR_NO_SPACE.to_string() } else { e };
     let mut copy = super::at_rest::Writer::create(&tmp, CHUNK_PLAIN as u32, size).map_err(|e| {
-        if !halt() {
+        if !stopped() {
             let _ = super::at_rest::remove(&tmp);
         }
         no_space(e)
@@ -495,7 +619,7 @@ pub(crate) fn seal_store_rename(
     // The Tee reads exactly `size`: only `finish` sees a source that grew past its plan.
     let finished = sealed.is_ok() && cleaned.finish().is_ok();
     let fail = |e: String| {
-        if !halt() {
+        if !stopped() {
             let _ = super::at_rest::remove(&tmp);
         }
         e
@@ -530,11 +654,11 @@ pub(crate) fn seal_store_rename(
         vthumb: None,
     });
     if halt() {
-        return Err("stopped".into());
+        return Err(fail("stopped".into()));
     }
     let final_path = super::file_transfer::final_file_path(&file_id, ext);
     let temp = TempCopy(Some(tmp));
-    Ok(LargeSealed { sealed: SealedSend { sealed, salt }, at_rest_path: final_path, temp, size, sha256, file_id, order_us })
+    Ok(LargeSealed { sealed: SealedSend { sealed, salt }, at_rest_path: final_path, temp, size, sha256, file_id, order_us, guard: None })
 }
 
 /// Test seam: the copy's write of chunk `index` fails as `error` would (a full disk).

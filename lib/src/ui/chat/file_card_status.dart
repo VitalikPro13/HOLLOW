@@ -357,22 +357,27 @@ const String kRefusedChatOff = 'Text chat is off in this voice room';
 const String kRefusedRead = 'Failed to read file';
 const String kRefusedSave = 'Failed to save the file';
 
-// The large send's own (`large_send.rs`, `file_handler::finish_large_send`).
+// The large send's own (`large_send.rs`, `large_resume.rs`,
+// `file_handler::finish_large_send`).
 const String kRefusedStore = 'Failed to store file';
 const String kRefusedNode = 'storage_node:route_changed';
 const String kRefusedNodeFriend = 'storage_node:route_changed_friend';
 const String kRefusedNoSpace = 'storage_node:no_space';
 const String kRefusedSourceChanged = 'storage_node:source_changed';
 const String kRefusedTooBigToClean = 'storage_node:too_big_to_clean';
+const String kRefusedSourceGone = 'storage_node:source_gone';
+const String kRefusedTooOld = 'storage_node:too_old';
+const String kRefusedInterrupted = 'storage_node:interrupted';
 
 /// Whether sending the same file to the same place can end otherwise: what the
-/// file itself is refused for stays.
+/// file itself is refused for stays, and one that is gone cannot be read.
 bool canSendAgain(String error) =>
     error != kRefusedDetails &&
     error != kRefusedImage &&
     error != kRefusedMediaOnly &&
     error != kRefusedCaption &&
     error != kRefusedTooBigToClean &&
+    error != kRefusedSourceGone &&
     !error.startsWith(kRefusedTooLarge);
 
 /// Why a file was not sent, in one sentence that still holds days later; null
@@ -402,7 +407,10 @@ String? notSentReason(String error, {String Function()? friendName}) {
       "${friendName?.call() ?? 'Your friend'} couldn't get this from your "
           'storage node.',
     kRefusedNoSpace => "This device didn't have enough free space.",
-    kRefusedSourceChanged => 'The file changed while Hollow was reading it.',
+    kRefusedSourceChanged => 'The file changed before Hollow could send it.',
+    kRefusedSourceGone => "Hollow can't find the file any more.",
+    kRefusedTooOld => 'It waited for more than a day.',
+    kRefusedInterrupted => 'Hollow kept closing before it was ready.',
     kRefusedTooBigToClean => tooBigToCleanReason(),
     _ => null,
   };
@@ -416,9 +424,14 @@ String _shortName(String name) {
   return '${chars.take(22)}\u2026${chars.takeLast(12)}';
 }
 
-/// What a file that was not sent for [error] says, on its card and in a toast.
-String notSentLine(String error, {String Function()? friendName}) =>
-    _because(kFileNotSent, notSentReason(error, friendName: friendName));
+/// What a file that was not sent for [error] says, on its card and in a toast;
+/// [name] tells which file it is about.
+String notSentLine(String error,
+        {String? name, String Function()? friendName}) =>
+    _because(name == null ? kFileNotSent : _fileNotSent(name),
+        notSentReason(error, friendName: friendName));
+
+String _fileNotSent(String name) => '"${_shortName(name)}" wasn\'t sent.';
 
 String _because(String what, String? reason) =>
     reason == null ? what : '$what $reason';
@@ -430,7 +443,7 @@ String notSentCaption(List<UnsentFile> files,
   final what = files.length > 1
       ? "${files.length} files weren't sent."
       : named
-          ? '"${_shortName(files.single.name)}" wasn\'t sent.'
+          ? _fileNotSent(files.single.name)
           : kFileNotSent;
   final reasons = {
     for (final f in files) notSentReason(f.error, friendName: friendName)
@@ -462,7 +475,11 @@ String fileBarActionLabel(FileBarAction action,
 // reach here: the device that sent a post is the one that uploads it.
 
 /// Our large send before its post exists: Hollow still reads and seals the file.
-const String kOwnSendPreparing = 'Preparing to send. Keep Hollow open.';
+const String kOwnSendPreparing = 'Preparing to send';
+
+/// The same while nothing works on it: until the connection is back or, after a
+/// restart, until its turn comes.
+const String kOwnSendWaiting = 'Waiting to send';
 const String kOwnPlacementCopying = 'Copying to your storage node';
 const String kOwnPlacementCopyingNodeOnly =
     "Copying to your storage node. Keep Hollow open until it's done.";

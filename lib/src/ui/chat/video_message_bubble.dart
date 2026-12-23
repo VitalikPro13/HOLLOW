@@ -210,6 +210,12 @@ class _VideoMessageBubbleState extends ConsumerState<VideoMessageBubble> {
     final received = !widget.isMine ||
         VideoThumbnailService.archiveViewOf(videoPath) != null;
     if (received && !_opened) return;
+    if (!_opened &&
+        !ref
+            .read(fileTransferProvider.notifier)
+            .mayCutForCard(widget.attachment.fileId)) {
+      return;
+    }
 
     _thumbExtractStarted = true;
     final extracted = await VideoThumbnailService.ensureCachedThumb(videoPath);

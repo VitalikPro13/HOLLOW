@@ -2143,8 +2143,8 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
     }
   }
 
-  /// Whether [msg] is a file of ours that was not sent: with no post anywhere,
-  /// it can only be sent again or deleted.
+  /// Whether [msg] is a file of ours that has no post, not sent or on its way:
+  /// nobody else knows its id, so it can only be sent again or deleted.
   bool _notSent(ChannelChatMessage msg) =>
       ref.read(notSentIdsProvider).contains(msg.messageId);
 

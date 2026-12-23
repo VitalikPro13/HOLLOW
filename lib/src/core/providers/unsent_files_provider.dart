@@ -421,9 +421,11 @@ final unsentFilesProvider =
     NotifierProvider<UnsentFilesNotifier, Map<String, UnsentFile>>(
         UnsentFilesNotifier.new);
 
-/// Every file of ours that was not sent, by message id: the ones kept above, and
-/// the large sends through our storage node, which [FileTransferNotifier] alone
-/// knows. Whatever treats such a card as no post asks here, never one of the two.
+/// Every card of ours whose file has no post, by message id: the ones kept above,
+/// and those [FileTransferNotifier] follows, which are the files waiting for their
+/// turn and the large sends through our storage node, on their way or not sent.
+/// No other device knows such an id. Whatever treats a card as no post (a menu, a
+/// read marker, a page read above it) asks here, never one of the two.
 final notSentIdsProvider =
     NotifierProvider<NotSentIdsNotifier, Set<String>>(NotSentIdsNotifier.new);
 
@@ -432,10 +434,10 @@ class NotSentIdsNotifier extends Notifier<Set<String>> {
   Set<String> build() => {
         ...ref.watch(unsentFilesProvider).keys,
         for (final t in ref.watch(fileTransferProvider).values)
-          if (t.notSent) t.fileId,
+          if (t.hasNoPost) t.fileId,
       };
 
-  // Every chunk of every transfer lands here; the set moves when a send fails.
+  // Every chunk of every transfer lands here; the set moves with a send.
   @override
   bool updateShouldNotify(Set<String> previous, Set<String> next) =>
       !setEquals(previous, next);

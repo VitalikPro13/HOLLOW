@@ -680,6 +680,34 @@ async fn s7_retries_ask_cancelled_first() {
     }
 }
 
+/// A node that answers our status with a refusal turned us away; one that does not answer, or
+/// whose proxy says it is down, did not, whatever it said before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e16s9_a_refused_status_is_not_a_silent_node() {
+    let t = tls();
+    let lookup = Arc::new(MapLookup::default());
+    let c = client(&t, &lookup, quick());
+    let key = SigningKey::from_bytes(&[0x39; 32]);
+    let says = Arc::new(Mutex::new("403 Forbidden"));
+    let s2 = says.clone();
+    let handler: Handler = Arc::new(move |_: &str| match *s2.lock().unwrap() {
+        "" => Raw::Stall(Vec::new()),
+        status => Raw::Answer(http(status, &[], b"{}")),
+    });
+    let raw = raw_server(&t, Some(handler)).await;
+    let target = evil_target(&key, raw.port);
+    assert!(!turned_away(&target), "never asked");
+    for (answer, refused) in [("403 Forbidden", true), ("502 Bad Gateway", false), ("200 OK", true)] {
+        *says.lock().unwrap() = answer;
+        assert!(c.status(&target).await.is_err(), "premise: {answer} is no signed status");
+        assert_eq!(turned_away(&target), refused, "{answer}");
+    }
+    *says.lock().unwrap() = "";
+    let silent = c.status(&target).await;
+    assert!(matches!(silent, Err(HbpError::Unreachable(_))), "premise: it says nothing: {:?}", silent.err());
+    assert!(!turned_away(&target), "silent now, whatever it said last");
+}
+
 // ── the real node (Unix) ────────────────────────────────────────────────────
 
 #[cfg(unix)]

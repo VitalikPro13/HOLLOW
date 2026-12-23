@@ -104,6 +104,20 @@ class _Api implements RustLibApi {
   }
 
   @override
+  Future<List<node_api.LargeSendFfi>>
+      crateApiStorageNodeStorageNodeLargeSends() async => const [];
+
+  @override
+  Future<bool> crateApiStorageNodeStorageNodeLargeSendStored(
+          {required String messageId}) async =>
+      false;
+
+  @override
+  Future<bool> crateApiStorageNodeStorageNodeEndLargeSend(
+          {required String messageId}) async =>
+      false;
+
+  @override
   dynamic noSuchMethod(Invocation invocation) => Completer<Never>().future;
 }
 

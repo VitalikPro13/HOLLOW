@@ -804,7 +804,9 @@ async fn run_event_loop(
     // Refusals counted by an earlier node in this process were judged against its store.
     social::forget_waiting_for_room();
     // A restart may dial another relay: its floor is unknown until its login says it.
-    super::blob_send::note_relay_floor(&device_peer_id, None);
+    super::blob_send::forget_relay_floor(&device_peer_id);
+    // Before anything looks for sends to go on with: a pass still running answers to this loop.
+    super::large_resume::node_started(&device_peer_id, &cmd_tx, &event_tx);
     // Storage-node partials nobody resumes go at boot and daily (S6). Harness nodes share a
     // process and a files/ folder, so tests run the sweep themselves.
     #[cfg(not(test))]
@@ -4251,7 +4253,7 @@ async fn run_event_loop(
                         turn_book.on_session();
                         super::roster_reach::on_session_down(&device_peer_id, true);
                         super::roster_book::on_session_lost(&device_peer_id);
-                        super::blob_send::note_relay_floor(&device_peer_id, None);
+                        super::blob_send::forget_relay_floor(&device_peer_id);
                         pending_nickname_resolve = None;
                         nick_hold.on_disconnected();
                         let _ = event_tx.send(NetworkEvent::RelayDisconnected).await;
@@ -5556,6 +5558,7 @@ async fn run_event_loop(
                     }
                     WsEvent::RelayFloor { floor } => {
                         super::blob_send::note_relay_floor(&device_peer_id, super::blob_send::told_floor(floor));
+                        super::large_resume::tick(&device_peer_id, &local_peer_str, &db_path, &db_passphrase);
                     }
                     WsEvent::RelayRosterCheck { answers } => {
                         super::roster_check::set_relay(answers, &local_peer_str);
@@ -7855,6 +7858,7 @@ async fn run_event_loop(
             }
             _ = storage_node_timer.tick() => {
                 super::storage_nodes::tick(&device_keypair, &local_peer_str, &event_tx, &ws_cmd_tx, &db_path, &db_passphrase);
+                super::large_resume::tick(&device_peer_id, &local_peer_str, &db_path, &db_passphrase);
             }
             _ = age_gate_timer.tick() => {
                 arm_started = Some(("timer", "age_gate", std::time::Instant::now()));

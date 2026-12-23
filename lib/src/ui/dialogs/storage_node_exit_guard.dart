@@ -28,8 +28,10 @@ class StorageExitWarning {
 }
 
 /// The warning for [busy], null when nothing would be lost. A large send still
-/// in its pass is lost outright, so it speaks first; a node-only post only
-/// waits, and names who waits for it ([ownMaster] = Saved messages).
+/// in its pass starts over at the next start, or is lost when too many of its
+/// passes were cut short, so it speaks first; a node-only post only waits, and
+/// names who waits for it ([ownMaster] = Saved messages). One whose file is
+/// ready and only waits for the connection starts over as well.
 StorageExitWarning? storageExitWarning(
   node_api.BusyFfi busy, {
   required bool restart,
@@ -39,9 +41,23 @@ StorageExitWarning? storageExitWarning(
   if (busy.sealing > 0) {
     return StorageExitWarning(
       'Hollow is still preparing a file to send',
+      switch ((lost: busy.sealingLastTry > 0, restart: restart)) {
+        (lost: true, restart: true) => "If you restart now, it won't be sent.",
+        (lost: true, restart: false) => "If you quit now, it won't be sent.",
+        (lost: false, restart: true) =>
+          'If you restart now, this starts over afterwards.',
+        (lost: false, restart: false) =>
+          'If you quit now, this starts over the next time you open Hollow.',
+      },
+    );
+  }
+  if (busy.waiting > 0) {
+    return StorageExitWarning(
+      'A file is still waiting to be sent',
       restart
-          ? "If you restart now, it won't be sent."
-          : "If you quit now, it won't be sent.",
+          ? 'If you restart now, Hollow prepares the file again afterwards.'
+          : 'If you quit now, Hollow prepares the file again the next time you '
+              'open it.',
     );
   }
   if (busy.nodeOnlyCopying > 0) {
