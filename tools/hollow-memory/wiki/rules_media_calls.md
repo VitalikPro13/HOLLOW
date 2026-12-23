@@ -268,6 +268,12 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   `a=ice-ufrag` (`candidateFitsRemoteSdp`; no ufrag = kept), so an old session's late candidate
   never reaches the new leg. Wiping there left a relay-only leg with no remote relay candidate.
   `test/vc_pending_ice_test.dart`, `feedback_pending_ice_queue_call_keyed`.
+- A DM call asked to rebuild (`media_restart`) keeps the candidates that arrive while its old
+  connection is torn down (`VoiceService.endForRebuild`): the peer trickles them BEFORE its new
+  offer, once each, and the old connection or the teardown's wipe swallowed them. Behind a
+  firewall or NAT no pair came up and both sides hung up after the 45 s hold-open window (an
+  emulator against a Windows PC, 1 rebuild of 2; two peers on one machine never show it).
+  `test/voice_build_race_test.dart`.
 - Every local description of a voice leg (DM call, voice room, meeting) goes through `_mungeOpusParams`,
   renegotiation offers and answers too: the FAR end's Opus encoder follows OUR description's `stereo=1`
   and bitrate, and libwebrtc writes its default fmtp into every offer and answer it makes. The 1:1

@@ -82,6 +82,35 @@ void main() {
       expect(plugin.open, isEmpty);
     });
 
+    // The far side of a rebuild sends its candidates right behind the request,
+    // before its offer, and each of them once.
+    for (final step in ['streamDispose', 'peerConnectionClose']) {
+      test('a rebuild asked of us keeps the candidates that come during $step',
+          () async {
+        final call = calls();
+        await accept(call, 'c1');
+        await call.handleCallSignal('peer', 'sdp_offer', offer('c1'));
+        await settle();
+        final old = plugin.newestPc;
+        final gate = plugin.hold(step);
+        final restart = call.handleCallSignal('peer', 'media_restart', 'c1');
+        await settle();
+        expect(plugin.held, [step]);
+        await call.handleCallSignal('peer', 'ice',
+            '{"call_id":"c1","candidate":"x","sdpMid":"0","sdpMLineIndex":0}');
+        final built = call.handleCallSignal('peer', 'sdp_offer', offer('c1'));
+        gate.complete();
+        await restart;
+        await built;
+        await settle();
+        expect(plugin.newestPc, isNot(old));
+        expect(plugin.callsOn(plugin.newestPc), contains('addCandidate'));
+        await call.endCall();
+        await settle();
+        expect(plugin.open, isEmpty);
+      });
+    }
+
     for (final step in ['getUserMedia', 'createPeerConnection', 'createAnswer']) {
       test('a first call stuck in $step never answers the redial', () async {
         final call = calls();

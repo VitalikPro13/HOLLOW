@@ -1537,6 +1537,9 @@ class VoiceService {
   /// have trickled candidates for the call being set up.
   Future<void> _teardownMedia({String? keepCandidatesForCallId}) async {
     final build = _build;
+    // From here on a candidate is for the next connection: the one going away
+    // would swallow it, and the peer sends each one once.
+    _remoteDescriptionSet = false;
     for (final step in [
       _teardownLocalStreams,
       _teardownRenderersAndRemoteStream,
@@ -1642,7 +1645,18 @@ class VoiceService {
     _lastSframeHealPing = null;
   }
 
+  /// [endCall] for a call that goes on: the peer rebuilds its side, and the
+  /// candidates it sends right behind that request are kept for its offer.
+  Future<void> endForRebuild(String callId) {
+    _rebuildCallId = callId;
+    return endCall();
+  }
+
+  String? _rebuildCallId;
+
   Future<void> endCall() async {
+    final keep = _rebuildCallId;
+    _rebuildCallId = null;
     _log('[HOLLOW-VOICE] Ending call with $_activePeerId');
     _peerVoiceWatch?.cancel();
     _peerVoiceWatch = null;
@@ -1653,7 +1667,7 @@ class VoiceService {
     stopVad();
 
     final build = ++_build;
-    await _teardownMedia();
+    await _teardownMedia(keepCandidatesForCallId: keep);
     if (build != _build) return;
 
     _activePeerId = null;

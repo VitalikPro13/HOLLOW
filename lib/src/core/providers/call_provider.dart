@@ -1129,7 +1129,7 @@ class CallNotifier extends Notifier<CallState> {
     _linkWatch?.noteConnectionRebuilt();
     _shareLegsFollowRebuild(ours: false);
     // Assigned BEFORE the await so a fast-following offer can see it.
-    _pendingMediaRestart = _service.endCall();
+    _pendingMediaRestart = _service.endForRebuild(callId);
     await _pendingMediaRestart;
   }
 
