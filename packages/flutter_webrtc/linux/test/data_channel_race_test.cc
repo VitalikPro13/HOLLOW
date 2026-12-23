@@ -34,6 +34,8 @@
 //                closed connection frees it
 //   sharewedged  a helper deaf to its stop is killed, in bounded time
 //   sharemissing a helper that cannot start says so and the track stays usable
+//   sharequits   a helper that ends by itself is told to Dart with the number of
+//                its run, one we stop is not, and its log lines arrive
 //   sharegone    the plugin's end and a Dart restart end every helper
 //
 // run_native_tests.sh data-channels builds and runs them under TSan and ASan.
@@ -349,7 +351,6 @@ class FakeAudioSource : public RTCAudioSource {
     Check(bits == 16 && rate == 48000 && channels == 2 && frames == 480,
           "a frame that is not 10 ms of 48 kHz stereo");
     const int16_t* pcm = static_cast<const int16_t*>(data);
-    Check(pcm[0] != 0, "a frame that starts late");
     for (size_t i = 0; i < frames; i++) {
       const int left = i + 1 < frames ? pcm[0] : 0;
       Check(pcm[2 * i] == left && pcm[2 * i + 1] == -left,
@@ -357,6 +358,12 @@ class FakeAudioSource : public RTCAudioSource {
     }
     std::lock_guard<std::mutex> lock(mutex_);
     got_[pcm[0]]++;
+    total_++;
+  }
+  // Everything it was handed, silence included.
+  int Total() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return total_;
   }
   SourceType GetSourceType() const override { return kCustom; }
   int Got(int value) {
@@ -367,6 +374,7 @@ class FakeAudioSource : public RTCAudioSource {
  private:
   std::mutex mutex_;
   std::map<int, int> got_;
+  int total_ = 0;
 };
 
 scoped_refptr<FakeAudioSource> last_audio_source;
@@ -1458,7 +1466,7 @@ struct HelperStub {
   EncodableMap source;
 };
 
-HelperStub MakeHelper(int value, bool deaf = false) {
+HelperStub MakeHelper(int value, bool deaf = false, bool paced = false) {
   const char* exe = std::getenv("SHARE_HELPER");
   Check(exe != nullptr, "SHARE_HELPER is not set");
   HelperStub h;
@@ -1468,6 +1476,10 @@ HelperStub MakeHelper(int value, bool deaf = false) {
   EncodableList args{EncodableValue(std::to_string(value)),
                      EncodableValue(h.facts)};
   if (deaf) args.push_back(EncodableValue("deaf"));
+  if (paced) {
+    args.push_back(EncodableValue("late"));
+    args.push_back(EncodableValue("pace=100"));
+  }
   h.source = Map({{"exe", std::string(exe)}, {"args", args}});
   return h;
 }
@@ -1562,6 +1574,48 @@ void ShareSwitch() {
         "a second dispose found the track");
 }
 
+// Whatever its source does, the track is handed as much sound as time passed,
+// and nothing once it is disposed.
+void SharePace() {
+  App app;
+  const HelperStub one = MakeHelper(11, false, true),
+                   two = MakeHelper(22, false, true);
+  const auto from = std::chrono::steady_clock::now();
+  const std::string id = CreateShare(app, one);
+  auto source = last_audio_source;
+  const auto in_step = [&](const std::string& when) {
+    const long ms = static_cast<long>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - from).count());
+    const long ahead = source->Total() * 10L - ms;
+    Check(ahead > -80 && ahead < 80,
+          when + ": the sound is " + std::to_string(ahead) + " ms ahead");
+  };
+  AwaitFrames(11);
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  in_step("with a helper");
+  for (const HelperStub* next : {&two, &one, &two, &one}) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    Check(findBoolean(SetSource(app, id, next).value, "started"), "no start");
+    AwaitFrames(next->value);
+  }
+  in_step("after quick changes");
+  Check(SetSource(app, id, nullptr).error.empty(), "stopping failed");
+  std::this_thread::sleep_for(std::chrono::milliseconds(600));
+  in_step("between two sources");
+  Check(findBoolean(SetSource(app, id, &two).value, "started"), "no start");
+  AwaitFrames(22);
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  in_step("with the new source");
+  kill(static_cast<pid_t>(PidOf(two)), SIGKILL);
+  std::this_thread::sleep_for(std::chrono::milliseconds(600));
+  in_step("after its helper died");
+  app.CallAndWait("disposeShareAudioTrack", Map({{"trackId", id}}));
+  const int late = source->Total();
+  std::this_thread::sleep_for(std::chrono::milliseconds(60));
+  Check(source->Total() == late, "a disposed track goes on with silence");
+}
+
 void ShareSlot() {
   App app;
   const HelperStub h = MakeHelper(11);
@@ -1603,6 +1657,9 @@ void ShareInUse() {
   std::this_thread::sleep_for(std::chrono::milliseconds(50));
   Check(source->Got(11) == late && !Alive(PidOf(h)),
         "a refused dispose kept capturing");
+  const int total = source->Total();
+  std::this_thread::sleep_for(std::chrono::milliseconds(400));
+  Check(source->Total() == total, "an ended share goes on with silence");
   app.Call("peerConnectionClose", Map({{"peerConnectionId", pc}}));
   const auto gone =
       app.CallAndWait("disposeShareAudioTrack", Map({{"trackId", id}}));
@@ -1640,6 +1697,52 @@ void ShareMissing() {
   const HelperStub next = MakeHelper(22);
   Check(findBoolean(SetSource(app, id, &next).value, "started"), "no restart");
   AwaitFrames(22);
+}
+
+void ShareQuits() {
+  App app;
+  Check(app.engine.Listen("FlutterWebRTC.Event"), "no event channel handler");
+  // Waits for the runs that ended by themselves, as Dart hears of them.
+  const auto ended = [&app](const std::string& id, size_t want) {
+    std::vector<int> runs;
+    for (int i = 0; i < 5000; i++) {
+      app.tasks.Pump();
+      runs.clear();
+      for (const auto& e : app.engine.events["FlutterWebRTC.Event"]) {
+        if (findString(e, "event") != "shareAudioEnded") continue;
+        Check(findString(e, "trackId") == id, "another track's end");
+        runs.push_back(findInt(e, "run"));
+      }
+      if (runs.size() >= want && want > 0) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      if (want == 0 && i >= 50) break;
+    }
+    return runs;
+  };
+  const HelperStub one = MakeHelper(11);
+  const auto made = app.CallAndWait("createShareAudioTrack", one.source);
+  const std::string id = findString(made.value, "trackId");
+  Check(findInt(made.value, "run") == 1, "the first helper is not run 1");
+  AwaitFrames(11);
+  HelperStub two = MakeHelper(22);
+  auto args = findList(two.source, "args");
+  args.push_back(EncodableValue("says"));
+  two.source[EncodableValue("args")] = EncodableValue(args);
+  Check(findInt(SetSource(app, id, &two).value, "run") == 2, "not run 2");
+  AwaitFrames(22);
+  Check(ended(id, 0).empty(), "a helper we stopped reads as one that quit");
+  bool said = false;
+  for (const auto& e : app.engine.events["FlutterWebRTC.Event"]) {
+    said |= findString(e, "event") == "shareAudioLog" &&
+            findString(e, "trackId") == id &&
+            findString(e, "line") == "[PIPE] first";
+  }
+  Check(said, "what the helper said never reached Dart");
+  kill(static_cast<pid_t>(PidOf(two)), SIGKILL);
+  Check(ended(id, 1) == std::vector<int>{2}, "Dart never heard that it quit");
+  Check(findInt(SetSource(app, id, nullptr).value, "run") == 2,
+        "stopping counted as a helper");
+  Check(ended(id, 0) == std::vector<int>{2}, "one end was told twice");
 }
 
 void ShareGone() {
@@ -1692,6 +1795,8 @@ int main(int argc, char** argv) {
     Silence();
   } else if (name == "shareswitch") {
     ShareSwitch();
+  } else if (name == "sharepace") {
+    SharePace();
   } else if (name == "shareslot") {
     ShareSlot();
   } else if (name == "shareinuse") {
@@ -1700,6 +1805,8 @@ int main(int argc, char** argv) {
     ShareWedged();
   } else if (name == "sharemissing") {
     ShareMissing();
+  } else if (name == "sharequits") {
+    ShareQuits();
   } else if (name == "sharegone") {
     ShareGone();
   } else {

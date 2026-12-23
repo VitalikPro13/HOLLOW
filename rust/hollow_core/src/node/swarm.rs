@@ -12586,11 +12586,11 @@ async fn handle_incoming_request_inner(
                         origin, &local_peer_str,
                     ).await;
                 }
-                Ok(MessageEnvelope::VoiceChannelScreenWatch { sid, cid, want, viewer_width, viewer_height, route, fwd_capable, relay_private, fwd_simulcast, refused, .. }) => {
+                Ok(MessageEnvelope::VoiceChannelScreenWatch { sid, cid, want, viewer_width, viewer_height, route, fwd_capable, relay_private, fwd_simulcast, refused, audio_track, .. }) => {
                     voice_handler::handle_envelope_voice_channel_screen_watch(
                         voice_channel_participants, event_tx,
                         peer_str.to_string(), sid, cid, want,
-                        viewer_width, viewer_height, route, fwd_capable, relay_private, fwd_simulcast, refused,
+                        viewer_width, viewer_height, route, fwd_capable, relay_private, fwd_simulcast, refused, audio_track,
                     ).await;
                 }
                 Ok(MessageEnvelope::VoiceChannelScreenAssign { sid, cid, origin, forwarder, feed_target, .. }) => {
@@ -14187,11 +14187,11 @@ async fn handle_incoming_request_inner(
                                     peer_str.to_string(), sid, cid, enabled, quality,
                                 ).await;
                             }
-                            MessageEnvelope::VoiceChannelScreenWatch { sid, cid, want, viewer_width, viewer_height, route, fwd_capable, relay_private, fwd_simulcast, refused, .. } => {
+                            MessageEnvelope::VoiceChannelScreenWatch { sid, cid, want, viewer_width, viewer_height, route, fwd_capable, relay_private, fwd_simulcast, refused, audio_track, .. } => {
                                 voice_handler::handle_envelope_voice_channel_screen_watch(
                                     voice_channel_participants, event_tx,
                                     peer_str.to_string(), sid, cid, want,
-                                    viewer_width, viewer_height, route, fwd_capable, relay_private, fwd_simulcast, refused,
+                                    viewer_width, viewer_height, route, fwd_capable, relay_private, fwd_simulcast, refused, audio_track,
                                 ).await;
                             }
 

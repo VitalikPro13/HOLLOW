@@ -144,7 +144,7 @@ bool FlutterVoiceRedirect::SpawnChild() {
   // The child gets its own end of this pipe and no other handle of ours: it
   // must never hold a share-audio helper's pipe open.
   const bool ok = SpawnHelper(L"\"" + exe + L"\" --mode render-pcm", stdin_rd,
-                              nullptr, nullptr, &pi);
+                              nullptr, nullptr, nullptr, &pi);
 
   if (!ok) {
     OutputDebugStringA("[VOICE-REDIRECT] CreateProcess(render-pcm) failed\n");

@@ -59,10 +59,18 @@ void main() {
       expect(_sections(offer).single, startsWith('video'));
     });
 
-    test('with an audio track of ours only sends on it', () async {
+    test('never offers a sound its capture brings along', () async {
+      final pc = _Pc('sharer');
+      final offer =
+          await leg(pc).createOfferFromStream(_Capture(audio: true));
+      expect(_sections(offer), ['video sendonly']);
+    });
+
+    test('with its sound track only sends on it', () async {
       final pc = _Pc('sharer'), viewer = _Pc('viewer');
       final s = leg(pc);
-      final offer = await s.createOfferFromStream(_Capture(audio: true));
+      final offer = await s.createOfferFromStream(_Capture(),
+          sound: FakeJsepTrack('sound'));
       expect(_sections(offer), ['video sendonly', 'audio sendonly']);
       await viewer.setRemoteDescription(RTCSessionDescription(offer, 'offer'));
       await viewer.addTrack(FakeJsepTrack('tone'));
@@ -377,15 +385,6 @@ class _Pc extends FakeJsepPc {
   Future<void> setLocalDescription(RTCSessionDescription d) {
     localApplied++;
     return super.setLocalDescription(d);
-  }
-
-  @override
-  Future<RTCRtpTransceiver> addTransceiver(
-      {MediaStreamTrack? track,
-      RTCRtpMediaType? kind,
-      RTCRtpTransceiverInit? init}) async {
-    await addTrack(track!);
-    return all.last;
   }
 
   @override

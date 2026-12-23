@@ -950,8 +950,9 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   volume covers only the SSRC the peer's SDP names, sound under another one plays at full level. Our own offer on
   either leg takes nothing back, picture included (`sendonly`); only an ANSWER differs between the
   two: a share's keeps the sharer's video. Peers up to 0.15.2 list empty
-  `recvonly` sections in every offer: answer them `inactive`, never refuse the offer for them. A
-  share track that really carries audio must open exactly its own section, sealed and muted first.
+  `recvonly` sections in every offer: answer them `inactive`, never refuse the offer for them. The one
+  audio a share leg opens is the watched share's own sound, on the one mid its caller judged
+  (`createAnswer(hears:)`, next rule).
   `test/silent_leg_test.dart` (`FakeJsepPc.modelOfferToReceive` models the constraints).
 - The capturer and its render children end with Hollow: a stop is 'Q' on stdin, and a
   stdin whose writer is gone ends them too (render modes read EOF; the Windows pipe loop
@@ -959,24 +960,64 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   `StdinPeerGone`). Before #214 that peek failure was ignored, so a Hollow killed or
   crashed mid-share left the capture running until reboot (since 0.4). A new helper mode
   needs the same exit; prove it by killing the helper's parent, never only by a 'Q'.
-- Share audio as a real track (Windows + Linux, native half, Dec 2026; the share services do not
-  use it yet): `ShareAudioTrack` (`share_audio_track.dart`) over `FlutterShareAudio`. ONE track per
-  share session, added by Dart with `addTransceiver(SendOnly, streams: [capture])`, never put in a
-  capture stream; a source change is `setSource(null)`, then the redirect, then `setSource(new)`:
-  the null answer means the old helper process is gone and no frame of it follows. Its table is its
-  own: a capture's OnStop or a stream's dispose never touches it. Legs close first, `dispose()`
-  last; under a sender it answers false and the track stays, silent. Never `stop()` the track.
-  Helpers start and stop on the class's worker (a wedged one takes 2 s), never the platform thread.
-- The helper behind it is a `HelperPipe`: bare s16 48 kHz stereo from `--mode pipe --out pcm`. Every
+- A share's sound has TWO ways to a viewer, and the ANSWER of its leg says which (R-ME-02): a sealed
+  audio section the viewer accepted = the track; no section, or one it left `inactive` = `0x03`.
+  Both ends read that one fact (`ScreenShareService.carriesSound` / `hearsSound`), so nobody hears it
+  twice or not at all: never decide it from the capability flag, a timer or "packets arrived".
+  `audio_track` in a watch is a hint (Windows + Linux say it, `ShareSoundSupport`); an older node
+  drops the key, an older viewer never says it, and both then get exactly the 0.15.2 offer.
+  Forwarder ingests and their viewers never carry the section. `test/share_sound_room_test.dart`,
+  `share_sound_call_test.dart` (two real ends, a mixed share included).
+- A room viewer changes way with its supplier. A sharer keeps ONE direct leg (`maxDirectShareCopies`):
+  a second viewer moves the first onto its own engine when that one carries shares (the default), and
+  then BOTH hear `0x03`; `_handBackDirect` offers the section again. So the track is for DM calls and
+  a room's only direct viewer. Group "a viewer whose picture changes its supplier" (room test).
+- The viewer opens the section only with ALL of: a direct leg from the sharer itself, the offer's
+  `seals=` naming `screen_audio`, a key of ours, exactly one audio section that sends. The leg then
+  runs under a `RemoteAudioGuard` and every end of a watch starts with `hushSound()` (`close()` does
+  it itself): the silence lands, THEN the decryptor goes, THEN the connection. A guard hushed that way
+  gives up its cryptor name, so a re-watch may take it while the old leg still closes.
+- `ShareSound` (`share_sound.dart`) = our side's track with its helper, over the fork's
+  `ShareAudioTrack`. Rooms: one per share session. DM: one per LEG, because an unwatch disarms the
+  voice redirect and the capture must end before that. Never put it in a capture stream, never
+  `stop()` the track; a source change is `stop()`, then the redirect, then `play(new)`; legs close
+  first, `dispose()` last. A helper that quits by itself (`shareAudioEnded`) is started once more if
+  it had run 10 s, else `onLost`: the legs are offered again WITHOUT the section, which is what moves
+  their viewers to `0x03`. A room's `0x03` capture runs beside the track for the whole share.
+- The track must NEVER lack frames (`ShareFeed`, `hollow_share_feed.cc`, between helper and source):
+  WebRTC reckons the age of a sound by COUNTING samples, so a 0.4 s gap (a source change, a helper
+  restart) stopped the sound's clock and put sound and picture up to 0.4 s apart for about two
+  minutes. It hands on silence at wall-clock pace while no helper delivers, or a running one stalls
+  200 ms. For 1 s after a helper joins, a frame whose time went out as silence is dropped; after that
+  the helper's own clock counts and nothing is added or dropped for drift. `sharepace` and `Feeds`.
+- DM share offers race: a watch, a give-up and a source change each reach `_sendDmScreenOffer`, which
+  WAITS for the old leg's close. It asks for the slot and `_dmShareWanted` again after that wait, and
+  compares the shown capture and the sound's `capture` with the current ones right before the offer
+  leaves; a source change leaves a leg still in build alone (`_dmLegInBuild`). Until Dec 24, 2026 a
+  second offer in that wait left a leg open after Stop sharing; on Windows and Linux a capture runs as
+  long as any sender holds its track. A room opens its one sound at a time (`_startShareSound`) and
+  stops the old source's sound BEFORE the legs move.
+- The voice redirect goes only through `_releaseDmRedirect` in a DM call: not while a capture of the
+  whole computer runs, starts or stops (`_dmCapturing`). Test helper `expectVoicesKeptOut`.
+- Sound that does not decrypt never spends a re-watch: `_dropShareTrack` watches once more with
+  `audio_track: false`, for the rest of that share, so it comes over `0x03` instead of ending silent.
+- While the Windows redirect is armed, a watched share's sound track joins it (`_redirectHeardSound`,
+  both providers): it plays in hollow.exe, which our entire-screen capture takes. The old `0x03`
+  renderer is its own process and is still captured.
+- The helper behind the track is a `HelperPipe`: marked 10 ms frames (`share_pcm_frame.h`, shared by
+  the exe and the plugin; a stray or lost byte costs one frame, bare samples would turn to noise)
+  from `--mode pipe --out pcm`. A capture that cannot be 48 kHz stereo ENDS the helper, never sends
+  silence. Its stderr reaches hollow_debug.log as `[SHARE-SOUND-EXE]`. Every
   native child process on Windows is made by `SpawnHelper` (`windows/hollow_spawn.h`, a handle list):
   a plain `bInheritHandles=TRUE` hands it every open pipe end, and another helper's end of file
   never comes. On Linux it is forked from the reader thread, which lives as long as the helper
   (`PR_SET_PDEATHSIG` fires when the forking THREAD ends), and its exit is read off a pidfd: Dart's
   process code reaps any child of ours, so our `waitpid` can find nothing. `run_native_tests.sh
   share-audio`, `windows/test/helper_pipe_test.cmd`.
-- `createPeerConnection(config, {..., 'hollowShare': true})` marks a share connection (either
-  direction, Windows and Linux): each received audio track is at volume 0 before Dart hears of it,
-  again whenever it comes back, until Dart raises that receiver. Passing constraints replaces the
+- `createPeerConnection(config, {..., 'hollowShare': true})` marks a share connection (every share leg,
+  `_newPeerConnection`; read on Windows and Linux): each received audio track is at volume 0 before
+  Dart hears of it, again whenever it comes back, until Dart raises that receiver. A second layer
+  only: it covers just the sender id the SDP names. Passing constraints replaces the
   plugin's defaults, so pass those too.
 - `createOffer()` without constraints ASKS TO RECEIVE audio and video: it adds a `recvonly` audio
   section beside a send-only one, for good (the transceiver stays), and even a video-only share leg
@@ -1125,9 +1166,9 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
 - A capture that fails for good (shared window closed) ends the share through the ONE existing
   path: wrapper `OnError` -> plugin `desktopCaptureEnded` -> track `muted` -> the 2 s share
   pollers -> `stopScreenShare()`. Never a second stop path. Wiki `services_voice_webrtc`.
-- A voice channel share runs ONE audio capture (`_shareAudioCapture`), every platform; each
+- A voice channel share runs ONE `0x03` audio capture (`_shareAudioCapture`), every platform; each
   packet goes from the SHARER over its own data channel to `shareAudioTargets` (current watchers
-  it serves, direct or forwarder-routed), read per packet; a forwarder carries video only and is
+  it serves, direct on a leg without the sound track or forwarder-routed), read per packet; a forwarder carries video only and is
   never a watcher. Never key audio to a video leg or a viewer. Stop paths take the capture before
   their first await, `_shareEnding` refuses watches and empties the audience, a token mutes any
   capture its share no longer owns. Never dial a general data channel to the relay's forwarder
@@ -1147,7 +1188,8 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   our unwatch = `_reofferAfterOldDrop` (direct leg re-offered; on a branch, taken off as 0.15.0
   does); its unwatch of ours or our share ending = `_rewatchShare` (unwatch, settle, watch; focus
   kept; 3 per share). Share cryptors NEVER run the MLS heal ladder (`_onShareCryptorState`): a
-  decryptor failing past `shareDecryptGrace` (4 s) re-watches its share. A share ending runs the
+  decryptor failing past `shareDecryptGrace` (4 s, per kind: an opening picture never clears a
+  failing sound) re-watches its share. A share ending runs the
   same release as an unwatch (forwarder detach, assignment, early ICE), minus the `screen_watch`.
   `test/vc_share_stop_keeps_watch_test.dart`.
 - A DM call's share legs are sealed on EVERY leg (R-ME-01; before, only the first leg of a call

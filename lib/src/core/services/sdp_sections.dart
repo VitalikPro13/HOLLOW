@@ -111,6 +111,52 @@ Set<String> sdpSendingMids(String sdp) {
   return out;
 }
 
+/// Every media section of [sdp], read as [sdpSectionCounts] reads them; no
+/// direction attribute means sendrecv.
+List<({String kind, String? mid, bool live, bool sends, bool receives})>
+    sdpMediaSections(String sdp) {
+  final out =
+      <({String kind, String? mid, bool live, bool sends, bool receives})>[];
+  String? kind, mid;
+  var live = false, sends = true, receives = true;
+  void close() {
+    if (kind == null) return;
+    out.add((
+      kind: kind,
+      mid: mid,
+      live: live,
+      sends: sends,
+      receives: receives,
+    ));
+  }
+
+  for (var line in sdp.split('\n')) {
+    if (line.endsWith('\r')) line = line.substring(0, line.length - 1);
+    if (line.startsWith('m=')) {
+      close();
+      final parts = line.substring(2).split(RegExp(r'\s+'));
+      kind = parts.first;
+      live = parts.length > 1 && parts[1].split('/').first != '0';
+      mid = null;
+      sends = receives = true;
+    } else if (line.startsWith('a=mid:')) {
+      mid = line.substring(6).trim();
+    } else if (sdpHasAttribute(line, 'bundle-only')) {
+      live = true;
+    } else if (sdpHasAttribute(line, 'sendrecv')) {
+      sends = receives = true;
+    } else if (sdpHasAttribute(line, 'sendonly')) {
+      (sends, receives) = (true, false);
+    } else if (sdpHasAttribute(line, 'recvonly')) {
+      (sends, receives) = (false, true);
+    } else if (sdpHasAttribute(line, 'inactive')) {
+      sends = receives = false;
+    }
+  }
+  close();
+  return out;
+}
+
 /// Whether [sdp], a description of OURS, lets the far end send us media of
 /// [kinds]: a live section of one marked sendrecv or recvonly (no direction
 /// attribute means sendrecv).

@@ -249,7 +249,7 @@ final iceServers = turnUris.map((uri) => {
 
 ### Forked flutter_webrtc: a desktop capture carries no audio
 
-**Rule:** On Windows and Linux `getDisplayMedia` answers with a video track only, whatever its `audio` constraint asks. A share's sound is the capture helper over `0x03`, or `ShareAudioTrack` (rules_media_calls "Screen share"). Do not bring upstream's audio block back in a merge: #2060 (Windows, `application_loopback_capturer`) and #2115 (Linux, PulseAudio) are both left out (`HOLLOW_FORK.md`), guarded by `test/share_audio_track_test.dart`.
+**Rule:** On Windows and Linux `getDisplayMedia` answers with a video track only, whatever its `audio` constraint asks. A share's sound is the capture helper over `0x03`, or beside it the `ShareSound` track (rules_media_calls "Screen share"), never an audio track of the capture. Do not bring upstream's audio block back in a merge: #2060 (Windows, `application_loopback_capturer`) and #2115 (Linux, PulseAudio) are both left out (`HOLLOW_FORK.md`), guarded by `test/share_audio_track_test.dart`.
 
 **Why:** Upstream's block kept ONE capturer without a lock. A stream's dispose (platform thread) and the capturer's `OnStop` (signaling thread) both stopped it, which aborted the app on the first source switch (measured Dec 21, 2026, in a live call on Windows), and ending the old capture silenced the new one on both platforms. Its sound is plain system loopback for an entire-screen share, so it also carries the call's voices. Before libwebrtc m150 `stream->AddTrack` on that track crashed the sender iteration as well; since m150 it does not.
 

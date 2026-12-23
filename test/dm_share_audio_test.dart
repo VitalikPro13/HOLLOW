@@ -344,6 +344,7 @@ class _DmLeg extends ScreenShareService {
     int fps = 60,
     ScreenContentProfile profile = ScreenContentProfile.motion,
     bool simulcast = false,
+    MediaStreamTrack? sound,
   }) async {
     offeredFrom = stream;
     await offerGate?.future;

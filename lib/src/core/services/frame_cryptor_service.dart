@@ -491,6 +491,12 @@ class FrameCryptorService {
       _senderCryptors.containsKey('$peerId:$kind') &&
       identical(_boundTo['tx:$peerId:$kind'], sender);
 
+  /// The kinds [peerId]'s senders go out sealed under now.
+  Set<String> sealedKinds(String peerId) => {
+        for (final key in _senderCryptors.keys)
+          if (key.startsWith('$peerId:')) key.substring(peerId.length + 1),
+      };
+
   /// The receiver id the (peerId, kind) decryptor sits on now.
   String? boundReceiver(String peerId, {String kind = 'audio'}) =>
       _bound['rx:$peerId:$kind'];

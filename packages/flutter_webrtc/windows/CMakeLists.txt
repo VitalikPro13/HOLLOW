@@ -47,6 +47,7 @@ add_library(${PLUGIN_NAME} SHARED
   "../common/cpp/src/flutter_screen_capture.cc"
   "../common/cpp/src/flutter_share_audio.cc"
   "../common/cpp/src/hollow_helper_pipe.cc"
+  "../common/cpp/src/hollow_share_feed.cc"
   "../common/cpp/src/flutter_webrtc.cc"
   "../common/cpp/src/flutter_webrtc_base.cc"
   "../common/cpp/src/flutter_capture_gain_processor.cc"

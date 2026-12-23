@@ -17,7 +17,7 @@ class OpensEveryVoice extends FrameCryptorService {
 /// The native side of SFrame, recording every call in order.
 class FakeFrameCryptorFactory implements FrameCryptorFactory {
   /// Made inside a test, it fails that test if native would have crashed.
-  FakeFrameCryptorFactory() {
+  FakeFrameCryptorFactory({List<String>? calls}) : calls = calls ?? [] {
     try {
       addTearDown(() {
         if (nativeTrackRule) {
@@ -30,7 +30,7 @@ class FakeFrameCryptorFactory implements FrameCryptorFactory {
     }
   }
 
-  final calls = <String>[];
+  final List<String> calls;
   final keys = FakeKeyProvider();
   KeyProviderOptions? options;
   int _made = 0;
@@ -157,6 +157,9 @@ class FakeFrameCryptor extends FrameCryptor {
   /// Native refuses to move it to another key.
   bool stuck = false;
 
+  /// The key slot it seals or opens with; null = never told one.
+  int? slot;
+
   @override
   String get participantId => _participantId;
 
@@ -172,12 +175,13 @@ class FakeFrameCryptor extends FrameCryptor {
   @override
   Future<bool> setKeyIndex(int index) async {
     if (stuck) throw StateError('no such cryptor');
+    slot = index;
     calls.add('$name.setKeyIndex:$index');
     return true;
   }
 
   @override
-  Future<int> get keyIndex async => 0;
+  Future<int> get keyIndex async => slot ?? 0;
 
   @override
   Future<void> updateCodec(String codec) async {}

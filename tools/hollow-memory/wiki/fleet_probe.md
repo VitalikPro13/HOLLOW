@@ -1060,6 +1060,12 @@ Each of these cost a run (the launcher, `build/fleet_out/<peer>/launch-inner.sh`
   Xwayland, or `dbus-run-session` keeps the bus and the next launch of that peer dies on
   "unable to lock lockfile .../hollow-fleet-<peer>.lock". The `/tmp/.X<n>-lock` files those kills
   leave are harmless (mutter takes the next free display).
+- **Three peers in one room with a share need this VM's cores divided** (Dec 24). A wake-up across
+  cores is dear under VirtualBox: 60 % system time, load 18, single native calls of seconds. Pin each
+  app to two cores and the sound servers to the rest (`taskset -acp`), and keep the app windows out
+  of the shared screen, or each one films itself. The room then runs, at load 14 to 18.
+- **`wait` counts drawn frames** (50 ms each, seconds under load) and dies on the driver's 180 s
+  limit. A wait on the clock is a soft `wait_for` for a text that never comes.
 - Cleaning up by hand: never `pkill -f <pattern>` inside an `ssh host '...'` command line, the
   pattern matches that command's own shell and kills the SSH session; put the kills in a script.
 
@@ -1468,6 +1474,9 @@ Linux and the macOS desktop: pause/resume (`kill`) and the proxy route only; bac
   open`), Share audio on or off. A person's click on Share makes Hollow the foreground process, so
   the app is unaffected. Fleet scenarios share `Screen 1` (a source switch = a new capture of
   Screen 1); a test window is never worth it (a raise would also take the PC owner's foreground).
+  On Dec 24, 2026 a hidden peer did share a topmost window of another process, 14 of 14 times,
+  0.15.2 as the sharer too, so try it before you plan around this. To measure what a viewer SEES
+  there, a program of your own must `ShowWindow` its window by class.
 - **A step's `peer` field is the routing key and never reaches the app** (`Send-FleetStep`
   strips it): the session ops name the other identity `contact`.
 - **The iOS Simulator and the desktops share their host's network stack**, so `net_off` there

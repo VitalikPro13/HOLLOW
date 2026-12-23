@@ -3198,6 +3198,9 @@ pub(crate) enum HavenMessage {
         viewer_width: u32,
         #[serde(default)]
         viewer_height: u32,
+        /// See `VoiceChannelScreenWatch::audio_track`.
+        #[serde(default)]
+        audio_track: bool,
     },
 
     /// Call recording indicator (issue #53): the peer started/stopped a local
@@ -4330,6 +4333,11 @@ pub(crate) enum MessageEnvelope {
         /// members it keeps relayed never leaves its device. Empty = no refusal.
         #[serde(default, skip_serializing_if = "String::is_empty")]
         refused: String,
+        /// This viewer can play the share's sound as a sealed media track. A hint, never
+        /// authority: absent (older client, or a platform without it) = the sound comes
+        /// over the data channel, and the viewer still judges any track it is offered.
+        #[serde(default)]
+        audio_track: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target: Option<String>,
     },
@@ -6105,7 +6113,7 @@ mod screen_assign_route_tests {
             sid: "s".into(), cid: "c".into(), want: true,
             viewer_width: 2560, viewer_height: 1440,
             route: "relay".into(), fwd_capable: false, relay_private: false,
-            fwd_simulcast: false, refused: String::new(),
+            fwd_simulcast: false, refused: String::new(), audio_track: false,
             target: None,
         };
         let json = serde_json::to_string(&env).unwrap();
@@ -6126,7 +6134,7 @@ mod screen_assign_route_tests {
             sid: "s".into(), cid: "c".into(), want: true,
             viewer_width: 1920, viewer_height: 1080,
             route: "direct".into(), fwd_capable: true, relay_private: true,
-            fwd_simulcast: true, refused: String::new(),
+            fwd_simulcast: true, refused: String::new(), audio_track: false,
             target: None,
         };
         let json = serde_json::to_string(&env).unwrap();
@@ -6151,6 +6159,34 @@ mod screen_assign_route_tests {
                 assert!(!fwd_simulcast, "absent fwd_simulcast must default to false");
             }
             other => panic!("unexpected variant: {other:?}"),
+        }
+    }
+
+    /// Both watches say whether their viewer plays a share's sound as a track, and
+    /// an older viewer, which says nothing, reads as one that does not.
+    #[test]
+    fn a_watch_says_audio_track_and_an_older_one_reads_false() {
+        let vc = |extra: &str| {
+            let json = format!(r#"{{"t":"vc_screen_watch","sid":"s","cid":"c","want":true{extra}}}"#);
+            let env = serde_json::from_str::<MessageEnvelope>(&json).unwrap();
+            let again = serde_json::from_value(serde_json::to_value(&env).unwrap()).unwrap();
+            match again {
+                MessageEnvelope::VoiceChannelScreenWatch { audio_track, .. } => audio_track,
+                other => panic!("unexpected variant: {other:?}"),
+            }
+        };
+        let call = |extra: &str| {
+            let json = format!(r#"{{"type":"call_screen_watch","call_id":"c1","want":true{extra}}}"#);
+            let msg = serde_json::from_str::<HavenMessage>(&json).unwrap();
+            let again = serde_json::from_value(serde_json::to_value(&msg).unwrap()).unwrap();
+            match again {
+                HavenMessage::CallScreenWatch { audio_track, .. } => audio_track,
+                other => panic!("unexpected variant: {other:?}"),
+            }
+        };
+        for (extra, says) in [("", false), (r#","audio_track":true"#, true), (r#","audio_track":false"#, false)] {
+            assert_eq!(vc(extra), says, "{extra}");
+            assert_eq!(call(extra), says, "{extra}");
         }
     }
 

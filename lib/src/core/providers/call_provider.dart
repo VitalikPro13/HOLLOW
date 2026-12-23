@@ -51,6 +51,7 @@ import 'package:hollow/src/core/services/share_frame_rate.dart';
 import 'package:hollow/src/core/services/screen_share_service.dart';
 import 'package:hollow/src/core/services/sdp_sections.dart';
 import 'package:hollow/src/core/services/share_sframe.dart';
+import 'package:hollow/src/core/services/share_sound.dart';
 import 'package:hollow/src/core/services/sound_service.dart';
 import 'package:hollow/src/core/services/voice_chain_native.dart';
 import 'package:hollow/src/core/services/voice_service.dart';
@@ -418,8 +419,16 @@ class CallNotifier extends Notifier<CallState> {
   /// offered or watched again once the rebuilt session connects.
   bool _shareLegsStale = false;
 
-  /// The watched leg's decryptor has failed since this timer started.
-  Timer? _shareDecryptTimer;
+  /// By cryptor kind, how long the watched leg's decryptor has failed: a picture
+  /// that opens says nothing of a sound that does not.
+  final Map<String, Timer> _shareDecryptTimers = {};
+  void _cancelDecryptTimers() {
+    for (final timer in _shareDecryptTimers.values) {
+      timer.cancel();
+    }
+    _shareDecryptTimers.clear();
+  }
+
   int _shareRewatches = 0;
 
   /// How long the share we watch may fail to decrypt before it is watched again.
@@ -461,6 +470,16 @@ class CallNotifier extends Notifier<CallState> {
   /// clamps their encoder to what they can show. 0x0 = unknown = no clamp.
   int _dmViewerWidth = 0;
   int _dmViewerHeight = 0;
+
+  /// Sharer side: the peer's newest watch takes the share's sound as a track.
+  bool _dmViewerTakesTrack = false;
+
+  /// This share's sound track quit for good: its legs carry none any more.
+  bool _dmSoundGivenUp = false;
+
+  /// Each outgoing leg's own sound track. One per leg, not per share: an unwatch
+  /// has to end the capture before it disarms the voice redirect.
+  final Expando<ShareSound> _shareLegSounds = Expando<ShareSound>();
 
   /// Viewer side: "offer never came" timeout after pressing Watch.
   Timer? _dmWatchConnectTimer;
@@ -1787,6 +1806,7 @@ class CallNotifier extends Notifier<CallState> {
     _dmShareMaxHeight = height;
     _dmShareFps = fps;
     _dmShareAudio = shareAudio;
+    _dmSoundGivenUp = false;
     _dmSharePid = pid;
     _dmShareHwnd = windowHwnd;
     _dmShareProfile = profile;
@@ -1806,8 +1826,7 @@ class CallNotifier extends Notifier<CallState> {
           sourceId: sourceId,
           width: width,
           height: height,
-          fps: fps,
-          shareAudio: shareAudio);
+          fps: fps);
       if (lost()) return;
       preview = ShareCapture.newPreview();
       await preview.initialize();
@@ -1862,13 +1881,17 @@ class CallNotifier extends Notifier<CallState> {
   /// once they opted in via screen_watch{want:true} (issue #38).
   Future<void> _sendDmScreenOffer() async {
     if (state.status != CallStatus.active) return;
-    if (_dmScreenStream == null) return;
     final peerId = state.peerId!;
     final callId = state.callId!;
+    if (!_dmShareWanted(callId)) return;
     final iceConfig = legIceConfig(peerId);
 
     // Close any prior outgoing share first, or its PC + thread-set is orphaned.
     await _closeShareLeg(_takeOutgoingScreenShare());
+    // Meanwhile another offer may have built the leg, or the share or its
+    // watch ended: a leg put here now would never be closed.
+    if (_outgoingScreenShare != null) return;
+    if (!_dmShareWanted(callId)) return _releaseDmRedirect();
 
     final leg = debugDmShareLegFactory?.call() ??
         ScreenShareService(
@@ -1876,6 +1899,7 @@ class CallNotifier extends Notifier<CallState> {
           iceServers: iceConfig,
         );
     _outgoingScreenShare = leg;
+    _dmLegInBuild = leg;
     // An unwatch, stop, hang-up or newer offer took the share meanwhile.
     bool lost() => !identical(leg, _outgoingScreenShare);
 
@@ -1893,38 +1917,59 @@ class CallNotifier extends Notifier<CallState> {
       if (!lost()) _onShareEncodedInSoftware(leg, peerId, callId);
     };
 
+    leg.onSoundRefused = () {
+      if (lost()) return;
+      unawaited(() async {
+        await _dmCapturing(() async => _shareLegSounds[leg]?.stop());
+        await _startDmShareAudio(leg, peerId, callId);
+      }().catchError((Object _) {}));
+    };
+
+    Future<void> drop() async {
+      if (identical(leg, _dmLegInBuild)) _dmLegInBuild = null;
+      await _closeShareLeg(leg);
+      await _releaseDmRedirect();
+    }
+
     try {
       // Clamp the share quality to what the peer's display can show.
       final (effMaxW, effMaxH) = _dmEffectiveCap();
-      final offered = _dmScreenStream!;
+      final sound = await _openDmShareSound(leg);
+      if (lost()) return await drop();
+      var shown = _dmScreenStream!;
       final offerSdp = await leg.createOfferFromStream(
-        offered,
+        shown,
         maxWidth: effMaxW,
         maxHeight: effMaxH,
         fps: _dmShareFps,
         profile: _dmShareProfile,
+        sound: sound?.track,
       );
-      if (lost()) {
-        await _closeShareLeg(leg);
-        return;
-      }
-      // The share changed source while this leg was built.
-      final current = _dmScreenStream;
-      if (current != null && !identical(current, offered)) {
-        await leg.replaceCaptureStream(current);
-        if (lost()) {
-          await _closeShareLeg(leg);
-          return;
-        }
+      if (lost()) return await drop();
+      final sealed = await _sealShareLeg(leg, peerId);
+      if (lost()) return await drop();
+      if (sealed == null ||
+          (leg.carriesSound && !sealed.contains(kShareSoundKind))) {
+        throw StateError('the share leg could not be sealed');
       }
 
-      final sealed = await _sealShareLeg(leg, peerId);
-      if (lost()) {
-        await _closeShareLeg(leg);
-        return;
-      }
-      if (sealed == null) {
-        throw StateError('the share leg could not be sealed');
+      // The share may have changed source at any step so far, and the switch
+      // leaves a leg in build alone: neither the old picture nor the old sound
+      // may leave.
+      while (true) {
+        final now = _dmScreenStream;
+        if (now != null && !identical(now, shown)) {
+          shown = now;
+          await leg.replaceCaptureStream(now);
+        } else if (sound != null && sound.capture != _dmSoundCapture) {
+          if (!await _moveDmSound(leg, sound) && !lost()) {
+            // Closes this leg and offers another without the track.
+            return _giveUpDmSound(leg);
+          }
+        } else {
+          break;
+        }
+        if (lost()) return await drop();
       }
 
       // The offer names what this leg seals, so a marking viewer opens exactly
@@ -1936,16 +1981,118 @@ class CallNotifier extends Notifier<CallState> {
           'screen_offer',
           jsonEncode(
               {'call_id': callId, 'sdp': markShareSeals(offerSdp, sealed)}));
+      _dmLegInBuild = null;
 
-      await _startDmShareAudio(leg, peerId, callId);
+      if (!leg.carriesSound) {
+        await _releaseDmRedirect();
+        await _startDmShareAudio(leg, peerId, callId);
+      }
     } catch (e) {
       debugPrint('[HOLLOW-CALL] Failed to send screen share offer: $e');
-      if (identical(leg, _outgoingScreenShare)) {
-        _outgoingScreenShare = null;
-        await _disarmVoiceRedirect();
-      }
-      await _closeShareLeg(leg);
+      if (identical(leg, _outgoingScreenShare)) _outgoingScreenShare = null;
+      await drop();
     }
+  }
+
+  /// [leg]'s sound track, its capture running, when the peer takes one and the
+  /// leg will seal it. Null: the sound goes over the data channel.
+  Future<ShareSound?> _openDmShareSound(ScreenShareService leg) async {
+    if (!_dmShareAudio ||
+        !_dmViewerTakesTrack ||
+        _dmSoundGivenUp ||
+        !ShareSoundSupport.canSend ||
+        state.sframeKey.isEmpty) {
+      return null;
+    }
+    bool lost() => !identical(leg, _outgoingScreenShare);
+    await _armDmRedirect();
+    if (lost()) return null;
+    final sound =
+        await _dmCapturing(() => ShareSound.open(_dmSoundCapture));
+    if (sound == null) return null;
+    // Closing the leg ends it, also when the leg went while it opened.
+    _shareLegSounds[leg] = sound;
+    _dmSounds.add(sound);
+    if (lost() || !sound.live) return null;
+    if (sound.capture != _dmSoundCapture && !await _moveDmSound(leg, sound)) {
+      return null;
+    }
+    sound.onLost = () => _giveUpDmSound(leg);
+    return sound;
+  }
+
+  /// Puts [sound] on the source the share shows now: the old one is quiet
+  /// before the redirect goes, and the redirect is up before a whole screen is
+  /// captured. False when [leg] went meanwhile or the new source has no sound.
+  Future<bool> _moveDmSound(ScreenShareService leg, ShareSound sound) async {
+    bool lost() => !identical(leg, _outgoingScreenShare);
+    await _dmCapturing(sound.stop);
+    await _releaseDmRedirect();
+    if (lost()) return false;
+    await _armDmRedirect();
+    if (lost()) return false;
+    return await _dmCapturing(() => sound.play(_dmSoundCapture)) && !lost();
+  }
+
+  /// Every sound track of our share not yet given back. Stop sharing and the end
+  /// of the call end them all, whatever leg they were opened for.
+  final Set<ShareSound> _dmSounds = {};
+
+  /// Our leg whose offer has not left yet. It takes the share's current source
+  /// by itself before it does.
+  ScreenShareService? _dmLegInBuild;
+
+  /// Set while Stop sharing runs, which ends before the state says so: a watch
+  /// that comes meanwhile gets no leg.
+  bool _dmShareStopping = false;
+
+  /// Whether a leg for our share may be built now.
+  bool _dmShareWanted(String callId) =>
+      _mayBuildMedia(callId) &&
+      state.isScreenSharing &&
+      !_dmShareStopping &&
+      _dmPeerWantsShare &&
+      _dmScreenStream != null;
+
+  /// Captures starting or stopping now.
+  int _dmCaptureSteps = 0;
+
+  /// Runs [step], which starts or stops a capture of our share's sound; the
+  /// voice redirect stays armed meanwhile.
+  Future<T> _dmCapturing<T>(Future<T> Function() step) async {
+    _dmCaptureSteps++;
+    try {
+      return await step();
+    } finally {
+      _dmCaptureSteps--;
+    }
+  }
+
+  /// Disarms the voice redirect once our share no longer wants it and nothing
+  /// captures the whole computer any more, else the call's voices would leave
+  /// inside it. Whoever ends the last such capture asks again.
+  Future<void> _releaseDmRedirect() async {
+    if (_dmCaptureSteps > 0 ||
+        _dmShareWantsRedirect() ||
+        _dmSounds.any((s) => s.live && (s.capture?.wholeComputer ?? false))) {
+      return;
+    }
+    await _disarmVoiceRedirect();
+  }
+
+  ShareSoundCapture get _dmSoundCapture => ShareSoundCapture(
+      pid: _dmSharePid,
+      windowHwnd: _dmShareHwnd,
+      excludePid: _voiceRedirectActive ? _dmExcludePid : 0);
+
+  /// The sound track of [leg] is silent for good: the share is offered again
+  /// without one, which tells the peer to take the sound over the data channel.
+  void _giveUpDmSound(ScreenShareService leg) {
+    if (!identical(leg, _outgoingScreenShare)) return;
+    _dmSoundGivenUp = true;
+    _callLog('[HOLLOW-AU-SCREEN] The share\'s sound track ended; offering the '
+        'share again without it');
+    unawaited(_sendDmScreenOffer().catchError((Object _) {}));
   }
 
   /// A phone encodes our share in software: it goes to
@@ -1977,8 +2124,7 @@ class CallNotifier extends Notifier<CallState> {
     final leg = _incomingScreenShare;
     _incomingScreenShare = null;
     _shareRxState = null;
-    _shareDecryptTimer?.cancel();
-    _shareDecryptTimer = null;
+    _cancelDecryptTimers();
     return leg;
   }
 
@@ -2030,9 +2176,7 @@ class CallNotifier extends Notifier<CallState> {
         state.isScreenSharing;
     Future<void> drop() async {
       if (identical(_dmShareAudioToken, token)) _dmShareAudioToken = null;
-      if (_voiceRedirectActive && !_dmShareWantsRedirect()) {
-        await _disarmVoiceRedirect();
-      }
+      await _releaseDmRedirect();
     }
 
     final webrtc = ref.read(webRtcProvider.notifier).service;
@@ -2045,37 +2189,64 @@ class CallNotifier extends Notifier<CallState> {
       if (!live()) return drop();
     }
 
-    // ENTIRE-SCREEN anti-echo (Windows): the remote call voice plays from
-    // hollow.exe, so render it out-of-process and exclude THAT pid from the
-    // capture; Hollow's own in-app media is still captured.
-    if (_dmShareWantsRedirect() && !_voiceRedirectActive) {
-      try {
-        _dmExcludePid = await _service.startVoiceRedirect();
-        _voiceRedirectActive = _dmExcludePid != 0;
-        _callLog('[HOLLOW-AU-SCREEN] Voice redirect '
-            '${_voiceRedirectActive ? "armed (pid=$_dmExcludePid)" : "not armed "
-                "(voices will be excluded via hollow.exe fallback)"}');
-      } catch (e) {
-        _callLog('[HOLLOW-AU-SCREEN] Voice redirect failed to arm: $e');
-      }
-      if (!live()) return drop();
-    }
+    await _armDmRedirect();
+    if (!live()) return drop();
 
     final streamId =
         leg.pc?.getLocalStreams().firstOrNull?.id ?? 'call_$callId';
     _callLog('[HOLLOW-AU-SCREEN] Starting screen audio capture (stream=$streamId)');
     // A close of the leg during this start stops what it opens (the leg's own
     // audio generation); a packet leaves only while this start is current.
-    await leg.startScreenAudioCapture(
-      streamId,
-      pid: _dmSharePid,
-      windowHwnd: _dmShareHwnd,
-      excludePid: _voiceRedirectActive ? _dmExcludePid : 0,
-      onPacket: (packet) {
-        if (!live()) return;
-        webrtc.sendScreenAudio(audioPeer, packet);
-      },
-    );
+    await _dmCapturing(() => leg.startScreenAudioCapture(
+          streamId,
+          pid: _dmSharePid,
+          windowHwnd: _dmShareHwnd,
+          excludePid: _voiceRedirectActive ? _dmExcludePid : 0,
+          onPacket: (packet) {
+            if (!live()) return;
+            webrtc.sendScreenAudio(audioPeer, packet);
+          },
+        ));
+    await _releaseDmRedirect();
+  }
+
+  /// ENTIRE-SCREEN anti-echo (Windows): the remote call voice plays from
+  /// hollow.exe, so it is rendered out-of-process and THAT pid excluded from the
+  /// capture; Hollow's own in-app media is still captured.
+  Future<void> _armDmRedirect() async {
+    if (!_dmShareWantsRedirect() || _voiceRedirectActive) return;
+    try {
+      _dmExcludePid = await _service.startVoiceRedirect();
+      _voiceRedirectActive = _dmExcludePid != 0;
+      _callLog('[HOLLOW-AU-SCREEN] Voice redirect '
+          '${_voiceRedirectActive ? "armed (pid=$_dmExcludePid)" : "not armed "
+              "(voices will be excluded via hollow.exe fallback)"}');
+    } catch (e) {
+      _callLog('[HOLLOW-AU-SCREEN] Voice redirect failed to arm: $e');
+    }
+    await _redirectHeardSound();
+  }
+
+  /// Test seam: stands in for the native redirect of a share's sound.
+  @visibleForTesting
+  Future<void> Function(
+          List<({RTCRtpReceiver receiver, double volume})> heard)?
+      debugRedirectSound;
+
+  /// The sound of the share we watch joins the voice in the redirect's child:
+  /// played in Hollow itself it would leave again inside our own entire-screen
+  /// share.
+  Future<void> _redirectHeardSound() async {
+    final leg = _incomingScreenShare;
+    if (leg == null || !_voiceRedirectActive) return;
+    try {
+      final heard = await leg.heardSound();
+      if (heard.isEmpty || !_voiceRedirectActive) return;
+      await (debugRedirectSound ?? Helper.voiceRedirectStart)(heard);
+    } catch (e) {
+      _callLog('[HOLLOW-AU-SCREEN] The watched share\'s sound was not '
+          'redirected: $e');
+    }
   }
 
   bool _dmShareSwitching = false;
@@ -2113,8 +2284,7 @@ class CallNotifier extends Notifier<CallState> {
           sourceId: sourceId,
           width: _dmShareMaxWidth,
           height: _dmShareMaxHeight,
-          fps: _dmShareFps,
-          shareAudio: _dmShareAudio);
+          fps: _dmShareFps);
       if (lost()) return false;
       final old = _dmScreenStream;
       // The source moves before the first await: a leg built from here on (a
@@ -2126,15 +2296,16 @@ class CallNotifier extends Notifier<CallState> {
       capture = null;
       _dmScreenPreviewRenderer?.srcObject = next;
       final leg = _outgoingScreenShare;
-      if (leg != null) {
+      if (leg != null && !identical(leg, _dmLegInBuild)) {
         if (_dmShareAudio) {
           // The old source's audio stops first, then the redirect disarms
           // when the new source is not a whole screen (the stop order).
           _dmShareAudioToken = null;
-          await leg.stopScreenAudioCapture();
-          if (_voiceRedirectActive && !_dmShareWantsRedirect()) {
-            await _disarmVoiceRedirect();
-          }
+          await _dmCapturing(() async {
+            await leg.stopScreenAudioCapture();
+            await _shareLegSounds[leg]?.stop();
+          });
+          await _releaseDmRedirect();
         }
         var moved = false;
         try {
@@ -2146,6 +2317,18 @@ class CallNotifier extends Notifier<CallState> {
           if (!moved) {
             // Never left on the capture about to stop, nor above its cap.
             await _sendDmScreenOffer();
+          } else if (leg.carriesSound) {
+            await _armDmRedirect();
+            // Stopped and given back while the redirect was armed.
+            final playing = !lost() &&
+                identical(leg, _outgoingScreenShare) &&
+                await _dmCapturing(() async =>
+                    await _shareLegSounds[leg]?.play(_dmSoundCapture) ?? false);
+            if (lost() || !identical(leg, _outgoingScreenShare)) {
+              await _releaseDmRedirect();
+            } else if (!playing) {
+              _giveUpDmSound(leg);
+            }
           } else if (_dmShareAudio) {
             await _startDmShareAudio(leg, peerId, callId);
           }
@@ -2220,6 +2403,7 @@ class CallNotifier extends Notifier<CallState> {
     _voiceRedirectActive = false;
     try {
       await _service.stopVoiceRedirect();
+      ShareAudioLevel.refreshLegs();
       _callLog('[HOLLOW-AU-SCREEN] Voice redirect disarmed');
     } catch (e) {
       _callLog('[HOLLOW-AU-SCREEN] Voice redirect disarm failed: $e');
@@ -2236,15 +2420,22 @@ class CallNotifier extends Notifier<CallState> {
     _dmPeerWantsShare = false;
     _dmViewerWidth = 0;
     _dmViewerHeight = 0;
-    // Stop the capturer FIRST, then disarm: otherwise the window where the
-    // remote voice's in-process volume is restored gets captured (echo blip).
-    await _closeShareLeg(_takeOutgoingScreenShare());
-    await _disarmVoiceRedirect();
-    await _teardownDmShareCapture();
-    state = state.copyWith(
-        isScreenSharing: false,
-        peerWatchingMyShare: false,
-        clearScreenShareLabel: true);
+    _dmViewerTakesTrack = false;
+    _dmShareStopping = true;
+    try {
+      // Stop the capturer FIRST, then disarm: otherwise the window where the
+      // remote voice's in-process volume is restored gets captured (echo blip).
+      await _closeShareLeg(_takeOutgoingScreenShare());
+      await _endDmSounds();
+      await _releaseDmRedirect();
+      await _teardownDmShareCapture();
+      state = state.copyWith(
+          isScreenSharing: false,
+          peerWatchingMyShare: false,
+          clearScreenShareLabel: true);
+    } finally {
+      _dmShareStopping = false;
+    }
 
     final peerId = state.peerId;
     final callId = state.callId;
@@ -2270,6 +2461,7 @@ class CallNotifier extends Notifier<CallState> {
       _dmPeerWantsShare = true;
       _dmViewerWidth = viewerW;
       _dmViewerHeight = viewerH;
+      _dmViewerTakesTrack = json['audio_track'] as bool? ?? false;
       if (!state.isScreenSharing) return;
       if (!state.peerWatchingMyShare) {
         state = state.copyWith(peerWatchingMyShare: true);
@@ -2295,7 +2487,7 @@ class CallNotifier extends Notifier<CallState> {
       }
       final outgoing = _takeOutgoingScreenShare();
       await _closeShareLeg(outgoing);
-      await _disarmVoiceRedirect();
+      await _releaseDmRedirect();
       if (outgoing != null) {
         debugPrint('[HOLLOW-CALL] Stopped sending share (viewer opted out)');
       }
@@ -2330,6 +2522,9 @@ class CallNotifier extends Notifier<CallState> {
           'want': true,
           'viewer_width': viewerW,
           'viewer_height': viewerH,
+          // A hint of what this build can play; the leg we are offered is
+          // judged on its own.
+          'audio_track': _takesShareTrack,
         }));
 
     // If no offer produces a live track in time, revert so the view doesn't spin.
@@ -3147,7 +3342,10 @@ class CallNotifier extends Notifier<CallState> {
       );
     }
 
-    if (enabled && !state.remoteScreenSharing) _shareRewatches = 0;
+    if (enabled && !state.remoteScreenSharing) {
+      _shareRewatches = 0;
+      _shareTrackOff = false;
+    }
     if (!enabled) {
       // Capture + null synchronously so a concurrent screen_offer can't
       // double-tear-down the same PC, then AWAIT the close: an unawaited close
@@ -3229,27 +3427,49 @@ class CallNotifier extends Notifier<CallState> {
       state = state.copyWith();
     };
 
-    // Connected, fed and black (#202): fresh legs at both ends, from the same
-    // three re-watches a failing decryptor gets.
-    incoming.onBlind = (why) {
+    // Fresh legs at both ends, from the same three re-watches a failing
+    // decryptor gets.
+    void rewatch(String what) {
       if (lost() || !state.watchingRemoteShare) return;
       if (_shareRewatches >= 3) {
-        _callLog('[HOLLOW-CALL] The share we watch shows nothing ($why); '
+        _callLog('[HOLLOW-CALL] The share we watch $what; '
             'not watching it again');
         return;
       }
       _shareRewatches++;
-      _callLog('[HOLLOW-CALL] The share we watch shows nothing ($why); '
-          'watching it again');
+      _callLog('[HOLLOW-CALL] The share we watch $what; watching it again');
       unawaited(_rewatchRemoteShare().catchError((Object _) {}));
+    }
+
+    // Connected, fed and black (#202).
+    incoming.onBlind = (why) => rewatch('shows nothing ($why)');
+    incoming.onSoundUnopened = () {
+      if (!lost()) _dropShareTrack('has a sound nothing opens');
     };
+    incoming.onSound = (_) => unawaited(_redirectHeardSound());
 
     try {
       final output = await ref.read(audioOutputDeviceProvider.future);
       incoming.preferredAudioOutputDeviceId = output;
     } catch (_) {}
 
-    final answerSdp = await incoming.handleOffer(sdp);
+    // Its sound is taken on this leg only when the sharer sealed it and we hold
+    // the call's key; any other way it comes over the data channel.
+    final opener = _takesShareTrack &&
+            (seals?.contains(kShareSoundKind) ?? false)
+        ? await _shareCryptor()
+        : null;
+    if (lost()) {
+      await _closeShareLeg(incoming);
+      return;
+    }
+    final answerSdp = await incoming.handleOffer(sdp,
+        sound: opener == null
+            ? null
+            : ShareSoundHearing(
+                name: _shareLegName(incoming, peerId),
+                cryptors: () => opener,
+                watched: () => !lost() && state.watchingRemoteShare));
     if (lost()) {
       await _closeShareLeg(incoming);
       return;
@@ -3469,11 +3689,13 @@ class CallNotifier extends Notifier<CallState> {
     } catch (_) {}
     // Phase 6.25: Dispose screen share services to prevent GPU/memory leaks.
     await _closeShareLeg(_takeOutgoingScreenShare());
+    await _endDmSounds();
     await _closeShareLeg(_takeIncomingScreenShare());
     // Opt-in watching (issue #38): call over = capture + watch state over.
     _dmPeerWantsShare = false;
     _dmViewerWidth = 0;
     _dmViewerHeight = 0;
+    _dmViewerTakesTrack = false;
     _dmWatchConnectTimer?.cancel();
     _dmWatchConnectTimer = null;
     // The call's share cryptors end with it, after every share leg closed.
@@ -3488,11 +3710,11 @@ class CallNotifier extends Notifier<CallState> {
     _rebuildAnswerAwaited = false;
     _peerSessionBeforeRebuild = null;
     _peerVoiceSession = null;
-    _shareDecryptTimer?.cancel();
-    _shareDecryptTimer = null;
+    _cancelDecryptTimers();
     _shareTxState = null;
     _shareRxState = null;
     _shareRewatches = 0;
+    _shareTrackOff = false;
     try {
       await (await shareCryptors)?.dispose();
     } catch (_) {}
@@ -3519,9 +3741,11 @@ class CallNotifier extends Notifier<CallState> {
 
   /// Whether share audio arriving from [peerId] may play (HOL-SEC-058): only the
   /// call's peer, and only for a share we asked to watch, or any open data channel
-  /// could play into this output.
+  /// could play into this output; and not beside the same sound on its leg.
   bool acceptsShareAudioFrom(String peerId) =>
-      _fromCallPeer(peerId) && state.watchingRemoteShare;
+      _fromCallPeer(peerId) &&
+      state.watchingRemoteShare &&
+      !(_incomingScreenShare?.hearsSound ?? false);
 
   /// Whether [peerId] (device or master) is the same person as the live call's
   /// peer. The stored peer is a master for an outgoing call and may be a device
@@ -3721,11 +3945,22 @@ class CallNotifier extends Notifier<CallState> {
 
   /// Closes a DM share leg, then drops the cryptors only it used: after the
   /// close, so no frame of it leaves unsealed.
-  Future<void> _closeShareLeg(ScreenShareService? leg) async {
+  Future<void> _closeShareLeg(ScreenShareService? leg) =>
+      _dmCapturing(() => _endShareLeg(leg));
+
+  Future<void> _endShareLeg(ScreenShareService? leg) async {
     if (leg == null) return;
+    final filed = _shareLegSounds[leg];
+    _shareLegSounds[leg] = null;
+    // One already ended with the share is not ended twice.
+    final sound = _dmSounds.remove(filed) ? filed : null;
+    // Asked for before the leg's own close: none of our sound outlasts it.
+    final silenced = sound?.stop();
     try {
       await leg.close();
     } finally {
+      await silenced;
+      await sound?.dispose();
       final name = _shareLegNames[leg];
       final cryptors = _shareCryptors;
       if (name != null && cryptors != null) {
@@ -3735,6 +3970,15 @@ class CallNotifier extends Notifier<CallState> {
       }
     }
   }
+
+  Future<void> _endDmSounds() => _dmCapturing(() async {
+        final sounds = _dmSounds.toList();
+        _dmSounds.clear();
+        for (final sound in sounds) {
+          await sound.stop();
+          await sound.dispose();
+        }
+      });
 
   /// A media rebuild replaces the voice cryptors on both ends. A 0.15.0 peer
   /// keeps its share cryptors in that same service, so its share legs go
@@ -3759,8 +4003,7 @@ class CallNotifier extends Notifier<CallState> {
     // until it is offered again: never plaintext into a decryptor.
     if (_peerMarksShares == null) return;
     // The watched leg's decryptor goes: its failures no longer count.
-    _shareDecryptTimer?.cancel();
-    _shareDecryptTimer = null;
+    _cancelDecryptTimers();
     final cryptors = _shareCryptors;
     if (cryptors == null) return;
     for (final leg in [_outgoingScreenShare, _incomingScreenShare]) {
@@ -3790,6 +4033,22 @@ class CallNotifier extends Notifier<CallState> {
     }
   }
 
+  /// The sound of the share we watch does not open on its leg: watched again
+  /// without it, which brings it over the data channel. Once a share, and
+  /// beside the three re-watches, or a spent count would leave it silent.
+  void _dropShareTrack(String what) {
+    if (_shareTrackOff || !state.watchingRemoteShare) return;
+    _shareTrackOff = true;
+    _callLog('[HOLLOW-CALL] The share we watch $what; watching it again with '
+        'its sound over the data channel');
+    unawaited(_rewatchRemoteShare().catchError((Object _) {}));
+  }
+
+  /// Set until the share we watch ends, see [_dropShareTrack].
+  bool _shareTrackOff = false;
+
+  bool get _takesShareTrack => ShareSoundSupport.canPlay && !_shareTrackOff;
+
   Future<void> _rewatchRemoteShare() async {
     await stopWatchingRemoteScreenShare();
     await watchRemoteScreenShare();
@@ -3809,14 +4068,17 @@ class CallNotifier extends Notifier<CallState> {
     if (leg == null || _shareLegNames[leg] != name) return;
     _shareRxState = st;
     if (!FrameCryptorService.isFailureState(st)) {
-      _shareDecryptTimer?.cancel();
-      _shareDecryptTimer = null;
+      _shareDecryptTimers.remove(kind)?.cancel();
       return;
     }
-    _shareDecryptTimer ??= Timer(shareDecryptGrace, () {
-      _shareDecryptTimer = null;
+    _shareDecryptTimers[kind] ??= Timer(shareDecryptGrace, () {
+      _shareDecryptTimers.remove(kind);
       if (!identical(leg, _incomingScreenShare) ||
           !state.watchingRemoteShare) {
+        return;
+      }
+      if (kind == kShareSoundKind) {
+        _dropShareTrack('has a sound that does not decrypt');
         return;
       }
       if (_shareRewatches >= 3) {

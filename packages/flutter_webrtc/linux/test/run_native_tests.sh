@@ -21,7 +21,8 @@
 #                with a real helper process (share_helper_stub.cc): a source
 #                change stops the old helper first, no capture or stream end
 #                touches them, a wedged helper is killed, none outlives the
-#                plugin (TSan + ASan); and the pipe alone, helper_pipe_test.cc
+#                plugin, one that quits by itself is told to Dart, and the frames
+#                handed on are the time that passed (TSan + ASan); and the pipe alone, helper_pipe_test.cc
 #                (Windows: windows/test/helper_pipe_test.cmd). Case sharemute (in data-channels): a
 #                share connection's received audio starts at volume 0. Case
 #                silence (same mode): silenceReceivers answers once the zero landed.
@@ -288,20 +289,25 @@ share_audio() {
   # A subshell: data_channels leaves its RETURN trap behind.
   (
     export SHARE_HELPER="$tmp/helper"
-    export DATA_CHANNEL_CASES="${DATA_CHANNEL_CASES:-shareswitch shareslot shareinuse sharewedged sharemissing sharegone}"
+    export DATA_CHANNEL_CASES="${DATA_CHANNEL_CASES:-shareswitch sharepace shareslot shareinuse sharewedged sharemissing sharegone sharequits}"
     data_channels
   ) || rc=1
   local san
   for san in thread address; do
     "$cxx" -std=c++17 -g -O1 -Wall "-fsanitize=$san" -I"$common/include" \
       -I"$libwebrtc" "$here/helper_pipe_test.cc" \
-      "$common/src/hollow_helper_pipe.cc" "$linux/hollow_helper_pipe_posix.cc" \
+      "$common/src/hollow_helper_pipe.cc" "$common/src/hollow_share_feed.cc" "$linux/hollow_helper_pipe_posix.cc" \
       -o "$tmp/helper_pipe_$san" -lpthread || { rc=1; continue; }
     local -a run=(env)
     [ "$(uname -s)" = Linux ] && run=(setarch "$(uname -m)" -R)
     TSAN_OPTIONS="halt_on_error=1" ASAN_OPTIONS="halt_on_error=1:detect_leaks=0" \
       "${run[@]}" "$tmp/helper_pipe_$san" "$tmp/helper" || rc=1
   done
+  # Once more with no time for a kill to land.
+  "$cxx" -std=c++17 -g -O1 -Wall -DHOLLOW_HELPER_KILL_GRACE_MS=0 -I"$common/include" \
+    -I"$libwebrtc" "$here/helper_pipe_test.cc" "$common/src/hollow_helper_pipe.cc" \
+    "$common/src/hollow_share_feed.cc" "$linux/hollow_helper_pipe_posix.cc" -o "$tmp/helper_pipe_grace" -lpthread &&
+    "$tmp/helper_pipe_grace" "$tmp/helper" || rc=1
   rm -rf "$tmp"
   return $rc
 }

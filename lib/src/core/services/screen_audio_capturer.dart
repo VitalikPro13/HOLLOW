@@ -40,7 +40,7 @@ class ScreenAudioCapturer {
   bool get isActive => _active;
 
   /// Locate the bundled exe next to the Flutter app executable.
-  static String? _findExePath() {
+  static String? exePath() {
     final appDir = File(Platform.resolvedExecutable).parent.path;
     final sep = Platform.pathSeparator;
     final ext = Platform.isWindows ? '.exe' : '';
@@ -92,50 +92,26 @@ class ScreenAudioCapturer {
   }) async {
     if (_active) return true;
 
-    final exePath = _findExePath();
-    if (exePath == null) {
+    final exe = exePath();
+    if (exe == null) {
       _log('[SCREEN-AUDIO] ERROR: screen_audio_capturer.exe not found');
       return false;
     }
 
-    final args = ['--mode', 'pipe', '--duration', '0'];
-    if (!Platform.isWindows) {
-      // Linux mirrors the Windows model through per-sink-input capture: a
-      // window share resolves the X11 window id to a pid and INCLUDE-captures
-      // its tree (an unresolvable app sends silence, never the system mix),
-      // entire-screen captures everything except Hollow's own tree.
-      if (windowHwnd != 0) {
-        args.addAll(['--window-xid', windowHwnd.toString()]);
-      } else if (pid != 0) {
-        args.addAll(['--window-pid', pid.toString()]);
-      } else {
-        final excludeTarget = excludePid != 0 ? excludePid : io.pid;
-        args.addAll(['--exclude-pid', excludeTarget.toString()]);
-      }
-    } else if (windowHwnd != 0) {
-      // The exe resolves the window HANDLE to the owning pid, then to the
-      // real audio-rendering pid set, and INCLUDE-captures that.
-      args.addAll(['--window-hwnd', windowHwnd.toString()]);
-    } else if (pid != 0) {
-      args.addAll(['--window-pid', pid.toString()]);
-    } else {
-      // Exclude the voice-render child's tree when there is one, which drops
-      // only the call voices it plays; otherwise exclude ourselves.
-      final excludeTarget = excludePid != 0 ? excludePid : io.pid;
-      args.addAll(['--exclude-pid', excludeTarget.toString()]);
-    }
+    final args = sourceArgs(
+        pid: pid, windowHwnd: windowHwnd, excludePid: excludePid);
 
-    _log('[SCREEN-AUDIO] Spawning: $exePath ${args.join(' ')}');
+    _log('[SCREEN-AUDIO] Spawning: $exe ${args.join(' ')}');
 
     try {
       _process = await Process.start(
-        exePath,
+        exe,
         args,
         mode: ProcessStartMode.normal,
       );
     } on ProcessException catch (e) {
       _log('[SCREEN-AUDIO] ProcessException: ${e.message} '
-          '(errorCode=${e.errorCode}, exe=$exePath)');
+          '(errorCode=${e.errorCode}, exe=$exe)');
       return false;
     } catch (e) {
       _log('[SCREEN-AUDIO] Failed to spawn process: $e');
@@ -171,6 +147,40 @@ class ScreenAudioCapturer {
 
     _log('[SCREEN-AUDIO] Capture started (PID ${_process!.pid})');
     return true;
+  }
+
+  /// The arguments that name a share's source, as [start] explains them. The
+  /// share's sound track runs the same helper on them, so both carry one sound.
+  static List<String> sourceArgs(
+      {int pid = 0, int windowHwnd = 0, int excludePid = 0}) {
+    final args = ['--mode', 'pipe', '--duration', '0'];
+    if (!Platform.isWindows) {
+      // Linux mirrors the Windows model through per-sink-input capture: a
+      // window share resolves the X11 window id to a pid and INCLUDE-captures
+      // its tree (an unresolvable app sends silence, never the system mix),
+      // entire-screen captures everything except Hollow's own tree.
+      if (windowHwnd != 0) {
+        args.addAll(['--window-xid', windowHwnd.toString()]);
+      } else if (pid != 0) {
+        args.addAll(['--window-pid', pid.toString()]);
+      } else {
+        final excludeTarget = excludePid != 0 ? excludePid : io.pid;
+        args.addAll(['--exclude-pid', excludeTarget.toString()]);
+      }
+    } else if (windowHwnd != 0) {
+      // The exe resolves the window HANDLE to the owning pid, then to the
+      // real audio-rendering pid set, and INCLUDE-captures that.
+      args.addAll(['--window-hwnd', windowHwnd.toString()]);
+    } else if (pid != 0) {
+      args.addAll(['--window-pid', pid.toString()]);
+    } else {
+      // Exclude the voice-render child's tree when there is one, which drops
+      // only the call voices it plays; otherwise exclude ourselves.
+      final excludeTarget = excludePid != 0 ? excludePid : io.pid;
+      args.addAll(['--exclude-pid', excludeTarget.toString()]);
+    }
+
+    return args;
   }
 
   void _drainFrames(void Function(Uint8List) onPacket) {
