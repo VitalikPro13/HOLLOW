@@ -103,6 +103,7 @@ pub(crate) mod standing;
 pub(crate) mod security_alerts;
 pub(crate) mod file_name;
 pub(crate) mod shared_servers;
+pub(crate) mod slow_mode;
 pub(crate) mod social;
 pub(crate) mod support_creds;
 pub(crate) mod support_rsa;

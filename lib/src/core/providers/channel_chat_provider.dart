@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/models/channel_chat_message.dart';
 import 'package:hollow/src/core/models/file_attachment.dart';
+import 'package:hollow/src/core/moderation_format.dart';
 import 'package:hollow/src/core/providers/channel_on_screen_provider.dart';
 import 'package:hollow/src/core/providers/channel_peek_provider.dart';
 import 'package:hollow/src/core/providers/channel_provider.dart';
@@ -453,23 +454,25 @@ class ChannelChatNotifier
     return list == null || list.isEmpty ? null : list.last.messageId;
   }
 
-  /// When this user last posted in a channel as far as this device knows: own rows in
-  /// memory, and the newest own post past the bottom of a window that let it go (slow
-  /// mode counts from it).
+  /// When this user's last post in a channel began as far as this device knows: own
+  /// rows in memory, and the newest own post past the bottom of a window that let it go
+  /// (slow mode counts from it, and an album is one post).
   DateTime? newestOwnAt(String serverId, String channelId) {
     final key = _key(serverId, channelId);
-    // What was not sent starts no slow mode.
-    final unsent = ref.read(unsentFilesProvider);
-    var at = _window(key).ownPastEndMs;
-    for (final m in state[key] ?? const <ChannelChatMessage>[]) {
-      final ms = m.timestamp.millisecondsSinceEpoch;
-      if (m.isMe &&
-          !unsent.containsKey(m.messageId) &&
-          (at == null || ms > at)) {
-        at = ms;
-      }
-    }
+    final at = _laterOwn(_window(key).ownPastEndMs, state[key] ?? const []);
     return at == null ? null : DateTime.fromMillisecondsSinceEpoch(at);
+  }
+
+  /// The later of [own] and the start of the newest own post in [rows], in ms. What was
+  /// not sent starts no slow mode.
+  int? _laterOwn(int? own, Iterable<ChannelChatMessage> rows) {
+    final unsent = ref.read(unsentFilesProvider);
+    final at = newestPostStart([
+      for (final m in rows)
+        if (m.isMe && !unsent.containsKey(m.messageId))
+          (at: m.timestamp, albumId: m.albumId),
+    ])?.millisecondsSinceEpoch;
+    return own == null || (at != null && at > own) ? at : own;
   }
 
   /// The id of the row a pane has on screen, if one says.
@@ -951,25 +954,16 @@ class ChannelChatNotifier
   }
 
   /// [window] once [cut] (the newest rows of [list]) is let go: detached, remembering
-  /// the newest row and the newest own post past its new bottom.
+  /// the newest row and when the newest own post began.
   ChannelWindow _pastEnd(ChannelWindow window,
       List<ChannelChatMessage> list, List<ChannelChatMessage> cut) {
     if (cut.isEmpty) return window;
-    final unsent = ref.read(unsentFilesProvider);
-    var own = window.ownPastEndMs;
-    for (final m in cut) {
-      final ms = m.timestamp.millisecondsSinceEpoch;
-      if (m.isMe &&
-          !unsent.containsKey(m.messageId) &&
-          (own == null || ms > own)) {
-        own = ms;
-      }
-    }
     return window.copyWith(
       detached: true,
       // Already detached: the live end was let go earlier and is remembered then.
       liveEndId: window.detached ? window.liveEndId : list.last.messageId,
-      ownPastEndMs: own,
+      // Read from the whole list: an album's first file may stay above the cut.
+      ownPastEndMs: _laterOwn(window.ownPastEndMs, list),
     );
   }
 
@@ -1722,7 +1716,7 @@ class ChannelWindow {
   /// While [detached]: the newest row let go (the live end then), for "mark as read".
   final String? liveEndId;
 
-  /// While [detached]: the newest own post let go past the bottom, in ms.
+  /// While [detached]: when the newest own post let go past the bottom began, in ms.
   final int? ownPastEndMs;
 
   const ChannelWindow({

@@ -92912,3 +92912,60 @@ async fn fns_a_file_whose_row_cannot_be_written_is_sent_to_nobody() {
     }
     drop((a, b, global_tmp));
 }
+
+// slow-album
+
+/// An album is one post in a slow-mode channel: all of it goes out and lands live,
+/// captioned or not, and it starts the wait the next post is held to. The slow GIF is
+/// stored after the parts behind it, so nothing may count on the first part being there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other test
+async fn slow_album_goes_out_whole_and_counts_as_one_post() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (mut o, v, m, sid) = fanout_trio(&relay, [(91, 92), (93, 94), (95, 96)]).await;
+    let cid = general_channel_of(&sid);
+    o.cmd_tx.send(NodeCommand::SetChannelSlowMode { server_id: sid.clone(), channel_id: cid.clone(), seconds: 300 }).await.unwrap();
+    for n in [&o, &v, &m] {
+        assert!(
+            wait_until(20, async || n.live_server_state(&sid).await.is_some_and(|s| s.channel_slow_mode(&cid) == 300)).await,
+            "{} holds the slow mode",
+            n.device_id,
+        );
+    }
+    drain_events(&mut o);
+    let kinds = ["gif", "txt", "png", "txt"];
+    let mut mids = send_album_files(&v, global_tmp.path(), None, Some(sid.clone()), Some(cid.clone()), "slow-cap", &kinds, "Our trip").await;
+    mids.extend(send_album_files(&m, global_tmp.path(), None, Some(sid.clone()), Some(cid.clone()), "slow-plain", &kinds, "").await);
+    let mut live = std::collections::BTreeSet::new();
+    let whole = wait_event(&mut o, std::time::Duration::from_secs(40), |ev| {
+        if let NetworkEvent::ChannelMessageReceived { message_id, .. } = ev {
+            live.insert(message_id.clone());
+        }
+        mids.iter().all(|mid| live.contains(mid))
+    })
+    .await;
+    assert!(whole, "an album stopped at slow mode: the owner took {live:?} live");
+    for (n, theirs) in [(&v, &mids[4..]), (&m, &mids[..4])] {
+        let held = async || theirs.iter().all(|mid| n.store().channel_message_exists(mid));
+        assert!(wait_until(20, held).await, "{} misses a part of the other member's album", n.device_id);
+    }
+
+    let mut v = v;
+    drain_events(&mut v);
+    v.cmd_tx
+        .send(NodeCommand::SendChannelMessage {
+            server_id: sid.clone(), channel_id: cid.clone(), text: "right after".into(),
+            message_id: "slow-text".into(), reply_to_mid: None, link_preview: None,
+        })
+        .await
+        .unwrap();
+    let held_back = wait_event(&mut v, std::time::Duration::from_secs(10), |ev| {
+        matches!(ev, NetworkEvent::Error { message } if message.contains("Slow mode"))
+    })
+    .await;
+    assert!(held_back, "a post right after an album skipped the wait");
+    drop((o, v, m, global_tmp));
+}

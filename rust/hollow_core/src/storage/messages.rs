@@ -6050,21 +6050,6 @@ impl MessageStore {
             .and_then(|mut s| s.query_row(params![server_id, channel_id], |r| r.get(0)).optional())
     }
 
-    /// Latest timestamp of the LOCAL user's own channel messages (`is_mine = 1`, so it
-    /// stays correct across linked devices), for the send-side slow-mode gate. `None` on
-    /// query failure: slow mode fails open rather than blocking sends on a DB error.
-    pub fn latest_own_channel_ts(&self, server_id: &str, channel_id: &str) -> Option<i64> {
-        self.conn
-            .query_row(
-                "SELECT MAX(timestamp) FROM channel_messages
-                 WHERE server_id = ?1 AND channel_id = ?2 AND is_mine = 1",
-                params![server_id, channel_id],
-                |row| row.get::<_, Option<i64>>(0),
-            )
-            .ok()
-            .flatten()
-    }
-
     /// Highest chat send-stamp across DMs and channels, seeding the Lamport clock at
     /// node start so a restart cannot mint stamps below stored ones from a peer whose
     /// clock runs ahead of ours.
@@ -6080,27 +6065,33 @@ impl MessageStore {
             .max(q("SELECT MAX(COALESCE(order_us, timestamp * 1000)) FROM channel_messages"))
     }
 
-    /// Whether `sender_id` already has a channel message in the open interval
-    /// (`from_ts`, `to_ts`), for the receive-side slow-mode gate.
-    pub fn channel_sender_has_msg_in_range(
+    /// The stamps of `sender_id`'s posts in a channel from `from_ts` to `to_ts`, oldest
+    /// first, each with its album when it is a file of one; `but_mid` is left out. Hidden
+    /// rows count: slow mode looks at what was posted, not at what is shown.
+    pub(crate) fn channel_posts_between(
         &self,
         server_id: &str,
         channel_id: &str,
         sender_id: &str,
         from_ts: i64,
         to_ts: i64,
-    ) -> bool {
+        but_mid: Option<&str>,
+    ) -> Result<Vec<(i64, Option<String>)>, String> {
         self.conn
-            .query_row(
-                "SELECT EXISTS(
-                     SELECT 1 FROM channel_messages
-                     WHERE server_id = ?1 AND channel_id = ?2 AND sender_id = ?3
-                       AND timestamp > ?4 AND timestamp < ?5
-                 )",
-                params![server_id, channel_id, sender_id, from_ts, to_ts],
-                |row| row.get::<_, bool>(0),
+            .prepare_cached(
+                "SELECT timestamp, file_id, album_id FROM channel_messages
+                 WHERE server_id = ?1 AND channel_id = ?2 AND sender_id = ?3
+                   AND timestamp BETWEEN ?4 AND ?5 AND (?6 IS NULL OR message_id IS NOT ?6)
+                 ORDER BY timestamp",
             )
-            .unwrap_or(false)
+            .and_then(|mut stmt| {
+                stmt.query_map(params![server_id, channel_id, sender_id, from_ts, to_ts, but_mid], |r| {
+                    let (file_id, album): (Option<String>, Option<String>) = (r.get(1)?, r.get(2)?);
+                    Ok((r.get(0)?, crate::node::slow_mode::album_of(file_id.as_deref(), album.as_deref()).map(str::to_owned)))
+                })?
+                .collect()
+            })
+            .map_err(|e| format!("Failed to read a member's posts: {e}"))
     }
 
     /// Channel messages newer than a timestamp, for sync responses. Hidden rows

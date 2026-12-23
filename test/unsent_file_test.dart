@@ -1033,7 +1033,6 @@ void main() {
         '"$kRefusedImage"',
         '"$kRefusedMediaOnly"',
         '"$kRefusedPosting"',
-        '"$kRefusedSlowMode ',
         '"$kRefusedRead: ',
         '"$kRefusedSave: ',
         '"$kRefusedTooLarge{}MB limit)"',
@@ -1042,6 +1041,7 @@ void main() {
       }
       expect(rust('../api/network.rs'), contains('"$kRefusedCaption"'));
       expect(rust('vault_ops.rs'), contains('"$kRefusedSave: '));
+      expect(rust('slow_mode.rs'), contains('"$kRefusedSlowMode '));
       final sends = rust('message_ops.rs');
       expect(sends, contains('"$kRefusedMuted"'));
       expect(sends, contains('"$kRefusedChatOff"'));

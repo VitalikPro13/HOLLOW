@@ -588,6 +588,7 @@ pub(crate) async fn handle_send_file(
     pending_webrtc_sends: &mut WebrtcSends,
     peer_auto_dl: &HashMap<String, u32>,
     gossip_overlays: &mut HashMap<String, gossip::GossipOverlay>,
+    own_albums: &mut super::slow_mode::OwnAlbums,
     db_path: &str,
     db_passphrase: &str,
 ) {
@@ -621,7 +622,7 @@ pub(crate) async fn handle_send_file(
     // Channel moderation gates, asked before the read so that a refused file is still
     // the caller's to send again (a composer deletes what the node has read).
     if let Some(reason) = channel_file_send_rejection(
-        server_states, &server_id, &channel_id, local_peer_str, &original_ext,
+        server_states, &server_id, &channel_id, local_peer_str, &original_ext, own_albums, album.as_deref(),
         db_path, db_passphrase,
     ).await {
         read.answer(not_sent(event_tx, &message_id, reason).await);
@@ -959,24 +960,22 @@ fn convert_image_arms(
 }
 
 /// Channel moderation gates for a file send (posting permission, mute, media-only,
-/// slow mode). Returns Some(reason) when the send must be rejected with FileFailed.
-/// Async: the slow-mode check reads the MessageStore on the blocking pool, and the
-/// store lives entirely inside that closure, because a Connection is !Sync.
+/// slow mode, where an album is one post). Returns Some(reason) when the send must be
+/// rejected with FileFailed.
+#[allow(clippy::too_many_arguments)]
 async fn channel_file_send_rejection(
     server_states: &HashMap<String, ServerState>,
     server_id: &Option<String>,
     channel_id: &Option<String>,
     local_peer_str: &str,
     original_ext: &str,
+    own_albums: &mut super::slow_mode::OwnAlbums,
+    album: Option<&str>,
     db_path: &str,
     db_passphrase: &str,
 ) -> Option<String> {
     let (Some(sid), Some(cid)) = (server_id, channel_id) else { return None; };
     let server = server_states.get(sid)?;
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
     if !server.can_post_in_channel(local_peer_str, cid) {
         return Some("You don't have permission to post in this channel".to_string());
     }
@@ -993,32 +992,7 @@ async fn channel_file_send_rejection(
             );
         }
     }
-    slow_mode_rejection(server, sid, cid, local_peer_str, now_ms, db_path, db_passphrase).await
-}
-
-/// Slow-mode gate for a channel file send. The Mod+ exemption short-circuits BEFORE
-/// any store access; the sender's own latest channel ts is read on the blocking
-/// pool via the shared message_ops helper. Store-open failure allows.
-async fn slow_mode_rejection(
-    server: &ServerState,
-    sid: &str,
-    cid: &str,
-    local_peer_str: &str,
-    now_ms: u128,
-    db_path: &str,
-    db_passphrase: &str,
-) -> Option<String> {
-    let slow = server.channel_slow_mode(cid);
-    if slow == 0 || server.bypasses_slow_mode(local_peer_str) {
-        return None;
-    }
-    let last_ts = super::message_ops::latest_own_channel_ts_blocking(sid, cid, db_path, db_passphrase).await?;
-    let next_allowed = last_ts + (slow as i64) * 1000;
-    if (now_ms as i64) < next_allowed {
-        let wait_s = ((next_allowed - now_ms as i64) + 999) / 1000;
-        return Some(format!("Slow mode is on. Wait {wait_s}s before sending again"));
-    }
-    None
+    super::slow_mode::file_send_refusal(own_albums, server, local_peer_str, sid, cid, album, db_path, db_passphrase).await
 }
 
 /// The step-4 conversion dispatch: read the user's quality tier, hop the CPU-heavy

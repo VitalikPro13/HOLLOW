@@ -267,6 +267,9 @@ file on the open composer as a multi-file drop does. `album_dm.json` needs fixtu
 sends two captioned albums with the slow GIF between stills and both sides must render them in
 strip order with the caption visible. It is the journey that found items reordering by conversion
 time (the send stamp was minted after the image encode).
+`slow_album.json` (Dec 2026, same fixtures, desktop) sends such an album as a plain member of a
+channel with a minute of slow mode: one album on the other side, a text inside the minute held back,
+one after it through.
 
 **`hold`** (#159, 2026-11-22): `target`, `ms` (default 900), `shot` (a name: shot taken while
 still pressed), `mouse` (true = the left mouse button, else a finger), `frames`. Presses, waits,

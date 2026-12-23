@@ -1394,6 +1394,7 @@ async fn run_event_loop(
     // Prevents the same channel from being sync-requested multiple times in quick succession.
     let mut channel_sync_sent: HashMap<String, std::time::Instant> = HashMap::new();
     let mut slow_mode_clock = message_ops::SlowModeClock::default();
+    let mut own_albums = super::slow_mode::OwnAlbums::default();
 
     // SECURITY: the per-sender inbound bucket against floods; what it drops is asked
     // for again once the sender stops. It also paces our bulk to a device back from away.
@@ -3164,7 +3165,7 @@ async fn run_event_loop(
                             &mut olm, &crypto_store, &mut mls,
                             &ws_cmd_tx, &ws_room_peers, &webrtc_peers, &mut pending_webrtc_sends,
                             &peer_auto_dl,
-                            &mut gossip_overlays,
+                            &mut gossip_overlays, &mut own_albums,
                             &db_path, &db_passphrase,
                         ).await;
                     }

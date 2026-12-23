@@ -18,6 +18,7 @@ use crate::node::crypto_handler::{
     check_backfill_signature, persist_crypto_state, persist_mls_state,
     persist_olm_read, PkCache,
 };
+use crate::node::slow_mode::{album_of, pushed_too_soon, window_ms, Post};
 use crate::node::types::{
     ChannelMessagePayload, DirectMessagePayload, FileHeaderPayload, HavenMessage, LinkPreviewRef,
     MessageEnvelope,
@@ -866,7 +867,8 @@ fn try_process_channel_msg(
                         return unread();
                     }
                     if fetch_post_refused(
-                        state, &sender_master, &sid, &cid, file_id.is_some(), ts,
+                        state, &sender_master, &sid, &cid, file_id.is_some(),
+                        &Post { mid: mid.as_deref(), ts, album: album_of(file_id.as_deref(), album.as_deref()) },
                         db_path, db_passphrase,
                     ) {
                         return None;
@@ -1266,7 +1268,7 @@ fn fetch_post_refused(
     sid: &str,
     cid: &str,
     has_file: bool,
-    ts: i64,
+    post: &Post,
     db_path: &str,
     db_passphrase: &str,
 ) -> bool {
@@ -1285,11 +1287,10 @@ fn fetch_post_refused(
         hollow_log!("[HOLLOW-FETCH] DROPPED push channel post from {sender_master} in {sid}/{cid}: {reason}");
         return true;
     }
-    let slow = crate::node::message_ops::slow_mode_window_ms(state, sender_master, cid)
-        .is_some_and(|window| {
-            crate::storage::MessageStore::open(db_path, db_passphrase)
-                .is_ok_and(|store| store.channel_sender_has_msg_in_range(sid, cid, sender_master, ts - window, ts))
-        });
+    let slow = window_ms(state, sender_master, cid).is_some_and(|window| {
+        crate::storage::MessageStore::open(db_path, db_passphrase)
+            .is_ok_and(|store| pushed_too_soon(&store, sid, cid, sender_master, post, window))
+    });
     if slow {
         hollow_log!("[HOLLOW-FETCH] DROPPED push slow-mode violation from {sender_master} in {cid}");
     }
@@ -2332,10 +2333,10 @@ mod tests {
         let sid = "a1b2c3d4e5f6a7b8c9d0a1b2c3d4e5f6a7b8c9d0";
         let state = server_with(sid, &[(&owner, "o")]);
         let cid = state.channels.keys().next().cloned().expect("the founder's channel");
-        let ts = crate::crdt::hlc::wall_clock_ms() as i64;
-        assert!(!fetch_post_refused(&state, &owner, sid, &cid, false, ts, &path, &pass), "precondition: the owner may post");
+        let post = Post { mid: None, ts: crate::crdt::hlc::wall_clock_ms() as i64, album: None };
+        assert!(!fetch_post_refused(&state, &owner, sid, &cid, false, &post, &path, &pass), "precondition: the owner may post");
         crate::storage::MessageStore::open(&path, &pass).unwrap().save_setting(&format!("leave_pending:{sid}"), "1").unwrap();
-        assert!(fetch_post_refused(&state, &owner, sid, &cid, false, ts, &path, &pass), "a kept leave's server took a pushed post");
+        assert!(fetch_post_refused(&state, &owner, sid, &cid, false, &post, &path, &pass), "a kept leave's server took a pushed post");
     }
 
     /// A-T06: the push process holds a DM header to the same send limit as the live
@@ -3661,6 +3662,66 @@ mod tests {
         check("push mls", landed, honest, before, rows());
 
         assert!(leaks.is_empty(), "an id-less channel post landed through {leaks:?}");
+        crate::node::resolver::clear_all();
+    }
+
+    /// In slow mode the push process keeps an album whole, in any order, as the live node
+    /// does, and still refuses a new post behind it and a text that names the album.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // the resolver guard is process-global
+    async fn a_pushed_album_is_one_post_in_slow_mode() {
+        use crate::crypto::mls_manager_test_keys::{bound, keypair};
+        let _g = crate::node::resolver::test_lock();
+        crate::node::resolver::clear_all();
+        crate::node::blocklist::clear_for_test();
+        let (_tmp, path, pass) = temp_store();
+        let store = crate::storage::MessageStore::open(&path, &pass).unwrap();
+        let (author, me, owner) = (keypair(1), keypair(3), kp(192).peer_id());
+        let (a, m) = (author.peer_id(), me.peer_id());
+        let sid = "cd".repeat(16);
+        let mut state = server_with(&sid, &[(&owner, "Owner"), (&a, "Ann"), (&m, "Me")]);
+        let cid = state.channels.keys().next().expect("the founder's channel").clone();
+        state.channels.get_mut(&cid).unwrap().slow_mode = 300;
+        store.save_server_state(&sid, &serde_json::to_string(&state).unwrap()).unwrap();
+        let (context, author_pk) = (format!("{sid}:{cid}"), pk_b64(&author));
+
+        let (mut sender, _) = bound(1, 2);
+        sender.create_group(&sid).unwrap();
+        let (receiver, receiver_dev) = bound(3, 4);
+        let crypto_store = CryptoStore::open(path.clone(), pass.clone()).unwrap();
+        let package = crate::node::crypto_handler::mint_key_package(&receiver, &crypto_store).unwrap();
+        let welcome = sender.add_members_batch(&sid, &[(receiver_dev, package)]).unwrap().1;
+        sender.merge_pending_commit(&sid).unwrap();
+        let mut mls = Some(receiver);
+        mls.as_mut().unwrap().join_from_welcome(&sid, &welcome).unwrap();
+
+        let t = crate::node::frame_auth::now_ms() - 5_000;
+        let album = "11111111-1111-4111-8111-111111111111";
+        let mut kept = |mid: &str, ts: i64, file_id: Option<&str>, album: Option<&str>| {
+            let extras = SignedExtras { mid: Some(mid), order_us: Some(ts * 1000), file_id, album, ..SignedExtras::default() };
+            let (sig, pk) = sign_message_versioned(&author, &author_pk, "ch", &context, &a, ts, &extras, "hello");
+            let envelope = MessageEnvelope::ChannelMessage {
+                inner: Box::new(ChannelMessagePayload {
+                    sid: sid.clone(), cid: cid.clone(), text: "hello".into(), ts, sig, pk, mid: Some(mid.into()),
+                    reply_to: None, file_id: file_id.map(String::from), link_preview: None, order_us: Some(ts * 1000),
+                    album: album.map(String::from), dev: None, blob_pin: None, msg_ext: None,
+                }),
+            };
+            let body = sender.encrypt(&sid, serde_json::to_string(&envelope).unwrap().as_bytes()).unwrap();
+            let frame = serde_json::to_string(&HavenMessage::MlsChannelMessage {
+                server_id: sid.clone(),
+                body: base64::engine::general_purpose::STANDARD.encode(body),
+                channel_id: None,
+            })
+            .unwrap();
+            let _ = try_process_channel_msg(&frame, &mut mls, &mut Vec::new(), &path, &pass, &m);
+            store.channel_message_exists(mid)
+        };
+        assert!(kept("p2", t + 10, Some("f2"), Some(album)));
+        assert!(kept("p1", t, Some("f1"), Some(album)), "a wake dropped a file of an album it already read from");
+        assert!(kept("p3", t + 20, Some("f3"), Some(album)));
+        assert!(!kept("text", t + 30, None, Some(album)), "a text rode in on an album");
+        assert!(!kept("next", t + 40, Some("f4"), None), "a new post inside the window");
         crate::node::resolver::clear_all();
     }
 
