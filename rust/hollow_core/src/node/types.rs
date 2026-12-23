@@ -747,9 +747,10 @@ pub(crate) struct SendFilePayload {
     pub poster: Option<Vec<u8>>,
     /// Album grouping id, already shape-checked at the FFI boundary.
     pub album: Option<String>,
-    /// Fired once the node has read `file_path` (or never will); dropped unfired
-    /// with the command when the node stops (`file_handler::send_file_after_read`).
-    pub read: Option<tokio::sync::oneshot::Sender<()>>,
+    /// Answered once the node needs `file_path` no more, or with why the file was
+    /// not sent; dropped unanswered with the command when the node stops
+    /// (`file_handler::send_file_after_read`).
+    pub read: Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
 }
 
 /// Internal re-entry payload: an image SendFile whose WebP/GIF conversion ran
@@ -786,7 +787,13 @@ pub(crate) struct VaultUploadPreparedPayload {
     pub plan: crate::vault::pipeline::UploadPlan,
     /// Some((online, needed)) when the upload guard fell back to replication.
     pub fallback_info: Option<(usize, usize)>,
+    /// [`VaultUploadFilePayload::ended`], carried over the encode.
+    pub ended: VaultUploadEnded,
 }
+
+/// Answered once an upload left this device or failed; dropped unanswered with its
+/// command when the node stops.
+pub(crate) type VaultUploadEnded = Option<tokio::sync::oneshot::Sender<Result<(), String>>>;
 
 pub(crate) struct VaultUploadFilePayload {
     pub server_id: String,
@@ -799,6 +806,7 @@ pub(crate) struct VaultUploadFilePayload {
     pub aes_nonce: Vec<u8>,
     pub original_size: u64,
     pub content_id: String,
+    pub ended: VaultUploadEnded,
 }
 
 /// In-flight server-join state, keyed by server_id in `pending_server_joins`.

@@ -6977,6 +6977,7 @@ impl MessageStore {
                  DELETE FROM channel_cleared_files;
                  DELETE FROM channel_window_marks;
                  DELETE FROM app_settings WHERE key = 'history_window_days';
+                 DELETE FROM app_settings WHERE key = 'unsent_files';
                  DELETE FROM app_settings WHERE key IN ('voice_chain', 'noise_suppress_ai', 'noise_suppress_engine', 'voice_enhance', 'voice_enhance_dynamic', 'voice_enhance_strength', 'mic_gain_v2');",
             )
             .map_err(|e| format!("Failed to scrub device secrets: {e}"))?;
@@ -12028,6 +12029,14 @@ impl MessageStore {
             }
         }
         Ok(ids)
+    }
+
+    /// `file_id` has no whole copy on this device any more.
+    pub fn forget_file_copy(&self, file_id: &str) -> Result<(), String> {
+        self.conn
+            .execute("UPDATE files SET disk_path = NULL, completed_at = NULL WHERE file_id = ?1", params![file_id])
+            .map_err(|e| format!("Failed to forget a file's copy: {e}"))?;
+        Ok(())
     }
 
     /// Link a vault content_id to a file record via its message_id.

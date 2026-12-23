@@ -10,7 +10,10 @@ import 'package:hollow/src/core/providers/blocked_users_provider.dart';
 import 'package:hollow/src/core/providers/device_link_provider.dart';
 import 'package:hollow/src/core/providers/notification_provider.dart';
 import 'package:hollow/src/core/providers/identity_provider.dart';
+import 'package:hollow/src/core/providers/channel_chat_provider.dart';
+import 'package:hollow/src/core/providers/chat_provider.dart';
 import 'package:hollow/src/core/providers/unread_marker_provider.dart';
+import 'package:hollow/src/core/providers/unsent_files_provider.dart';
 
 /// Tracks unread message state per channel and per DM.
 ///
@@ -285,6 +288,11 @@ class UnreadNotifier extends Notifier<UnreadState> {
   /// Mark a channel as seen (user is viewing it).
   Future<void> markChannelSeen(
       String serverId, String channelId, String? latestMessageId) async {
+    if (ref.read(unsentFilesProvider).containsKey(latestMessageId)) {
+      latestMessageId = ref
+          .read(channelChatProvider.notifier)
+          .newestSentId(serverId, channelId);
+    }
     if (latestMessageId == null) return;
     final key = '$serverId:$channelId';
     // Record where this visit STARTED before the pointer moves, so the chat can
@@ -383,6 +391,11 @@ class UnreadNotifier extends Notifier<UnreadState> {
 
   /// Mark a DM as seen.
   Future<void> markDmSeen(String peerId, String? latestMessageId) async {
+    // A file of ours that was not sent has no row, and Rust counts unread from
+    // the row a marker names.
+    if (ref.read(unsentFilesProvider).containsKey(latestMessageId)) {
+      latestMessageId = ref.read(chatProvider.notifier).newestSentId(peerId);
+    }
     if (latestMessageId == null) return;
     // See markChannelSeen: the entry pointer is captured before it moves.
     ref.read(unreadMarkerProvider.notifier)

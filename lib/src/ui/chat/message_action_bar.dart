@@ -12,6 +12,7 @@ import 'package:flutter/rendering.dart' show BoxHitTestResult;
 import 'package:flutter/services.dart';
 import 'package:hollow/src/core/models/file_attachment.dart';
 import 'package:hollow/src/core/providers/file_transfer_provider.dart';
+import 'package:hollow/src/core/providers/unsent_files_provider.dart';
 import 'package:hollow/src/theme/hollow_shadows.dart';
 import 'package:hollow/src/theme/hollow_spacing.dart';
 import 'package:hollow/src/theme/hollow_theme.dart';
@@ -652,7 +653,9 @@ class _MessageHoverWrapperState extends ConsumerState<MessageHoverWrapper> {
           label: 'Message proof',
           onTap: widget.onInfo,
         ),
-      if (messageId != null)
+      // A file that was not sent has no post for the id to name.
+      if (messageId != null &&
+          !ref.read(unsentFilesProvider).containsKey(messageId))
         HollowMenuItem(
           icon: LucideIcons.fingerprint,
           label: 'Copy message ID',

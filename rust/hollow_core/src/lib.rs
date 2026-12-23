@@ -358,8 +358,8 @@ pub(crate) mod log {
         /// `display()` or `to_string_lossy`, goes through `redact_file` or `redact_path`.
         #[test]
         fn no_log_line_writes_a_raw_path() {
-            // App-owned names, never a person's: data-root entries and a flag.
-            let allowed = [("recovery.rs", "name"), ("file_handler.rs", "store_full_file")];
+            // App-owned names, never a person's: data-root entries.
+            let allowed = [("recovery.rs", "name")];
             let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
             let mut stack = vec![src];
             let mut found = Vec::new();

@@ -11,6 +11,7 @@ import 'package:hollow/src/core/providers/identity_provider.dart';
 import 'package:hollow/src/core/providers/local_nickname_provider.dart';
 import 'package:hollow/src/core/providers/profile_provider.dart';
 import 'package:hollow/src/core/providers/settings_provider.dart';
+import 'package:hollow/src/core/providers/unsent_files_provider.dart';
 import 'package:hollow/src/rust/api/crdt.dart' as crdt_api;
 
 /// [serverListProvider]'s load, kept apart so its many readers keep the map.
@@ -228,6 +229,10 @@ class ServerListNotifier extends Notifier<Map<String, ServerInfo>> {
   void onServerDeleted(String serverId) {
     _unlisted = Map.of(_unlisted)..remove(serverId);
     state = Map.of(state)..remove(serverId);
+    ref
+        .read(unsentFilesProvider.notifier)
+        .dropServer(serverId)
+        .catchError((_) {});
   }
 }
 

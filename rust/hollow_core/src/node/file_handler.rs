@@ -496,23 +496,36 @@ pub(crate) fn synced_card_claim_refused(
 /// How long a send call waits for the node to read its file before returning anyway.
 const SEND_READ_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 
-/// Tells the send call that its file is read (or never will be) when dropped, on every
-/// way out of [`handle_send_file`]. A command dropped before it gets here (the node
-/// stopped) drops its sender unfired, which the call reads as "not read".
-struct SendRead(Option<tokio::sync::oneshot::Sender<()>>);
+/// The send call waiting for its file, answered on every way out of
+/// [`handle_send_file`]. A command dropped before that (the node stopped) drops it
+/// unanswered, which the call reads as "not read".
+struct SendRead(Option<tokio::sync::oneshot::Sender<Result<(), String>>>);
 
-impl Drop for SendRead {
-    fn drop(&mut self) {
-        if let Some(tx) = self.0.take() {
-            let _ = tx.send(());
+impl SendRead {
+    fn answer(self, outcome: Result<(), String>) {
+        if let Some(tx) = self.0 {
+            let _ = tx.send(outcome);
         }
     }
 }
 
-/// Queues a file send and waits until the node has read the file: `Ok(true)` = read, so
-/// the caller may delete it; `Ok(false)` = not read yet (the node stopped, or
-/// [`SEND_READ_WAIT`] passed), so the caller must keep it. The composer deletes a voice
-/// recording only on `true`; a delete that beat the read failed the send (#181).
+/// Reports that the file of `message_id` was not sent, and why. Only for a send with
+/// no row stored yet, so nobody else has heard of it.
+async fn not_sent(event_tx: &mpsc::Sender<NetworkEvent>, message_id: &str, error: String) -> Result<(), String> {
+    hollow_log!("[HOLLOW-FILE] SendFile refused: {error}");
+    let _ = event_tx
+        .send(NetworkEvent::FileFailed { file_id: message_id.to_string(), error: error.clone() })
+        .await;
+    Err(error)
+}
+
+/// Queues a file send and waits until the node needs the file no more: `Ok(true)` =
+/// done with it, so the caller may delete it; `Ok(false)` = not read yet (the node
+/// stopped, or [`SEND_READ_WAIT`] passed), so the caller must keep it; `Err` = refused,
+/// and the file may be sent again. A photo's or a video's `Ok(true)` comes before its
+/// conversion, whose refusal only [`NetworkEvent::FileFailed`] tells. The composer
+/// deletes a voice recording only on `true`; a delete that beat the read failed the
+/// send (#181).
 pub(crate) async fn send_file_after_read(
     cmd_tx: &mpsc::Sender<super::types::NodeCommand>,
     mut payload: super::types::SendFilePayload,
@@ -525,7 +538,7 @@ pub(crate) async fn send_file_after_read(
         .await
         .map_err(|e| format!("Failed to send command: {e}"))?;
     match tokio::time::timeout(SEND_READ_WAIT, rx).await {
-        Ok(Ok(())) => Ok(true),
+        Ok(Ok(outcome)) => outcome.map(|()| true),
         Ok(Err(_)) => {
             hollow_log!("[HOLLOW-FILE] SendFile mid={mid}: dropped before the node read the file");
             Ok(false)
@@ -556,7 +569,7 @@ pub(crate) async fn handle_send_file(
     voice: bool,
     poster: Option<Vec<u8>>,
     album: Option<String>,
-    read: Option<tokio::sync::oneshot::Sender<()>>,
+    read: Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
     cmd_tx: &mpsc::Sender<super::types::NodeCommand>,
     event_tx: &mpsc::Sender<NetworkEvent>,
     server_states: &HashMap<String, ServerState>,
@@ -601,10 +614,17 @@ pub(crate) async fn handle_send_file(
     // a file whose header cannot be read is judged by its size on disk.
     if let Some(len) = file_over_limit(path, max_size) {
         hollow_log!("[HOLLOW-FILE] File too large: {len} > {max_size}");
-        let _ = event_tx.send(NetworkEvent::FileFailed {
-            file_id: message_id.clone(),
-            error: format!("File too large ({}MB limit)", max_size / 1024 / 1024),
-        }).await;
+        let too_large = format!("File too large ({}MB limit)", max_size / 1024 / 1024);
+        read.answer(not_sent(event_tx, &message_id, too_large).await);
+        return;
+    }
+    // Channel moderation gates, asked before the read so that a refused file is still
+    // the caller's to send again (a composer deletes what the node has read).
+    if let Some(reason) = channel_file_send_rejection(
+        server_states, &server_id, &channel_id, local_peer_str, &original_ext,
+        db_path, db_passphrase,
+    ).await {
+        read.answer(not_sent(event_tx, &message_id, reason).await);
         return;
     }
     let read_src = file_path.clone();
@@ -619,40 +639,18 @@ pub(crate) async fn handle_send_file(
     .await
     .unwrap_or_else(|e| Err(format!("Failed to read file: {e}")))
     {
-        Ok(d) => {
-            drop(read);
-            d
-        }
+        Ok(d) => d,
         Err(e) => {
-            hollow_log!("[HOLLOW-FILE] SendFile refused: {e}");
-            let _ = event_tx.send(NetworkEvent::FileFailed {
-                file_id: message_id.clone(),
-                error: e,
-            }).await;
+            read.answer(not_sent(event_tx, &message_id, e).await);
             return;
         }
     };
 
-    // 2b. Channel moderation gates. Posting permission was historically enforced
-    // only on the text path, so file sends bypassed it; this closes that gap.
-    if let Some(reason) = channel_file_send_rejection(
-        server_states, &server_id, &channel_id, local_peer_str, &original_ext,
-        db_path, db_passphrase,
-    ).await {
-        let _ = event_tx.send(NetworkEvent::FileFailed {
-            file_id: message_id.clone(),
-            error: reason,
-        }).await;
-        return;
-    }
-
     // 3. Check size limit (34MB default, hard cap on default relay).
     if file_data.len() as u64 > max_size {
         hollow_log!("[HOLLOW-FILE] File too large: {} > {}", file_data.len(), max_size);
-        let _ = event_tx.send(NetworkEvent::FileFailed {
-            file_id: message_id.clone(),
-            error: format!("File too large ({}MB limit)", max_size / 1024 / 1024),
-        }).await;
+        let too_large = format!("File too large ({}MB limit)", max_size / 1024 / 1024);
+        read.answer(not_sent(event_tx, &message_id, too_large).await);
         return;
     }
 
@@ -672,6 +670,7 @@ pub(crate) async fn handle_send_file(
     let needs_convert = converts_as_image(&original_ext);
 
     if needs_convert {
+        read.answer(Ok(()));
         // CPU-heavy conversion: hop off the event loop and re-enter via
         // SendFileConverted, so messages, CRDT and call signaling keep flowing.
         spawn_image_conversion(
@@ -692,6 +691,7 @@ pub(crate) async fn handle_send_file(
     // event loop, the same spawn_blocking hop the image conversion uses, then
     // resume at finish_send_file via SendFileConverted.
     if !is_image && let Some(poster_bytes) = poster.filter(|p| !p.is_empty()) {
+        read.answer(Ok(()));
         spawn_video_poster_encode(
             peer_id, server_id, channel_id, message_id, message_text,
             vthumb, original_name, voice, album, order_us,
@@ -706,7 +706,7 @@ pub(crate) async fn handle_send_file(
     // video preview path passes the source video's dimensions through here).
     let final_data = std::mem::take(&mut file_data);
     let final_ext = original_ext.clone();
-    finish_send_file(
+    let sent = finish_send_file(
         peer_id, server_id, channel_id, message_id, message_text,
         vthumb, original_name, is_image,
         final_data, final_ext, override_width, override_height,
@@ -716,6 +716,7 @@ pub(crate) async fn handle_send_file(
         ws_cmd_tx, cmd_tx, ws_room_peers, webrtc_peers, pending_webrtc_sends,
         peer_auto_dl, gossip_overlays, db_path, db_passphrase,
     ).await;
+    read.answer(sent);
 }
 
 /// Poster-encode hop for video sends: `encode_video_poster` decodes and re-encodes
@@ -1060,7 +1061,7 @@ fn spawn_image_conversion(
         let (final_data, final_ext, width, height, thumb) = match converted {
             Ok(Ok(((data, ext, w, h), thumb))) => (data, ext, w, h, thumb),
             Ok(Err(refused)) => {
-                let _ = event_tx.send(NetworkEvent::FileFailed { file_id: message_id, error: refused }).await;
+                let _ = not_sent(&event_tx, &message_id, refused).await;
                 return;
             }
             Err(e) => {
@@ -1085,7 +1086,8 @@ fn spawn_image_conversion(
 
 /// Steps 5+ of the original SendFile flow (file id, local store, metadata,
 /// signing, DM/channel fan-out, streaming). Runs on the event loop; reached
-/// either inline (non-image) or via SendFileConverted (converted image).
+/// either inline (non-image) or via SendFileConverted (converted image). `Err` = not
+/// sent: every refusal comes before the first row, so nobody holds a card for it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn finish_send_file(
     peer_id: Option<String>,
@@ -1125,14 +1127,10 @@ pub(crate) async fn finish_send_file(
     gossip_overlays: &mut HashMap<String, gossip::GossipOverlay>,
     db_path: &str,
     db_passphrase: &str,
-) {
+) -> Result<(), String> {
     if final_data.is_empty() {
         // Conversion task panicked (empty sentinel from handle_send_file).
-        let _ = event_tx.send(NetworkEvent::FileFailed {
-            file_id: message_id.clone(),
-            error: "Image conversion failed".to_string(),
-        }).await;
-        return;
+        return not_sent(event_tx, &message_id, "Image conversion failed".to_string()).await;
     }
 
     let file_size = final_data.len() as u64;
@@ -1142,11 +1140,7 @@ pub(crate) async fn finish_send_file(
     })
     .await
     else {
-        let _ = event_tx.send(NetworkEvent::FileFailed {
-            file_id: message_id.clone(),
-            error: "Failed to hash the file".to_string(),
-        }).await;
-        return;
+        return not_sent(event_tx, &message_id, "Failed to hash the file".to_string()).await;
     };
     let file_id = super::file_commit::file_id_for(&super::file_commit::FileCommit {
         author: local_peer_str,
@@ -1163,29 +1157,30 @@ pub(crate) async fn finish_send_file(
     // Decided ONCE for both the copy kept here and the channel send: a non-image file
     // on a server of six or more is streamed to nobody and left to the vault, which
     // never takes a restricted channel's file.
-    let server = server_id.as_deref().and_then(|sid| server_states.get(sid));
-    let restricted = server
+    let use_vault_only = server_id
+        .as_deref()
+        .and_then(|sid| server_states.get(sid))
         .zip(channel_id.as_deref())
-        .is_some_and(|(s, cid)| s.channel_uses_subgroup(cid));
-    let use_vault_only = server.is_some_and(|s| s.members.len() >= 6) && !is_image && !restricted;
-    // The sender keeps whole every file the vault will not hold, and a voice note,
-    // which plays only from a file on disk and is never vaulted (#181); members pull
-    // either from here.
-    let store_full_file = !use_vault_only || is_voice_note_exempt(file_size, &original_name, &final_ext, voice);
+        .is_some_and(|(s, cid)| left_to_vault(s, cid, is_image));
+    // A file the vault will not hold stays here whole, and a voice note, which plays
+    // only from a file on disk and is never vaulted (#181); members pull either from here.
+    let keeps_copy = !use_vault_only || is_voice_note_exempt(file_size, &original_name, &final_ext, voice);
 
-    hollow_log!("[HOLLOW-FILE] File {file_id}: {file_size} bytes (streamed={store_full_file})");
+    hollow_log!("[HOLLOW-FILE] File {file_id}: {file_size} bytes (streamed={keeps_copy})");
 
-    // 6. Store file locally (skip for non-image vault files — shards handle storage).
+    // 6. Store file locally. One left to the vault too, until the vault has it
+    // (`release_vaulted_copy`): the upload follows the post, and may fail or be cut
+    // short by a quit.
     let final_path = file_transfer::final_file_path(&file_id, &final_ext);
-    if store_full_file {
-        let dest = final_path.clone();
-        let bytes = final_data.clone();
-        let wrote = tokio::task::spawn_blocking(move || crate::node::at_rest::write_all(&dest, &bytes))
-            .await
-            .unwrap_or_else(|e| Err(format!("write task failed: {e}")));
-        if let Err(e) = wrote {
-            hollow_log!("[HOLLOW-FILE] Failed to save local file: {e}");
-        }
+    let dest = final_path.clone();
+    let bytes = final_data.clone();
+    let wrote = tokio::task::spawn_blocking(move || crate::node::at_rest::write_all(&dest, &bytes))
+        .await
+        .unwrap_or_else(|e| Err(format!("write task failed: {e}")));
+    if let Err(e) = wrote {
+        // Everyone who misses the live stream pulls the file from this copy: a post
+        // sent without it is a card that never loads.
+        return not_sent(event_tx, &message_id, format!("Failed to save the file: {e}")).await;
     }
 
     let local_peer = local_peer_str.to_string();
@@ -1201,19 +1196,25 @@ pub(crate) async fn finish_send_file(
         ctx_id = peer_id.clone().unwrap_or_default();
     }
 
-    persist_sent_file_row(
+    let kept = persist_sent_file_row(
         db_path, db_passphrase,
         &file_id, &original_name, &final_ext, &final_mime,
         file_size, total_chunks, is_image, width, height,
         &message_id, ctx_type, &ctx_id, &local_peer, timestamp,
-        vthumb.as_ref(), thumb.as_deref(), &sha256, store_full_file, &final_path,
+        vthumb.as_ref(), thumb.as_deref(), &sha256, &final_path,
     );
+    if let Err(e) = kept {
+        // An ask finds the copy by its row alone.
+        let _ = crate::node::at_rest::remove(&final_path);
+        return not_sent(event_tx, &message_id, format!("Failed to save the file: {e}")).await;
+    }
 
     // Emit FileCompleted on the sender side too, so the sender's UI reloads from the
     // DB and picks up the real width/height/videoThumb Rust wrote. Without it the
     // optimistic FileAttachment, built without dimensions, keeps the wrong size.
-    // Receivers already get this via the stream-receive path.
-    if store_full_file {
+    // Receivers already get this via the stream-receive path. Not for a copy the vault
+    // is about to replace: the card would name a file that goes in a moment.
+    if keeps_copy {
         let _ = event_tx.send(NetworkEvent::FileCompleted {
             file_id: file_id.clone(),
             disk_path: final_path.to_string_lossy().to_string(),
@@ -1317,6 +1318,52 @@ pub(crate) async fn finish_send_file(
             gossip_overlays, db_path, db_passphrase,
         ).await;
     }
+    Ok(())
+}
+
+/// Whether a channel file is left to the vault: streamed to nobody, and kept whole by
+/// nobody once the vault has it. Never a restricted channel's, which the vault refuses.
+fn left_to_vault(server: &ServerState, channel_id: &str, is_image: bool) -> bool {
+    server.members.len() >= 6 && !is_image && !server.channel_uses_subgroup(channel_id)
+}
+
+/// `message_id`'s files that `us` holds whole only until the vault has them.
+pub(crate) fn copies_until_vaulted(
+    store: &crate::storage::MessageStore,
+    server: &ServerState,
+    channel_id: &str,
+    message_id: &str,
+    us: &str,
+) -> Vec<crate::storage::StoredFile> {
+    let mut cards = store.get_files_for_message(message_id).unwrap_or_default();
+    cards.retain(|card| {
+        card.disk_path.is_some()
+            && left_to_vault(server, channel_id, card.is_image)
+            && card.context_id == format!("{}:{channel_id}", server.server_id)
+            && card.video_thumb.is_none()
+            && !is_voice_note_exempt(card.size_bytes, &card.file_name, &card.file_ext, true)
+            && super::resolver::same_identity(&card.sender_id, us)
+    });
+    cards
+}
+
+/// Deletes the copies [`copies_until_vaulted`] names: the vault has the file.
+pub(crate) fn release_vaulted_copy(
+    store: &crate::storage::MessageStore,
+    server: &ServerState,
+    channel_id: &str,
+    message_id: &str,
+    us: &str,
+) {
+    for card in copies_until_vaulted(store, server, channel_id, message_id, us) {
+        let path = file_transfer::final_file_path(&card.file_id, &card.file_ext);
+        match crate::node::at_rest::remove(&path) {
+            Ok(()) => {
+                let _ = store.forget_file_copy(&card.file_id);
+            }
+            Err(e) => hollow_log!("[HOLLOW-FILE] Kept the whole copy of vaulted {}: {e}", card.file_id),
+        }
+    }
 }
 
 /// Sign the file message with the canonical signing payload for its context (DM =
@@ -1366,9 +1413,8 @@ fn sign_file_message(
     }
 }
 
-/// Sync DB write for the sender's own file metadata row (+ completion when the
-/// full file is stored locally). Sync on purpose — the store is never held
-/// across an .await (Connection is !Sync).
+/// Sync DB write for the sender's own file metadata row and its copy. Sync on purpose: the
+/// store is never held across an .await (Connection is !Sync).
 #[allow(clippy::too_many_arguments)]
 fn persist_sent_file_row(
     db_path: &str,
@@ -1390,25 +1436,18 @@ fn persist_sent_file_row(
     vthumb: Option<&VideoThumbRef>,
     thumb: Option<&str>,
     sha256: &str,
-    store_full_file: bool,
     final_path: &std::path::Path,
-) {
-    if let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) {
-        let _ = store.insert_file_metadata(
-            file_id, original_name, final_ext, final_mime,
-            file_size, total_chunks, is_image,
-            width, height,
-            Some(message_id), ctx_type, ctx_id,
-            local_peer, true, timestamp,
-            vthumb, thumb, Some(sha256),
-        );
-        if store_full_file {
-            let _ = store.mark_file_complete(
-                file_id,
-                &final_path.to_string_lossy(),
-            );
-        }
-    }
+) -> Result<(), String> {
+    let store = crate::storage::MessageStore::lease(db_path, db_passphrase)?;
+    store.insert_file_metadata(
+        file_id, original_name, final_ext, final_mime,
+        file_size, total_chunks, is_image,
+        width, height,
+        Some(message_id), ctx_type, ctx_id,
+        local_peer, true, timestamp,
+        vthumb, thumb, Some(sha256),
+    )?;
+    store.mark_file_complete(file_id, &final_path.to_string_lossy())
 }
 
 /// Sync DB write for the sender's own DM text row (caption / "[file:...]").
@@ -4165,7 +4204,7 @@ mod tests {
     async fn only_a_read_file_reads_as_read() {
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
         tokio::spawn(async move {
-            drop(read_signal(rx.recv().await));
+            read_signal(rx.recv().await).answer(Ok(()));
             let held = rx.recv().await;
             std::future::pending::<()>().await;
             drop(held);
@@ -4181,7 +4220,7 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
         tokio::spawn(async move {
             let first = rx.recv().await;
-            drop(read_signal(rx.recv().await));
+            read_signal(rx.recv().await).answer(Ok(()));
             std::future::pending::<()>().await;
             drop(first);
         });

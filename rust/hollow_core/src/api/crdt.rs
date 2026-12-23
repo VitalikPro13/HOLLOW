@@ -1942,9 +1942,13 @@ pub fn delete_vault_content(server_id: String, content_id: String) -> Result<(),
     Ok(())
 }
 
+/// How long a caller waits to hear how its upload ended.
+const VAULT_UPLOAD_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Upload a file to the vault. Encrypts with AES-256-GCM, computes content_id,
 /// then sends to swarm for erasure coding + distribution + manifest broadcast.
-/// Returns the content_id immediately.
+/// Returns the content_id once the upload left this device: a video's post, which
+/// names it, goes out only after that.
 #[frb]
 pub fn vault_upload_file(
     server_id: String,
@@ -1985,12 +1989,13 @@ pub fn vault_upload_file(
 
     let node = get_node();
     let guard = node.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
-    let state = guard.as_ref().ok_or("Node is not running")?;
+    let cmd_tx = guard.as_ref().ok_or("Node is not running")?.cmd_tx.clone();
+    drop(guard);
 
+    let (ended, end) = tokio::sync::oneshot::channel();
     let rt = get_runtime();
     rt.block_on(
-        state
-            .cmd_tx
+        cmd_tx
             .send(node::NodeCommand::VaultUploadFile(Box::new(node::VaultUploadFilePayload {
                 server_id,
                 channel_id,
@@ -2002,10 +2007,14 @@ pub fn vault_upload_file(
                 aes_nonce: encrypted.nonce.to_vec(),
                 original_size,
                 content_id: content_id.clone(),
+                ended: Some(ended),
             }))),
     )
     .map_err(|e| format!("Failed to send command: {e}"))?;
 
+    rt.block_on(async move { tokio::time::timeout(VAULT_UPLOAD_WAIT, end).await })
+        .map_err(|_| "The upload took too long".to_string())?
+        .map_err(|_| "Node is not running".to_string())??;
     Ok(content_id)
 }
 

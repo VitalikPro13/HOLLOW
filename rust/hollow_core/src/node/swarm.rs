@@ -3090,13 +3090,13 @@ async fn run_event_loop(
                     NodeCommand::VaultUploadFile(box_payload) => {
                         let VaultUploadFilePayload {
                             server_id, channel_id, file_name, mime_type, message_id,
-                            ciphertext, aes_key, aes_nonce, original_size, content_id,
+                            ciphertext, aes_key, aes_nonce, original_size, content_id, ended,
                         } = *box_payload;
                         vault_ops::handle_vault_upload_file(
                             &server_states, &event_tx, &ws_room_peers, &cmd_tx,
                             &local_peer_str,
                             server_id, channel_id, file_name, mime_type, message_id,
-                            ciphertext, aes_key, aes_nonce, original_size, content_id,
+                            ciphertext, aes_key, aes_nonce, original_size, content_id, ended,
                             &db_path, &db_passphrase,
                         ).await;
                     }
@@ -3105,14 +3105,14 @@ async fn run_event_loop(
                     // on the blocking pool; resume distribution/broadcast.
                     NodeCommand::VaultUploadPrepared(box_payload) => {
                         let VaultUploadPreparedPayload {
-                            server_id, channel_id, content_id, message_id, plan, fallback_info,
+                            server_id, channel_id, content_id, message_id, plan, fallback_info, ended,
                         } = *box_payload;
                         vault_ops::handle_vault_upload_prepared(
                             &server_states, &mut olm, &crypto_store, &mut mls,
                             &event_tx, &ws_cmd_tx, &ws_room_peers,
                             &webrtc_peers, &mut pending_webrtc_sends,
                             &local_peer_str, &device_peer_id,
-                            server_id, channel_id, content_id, message_id, plan, fallback_info,
+                            server_id, channel_id, content_id, message_id, plan, fallback_info, ended,
                             &db_path, &db_passphrase,
                         ).await;
                     }
@@ -3177,7 +3177,8 @@ async fn run_event_loop(
                             vthumb, original_name, is_image,
                             final_data, final_ext, width, height, thumb, voice, album, order_us,
                         } = *box_payload;
-                        file_handler::finish_send_file(
+                        // A refusal has already gone out as `FileFailed`.
+                        let _ = file_handler::finish_send_file(
                             peer_id, server_id, channel_id, message_id, message_text,
                             vthumb, original_name, is_image,
                             final_data, final_ext, width, height, thumb, voice, album, order_us,

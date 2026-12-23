@@ -392,8 +392,7 @@ pub(crate) async fn handle_vault_repull(
 
 // ── 2. VaultUploadFile ───────────────────────────────────────────────
 
-/// An upload refused when no one else can give members the file. Dart matches this
-/// text to tell the sender (`kVaultUploadLost`).
+/// An upload refused when no one else can give members the file.
 pub(crate) const UPLOAD_LOST: &str = "Members can't open this file";
 
 /// The error of an upload a restricted channel stops: [`UPLOAD_LOST`] unless the sender
@@ -416,6 +415,28 @@ fn restricted_upload_error(message_id: &str, mime_type: &str, db_path: &str, db_
     if kept { "Files in a restricted channel are not stored in the vault" } else { UPLOAD_LOST }
 }
 
+/// Tells the app, and the call that waits for the upload, that it failed.
+async fn upload_failed(
+    event_tx: &mpsc::Sender<NetworkEvent>,
+    ended: super::types::VaultUploadEnded,
+    server_id: String,
+    content_id: String,
+    error: String,
+) {
+    hollow_log!("[HOLLOW-VAULT] Upload of {content_id} failed: {error}");
+    if let Some(ended) = ended {
+        let _ = ended.send(Err(error.clone()));
+    }
+    let _ = event_tx.send(NetworkEvent::VaultUploadFailed { server_id, content_id, error }).await;
+}
+
+/// Drops our shards and records of an upload that sent nothing.
+fn forget_upload(cs: &crate::vault::content_store::ContentStore, server_id: &str, content_id: &str) {
+    let _ = cs.delete_content(server_id, content_id);
+    let _ = cs.delete_placements(server_id, content_id);
+    let _ = cs.delete_manifest(content_id);
+}
+
 pub(crate) async fn handle_vault_upload_file(
     server_states: &HashMap<String, crate::crdt::server_state::ServerState>,
     event_tx: &mpsc::Sender<NetworkEvent>,
@@ -432,6 +453,7 @@ pub(crate) async fn handle_vault_upload_file(
     aes_nonce: Vec<u8>,
     original_size: u64,
     content_id: String,
+    ended: super::types::VaultUploadEnded,
     db_path: &str,
     db_passphrase: &str,
 ) {
@@ -441,20 +463,14 @@ pub(crate) async fn handle_vault_upload_file(
     // (up to 34MB of CPU) and the shard disk writes onto the blocking pool: this
     // used to freeze the event loop for the largest CPU+disk unit in the codebase.
     let Some(state) = server_states.get(&server_id) else {
-        let _ = event_tx.send(NetworkEvent::VaultUploadFailed {
-            server_id: server_id.clone(), content_id,
-            error: format!("Server {server_id} not found"),
-        }).await;
-        return;
+        let error = format!("Server {server_id} not found");
+        return upload_failed(event_tx, ended, server_id, content_id, error).await;
     };
     // A restricted channel's file never enters the vault: the manifest (and so the
     // key) goes to the whole server, and shards to every member.
     if state.channel_uses_subgroup(&channel_id) {
-        let _ = event_tx.send(NetworkEvent::VaultUploadFailed {
-            server_id: server_id.clone(), content_id,
-            error: restricted_upload_error(&message_id, &mime_type, db_path, db_passphrase).into(),
-        }).await;
-        return;
+        let error = restricted_upload_error(&message_id, &mime_type, db_path, db_passphrase).into();
+        return upload_failed(event_tx, ended, server_id, content_id, error).await;
     }
     let local_peer = local_peer_str.to_string();
 
@@ -492,19 +508,13 @@ pub(crate) async fn handle_vault_upload_file(
     let key: [u8; 32] = match aes_key.try_into() {
         Ok(k) => k,
         Err(_) => {
-            let _ = event_tx.send(NetworkEvent::VaultUploadFailed {
-                server_id, content_id, error: "Invalid AES key length".into(),
-            }).await;
-            return;
+            return upload_failed(event_tx, ended, server_id, content_id, "Invalid AES key length".into()).await;
         }
     };
     let nonce: [u8; 12] = match aes_nonce.try_into() {
         Ok(n) => n,
         Err(_) => {
-            let _ = event_tx.send(NetworkEvent::VaultUploadFailed {
-                server_id, content_id, error: "Invalid AES nonce length".into(),
-            }).await;
-            return;
+            return upload_failed(event_tx, ended, server_id, content_id, "Invalid AES nonce length".into()).await;
         }
     };
 
@@ -534,21 +544,24 @@ pub(crate) async fn handle_vault_upload_file(
 
             // Store local shards
             let tier = crate::vault::content_store::StorageTier::from_str(&plan.manifest.storage_tier);
-            for placement in &plan.placements {
-                if placement.target_peer == local_peer {
+            let kept = (|| {
+                for placement in plan.placements.iter().filter(|p| p.target_peer == local_peer) {
                     if let Some((_, shard_data)) = plan.shards.iter().find(|(idx, _)| *idx == placement.shard_index) {
-                        let _ = cs.store_shard(
+                        cs.store_shard(
                             &server_id, &content_id, placement.shard_index,
                             plan.manifest.k, plan.manifest.m, plan.manifest.original_size,
                             tier, shard_data,
-                        );
+                        )?;
                     }
                 }
+                cs.save_placements(&server_id, &content_id, &plan.placements)?;
+                cs.save_manifest(&server_id, &channel_id, &plan.manifest)
+            })();
+            if let Err(e) = kept {
+                forget_upload(&cs, &server_id, &content_id);
+                // The words the app knows a full disk by (`kRefusedSave`).
+                return Err(format!("Failed to save the file: {e}"));
             }
-
-            // Save placements + manifest
-            let _ = cs.save_placements(&server_id, &content_id, &plan.placements);
-            let _ = cs.save_manifest(&server_id, &channel_id, &plan.manifest);
 
             Ok(plan)
         })
@@ -557,22 +570,25 @@ pub(crate) async fn handle_vault_upload_file(
         .and_then(|r| r);
 
         match prepared {
-            Err(e) => {
-                hollow_log!("[HOLLOW-VAULT] Upload failed: {e}");
-                let _ = event_tx.send(NetworkEvent::VaultUploadFailed {
-                    server_id: sid, content_id: cid, error: e,
-                }).await;
-            }
+            Err(e) => upload_failed(&event_tx, ended, sid, cid, e).await,
             Ok(plan) => {
                 let _ = cmd_tx.send(super::types::NodeCommand::VaultUploadPrepared(Box::new(
                     super::types::VaultUploadPreparedPayload {
                         server_id: sid, channel_id: chid, content_id: cid,
-                        message_id: mid, plan, fallback_info,
+                        message_id: mid, plan, fallback_info, ended,
                     },
                 ))).await;
             }
         }
     });
+}
+
+/// Whether the shards of `plan` placed on a peer that `is_here` rebuild its file.
+fn lands_whole(plan: &crate::vault::pipeline::UploadPlan, is_here: impl Fn(&str) -> bool) -> bool {
+    let landing: std::collections::HashSet<u16> =
+        plan.placements.iter().filter(|p| is_here(&p.target_peer)).map(|p| p.shard_index).collect();
+    // Replication keeps the whole ciphertext as shard 0 (`k` = 0).
+    landing.len() >= (plan.manifest.k as usize).max(1)
 }
 
 /// Resume a vault upload after off-loop erasure coding: shard distribution,
@@ -596,22 +612,46 @@ pub(crate) async fn handle_vault_upload_prepared(
     message_id: String,
     plan: crate::vault::pipeline::UploadPlan,
     fallback_info: Option<(usize, usize)>,
+    ended: super::types::VaultUploadEnded,
     db_path: &str,
     db_passphrase: &str,
 ) {
+    // Its caller stopped waiting and called the file not sent: a second try uploads it
+    // anew, so this one must not land beside it.
+    if ended.as_ref().is_some_and(|ended| ended.is_closed()) {
+        let vault_dir = crate::identity::data_dir().unwrap_or_default().join("vault");
+        if let Ok(cs) = crate::vault::content_store::ContentStore::open(db_path, db_passphrase, &vault_dir) {
+            forget_upload(&cs, &server_id, &content_id);
+        }
+        return upload_failed(event_tx, ended, server_id, content_id, "The upload took too long".into()).await;
+    }
     // Asked again: the encode ran off the loop, and a channel restricted (or a server
     // left) meanwhile must not have its key and shards sent to every member.
     if !server_states.get(&server_id).is_some_and(|s| !s.channel_uses_subgroup(&channel_id)) {
         hollow_log!("[HOLLOW-VAULT] Upload of {content_id} stopped: the channel became restricted, or the server is gone");
         let vault_dir = crate::identity::data_dir().unwrap_or_default().join("vault");
         if let Ok(cs) = crate::vault::content_store::ContentStore::open(db_path, db_passphrase, &vault_dir) {
-            let _ = cs.delete_content(&server_id, &content_id);
-            let _ = cs.delete_placements(&server_id, &content_id);
-            let _ = cs.delete_manifest(&content_id);
+            forget_upload(&cs, &server_id, &content_id);
         }
         let error = restricted_upload_error(&message_id, &plan.manifest.mime_type, db_path, db_passphrase).into();
-        let _ = event_tx.send(NetworkEvent::VaultUploadFailed { server_id, content_id, error }).await;
-        return;
+        return upload_failed(event_tx, ended, server_id, content_id, error).await;
+    }
+    // A share too small to rebuild from is a file nobody can ever open, and whole copies
+    // left with the members online (`fallback_info`) are found by nobody else: a reader
+    // works the holders out over all members. While the sender still holds one whole, it
+    // stays the one members ask, and the card stays unlinked.
+    let reachable = |peer: &str| peer == local_peer_str || preferred_online_device(ws_room_peers, peer).is_some();
+    if (fallback_info.is_some() || !lands_whole(&plan, reachable))
+        && let Some(state) = server_states.get(&server_id)
+        && let Ok(ms) = crate::storage::MessageStore::lease(db_path, db_passphrase)
+        && !super::file_handler::copies_until_vaulted(&ms, state, &channel_id, &message_id, local_peer_str).is_empty()
+    {
+        let vault_dir = crate::identity::data_dir().unwrap_or_default().join("vault");
+        if let Ok(cs) = crate::vault::content_store::ContentStore::open(db_path, db_passphrase, &vault_dir) {
+            forget_upload(&cs, &server_id, &content_id);
+        }
+        drop(ms);
+        return upload_failed(event_tx, ended, server_id, content_id, "Too few members are here to hold this file".into()).await;
     }
     {
         {
@@ -711,13 +751,18 @@ pub(crate) async fn handle_vault_upload_prepared(
             }
 
             // Link vault content_id to the file record via message_id.
-            if !message_id.is_empty() {
-                if let Ok(ms) = crate::storage::MessageStore::lease(db_path, db_passphrase) {
-                    let _ = ms.set_file_content_id(&message_id, &content_id);
-                }
+            if !message_id.is_empty()
+                && let Ok(ms) = crate::storage::MessageStore::lease(db_path, db_passphrase)
+                && ms.set_file_content_id(&message_id, &content_id).is_ok()
+                && let Some(state) = server_states.get(&server_id)
+            {
+                super::file_handler::release_vaulted_copy(&ms, state, &channel_id, &message_id, local_peer_str);
             }
 
             hollow_log!("[HOLLOW-VAULT] Upload complete: cid={content_id}");
+            if let Some(ended) = ended {
+                let _ = ended.send(Ok(()));
+            }
             let _ = event_tx.send(NetworkEvent::VaultUploadComplete {
                 server_id, content_id, channel_id,
             }).await;
@@ -3178,17 +3223,132 @@ mod tests {
         let (cmd_tx, mut cmd_rx) = mpsc::channel(8);
         // A real path: the refusal may lease the store, and a bare name lands in the crate dir.
         let (_tmp, db, pass) = temp_db();
+        let (ended, mut answer) = tokio::sync::oneshot::channel();
         handle_vault_upload_file(
             &states, &tx, &HashMap::new(), &cmd_tx, &local,
             "srv".into(), "srv-general".into(), "a.txt".into(), "text/plain".into(), "m1".into(),
-            vec![1, 2, 3], vec![0; 32], vec![0; 12], 3, "c".repeat(64), &db, &pass,
+            vec![1, 2, 3], vec![0; 32], vec![0; 12], 3, "c".repeat(64), Some(ended), &db, &pass,
         ).await;
         assert!(
             matches!(rx.try_recv(), Ok(NetworkEvent::VaultUploadFailed { .. })),
             "a restricted channel's file was taken into the vault",
         );
+        assert!(matches!(answer.try_recv(), Ok(Err(_))), "the send call was not told");
         tokio::task::yield_now().await;
         assert!(cmd_rx.try_recv().is_err(), "the upload went ahead anyway");
+    }
+
+    /// An upload whose shards this device cannot store (a full disk) sends nothing and
+    /// says so to the call that waits: a video's post goes out only behind it.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // HOLLOW_DATA_DIR is process-global
+    async fn an_upload_this_device_cannot_store_fails_before_anything_leaves() {
+        let _g = super::super::resolver::test_lock();
+        let (tmp, db, pass) = temp_db();
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", tmp.path()); }
+        let (states, local) = server_with(&[], 64);
+        let cid = "c".repeat(64);
+        // A folder where the one shard's file belongs.
+        let vault = tmp.path().join("vault");
+        let own = &crate::vault::content_store::content_id(db.as_bytes())[..16];
+        let shard = crate::vault::content_store::shard_key(&cid, 0);
+        std::fs::create_dir_all(vault.join(own).join("srv").join(format!("{shard}.shard"))).unwrap();
+        let (tx, mut rx) = mpsc::channel(8);
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(8);
+        let (ended, answer) = tokio::sync::oneshot::channel();
+        handle_vault_upload_file(
+            &states, &tx, &HashMap::new(), &cmd_tx, &local,
+            "srv".into(), "srv-general".into(), "a.mp4".into(), "video/mp4".into(), "m1".into(),
+            vec![1, 2, 3], vec![0; 32], vec![0; 12], 3, cid.clone(), Some(ended), &db, &pass,
+        ).await;
+        let why = answer.await.expect("the waiting call is answered").expect_err("an upload with no shard stored");
+        assert!(why.starts_with("Failed to save the file: "), "the reason: {why}");
+        assert!(matches!(rx.recv().await, Some(NetworkEvent::VaultUploadFailed { error, .. }) if error == why));
+        assert!(cmd_rx.try_recv().is_err(), "the upload went on to the members");
+        let cs = ContentStore::open(&db, &pass, &vault).unwrap();
+        assert!(cs.load_manifest(&cid).unwrap().is_none(), "a manifest of an upload nobody got stays");
+    }
+
+    /// An upload that fails after its shard is stored takes the shard with it: nobody will
+    /// ever ask for it, and it counts against what this device pledged.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // HOLLOW_DATA_DIR is process-global
+    async fn an_upload_that_fails_half_stored_leaves_no_shard() {
+        let _g = super::super::resolver::test_lock();
+        let (tmp, db, pass) = temp_db();
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", tmp.path()); }
+        let (states, local) = server_with(&[], 64);
+        let cid = "c".repeat(64);
+        let cs = ContentStore::open(&db, &pass, &tmp.path().join("vault")).unwrap();
+        let store = crate::storage::MessageStore::open(&db, &pass).unwrap();
+        store
+            .conn_for_test()
+            .execute_batch("CREATE TRIGGER stop BEFORE INSERT ON vault_manifests BEGIN SELECT RAISE(ABORT, 'disk full'); END;")
+            .unwrap();
+        let (tx, _rx) = mpsc::channel(8);
+        let (cmd_tx, _cmd_rx) = mpsc::channel(8);
+        let (ended, answer) = tokio::sync::oneshot::channel();
+        handle_vault_upload_file(
+            &states, &tx, &HashMap::new(), &cmd_tx, &local,
+            "srv".into(), "srv-general".into(), "a.mp4".into(), "video/mp4".into(), "m1".into(),
+            vec![1, 2, 3], vec![0; 32], vec![0; 12], 3, cid.clone(), Some(ended), &db, &pass,
+        ).await;
+        let why = answer.await.expect("the waiting call is answered").expect_err("an upload with no manifest");
+        assert!(why.contains("disk full"), "SETUP the manifest is what failed: {why}");
+        assert!(!cs.has_shard(&crate::vault::content_store::shard_key(&cid, 0)).unwrap(), "its shard stays");
+        assert!(cs.load_placements(&cid).unwrap().is_empty(), "its placements stay");
+    }
+
+    /// Nine members make 5 + 3 shards: with four holders here the rest is out of reach.
+    #[test]
+    fn an_upload_lands_only_when_what_is_here_rebuilds_it() {
+        let members: Vec<String> = (0..9).map(|i| format!("m{i}")).collect();
+        let plan = |count: usize, pledge: u64| {
+            let pledges = members.iter().map(|m| (m.clone(), pledge)).collect();
+            crate::vault::pipeline::prepare_upload(
+                &[7; 4000], &"c".repeat(64), &[0; 32], &[0; 12], "a.pdf", "application/pdf", "ch", 4000, "m0", &members[..count], &pledges, "m1",
+            ).unwrap()
+        };
+        let full = plan(9, 64);
+        let holders: Vec<&str> = full.placements.iter().map(|p| p.target_peer.as_str()).collect();
+        assert_eq!((full.manifest.k, holders.len()), (5, 8), "SETUP the shape of the upload");
+        assert!(lands_whole(&full, |p| holders[..5].contains(&p)));
+        assert!(!lands_whole(&full, |p| holders[..4].contains(&p)));
+        assert!(!lands_whole(&plan(9, 0), |_| true), "a file placed on nobody landed");
+        assert!(lands_whole(&plan(3, 64), |p| p == "m1"), "one whole copy is the file");
+        assert!(!lands_whole(&plan(3, 0), |_| true), "whole copies placed on nobody landed");
+    }
+
+    /// Once the vault has a message's file, only a copy kept for that long goes: never a
+    /// picture, a voice note, another member's file, or anything where members hold files whole.
+    #[test]
+    fn a_vaulted_files_whole_copy_goes_and_no_other() {
+        let _g = super::super::resolver::test_lock();
+        let (tmp, db, pass) = temp_db();
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", tmp.path()); }
+        let others: Vec<String> = (2..=6).map(|t| keys(t).1).collect();
+        let six: Vec<&str> = others.iter().map(String::as_str).collect();
+        let (six, us) = server_with(&six, 64);
+        let (five, _) = server_with(&[&others[0], &others[1], &others[2], &others[3]], 64);
+        let store = crate::storage::MessageStore::open(&db, &pass).unwrap();
+        crate::node::at_rest::init(&db, &pass).unwrap();
+        let on_disk = |fid: &str| store.get_file_metadata(fid).unwrap().unwrap().disk_path;
+        let after = |states: &HashMap<String, ServerState>, fid: &str, name: &str, ext: &str, img: bool, from: &str| {
+            store.insert_file_metadata(
+                fid, name, ext, "", 9, 0, img, None, None, Some(fid), "channel", "srv:srv-general", from, true, 1, None, None, None,
+            ).unwrap();
+            let path = crate::node::file_transfer::final_file_path(fid, ext);
+            crate::node::at_rest::write_all(&path, b"contents!").unwrap();
+            store.mark_file_complete(fid, &path.to_string_lossy()).unwrap();
+            crate::node::file_handler::release_vaulted_copy(&store, &states["srv"], "srv-general", fid, &us);
+            assert_eq!(on_disk(fid).is_some(), path.exists(), "{name}: the card and the disk disagree");
+            path.exists()
+        };
+        assert!(!after(&six, "doc", "a.pdf", "pdf", false, &us), "a vaulted file stays here whole");
+        assert!(after(&six, "photo", "a.png", "png", true, &us), "a picture went");
+        assert!(after(&six, "voice", "voice_1_2.ogg", "ogg", false, &us), "a voice note went");
+        assert!(after(&six, "theirs", "b.pdf", "pdf", false, &others[0]), "another member's file went");
+        assert!(after(&five, "small", "c.pdf", "pdf", false, &us), "a file of a small server went");
     }
 
     /// The sender is told a file is out of reach only when it is: a copy kept whole here

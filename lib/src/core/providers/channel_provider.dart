@@ -8,6 +8,7 @@ import 'package:hollow/src/core/models/channel_info.dart';
 import 'package:hollow/src/core/models/channel_layout.dart';
 import 'package:hollow/src/core/providers/device_link_provider.dart';
 import 'package:hollow/src/core/providers/server_provider.dart';
+import 'package:hollow/src/core/providers/unsent_files_provider.dart';
 import 'package:hollow/src/core/providers/voice_channel_provider.dart';
 import 'package:hollow/src/rust/api/crdt.dart' as crdt_api;
 
@@ -104,6 +105,10 @@ class ChannelListNotifier extends Notifier<Map<String, ChannelInfo>> {
   }
 
   void onChannelRemoved(String serverId, String channelId) {
+    ref
+        .read(unsentFilesProvider.notifier)
+        .dropChannel(serverId, channelId)
+        .catchError((_) {});
     if (_serverId != serverId) return;
 
     state = Map.of(state)..remove(channelId);

@@ -304,14 +304,14 @@ Orchestrates file upload to the vault. Called when the Dart side sends `NodeComm
 1. Reads server state to get members list and storage pledges.
 2. **Upload guard:** Computes which members are online via `peer_is_reachable()`. If not enough online for erasure coding (online < k+m), falls back to full replication among online members only. Logs warning and emits `VaultUploadReplicationFallback` event.
 3. Calls `pipeline:prepare_upload()` once to create the UploadPlan (shards + placements + manifest). The plan is returned from the closure and reused for both local storage and remote distribution (no second call).
-4. Opens ContentStore, stores local shards (those placed on self), saves placements and manifest to DB.
+4. Opens ContentStore, stores local shards (those placed on self), saves placements and manifest to DB. Any of these failing (a full disk) drops what was stored and fails the upload.
 5. **Remote shard distribution:** For each placement targeting a remote peer:
    - Sends `MessageEnvelope::ShardStore` metadata via MLS (targeted to peer) or Olm fallback. The `data` field is empty (data comes via binary stream).
    - Calls `file_handler:stream_to_peer_bytes()` to stream shard bytes directly from memory (WS path avoids disk; WebRTC writes temp file for Dart).
-   - First `handle_vault_upload_prepared` asks `channel_uses_subgroup` again: the encode ran off the loop. A channel restricted meanwhile (or a server we left) sends nothing, drops the local shards, placements and manifest, and emits `VaultUploadFailed`, with `UPLOAD_LOST` when the sender keeps no whole copy for members to pull; Dart toasts that one (`w2files_a_channel_restricted_during_the_upload_sends_nothing_and_says_so`).
+   - First `handle_vault_upload_prepared` asks `channel_uses_subgroup` again: the encode ran off the loop. A channel restricted meanwhile (or a server we left) sends nothing, drops the local shards, placements and manifest, and emits `VaultUploadFailed`. So does an upload whose caller stopped waiting (`ended.is_closed()`, after 60 s in `api::crdt::vault_upload_file`): the app called the file not sent, and Try again uploads it anew. So does one that would leave whole copies with the members online (`fallback_info`) or too few shards (`lands_whole`: fewer than k different ones would land, or nobody pledges room), while the sender still holds the file whole. A linked card asks only the vault, and a reader works the holders out over ALL members (`placements_for`), so one who was away asks the wrong people about a fallback's copies: such a card must not be linked. A video has no such copy, so its fallback upload still goes out and may not open for those who were away (known, older). A restricted one says `UPLOAD_LOST` when the sender keeps no whole copy for members to pull (a video, not posted yet) (`w2files_a_channel_restricted_during_the_upload_sends_nothing_and_says_so`).
 7. **Manifest broadcast:** Sends `MessageEnvelope::VaultManifestBroadcast` over MLS on the channel's relay ring, plus the Olm copy to online leafless devices.
-8. Links vault content_id to the file record in MessageStore via `set_file_content_id(message_id, content_id)`.
-9. Emits `NetworkEvent::VaultUploadComplete`.
+8. Links vault content_id to the file record in MessageStore via `set_file_content_id(message_id, content_id)`, then deletes the whole copy the sender kept until now (`file_handler::release_vaulted_copy`; the shards are only QUEUED by then, no holder has confirmed one; never a picture's, a voice note's, or on a server of under six).
+9. Answers the waiting FFI call (`ended`) and emits `NetworkEvent::VaultUploadComplete`. Every failure goes through `upload_failed`, which answers it too.
 
 ### vault_ops:handle_vault_download_file()
 

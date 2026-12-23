@@ -84,13 +84,37 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
   ref is kept unread in `files.held_blob_ref` for 0.16 and dies with its post. Dart shows "Update
   Hollow to download this file" only when the ask walk found no holder (`FileAttachment.nodePinned`).
   Wiki `security_write_gates` §94.
-- FFI `send_file` answers whether the node has READ the file (`send_file_after_read`, the
-  waiter rides `SendFilePayload.read`; a dropped command or 15 s = `false`). A caller
+- **A file of ours the node did not send** (metadata that cannot be removed, a broken photo,
+  slow mode, mute, media-only, no permission, unreadable, no room for our own copy) has NO row
+  anywhere and nobody heard of it. `unsentFilesProvider` (`unsent_files_provider.dart`) is its only record: one
+  setting `unsent_files` (max 100, dropped from every database copy by `scrub_device_secrets`,
+  since it names local paths), written by `FileTransferNotifier._notSent` from the call's `Err`
+  or the `FileFailed` event, whichever comes first. A card deleted while its photo converts, or
+  whose server, channel or days went meanwhile, is not recorded. `loadHistory` / `loadOlder` / `loadNewer` weave its
+  rows in by time from that record alone (`placeUnsent` redraws the one in memory), never above the
+  oldest SENT row in memory (a scroll-up would page from it past the rows between). It is not a post: `deleteMessage` discards it locally, no reply, reaction,
+  pin or proof, never a read marker (`newestSentId`), no slow-mode start, not a DM's last
+  message. Try again (`sendAgain`) mints a NEW id, and only where `canSendAgain(error)` and the
+  file still exists; the old entry stays stored until the send is answered. A file only Hollow has
+  (a recording or pasted picture in `temp/`, a phone picker's copy) moves at the refusal into
+  `files/unsent/<n>/`, SEALED (`UnsentCopies`), since every launch empties where it lay; it goes
+  with its card or once sent, and a launch deletes what no entry names. A subfolder of `files/`,
+  so players may read it while backups, the storage cap and the cache clear skip it; stored
+  relative to the data root, which a phone's update moves. The reasons are
+  matched on Rust's exact words (guard `test/unsent_file_test.dart`): a reworded or new refusal
+  in `file_handler.rs` updates `file_card_status.dart`.
+- FFI `send_file` answers whether the node is done with the file (`send_file_after_read`, the
+  waiter rides `SendFilePayload.read`; a dropped command or 15 s = `false`; refused = `Err`). A caller
   deletes a temp it sent ONLY on `true` (the three composers' voice recording, the vault
   video's poster): a queued send that lost that race failed silently (#181).
 - Vault-only is decided ONCE (`finish_send_file`, passed to `send_channel_file`); the
-  sender keeps whole every file the vault will not hold (`store_full_file =
-  !use_vault_only || voice note`). A restricted channel's file and a genuine voice note
+  sender keeps whole every file the vault will not hold (`keeps_copy =
+  !use_vault_only || voice note`), and any other one until its shards are QUEUED (not stored: no holder confirms one): the post goes out
+  before the upload, which can fail or be cut short by a quit, and members then pull the copy from
+  the sender. `release_vaulted_copy` deletes it then; an upload too few members are here for (the
+  `fallback_info` whole copies nobody who was away can find, or `lands_whole`) fails instead, so the
+  copy stays and the file opens while its sender is online. A row that cannot be written refuses the
+  send as a copy that cannot be written does. A restricted channel's file and a genuine voice note
   (`is_voice_note_exempt` = Dart `isGenuineVoiceNote`, never vaulted by Dart either: nothing
   plays one from the vault) are pulled from the sender. Two decisions in two places once
   left a restricted file on a 6+ server held by nobody.
@@ -102,7 +126,7 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
 - `get_missing_file_ids()` checks DISK, not just the DB: files can exist without
   `completed_at`.
 - A file only the vault holds (a content id, not a picture) is never ASKED of a person: from
-  six members on its sender keeps no whole copy either, so every ask ends as "gone". Manual
+  six members on its sender keeps no whole copy once it is uploaded, so every ask ends as "gone". Manual
   downloads go through `startManualAttachmentDownload`, which picks vault or holder; the
   viewport sweep skips such files (`sweepTakes(vaulted:)`). A landed plain file offers Save on
   its own card: it is ciphertext under its file id, so nobody can find it on disk (#206).
@@ -140,8 +164,9 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
   slot race the one-copy rule.
 - A vault upload asks `channel_uses_subgroup` twice: when it starts and in
   `handle_vault_upload_prepared`, because the encode runs off the loop. Refused there, nothing
-  leaves and the local shards go; the sender reads "Members can't open ..." when no whole copy
-  is left here for members to pull (`UPLOAD_LOST`, matched by Dart's `kVaultUploadLost`).
+  leaves and the local shards go. FFI `vault_upload_file` answers only once the upload left this
+  device or failed (`VaultUploadFilePayload.ended`, 60 s), so a video, whose post names the
+  upload, is refused BEFORE its post and its card says it wasn't sent.
 - Every Save goes through `saveAttachment` (channels, phones, archives, the media viewer; only
   the desktop DM pane keeps its own). A vaulted video's row holds just its preview picture, and
   each surface with a Save of its own saved that picture as if it were the video (0.15.2):

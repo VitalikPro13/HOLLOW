@@ -1,5 +1,7 @@
+import 'package:flutter/widgets.dart' show StringCharacters;
 import 'package:hollow/src/core/models/file_attachment.dart';
 import 'package:hollow/src/core/providers/file_transfer_provider.dart';
+import 'package:hollow/src/core/providers/unsent_files_provider.dart';
 
 /// Honest file card states: the one place that turns Rust's ask walk into a
 /// caption and a control, so every surface that draws a file (generic card,
@@ -179,6 +181,83 @@ FileBarAction fileBarAction({
 }
 
 String _asIs(String master) => master;
+
+// Our own file that the node did not send. The reasons arrive in Rust's words
+// (`FileFailed`, `file_handler.rs`), pinned by `test/unsent_file_test.dart`.
+
+/// On an album tile, which has no room for more.
+const String kNotSentMark = 'Not sent';
+
+const String kRefusedDetails =
+    'Could not remove the location and camera details from this file, so it was not sent';
+const String kRefusedImage =
+    "Hollow can't send this image because it is too large or damaged.";
+const String kRefusedMediaOnly =
+    'This is a media-only channel. Only images, GIFs, and videos can be posted';
+const String kRefusedTooLarge = 'File too large (';
+const String kRefusedCaption = 'This message is too long to send.';
+const String kRefusedSlowMode = 'Slow mode is on.';
+const String kRefusedPosting =
+    "You don't have permission to post in this channel";
+const String kRefusedMuted = 'You are muted on this server';
+const String kRefusedChatOff = 'Text chat is off in this voice room';
+const String kRefusedRead = 'Failed to read file';
+const String kRefusedSave = 'Failed to save the file';
+
+/// Whether sending the same file to the same place can end otherwise: what the
+/// file itself is refused for stays.
+bool canSendAgain(String error) =>
+    error != kRefusedDetails &&
+    error != kRefusedImage &&
+    error != kRefusedMediaOnly &&
+    error != kRefusedCaption &&
+    !error.startsWith(kRefusedTooLarge);
+
+/// Why a file was not sent, in one sentence that still holds days later; null
+/// when there is nothing to add to that it was not.
+String? notSentReason(String error) {
+  if (error.startsWith(kRefusedTooLarge)) {
+    final mb = RegExp(r'\((\d+)MB limit\)').firstMatch(error)?.group(1);
+    return mb == null ? null : 'Files here can be up to $mb MB.';
+  }
+  if (error.startsWith(kRefusedSlowMode)) return 'Slow mode was on.';
+  if (error.startsWith(kRefusedRead)) return "Hollow couldn't open the file.";
+  if (error.startsWith(kRefusedSave)) {
+    return "Hollow couldn't save its own copy. This device may be out of space.";
+  }
+  return switch (error) {
+    kRefusedDetails =>
+      "Hollow couldn't remove the location and camera details from it.",
+    kRefusedImage => 'The image is too large or damaged.',
+    kRefusedMediaOnly => 'This channel only takes images, GIFs and videos.',
+    kRefusedCaption => 'The message text is too long.',
+    kRefusedPosting => "You couldn't post in this channel.",
+    kRefusedMuted => 'You were muted on this server.',
+    kRefusedChatOff => 'Text chat was off in this voice room.',
+    _ => null,
+  };
+}
+
+/// [name] cut in the middle once it would take the line over: the start tells
+/// the file, the end its kind.
+String _shortName(String name) {
+  final chars = name.characters;
+  if (chars.length <= 36) return name;
+  return '${chars.take(22)}\u2026${chars.takeLast(12)}';
+}
+
+/// The line under [files], ours and not sent (at least one). [named] tells which
+/// file of an album it is about.
+String notSentCaption(List<UnsentFile> files, {bool named = false}) {
+  final what = files.length > 1
+      ? "${files.length} files weren't sent."
+      : named
+          ? '"${_shortName(files.single.name)}" wasn\'t sent.'
+          : "This file wasn't sent.";
+  final reasons = {for (final f in files) notSentReason(f.error)};
+  final reason = reasons.length == 1 ? reasons.single : null;
+  return reason == null ? what : '$what $reason';
+}
 
 /// Whether a message menu offers Download for [attachment] at all: never for a
 /// file retention removed, which no request can bring back.

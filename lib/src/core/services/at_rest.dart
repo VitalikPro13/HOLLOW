@@ -80,6 +80,10 @@ class AtRest {
   static Future<void> write(String path, Uint8List bytes) =>
       _write(path, bytes);
 
+  /// The length of a sealed file's content, less than the file's on disk.
+  static Future<int> plainLength(String path) async =>
+      (await ffi.atRestPlaintextLen(path: path)).toInt();
+
   /// Replaces the remove in tests.
   @visibleForTesting
   static Future<void> Function(String path)? debugRemove;
