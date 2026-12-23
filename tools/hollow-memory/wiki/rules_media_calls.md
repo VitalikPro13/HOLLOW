@@ -769,6 +769,22 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   hand one to the audio op queue), nothing matched = error, never a local track. Slider and deafen
   cover every audio receiver of a leg; a receiver opened later takes the wanted volume in onTrack.
   `remote_receiver_volume_test` guards all three native lookups.
+- EVERY description of a voice leg (local, remote, rollback) and every volume goes through its
+  `RemoteAudioGuard` (HOL-SEC-313): sound under a sender id the peer's description does not name plays
+  at the connection's default, full volume and undecrypted, so each audio section is silenced BEFORE
+  its sender is named and never raised without one. Never a bare `pc.setRemoteDescription`,
+  `pc.setLocalDescription`, `setRemoteReceiverVolume` or `pc.onTrack =` on such a leg (source guard),
+  never a volume above 0 for an unnamed section (the redirect hands its volume back too), never
+  `setVolume(0)` where the zero must have landed (`silenceReceivers` answers then), and never only
+  strip the `a=ssrc` lines (deafen works, the decryptor can miss the stream), and never match a received
+  voice by the track id in the peer's SDP (the guard gives each section its own; `withOurTrackIds`). A new lane that receives
+  audio takes a guard too. Wiki `services_voice_webrtc` "The audio guard",
+  `test/remote_audio_guard_test.dart`.
+- A received voice plays only while a decryptor sits on its receiver: sealed sound without one is loud
+  noise. Bind, drop and remake decryptors ONLY through `FrameCryptorService` (it tells the guard before
+  and after), never keep "is it open" in a flag of your own, and never pick a section because it is the
+  newest: `RemoteAudioGuard.voiceToOpen`. A new way to fail must reach `onUnopened`, or an honest voice
+  stays silent for good. `test/voice_opens_test.dart`, `test/sframe_voice_section_test.dart`.
 - The Windows entire-screen share's voice redirect names each voice by (connection, receiver)
   with its wanted volume (`startVoiceRedirect` in both services, `Helper.voiceRedirectStart`
   takes receivers), NEVER a track id or `MediaTrackForId` (HOL-SEC-191). Its sink taps PCM

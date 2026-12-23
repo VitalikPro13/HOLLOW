@@ -23,7 +23,7 @@ import 'mic_swap.dart';
 import 'overlay_mic.dart';
 import 'pending_ice_queue.dart';
 import 'sdp_sections.dart';
-import 'remote_track_volume.dart';
+import 'remote_audio_guard.dart';
 import 'voice_redirect_arm.dart';
 import 'video_quality_ladder.dart';
 
@@ -155,6 +155,9 @@ class VoiceService {
   @visibleForTesting
   FrameCryptorFactory? debugCryptorFactory;
 
+  @visibleForTesting
+  set debugFrameCryptor(FrameCryptorService fc) => _frameCryptor = fc;
+
   Timer? _vadTimer;
   final Map<String, double> _prevEnergy = {};
   bool _localSpeaking = false;
@@ -195,9 +198,35 @@ class VoiceService {
     if (localStream != null) _localStream = localStream;
     if (pc != null && peerId != null) {
       _activePeerId = peerId;
-      pc.onTrack = (event) => _onRemoteTrack(peerId, event);
+      _watchTracks(pc, peerId);
     }
   }
+
+  final Expando<RemoteAudioGuard> _audioGuards = Expando('audioGuard');
+
+  /// The call plays, and applies every description, through its connection's
+  /// one guard.
+  RemoteAudioGuard _audioGuard(RTCPeerConnection pc) => _audioGuards[pc] ??=
+      RemoteAudioGuard(pc,
+          volumeOf: (_) => _remoteVolume,
+          name: _activePeerId ?? '',
+          cryptors: () => _frameCryptor,
+          onUnopened: _onVoiceUnopened,
+          log: _log);
+
+  /// Into the same heal as a decryptor that fails. With no key the call's owner
+  /// puts it on again (`onSframeHealNeeded`).
+  void _onVoiceUnopened(bool keyed) {
+    if (keyed) unawaited(rebindSframeReceivers());
+    onSframeHealNeeded?.call();
+  }
+
+  @visibleForTesting
+  RemoteAudioGuard? get debugAudioGuard =>
+      _pc == null ? null : _audioGuard(_pc!);
+
+  void _watchTracks(RTCPeerConnection pc, String peerId) => pc.onTrack =
+      (event) => _audioGuard(pc).track(() => _onRemoteTrack(pc, peerId, event));
 
   /// Audio quality preset; controls Opus bitrate and stereo via SDP munging.
   int opusBitrate = 96000;     // default: 96 kbps (voice)
@@ -281,7 +310,7 @@ class VoiceService {
       _checkBuild(build);
       final mungedOffer = _mungeOpusParams(offer.sdp!);
       CallSetupTrace.markCurrent(CallSetupTrace.kSdp);
-      await _pc!.setLocalDescription(
+      await _audioGuard(_pc!).setLocal(
           RTCSessionDescription(mungedOffer, offer.type));
       _checkBuild(build);
       // Gathering starts here, not at createPeerConnection.
@@ -357,7 +386,7 @@ class VoiceService {
       // misses it. The callee's SFrame was then never re-asserted after a
       // recovery: silent in one direction, undecryptable in the other.
       _noteRemoteIceCredentials(sdp);
-      await _pc!.setRemoteDescription(RTCSessionDescription(sdp, 'offer'));
+      await _audioGuard(_pc!).setRemote(RTCSessionDescription(sdp, 'offer'));
       _checkBuild(build);
       _remoteDescriptionSet = true;
       await _flushPendingCandidates();
@@ -367,7 +396,7 @@ class VoiceService {
       _checkBuild(build);
       final mungedAnswer = _mungeOpusParams(answer.sdp!);
       CallSetupTrace.markCurrent(CallSetupTrace.kSdp);
-      await _pc!.setLocalDescription(
+      await _audioGuard(_pc!).setLocal(
           RTCSessionDescription(mungedAnswer, answer.type));
       _checkBuild(build);
       // Gathering starts here, not at createPeerConnection.
@@ -402,10 +431,11 @@ class VoiceService {
       _log('[HOLLOW-VOICE] createRenegotiationOffer: signaling state $ss — '
           'rolling back stale remote offer');
       try {
-        await _pc!.setRemoteDescription(RTCSessionDescription('', 'rollback'));
+        await _audioGuard(_pc!).setRemote(RTCSessionDescription('', 'rollback'));
       } catch (_) {
         try {
-          await _pc!.setLocalDescription(RTCSessionDescription('', 'rollback'));
+          await _audioGuard(_pc!)
+              .setLocal(RTCSessionDescription('', 'rollback'));
         } catch (e) {
           _log('[HOLLOW-VOICE] Rollback before offer failed: $e');
         }
@@ -422,7 +452,7 @@ class VoiceService {
     // default fmtp each time, and the peer's encoder follows what we ask.
     final offer =
         RTCSessionDescription(_mungeOpusParams(created.sdp!), created.type);
-    await _offerStep(pc, seq, pc.setLocalDescription(offer));
+    await _offerStep(pc, seq, _audioGuard(pc).setLocal(offer));
 
     _log('[HOLLOW-VOICE] Renegotiation offer created, SDP length=${offer.sdp?.length}');
     _dumpSdp('RENEG-OFFER-OUT', offer.sdp!);
@@ -450,7 +480,8 @@ class VoiceService {
         if (pc.signalingState ==
             RTCSignalingState.RTCSignalingStateHaveLocalOffer) {
           try {
-            await pc.setLocalDescription(RTCSessionDescription('', 'rollback'));
+            await _audioGuard(pc)
+                .setLocal(RTCSessionDescription('', 'rollback'));
           } catch (_) {}
         }
         if (!current()) return;
@@ -486,12 +517,12 @@ class VoiceService {
       final RTCSessionDescription answer;
       _applyingRemote[pc] = (_applyingRemote[pc] ?? 0) + 1;
       try {
-        await pc.setRemoteDescription(RTCSessionDescription(sdp, 'offer'));
+        await _audioGuard(pc).setRemote(RTCSessionDescription(sdp, 'offer'));
         _remoteDescriptionSet = true;
         final created = await pc.createAnswer();
         answer =
             RTCSessionDescription(_mungeOpusParams(created.sdp!), created.type);
-        await pc.setLocalDescription(answer);
+        await _audioGuard(pc).setLocal(answer);
       } finally {
         _applyingRemote[pc] = (_applyingRemote[pc] ?? 1) - 1;
       }
@@ -517,11 +548,12 @@ class VoiceService {
       // then rethrow so the caller's retry logic still sees the failure.
       _log('[HOLLOW-VOICE] Renegotiation answer failed: $e — rolling back to stable');
       try {
-        await _pc!.setLocalDescription(RTCSessionDescription('', 'rollback'));
+        await _audioGuard(_pc!).setLocal(RTCSessionDescription('', 'rollback'));
         _log('[HOLLOW-VOICE] Rollback via setLocalDescription succeeded');
       } catch (_) {
         try {
-          await _pc!.setRemoteDescription(RTCSessionDescription('', 'rollback'));
+          await _audioGuard(_pc!)
+              .setRemote(RTCSessionDescription('', 'rollback'));
           _log('[HOLLOW-VOICE] Rollback via setRemoteDescription succeeded');
         } catch (e2) {
           _log('[HOLLOW-VOICE] Rollback failed (PC may stay wedged): $e2');
@@ -652,7 +684,7 @@ class VoiceService {
     final pc = _pc!;
     _applyingRemote[pc] = (_applyingRemote[pc] ?? 0) + 1;
     try {
-      await pc.setRemoteDescription(RTCSessionDescription(sdp, 'answer'));
+      await _audioGuard(pc).setRemote(RTCSessionDescription(sdp, 'answer'));
     } finally {
       _applyingRemote[pc] = (_applyingRemote[pc] ?? 1) - 1;
     }
@@ -727,16 +759,9 @@ class VoiceService {
     _remoteVolume = volume;
     final pc = _pc;
     if (pc == null) return;
-    final receivers = await pc.getReceivers();
-    var found = 0, applied = 0;
-    for (final r in receivers) {
-      if (r.track?.kind == 'audio') {
-        found++;
-        if (await setRemoteReceiverVolume(volume, r)) applied++;
-      }
-    }
+    final ok = await _audioGuard(pc).refreshVolumes();
     _log('[HOLLOW-VOICE] Remote audio volume set to '
-        '${volume.toStringAsFixed(2)} on $applied/$found receiver(s)');
+        '${volume.toStringAsFixed(2)}${ok ? '' : ' (not on every voice)'}');
   }
 
   /// Moves the far side's voices to the Windows entire-screen share
@@ -746,14 +771,12 @@ class VoiceService {
     final pc = _pc;
     if (pc == null) return 0;
     final arm = _redirect.begin();
-    final receivers = [
-      for (final r in await pc.getReceivers())
-        if (r.track?.kind == 'audio') r,
-    ];
+    final guard = _audioGuard(pc);
+    final receivers = await guard.voices();
     // The volume is read after the last await, so a deafen that lands
     // later is the one native keeps.
     final pid = await Helper.voiceRedirectStart([
-      for (final r in receivers) (receiver: r, volume: _remoteVolume),
+      for (final r in receivers) (receiver: r, volume: guard.volumeNow(r)),
     ]);
     final held = _redirect.finish(arm, armed: pid != 0);
     // A call that ended meanwhile: the share's own disarm takes it back.
@@ -769,7 +792,7 @@ class VoiceService {
     final late = [for (final r in held) if (named.add(r.receiverId)) r];
     if (late.isNotEmpty) {
       await Helper.voiceRedirectStart([
-        for (final r in late) (receiver: r, volume: _remoteVolume),
+        for (final r in late) (receiver: r, volume: guard.volumeNow(r)),
       ]);
     }
     _log('[HOLLOW-VOICE] Voice redirect armed (${named.length} voice(s) at '
@@ -1595,6 +1618,7 @@ class VoiceService {
   }
 
   Future<void> _closePeerConnection(RTCPeerConnection pc) async {
+    _audioGuards[pc]?.close();
     try {
       await pc.close();
     } catch (e) {
@@ -1788,6 +1812,7 @@ class VoiceService {
         onSframeHealNeeded?.call();
       };
     }
+    _audioGuard(_pc!).attach();
     // rotateKey, not setSharedKey: it also updates the key index on existing
     // cryptors, so a re-keyed call never leaves one pointed at a stale index.
     await _frameCryptor!.rotateKey(0, key);
@@ -1805,12 +1830,10 @@ class VoiceService {
     }
 
     try {
-      final receivers = await _pc!.getReceivers();
-      for (final receiver in receivers) {
-        if (receiver.track?.kind == 'audio') {
-          await _frameCryptor!.enableForReceiver(peerId, receiver);
-          break;
-        }
+      final voice = await _audioGuard(_pc!)
+          .voiceToOpen(_frameCryptor!.boundReceiver(peerId));
+      if (voice != null) {
+        await _frameCryptor!.enableForReceiver(peerId, voice);
       }
     } catch (e) {
       _log('[HOLLOW-VOICE] Failed to enable SFrame receiver: $e');
@@ -1885,26 +1908,23 @@ class VoiceService {
         }
       }
 
-      // The NEWEST audio receiver: transceivers are in creation order, and
-      // dead ones from earlier switches come first.
-      RTCRtpReceiver? inbound;
       final receivers = await _pc?.getReceivers() ?? const <RTCRtpReceiver>[];
-      for (final r in receivers) {
-        if (r.track?.kind == 'audio') inbound = r;
-      }
+      final pc = _pc;
+      final inbound = pc == null
+          ? null
+          : await _audioGuard(pc).voiceToOpen(fc.boundReceiver(peerId));
 
       // WHICH objects we bound to, not just that we bound: a re-assert that
       // reports success and still decrypts to noise is almost always bound
       // to a stale transceiver, and without the ids that is unanswerable
-      // from a log. More than one live audio receiver means the "newest
-      // wins" rule above is picking between real candidates.
+      // from a log.
       final audioSenders =
           senders.where((x) => x.track?.kind == 'audio').length;
       final audioReceivers =
           receivers.where((x) => x.track?.kind == 'audio').length;
       _log('[HOLLOW-VOICE] SFrame re-assert targets: '
           'senders=$audioSenders receivers=$audioReceivers '
-          'sendTrack=${outbound?.track?.id} recvTrack=${inbound?.track?.id} '
+          'sendTrack=${outbound?.track?.id} recv=${inbound?.receiverId} '
           'recvMuted=${inbound?.track?.muted}');
 
       // One atomic ladder, not five separate mutations: the heal ping and a
@@ -1914,10 +1934,7 @@ class VoiceService {
       for (final sender in senders) {
         if (sender.track?.kind == 'video') camOut = sender;
       }
-      RTCRtpReceiver? camIn;
-      for (final r in receivers) {
-        if (r.track?.kind == 'video') camIn = r;
-      }
+      final camIn = pc == null ? null : await _cameraToOpen(pc);
       if (camOut != null || camIn != null) {
         await fc.reassert(
             peerId: peerId, sender: camOut, receiver: camIn, kind: 'video');
@@ -1953,8 +1970,16 @@ class VoiceService {
     }
   }
 
-  /// Puts the camera decryptor on [receiver], else on the NEWEST video
-  /// receiver; [fresh] re-creates it on a binding that may be wedged.
+  /// The camera receiver a decryptor belongs on: the one the peer sends on,
+  /// else, with a negotiation still under way, the newest.
+  Future<RTCRtpReceiver?> _cameraToOpen(RTCPeerConnection pc) async =>
+      await videoReceiverInUse(pc) ??
+      (await pc.getReceivers())
+          .where((r) => r.track?.kind == 'video')
+          .lastOrNull;
+
+  /// Puts the camera decryptor on [receiver], else on the video receiver the
+  /// peer sends on; [fresh] re-creates it on a binding that may be wedged.
   Future<void> _bindSframeVideoReceiver(RTCRtpReceiver? receiver,
       {bool fresh = false}) async {
     final peerId = _activePeerId;
@@ -1962,12 +1987,7 @@ class VoiceService {
     final pc = _pc;
     if (peerId == null || fc == null || pc == null || !fc.isEnabled) return;
     try {
-      var target = receiver;
-      if (target == null) {
-        for (final r in await pc.getReceivers()) {
-          if (r.track?.kind == 'video') target = r;
-        }
-      }
+      final target = receiver ?? await _cameraToOpen(pc);
       if (target == null) return;
       if (fresh) await fc.disableReceiver(peerId, kind: 'video');
       await fc.rebindReceiver(peerId, target, kind: 'video');
@@ -1983,19 +2003,15 @@ class VoiceService {
     final fc = _frameCryptor;
     if (fc == null || !fc.isEnabled) return;
     try {
-      await fc.disableReceiver(peerId);
-      var target = receiver;
-      if (target == null) {
-        // Fallback: the NEWEST audio receiver (transceivers are in creation
-        // order, and dead ones from prior switches come first).
-        final receivers = await _pc?.getReceivers() ?? const <RTCRtpReceiver>[];
-        for (final r in receivers) {
-          if (r.track?.kind == 'audio') target = r;
-        }
-      }
+      final pc = _pc;
+      if (pc == null) return;
+      final target = receiver ??
+          await _audioGuard(pc).voiceToOpen(fc.boundReceiver(peerId));
       if (target == null) return;
-      await fc.enableForReceiver(peerId, target);
-      _log('[HOLLOW-VOICE] SFrame receiver re-bound to new audio track');
+      final bind = await fc.rebindReceiver(peerId, target,
+          kind: 'audio', fresh: true);
+      _log('[HOLLOW-VOICE] SFrame receiver re-bound to ${target.receiverId} '
+          '(${bind.name})');
     } catch (e) {
       _log('[HOLLOW-VOICE] SFrame receiver rebind failed: $e');
     }
@@ -2011,6 +2027,7 @@ class VoiceService {
     _remoteIceUfrag = null;
     _lastSframeHeal = null;
     if (_pc != null) {
+      _audioGuards[_pc!]?.close();
       await _pc!.close();
       await _pc!.dispose();
       _pc = null;
@@ -2029,10 +2046,10 @@ class VoiceService {
     }
     _pc = pc;
 
-    pc.onIceCandidate =
-        (candidate) => _sendLocalIceCandidate(peerId, callId, candidate);
+    pc.onIceCandidate = (candidate) => _audioGuard(pc)
+        .candidate(() => _sendLocalIceCandidate(peerId, callId, candidate));
 
-    pc.onTrack = (event) => _onRemoteTrack(peerId, event);
+    _watchTracks(pc, peerId);
 
     pc.onIceConnectionState = (iceState) {
       _log('[HOLLOW-VOICE] ICE connection state: $iceState');
@@ -2101,7 +2118,8 @@ class VoiceService {
   }
 
   /// Body of pc.onTrack — audio auto-plays, video needs a renderer.
-  void _onRemoteTrack(String peerId, RTCTrackEvent event) {
+  void _onRemoteTrack(
+      RTCPeerConnection pc, String peerId, RTCTrackEvent event) {
     _log('[HOLLOW-VOICE] Remote track: ${event.track.kind} '
         'id=${event.track.id} streams=${event.streams.length}');
 
@@ -2115,17 +2133,13 @@ class VoiceService {
       // rebind the fresh track plays as ciphertext. No-op before the key
       // exchange.
       unawaited(_rebindSframeAudioReceiver(event.receiver));
-      // A receiver starts at full volume: one the far side opens while we
-      // are deafened or have turned it down must not play through.
       final receiver = event.receiver;
-      if (receiver != null && _remoteVolume != 1.0) {
-        unawaited(setRemoteReceiverVolume(_remoteVolume, receiver));
-      }
       // During an entire-screen share a new voice would otherwise play from
       // hollow.exe straight into the shared audio.
       if (receiver != null && _redirect.admit(receiver)) {
-        unawaited(Helper.voiceRedirectStart(
-            [(receiver: receiver, volume: _remoteVolume)]));
+        unawaited(Helper.voiceRedirectStart([
+          (receiver: receiver, volume: _audioGuard(pc).volumeNow(receiver)),
+        ]));
       }
     }
   }
@@ -2136,14 +2150,25 @@ class VoiceService {
   void _onConnectionStateChanged(RTCPeerConnection pc, String peerId,
       RTCPeerConnectionState state) {
     _log('[HOLLOW-VOICE] Connection state: $state');
+    // One a rebuild replaced reports its own `closed`, which is not the call's.
+    if (!identical(_pc, pc)) return;
     if (state == RTCPeerConnectionState.RTCPeerConnectionStateConnected) {
       // Mark BEFORE the callback: the provider finishes the trace there.
       CallSetupTrace.markCurrent(CallSetupTrace.kConnected);
       onConnected?.call(peerId);
+      unawaited(_restoreVolume(pc));
       _logIceRoute(pc, peerId);
     }
     if (_tearingDown) return;
     onTransportState?.call(state);
+  }
+
+  /// A voice that did not take its volume with its description takes it now,
+  /// or a moment later.
+  Future<void> _restoreVolume(RTCPeerConnection pc) async {
+    if (await _audioGuard(pc).refreshVolumes()) return;
+    await Future<void>.delayed(const Duration(milliseconds: 800));
+    if (identical(_pc, pc)) await _audioGuard(pc).refreshVolumes();
   }
 
   /// Restarts ICE on the live call, so the next renegotiation offer carries

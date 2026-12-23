@@ -1031,6 +1031,29 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
         }
         break;
       }
+      case "silenceReceivers": {
+        // Hollow fork: volume 0 on whole audio sections, landed before the
+        // answer (see PeerConnectionObserver.silenceReceivers).
+        String peerConnectionId = call.argument("peerConnectionId");
+        List<String> mids = call.argument("mids");
+        PeerConnectionObserver pco =
+            peerConnectionId == null ? null : mPeerConnectionObservers.get(peerConnectionId);
+        if (pco == null || mids == null) {
+          resultError("silenceReceivers", "audio section not found", result);
+          break;
+        }
+        // Behind every volume still queued, else a raise asked for earlier
+        // lands after the silence; then back here, where the lookup is safe.
+        runAudioTrackOp("silenceReceivers", () ->
+            new Handler(Looper.getMainLooper()).post(() -> {
+              if (pco.silenceReceivers(mids)) {
+                result.success(null);
+              } else {
+                resultError("silenceReceivers", "audio section not found", result);
+              }
+            }));
+        break;
+      }
       case "setVoiceChain": {
         // Hollow fork: the whole voice chain's settings (one versioned JSON)
         // for the capture post-processor; sent at every capture start and on

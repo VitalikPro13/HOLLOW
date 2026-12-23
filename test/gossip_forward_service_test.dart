@@ -4,7 +4,6 @@ import 'dart:convert';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
-import 'package:hollow/src/core/services/frame_cryptor_service.dart';
 import 'package:hollow/src/core/services/gossip_forward.dart';
 import 'package:hollow/src/core/services/local_meter_loopback.dart';
 import 'package:hollow/src/core/services/overlay_mic.dart';
@@ -61,6 +60,19 @@ class _Native {
   int _made = 0;
   final sinks = <String, MockStreamHandlerEventSink>{};
   final received = <String, List<String>>{};
+
+  /// The peer's description of [pc], as our leg's guard takes it.
+  late Future<void>? Function(String pc, String sdp) describe;
+
+  /// The section a received track sits on, where a test cares.
+  final mids = <String, String>{};
+  String midOf(String track) => mids[track] ?? 'm-$track';
+
+  /// One audio section per voice received on [pc], as the peer offers it.
+  List<String> _receivedSections(String pc, String direction) => [
+        for (final t in received[pc] ?? const <String>[])
+          ...['m=audio 9 UDP/TLS/RTP/SAVPF 111', 'a=mid:${midOf(t)}', 'a=$direction'],
+      ];
   final volumes = <(String, double)>[];
 
   /// Every volume call as the native side receives it: connection, receiver.
@@ -142,8 +154,10 @@ class _Native {
             for (final (track, stream) in sent[pc] ?? const <(String, String)>[])
               ...[
                 'm=audio 9 UDP/TLS/RTP/SAVPF 111',
+                'a=mid:s-$track',
                 'a=msid:$stream ${senderOf[track]}'
               ],
+            ..._receivedSections(pc!, 'recvonly'),
           ];
           return {'sdp': '${lines.join('\r\n')}\r\n', 'type': 'offer'};
         case 'getReceivers':
@@ -191,6 +205,23 @@ class _Native {
         case 'getTransceivers':
           return {
             'transceivers': [
+              for (final t in received[pc] ?? const <String>[])
+                {
+                  'transceiverId': 'm-$t',
+                  'direction': 'recvonly',
+                  'mid': midOf(t),
+                  'sender': {
+                    'senderId': 'us-$t',
+                    'track': {},
+                    'rtpParameters': _params(),
+                    'ownsTrack': false,
+                  },
+                  'receiver': {
+                    'receiverId': 'r-$t',
+                    'track': _track(t),
+                    'rtpParameters': _params(),
+                  },
+                },
               if (stoppedFirst)
                 {
                   'transceiverId': 'stopped-$pc',
@@ -276,7 +307,9 @@ class _Native {
 
   /// [pc] receives a speaker's voice straight from it.
   void voiceArrives(String pc, String track, String stream) {
-    (received[pc] ??= []).add(track);
+    if (!(received[pc] ??= []).contains(track)) received[pc]!.add(track);
+    final sdp = ['v=0', ..._receivedSections(pc, 'sendonly')];
+    unawaited(describe(pc, sdp.map((l) => '$l\r\n').join()));
     sinks[pc]!.success({
         'event': 'onTrack',
         'streams': [
@@ -320,17 +353,21 @@ void main() {
     );
     await s.startAudio('srv', 'vc');
     cryptors = FakeFrameCryptorFactory();
-    s.frameCryptor = FrameCryptorService(factory: cryptors);
+    // Several voices on one leg: these tests are about how loud each plays.
+    s.frameCryptor = OpensEveryVoice(factory: cryptors);
     await s.frameCryptor!.init(sharedKey: true);
     await s.setSframeKey(1, Uint8List(32));
     return s;
   }
+
+  final peerOf = <String, String>{};
 
   /// Opens our leg to [peer] and returns its native PC id.
   Future<String> leg(String peer) async {
     await svc.connectToPeer(peer);
     await pumpEventQueue();
     final pc = native.pcs.last;
+    peerOf[pc] = peer;
     native.stable(pc);
     native.connected(pc);
     await pumpEventQueue();
@@ -352,6 +389,10 @@ void main() {
   setUp(() {
     _signals.clear();
     native = _Native()..install();
+    peerOf.clear();
+    native.describe = (pc, sdp) => svc
+        .debugAudioGuard(peerOf[pc]!)
+        ?.setRemote(RTCSessionDescription(sdp, 'offer'));
     debugOverlayMic = overlayMicOn(FakeMic([]));
     // The forwarding paths stay tested for the day a viable transport flips
     // the flag back on.
@@ -716,6 +757,34 @@ void main() {
         reason: "D's forwarded voice took A's volume");
   });
 
+  test('a forward stays one through a later description of its leg', () async {
+    final (toA, _) = await askForD();
+    // The guard gives each section a track id of its own; the forwarder's SDP
+    // goes on naming the one it wrote.
+    const sdp = 'v=0\r\n'
+        'm=audio 9 X 1\r\na=mid:m-t-a\r\na=sendonly\r\n'
+        'm=audio 9 X 1\r\na=mid:9\r\na=sendonly\r\n'
+        'a=msid:$kForwardStreamPrefix$_d t-d\r\n';
+    final ours = forwardedTracksIn(
+            svc.debugAudioGuard(_a)!.withOurTrackIds(sdp))
+        .keys
+        .single;
+    expect(ours, isNot('t-d'));
+    native.mids[ours] = '9';
+    native.voiceArrives(toA, ours, '$kForwardStreamPrefix$_d');
+    await settle();
+    // This native answers no offer; the description itself goes in.
+    await svc
+        .handleSignal(_a, 'reneg_offer', jsonEncode({'sdp': sdp}), 'srv', 'vc')
+        .catchError((_) {});
+    await settle();
+    native.volumes.clear();
+    await svc.setRemoteVolume(_a, 0.0);
+    expect(native.volumes, contains(('t-a', 0.0)));
+    expect(native.volumes, isNot(contains((ours, 0.0))),
+        reason: "D's forwarded voice took A's volume after a re-offer");
+  });
+
   test('with forwarding on a forward of a member we hear on our own leg is its own voice',
       () async {
     final (toA, _) = await askForD();
@@ -885,7 +954,8 @@ void main() {
       native.volumes.clear();
       native.voiceArrives(toA, 't-a-new', 's-a-new');
       await settle();
-      expect(native.volumes, contains(('t-a-new', 0.0)),
+      expect(native.calls, contains('silenceReceivers:$toA'));
+      expect(native.volumes.where((v) => v.$2 != 0.0), isEmpty,
           reason: 'a new audio section from A played through deafen');
     });
 
@@ -986,10 +1056,13 @@ void main() {
       await svc.setRemoteVolume(_a, 0.25);
       await svc.startVoiceRedirect();
       native.redirected.clear();
+      native.volumeCalls.clear();
       native.voiceArrives(toA, 't-a3', 's-a3');
       await settle();
-      expect(native.redirected, [(toA, 'r-t-a3', 0.25)],
+      expect([for (final r in native.redirected) (r.$1, r.$2)],
+          [(toA, 'r-t-a3')],
           reason: 'a new voice played from hollow.exe into the shared screen');
+      expect(native.volumeCalls, contains((toA, 'r-t-a3', 0.25)));
     });
 
     test('a voice that arrives while the redirect arms joins it', () async {

@@ -238,6 +238,12 @@ class Helper {
           double volume, RTCRtpReceiver receiver) =>
       NativeAudioManagement.setReceiverVolume(volume, receiver);
 
+  /// Volume 0 on whole audio sections, answered once it has landed (Hollow
+  /// fork addition); see [NativeAudioManagement.silenceReceivers].
+  static Future<void> silenceReceivers(
+          RTCPeerConnection peerConnection, Iterable<String> mids) =>
+      NativeAudioManagement.silenceReceivers(peerConnection, mids);
+
   /// The voice chain's settings JSON (Hollow fork addition); see
   /// [NativeAudioManagement.setVoiceChain]. Send at every capture start and
   /// on every change. False when Rust could not parse it. Process-global,

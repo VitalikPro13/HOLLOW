@@ -19,7 +19,7 @@ import 'package:hollow/src/core/services/link_resilience.dart';
 import 'package:hollow/src/core/services/link_watchdog.dart';
 import 'package:hollow/src/core/services/video_quality_ladder.dart';
 import 'package:hollow/src/core/services/video_receiver_in_use.dart';
-import 'package:hollow/src/core/services/remote_track_volume.dart';
+import 'package:hollow/src/core/services/remote_audio_guard.dart';
 import 'package:hollow/src/core/services/local_meter_loopback.dart';
 import 'package:hollow/src/core/services/call_delay.dart';
 import 'package:hollow/src/core/services/local_speaking_detector.dart';
@@ -201,10 +201,15 @@ class VoiceChannelService {
       !_linkWatch.containsKey(origin);
 
   /// The forwards [sdp] from [peerId] declares that we take as forwards.
-  Map<String, String> _forwardsIn(String peerId, String sdp) => {
-        for (final e in forwardedTracksIn(sdp).entries)
-          if (_acceptsForward(peerId, e.value)) e.key: e.value,
-      };
+  Map<String, String> _forwardsIn(String peerId, String sdp) {
+    final pc = _peerConnections[peerId];
+    if (!gossipForwardingEnabled || pc == null) return {};
+    final named = _audioGuard(peerId, pc).withOurTrackIds(sdp);
+    return {
+      for (final e in forwardedTracksIn(named).entries)
+        if (_acceptsForward(peerId, e.value)) e.key: e.value,
+    };
+  }
 
   /// What [sdp] must say before it goes to [peerId]: forwarded tracks under
   /// their origin's stream id. The SDP names a sender by its sender id, which
@@ -605,7 +610,7 @@ class VoiceChannelService {
 
       final offer = await pc.createOffer();
       final mungedSdp = _mungeOpusParams(offer.sdp!);
-      await pc.setLocalDescription(
+      await _audioGuard(peerId, pc).setLocal(
           RTCSessionDescription(mungedSdp, offer.type));
 
       final payload = jsonEncode({'sdp': _forPeer(peerId, mungedSdp)});
@@ -690,7 +695,8 @@ class VoiceChannelService {
       await _enableSframeSender(peerId, pc);
 
       _noteRemoteSdp(peerId, sdp);
-      await pc.setRemoteDescription(RTCSessionDescription(sdp, 'offer'));
+      await _audioGuard(peerId, pc)
+          .setRemote(RTCSessionDescription(sdp, 'offer'));
       _remoteDescSet[peerId] = true;
       // A fresh leg: nothing a forced rebuild waited for is left to fix.
       _forcedRebuildRetry.remove(peerId)?.cancel();
@@ -698,7 +704,7 @@ class VoiceChannelService {
 
       final answer = await pc.createAnswer();
       final mungedSdp = _mungeOpusParams(answer.sdp!);
-      await pc.setLocalDescription(
+      await _audioGuard(peerId, pc).setLocal(
           RTCSessionDescription(mungedSdp, answer.type));
 
       final answerPayload = jsonEncode({'sdp': _forPeer(peerId, mungedSdp)});
@@ -724,7 +730,8 @@ class VoiceChannelService {
       // setRemoteDescription on an unsupported-codec SDP is a classic throw
       // point; dispose the stranded PC before propagating.
       _vcLog('[HOLLOW-VC] _handleSdpOffer($peerId) failed, closing PC: $e');
-      await closePeer(peerId);
+      // A newer offer may have replaced this leg while it was described.
+      if (identical(_peerConnections[peerId], pc)) await closePeer(peerId);
       rethrow;
     }
   }
@@ -751,7 +758,7 @@ class VoiceChannelService {
 
     _vcLog('[HOLLOW-VC] Received SDP answer from $peerId');
     _noteRemoteSdp(peerId, sdp);
-    await _applyRemote(pc, sdp, 'answer');
+    await _applyRemote(peerId, pc, sdp, 'answer');
     _remoteDescSet[peerId] = true;
     // A fresh leg: nothing a forced rebuild waited for is left to fix.
     _forcedRebuildRetry.remove(peerId)?.cancel();
@@ -857,6 +864,7 @@ class VoiceChannelService {
     if (pc != null) {
       unawaited(_reconcileAloneMeter());
       _vcLog('[HOLLOW-VC] Closing connection to $peerId');
+      _audioGuards[pc]?.close();
       await pc.close();
       await pc.dispose();
     }
@@ -925,19 +933,10 @@ class VoiceChannelService {
       String peerId, RTCPeerConnection pc, RTCRtpReceiver? receiver) async {
     if (frameCryptor == null || !frameCryptor!.isEnabled) return;
     try {
-      await frameCryptor!.disableReceiver(peerId);
-      var target = receiver;
-      if (target == null) {
-        // Fallback: the NEWEST audio receiver (dead ones come first).
-        final receivers = await pc.getReceivers();
-        for (final r in receivers) {
-          if (r.track?.kind == 'audio' && !_isFwdReceiver(peerId, r)) {
-            target = r;
-          }
-        }
-      }
+      final target = receiver ?? await _voiceToOpen(peerId, pc);
       if (target == null) return;
-      await frameCryptor!.enableForReceiver(peerId, target);
+      await frameCryptor!
+          .rebindReceiver(peerId, target, kind: 'audio', fresh: true);
       await frameCryptor!
           .setKeyIndexForPeer(peerId, frameCryptor!.currentKeyIndex);
       _vcLog('[HOLLOW-VC] SFrame receiver re-bound for $peerId');
@@ -946,20 +945,16 @@ class VoiceChannelService {
     }
   }
 
+  /// [peerId]'s own voice among the leg's receivers, never one it forwards.
+  Future<RTCRtpReceiver?> _voiceToOpen(String peerId, RTCPeerConnection pc) =>
+      _audioGuard(peerId, pc).voiceToOpen(frameCryptor?.boundReceiver(peerId),
+          skip: (r) => _isFwdReceiver(peerId, r));
+
   /// Enable SFrame receiver decryption on incoming audio tracks from a peer.
   Future<void> _enableSframeReceiver(String peerId, RTCPeerConnection pc) async {
     if (frameCryptor == null || !frameCryptor!.isEnabled) return;
     try {
-      final receivers = await pc.getReceivers();
-      // NEWEST audio receiver wins: mid-call mic switches leave dead
-      // transceivers earlier in the list.
-      RTCRtpReceiver? target;
-      for (final receiver in receivers) {
-        if (receiver.track?.kind == 'audio' &&
-            !_isFwdReceiver(peerId, receiver)) {
-          target = receiver;
-        }
-      }
+      final target = await _voiceToOpen(peerId, pc);
       if (target != null) {
         await frameCryptor!.enableForReceiver(peerId, target);
       }
@@ -1225,9 +1220,6 @@ class VoiceChannelService {
     _forcedRebuilds.clear();
     _cameraRebuilds.clear();
     _micHeals.clear();
-    _peerVolumes.clear();
-    _isDeafened = false;
-
     // Stop camera stream directly (no renegotiation — we're closing everything).
     if (_localVideoStream != null) {
       for (final track in _localVideoStream!.getTracks()) {
@@ -1241,6 +1233,9 @@ class VoiceChannelService {
     for (final peerId in _peerConnections.keys.toList()) {
       await closePeer(peerId);
     }
+    // After the legs: one still open would be raised on the way out.
+    _peerVolumes.clear();
+    _isDeafened = false;
     if (_localAudioStream != null) {
       for (final track in _localAudioStream!.getTracks()) {
         await track.stop();
@@ -1324,30 +1319,11 @@ class VoiceChannelService {
   /// leaving some voices playing while others go quiet.
   Future<void> setDeafened(bool deafened) async {
     _isDeafened = deafened;
-    for (final entry in _peerConnections.entries.toList()) {
-      // Un-deafening restores the volume the user chose for THAT member, not
-      // a flat 1.0: a peer they had turned down would come back at full
-      // volume, which reads as the slider forgetting itself.
-      final volume = deafened ? 0.0 : (_peerVolumes[entry.key] ?? 1.0);
-      try {
-        final receivers = await entry.value.getReceivers();
-        var found = 0, applied = 0;
-        for (final r in receivers) {
-          if (r.track?.kind == 'audio') {
-            final silent =
-                _fwdSilent[entry.key]?.contains(r.track!.id) ?? false;
-            found++;
-            if (await setRemoteReceiverVolume(silent ? 0.0 : volume, r)) {
-              applied++;
-            }
-          }
-        }
-        _vcLog('[HOLLOW-VC] Volume ${volume.toStringAsFixed(2)} (deafen '
-            '$deafened) on $applied/$found receiver(s) of ${entry.key}');
-      } catch (e) {
-        _vcLog('[HOLLOW-VC] Deafen skipped for ${entry.key}: $e');
-      }
-    }
+    // Side by side: a leg slow to answer holds up nobody else's silence.
+    await Future.wait([
+      for (final peerId in _peerConnections.keys.toList())
+        _refreshVolume(peerId, 'deafen $deafened'),
+    ]);
   }
 
   /// Applies new voice chain settings live. When the chain's noise
@@ -1437,30 +1413,60 @@ class VoiceChannelService {
   Future<void> setRemoteVolume(String peerId, double volume) async {
     _peerVolumes[peerId] = volume;
     if (_isDeafened) return;
-    await _applyRemoteVolume(peerId, volume);
+    await _refreshVolume(peerId, 'slider');
   }
 
   /// The volume [peerId]'s own voices play at right now.
   double _wantedVolume(String peerId) =>
       _isDeafened ? 0.0 : (_peerVolumes[peerId] ?? 1.0);
 
-  /// Applies a playback volume WITHOUT recording it as the user's choice:
-  /// the deafen restore passes 0.0 through here, and remembering that would
-  /// erase the per-peer volume it is meant to protect. Covers EVERY audio
-  /// receiver of the leg but forwards: the peer decides how many it opens.
-  Future<void> _applyRemoteVolume(String peerId, double volume) async {
+  final Expando<RemoteAudioGuard> _audioGuards = Expando('audioGuard');
+
+  /// A leg plays, and applies every description, through its connection's one
+  /// guard.
+  RemoteAudioGuard _audioGuard(String peerId, RTCPeerConnection pc) =>
+      _audioGuards[pc] ??= RemoteAudioGuard(pc,
+          volumeOf: (r) => _receiverVolume(peerId, r),
+          name: peerId,
+          cryptors: () => frameCryptor,
+          kindOf: (r) {
+            final origin = _fwdIn[peerId]?[r.track?.id];
+            return origin == null ? 'audio' : forwardCryptorKind(origin);
+          },
+          onUnopened: (keyed) => _onVoiceUnopened(peerId, keyed),
+          log: _vcLog);
+
+  /// A voice waits for a room key that has not come.
+  void Function()? onVoiceKeyless;
+
+  /// Into the same ladder as a decryptor that fails; it is also made again on
+  /// every beat, since the ladder gives up on a peer in the end.
+  void _onVoiceUnopened(String peerId, bool keyed) {
     final pc = _peerConnections[peerId];
     if (pc == null) return;
-    final receivers = await pc.getReceivers();
-    var found = 0, applied = 0;
-    for (final r in receivers) {
-      if (r.track?.kind == 'audio' && !_isFwdReceiver(peerId, r)) {
-        found++;
-        if (await setRemoteReceiverVolume(volume, r)) applied++;
-      }
+    if (!keyed) {
+      onVoiceKeyless?.call();
+      return;
     }
-    _vcLog('[HOLLOW-VC] Volume ${volume.toStringAsFixed(2)} on '
-        '$applied/$found receiver(s) of $peerId');
+    unawaited(_rebindSframeReceiver(peerId, pc, null));
+    frameCryptor?.onCryptorStateChanged?.call(
+        peerId, 'audio', true, FrameCryptorState.FrameCryptorStateInternalError);
+  }
+
+  @visibleForTesting
+  RemoteAudioGuard? debugAudioGuard(String peerId) {
+    final pc = _peerConnections[peerId];
+    return pc == null ? null : _audioGuard(peerId, pc);
+  }
+
+  /// Brings every voice of [peerId]'s leg to the volume it should play at.
+  Future<bool> _refreshVolume(String peerId, String why) async {
+    final pc = _peerConnections[peerId];
+    if (pc == null) return true;
+    final ok = await _audioGuard(peerId, pc).refreshVolumes();
+    _vcLog('[HOLLOW-VC] Volume ${_wantedVolume(peerId).toStringAsFixed(2)} '
+        'for $peerId ($why)${ok ? '' : ', not on every voice'}');
+    return ok;
   }
 
   /// The volume one received voice of [peerId]'s leg plays at right now.
@@ -1469,6 +1475,12 @@ class VoiceChannelService {
     if (!_isFwdReceiver(peerId, r)) return _wantedVolume(peerId);
     final silent = _fwdSilent[peerId]?.contains(r.track?.id) ?? false;
     return silent || _isDeafened ? 0.0 : 1.0;
+  }
+
+  /// [_receiverVolume], or 0 for a voice whose sender its leg does not name.
+  double _volumeNow(String peerId, RTCRtpReceiver r) {
+    final pc = _peerConnections[peerId];
+    return pc == null ? 0.0 : _audioGuard(peerId, pc).volumeNow(r);
   }
 
   /// Moves every received voice to the Windows entire-screen share redirect
@@ -1480,8 +1492,8 @@ class VoiceChannelService {
     final voices = <(String, RTCRtpReceiver)>[];
     for (final entry in _peerConnections.entries.toList()) {
       try {
-        for (final r in await entry.value.getReceivers()) {
-          if (r.track?.kind == 'audio') voices.add((entry.key, r));
+        for (final r in await _audioGuard(entry.key, entry.value).voices()) {
+          voices.add((entry.key, r));
         }
       } catch (e) {
         _vcLog('[HOLLOW-VC] Voice redirect skipped ${entry.key}: $e');
@@ -1491,7 +1503,7 @@ class VoiceChannelService {
     // lands later is the one native keeps.
     final pid = await Helper.voiceRedirectStart([
       for (final (peerId, r) in voices)
-        (receiver: r, volume: _receiverVolume(peerId, r)),
+        (receiver: r, volume: _volumeNow(peerId, r)),
     ]);
     final held = _redirect.finish(arm, armed: pid != 0);
     // A session that closed meanwhile: the share's own disarm takes it back.
@@ -1511,12 +1523,12 @@ class VoiceChannelService {
     if (late.isNotEmpty) {
       await Helper.voiceRedirectStart([
         for (final (peerId, r) in late)
-          (receiver: r, volume: _receiverVolume(peerId, r)),
+          (receiver: r, volume: _volumeNow(peerId, r)),
       ]);
     }
     final volumes = [
       for (final (peerId, r) in [...voices, ...late])
-        _receiverVolume(peerId, r).toStringAsFixed(2),
+        _volumeNow(peerId, r).toStringAsFixed(2),
     ];
     _vcLog('[HOLLOW-VC] Voice redirect armed (${volumes.length} voice(s) at '
         'volumes ${volumes.join(',')})');
@@ -1529,22 +1541,10 @@ class VoiceChannelService {
   Future<void> stopVoiceRedirect() async {
     _redirect.reset();
     await Helper.voiceRedirectStop();
-    final restored = <String>[];
-    for (final entry in _peerConnections.entries.toList()) {
-      try {
-        for (final r in await entry.value.getReceivers()) {
-          if (r.track?.kind == 'audio') {
-            final volume = _receiverVolume(entry.key, r);
-            await setRemoteReceiverVolume(volume, r);
-            restored.add(volume.toStringAsFixed(2));
-          }
-        }
-      } catch (e) {
-        _vcLog('[HOLLOW-VC] Volume restore skipped for ${entry.key}: $e');
-      }
-    }
-    _vcLog('[HOLLOW-VC] Voice redirect stopped (${restored.length} voice(s) '
-        'back at volumes ${restored.join(',')})');
+    final legs = _peerConnections.keys.toList();
+    await Future.wait(
+        [for (final peerId in legs) _refreshVolume(peerId, 'share ended')]);
+    _vcLog('[HOLLOW-VC] Voice redirect stopped (${legs.length} leg(s) back)');
   }
 
   /// A voice that arrives during an entire-screen share would otherwise play
@@ -1552,7 +1552,7 @@ class VoiceChannelService {
   void _redirectNewVoice(String peerId, RTCRtpReceiver? receiver) {
     if (receiver == null || !_redirect.admit((peerId, receiver))) return;
     unawaited(Helper.voiceRedirectStart(
-        [(receiver: receiver, volume: _receiverVolume(peerId, receiver))]));
+        [(receiver: receiver, volume: _volumeNow(peerId, receiver))]));
   }
 
   // Camera (video) controls
@@ -2109,7 +2109,8 @@ class VoiceChannelService {
       final offer = await _offerStep(peerId, pc, seq, creating);
       final mungedSdp = _mungeOpusParams(offer.sdp!);
       await _offerStep(peerId, pc, seq,
-          pc.setLocalDescription(RTCSessionDescription(mungedSdp, offer.type)));
+          _audioGuard(peerId, pc)
+              .setLocal(RTCSessionDescription(mungedSdp, offer.type)));
       _renegOut[pc] = true;
 
       // `ice_restart` tells the answerer this re-offer carries no media
@@ -2150,7 +2151,8 @@ class VoiceChannelService {
         if (pc.signalingState ==
             RTCSignalingState.RTCSignalingStateHaveLocalOffer) {
           try {
-            await pc.setLocalDescription(RTCSessionDescription(null, 'rollback'));
+            await _audioGuard(peerId, pc)
+                .setLocal(RTCSessionDescription(null, 'rollback'));
           } catch (_) {}
         }
         if (!current()) return;
@@ -2207,7 +2209,8 @@ class VoiceChannelService {
       }
       // They win — rollback our offer.
       _vcLog('[HOLLOW-VC] Reneg glare: they win ($peerId < $localPeerId), rolling back');
-      await pc.setLocalDescription(RTCSessionDescription(null, 'rollback'));
+      await _audioGuard(peerId, pc)
+          .setLocal(RTCSessionDescription(null, 'rollback'));
     }
 
     _vcLog('[HOLLOW-VC] Received renegotiation offer from $peerId');
@@ -2215,11 +2218,13 @@ class VoiceChannelService {
     final String mungedSdp;
     _applyingRemote[pc] = (_applyingRemote[pc] ?? 0) + 1;
     try {
-      await pc.setRemoteDescription(RTCSessionDescription(sdp, 'offer'));
+      await _audioGuard(peerId, pc)
+          .setRemote(RTCSessionDescription(sdp, 'offer'));
       _forcedRebuildRetry.remove(peerId)?.cancel();
       final answer = await pc.createAnswer();
       mungedSdp = _mungeOpusParams(answer.sdp!);
-      await pc.setLocalDescription(RTCSessionDescription(mungedSdp, answer.type));
+      await _audioGuard(peerId, pc)
+          .setLocal(RTCSessionDescription(mungedSdp, answer.type));
     } finally {
       _applyingRemote[pc] = (_applyingRemote[pc] ?? 1) - 1;
     }
@@ -2305,7 +2310,7 @@ class VoiceChannelService {
 
     _vcLog('[HOLLOW-VC] Received renegotiation answer from $peerId');
     _noteRemoteSdp(peerId, sdp);
-    await _applyRemote(pc, sdp, 'answer');
+    await _applyRemote(peerId, pc, sdp, 'answer');
 
     await _checkPendingCameraReneg(peerId);
     _scheduleMicHeal(peerId, pc);
@@ -2346,11 +2351,12 @@ class VoiceChannelService {
       pc.signalingState == RTCSignalingState.RTCSignalingStateStable &&
       (_applyingRemote[pc] ?? 0) == 0;
 
-  Future<void> _applyRemote(
-      RTCPeerConnection pc, String sdp, String type) async {
+  Future<void> _applyRemote(String peerId, RTCPeerConnection pc, String sdp,
+      String type) async {
     _applyingRemote[pc] = (_applyingRemote[pc] ?? 0) + 1;
     try {
-      await pc.setRemoteDescription(RTCSessionDescription(sdp, type));
+      await _audioGuard(peerId, pc)
+          .setRemote(RTCSessionDescription(sdp, type));
     } finally {
       _applyingRemote[pc] = (_applyingRemote[pc] ?? 1) - 1;
     }
@@ -2788,12 +2794,14 @@ class VoiceChannelService {
     // judges each against the session it lands in.
     _remoteDescSet[peerId] = false;
 
-    pc.onIceCandidate = (candidate) => _onLocalIceCandidate(peerId, candidate);
+    pc.onIceCandidate = (candidate) => _audioGuard(peerId, pc)
+        .candidate(() => _onLocalIceCandidate(peerId, candidate));
     pc.onConnectionState = (state) =>
         _onPeerConnectionState(peerId, pc, state);
     // Remote audio plays automatically via the libwebrtc default sink; in
     // gossip mode received tracks are also forwarded to other neighbors.
-    pc.onTrack = (RTCTrackEvent event) => _onPeerTrack(peerId, pc, event);
+    pc.onTrack = (RTCTrackEvent event) => _audioGuard(peerId, pc)
+        .track(() => _onPeerTrack(peerId, pc, event));
 
     return pc;
   }
@@ -3101,25 +3109,13 @@ class VoiceChannelService {
     });
   }
 
-  /// Puts back what a fresh receiver does not carry over.
-  ///
-  /// Mute rides the shared local track and survives a rebuild untouched, but
-  /// deafen and any per-peer volume are set ON the receiver, which the
-  /// rebuild replaced: without this, un-deafening was the only way to get a
-  /// rebuilt leg back to the volume the user had chosen.
+  /// A voice that did not take its volume with its description takes it once
+  /// the leg is up, or a moment later. Mute rides the shared local track and
+  /// survives a rebuild untouched.
   Future<void> _restorePeerAudioState(String peerId) async {
-    double wanted() => _wantedVolume(peerId);
-    if (wanted() == 1.0) return;
-    _vcLog('[HOLLOW-VC] Restoring playback volume ${wanted()} for $peerId');
-    await _applyRemoteVolume(peerId, wanted());
-    // Re-assert a moment later: Android knows a receiver only once its track
-    // event fired, and `setVolume` before that is a TOLERATED no-op, so the
-    // first attempt can vanish without a sound. Silently leaving a deafened
-    // member audible is the failure worth the second call.
+    if (await _refreshVolume(peerId, 'connected')) return;
     await Future<void>.delayed(const Duration(milliseconds: 800));
-    if (!_peerConnections.containsKey(peerId)) return;
-    if (wanted() == 1.0) return;
-    await _applyRemoteVolume(peerId, wanted());
+    await _refreshVolume(peerId, 'connected, again');
   }
 
   /// Holds the camera we send to ONE peer to [rung].
@@ -3266,14 +3262,7 @@ class VoiceChannelService {
       // (peer, kind), so it would silently keep the cryptor on the dead
       // receiver and the fresh track would play as ciphertext.
       unawaited(_rebindSframeReceiver(peerId, pc, event.receiver));
-      // A receiver starts at full volume: one the peer opens while we are
-      // deafened or have turned it down must not play through.
-      final receiver = event.receiver;
-      final volume = _wantedVolume(peerId);
-      if (receiver != null && volume != 1.0) {
-        unawaited(setRemoteReceiverVolume(volume, receiver));
-      }
-      _redirectNewVoice(peerId, receiver);
+      _redirectNewVoice(peerId, event.receiver);
     } else if (event.track.kind == 'video') {
       _handleRemoteVideoTrack(peerId, event, pc);
     }
@@ -3498,11 +3487,7 @@ class VoiceChannelService {
     if (trackId != null) (_fwdIn[forwarder] ??= {})[trackId] = origin;
     final fc = frameCryptor;
     final receiver = event.receiver;
-    _redirectNewVoice(forwarder, receiver);
-    if (fc != null && receiver != null) {
-      await fc.rebindReceiver(forwarder, receiver,
-          kind: forwardCryptorKind(origin));
-    }
+    // Settled before the first await: the volume follows this handler.
     final heardElsewhere = origin == localPeerId ||
         _peerConnections.containsKey(origin) ||
         _fwdIn.entries.any((e) =>
@@ -3510,19 +3495,13 @@ class VoiceChannelService {
             e.value.entries.any((t) =>
                 t.value == origin &&
                 !(_fwdSilent[e.key]?.contains(t.key) ?? false)));
-    if (trackId != null && (heardElsewhere || _isDeafened)) {
-      if (heardElsewhere) (_fwdSilent[forwarder] ??= {}).add(trackId);
-      // Again a moment later: a receiver the platform has not reported yet
-      // takes the volume call as a tolerated no-op.
-      for (final wait in const [Duration.zero, Duration(milliseconds: 800), Duration(seconds: 3)]) {
-        await Future<void>.delayed(wait);
-        if (!_peerConnections.containsKey(forwarder)) return;
-        if (!(_fwdSilent[forwarder]?.contains(trackId) ?? false) &&
-            !_isDeafened) {
-          break;
-        }
-        if (receiver != null) await setRemoteReceiverVolume(0.0, receiver);
-      }
+    if (trackId != null && heardElsewhere) {
+      (_fwdSilent[forwarder] ??= {}).add(trackId);
+    }
+    _redirectNewVoice(forwarder, receiver);
+    if (fc != null && receiver != null) {
+      await fc.rebindReceiver(forwarder, receiver,
+          kind: forwardCryptorKind(origin));
     }
     _vcLog('[HOLLOW-VC] Gossip: $forwarder forwards $origin'
         '${heardElsewhere ? ' (heard directly, kept silent)' : ''}');

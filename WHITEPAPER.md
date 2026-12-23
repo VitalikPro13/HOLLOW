@@ -536,7 +536,7 @@ SFrame E2EE is applied to:
 - **Screen sharing video** (1:1 DM screen share and server voice channel screen share)
 - **Screen sharing audio** (platform-dependent transport; see §6.8)
 
-Every audio and video track now carries SFrame. A re-offer narrows each video transceiver to VP8 on its own, so an answerer never meets a codec its decryptor cannot handle. Voice forwarding along the gossip tree of a large voice channel, which carried no SFrame layer before 0.14, is switched off (§6.5). Screen share audio is the one stream outside SFrame, since it rides a data channel rather than a media track (§6.8).
+Every audio and video track now carries SFrame. A voice that arrives without it, or that the app cannot decrypt, is not played. A re-offer narrows each video transceiver to VP8 on its own, so an answerer never meets a codec its decryptor cannot handle. Voice forwarding along the gossip tree of a large voice channel, which carried no SFrame layer before 0.14, is switched off (§6.5). Screen share audio is the one stream outside SFrame, since it rides a data channel rather than a media track (§6.8).
 
 In a voice channel, closing a share connection drops only the cryptors of its own direction, because both directions between two people use one name. Every share description a member sends carries the session name `hollow-share-sframe1`, so a member can tell when a 0.15.0 build has left a connection without a cryptor and rebuild it.
 

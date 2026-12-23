@@ -23,7 +23,8 @@
 #                touches them, a wedged helper is killed, none outlives the
 #                plugin (TSan + ASan); and the pipe alone, helper_pipe_test.cc
 #                (Windows: windows/test/helper_pipe_test.cmd). Case sharemute (in data-channels): a
-#                share connection's received audio starts at volume 0.
+#                share connection's received audio starts at volume 0. Case
+#                silence (same mode): silenceReceivers answers once the zero landed.
 #   share-pick   #185: which processes a Windows WINDOW share captures
 #                (share_audio_pick.cc of screen_audio_capturer.exe): the top
 #                process of each family only, never Hollow or anything above
@@ -129,6 +130,11 @@
 #                SOAK_SECONDS, CLASSES_DIR = another copy of
 #                macos/flutter_webrtc/Sources/flutter_webrtc,
 #                WEBRTC_FW = WebRTC's macOS slice, log-sink-severity-darwin too).
+#   audio-guard-ios-sim  the engine facts Hollow's RemoteAudioGuard rests on, on
+#                the real iPhone WebRTC slice: volume 0 set before a sender is
+#                named silences every sender nobody names, set after it does not
+#                (no hardware; boots an iPhone simulator, SIM_UDID = another,
+#                WEBRTC_IOS_SIM_FW = the folder holding WebRTC.framework).
 # No argument runs MODES, or every mode. Extra compiler flags (e.g.
 # -DHOLLOW_OLD_CALLER) ride CXXFLAGS_EXTRA; WRAPPER_DIR, COMMON_DIR, LINUX_DIR
 # and LIBWEBRTC_INCLUDE point at another copy of the sources under test. ASan
@@ -159,7 +165,7 @@ libwebrtc="${LIBWEBRTC_INCLUDE:-$plugin/third_party/libwebrtc/include}"
 out="${OUT_DIR:-$(mktemp -d)}"
 cxx="${CXX:-clang++}"
 
-all_modes="race lifetime events order renderer firstframe winrenderer runner vector string ice-servers data-channels share-audio share-pick share-target-linux voice-swap voice-glue voice-glue-darwin voice-swap-darwin voice-abi voice-abi-real voice-real-darwin input-gate input-gate-darwin rec-audio-darwin rec-call-tap-darwin adm-rate-darwin adm-device-darwin gum-source-darwin share-windows-darwin broadcast-parser-darwin broadcast-math-darwin broadcast-socket-darwin broadcast-log-darwin log-sink-severity-darwin event-race-darwin"
+all_modes="race lifetime events order renderer firstframe winrenderer runner vector string ice-servers data-channels share-audio share-pick share-target-linux voice-swap voice-glue voice-glue-darwin voice-swap-darwin voice-abi voice-abi-real voice-real-darwin input-gate input-gate-darwin rec-audio-darwin rec-call-tap-darwin adm-rate-darwin adm-device-darwin gum-source-darwin share-windows-darwin broadcast-parser-darwin broadcast-math-darwin broadcast-socket-darwin broadcast-log-darwin log-sink-severity-darwin event-race-darwin audio-guard-ios-sim"
 if [ "$#" -gt 0 ]; then
   modes="$*"
 else
@@ -263,7 +269,7 @@ data_channels() {
     for pid in "${pids[@]}"; do wait "$pid" || return 1; done
     "$cxx" "-fsanitize=$san" "$dir/$san"/*.o -lpthread -ldl \
       -o "$dir/data_channels_$san" || return 1
-    for name in ${DATA_CHANNEL_CASES:-churn handler first refused leftover cap disposed streams track logsink sharemute}; do
+    for name in ${DATA_CHANNEL_CASES:-churn handler first refused leftover cap disposed streams track logsink sharemute silence}; do
       if ! TSAN_OPTIONS="halt_on_error=1" ASAN_OPTIONS="halt_on_error=1:detect_leaks=0" \
            "${run[@]}" "$dir/data_channels_$san" "$name" 2>"$dir/err"; then
         rc=1
@@ -609,6 +615,33 @@ event_race_darwin() {
   return $rc
 }
 
+audio_guard_ios_sim() {
+  if [ "$(uname -s)" != Darwin ]; then echo "SKIP: not macOS"; return 77; fi
+  local fw="${WEBRTC_IOS_SIM_FW:-}" xc sdk dir device booted=0 rc=0
+  if [ -z "$fw" ]; then
+    for xc in $(find "$repo/build/ios" -maxdepth 8 -type d -name WebRTC.xcframework 2>/dev/null); do
+      fw="$(ls -d "$xc"/ios-*simulator 2>/dev/null | grep -v maccatalyst | head -1)"
+    done
+  fi
+  if [ -z "$fw" ]; then echo "SKIP: no iOS simulator WebRTC (build the iOS app once, or set WEBRTC_IOS_SIM_FW)"; return 77; fi
+  device="${SIM_UDID:-$(xcrun simctl list devices available | sed -n 's/^ *iPhone.*(\([0-9A-F-]\{36\}\)).*/\1/p' | head -1)}"
+  if [ -z "$device" ]; then echo "SKIP: no iPhone simulator"; return 77; fi
+  sdk="$(xcrun --sdk iphonesimulator --show-sdk-path)"
+  dir="$(mktemp -d)"
+  clang -fobjc-arc -g -O1 -Wno-everything -target arm64-apple-ios17.0-simulator -isysroot "$sdk" \
+    -F"$fw" -framework WebRTC -framework Foundation -framework AudioToolbox -framework AVFoundation \
+    -Wl,-rpath,"$fw" "$plugin/ios/test/unnamed_sender_test.m" -o "$dir/unnamed_sender" ||
+    { rm -rf "$dir"; return 1; }
+  if ! xcrun simctl list devices booted | grep -q "$device"; then
+    xcrun simctl boot "$device" && booted=1
+    xcrun simctl bootstatus "$device" -b >/dev/null 2>&1
+  fi
+  xcrun simctl spawn "$device" "$dir/unnamed_sender" 2>/dev/null || rc=1
+  [ "$booted" = 1 ] && xcrun simctl shutdown "$device"
+  rm -rf "$dir"
+  return $rc
+}
+
 broadcast_parser_darwin() {
   if [ "$(uname -s)" != Darwin ]; then echo "SKIP: not macOS"; return 77; fi
   local dir
@@ -782,6 +815,10 @@ for mode in $modes; do
       ;;
     event-race-darwin)
       judge event_race_darwin
+      continue
+      ;;
+    audio-guard-ios-sim)
+      judge audio_guard_ios_sim
       continue
       ;;
     broadcast-parser-darwin)

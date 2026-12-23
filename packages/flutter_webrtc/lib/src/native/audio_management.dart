@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:webrtc_interface/webrtc_interface.dart';
 
 import 'media_stream_track_impl.dart';
+import 'rtc_peerconnection_impl.dart';
 import 'rtc_rtp_receiver_impl.dart';
 import 'utils.dart';
 
@@ -107,6 +108,22 @@ class NativeAudioManagement {
       'peerConnectionId': receiver.peerConnectionId,
       'receiverId': receiver.receiverId,
       'volume': volume,
+    });
+  }
+
+  /// Sets the playback volume of the audio sections [mids] of
+  /// [peerConnection] to 0 and answers once it has landed in the engine
+  /// (Hollow fork addition); [setReceiverVolume] answers while its set still
+  /// waits in a queue. Reaches a section that has not fired `onTrack`. Throws,
+  /// with nothing promised about the volumes, when any of [mids] is missing.
+  static Future<void> silenceReceivers(
+      RTCPeerConnection peerConnection, Iterable<String> mids) async {
+    if (peerConnection is! RTCPeerConnectionNative) {
+      throw UnsupportedError('silenceReceivers needs a native connection');
+    }
+    await WebRTC.invokeMethod('silenceReceivers', <String, dynamic>{
+      'peerConnectionId': peerConnection.peerConnectionId,
+      'mids': mids.toList(),
     });
   }
 

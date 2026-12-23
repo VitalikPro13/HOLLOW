@@ -16,6 +16,8 @@
 //             channel still on its way to Dart then is closed, not kept
 //   streams   a peer adds streams while the platform thread looks tracks up
 //   track     a track the peer replaces stays alive while a call uses it
+//   silence   silenceReceivers answers once volume 0 is in the engine, and
+//             refuses a section it cannot find
 //   logsink   libwebrtc's warnings reach Dart (onLogData) in the app's call
 //             order: the log listener's setLogSeverity, then initialize
 //   sharemute a `hollowShare` connection's received audio is at volume 0
@@ -444,10 +446,11 @@ class FakeSender : public RTCRtpSender {
 
 class FakeTransceiver : public RTCRtpTransceiver {
  public:
-  explicit FakeTransceiver(scoped_refptr<RTCRtpReceiver> receiver)
-      : receiver_(receiver) {}
+  explicit FakeTransceiver(scoped_refptr<RTCRtpReceiver> receiver,
+                           std::string mid = "1")
+      : receiver_(receiver), mid_(std::move(mid)) {}
   RTCMediaType media_type() const override { return RTCMediaType::AUDIO; }
-  const string mid() const override { return "1"; }
+  const string mid() const override { return mid_.c_str(); }
   scoped_refptr<RTCRtpSender> sender() const override { return sender_; }
   scoped_refptr<RTCRtpReceiver> receiver() const override { return receiver_; }
   bool Stopped() const override { return false; }
@@ -472,6 +475,7 @@ class FakeTransceiver : public RTCRtpTransceiver {
 
  private:
   scoped_refptr<RTCRtpReceiver> receiver_;
+  std::string mid_;
   scoped_refptr<RTCRtpSender> sender_ = new RefCountedObject<FakeSender>();
 };
 
@@ -479,6 +483,8 @@ std::atomic<int> connections_alive{0};
 
 class FakePeerConnection : public RTCPeerConnection {
  public:
+  std::vector<scoped_refptr<RTCRtpTransceiver>> sections;
+
   FakePeerConnection() { connections_alive++; }
   ~FakePeerConnection() override { connections_alive--; }
 
@@ -574,7 +580,7 @@ class FakePeerConnection : public RTCPeerConnection {
   }
   bool RemoveTrack(scoped_refptr<RTCRtpSender>) override { return false; }
   vector<scoped_refptr<RTCRtpTransceiver>> transceivers() override {
-    return std::vector<scoped_refptr<RTCRtpTransceiver>>();
+    return sections;
   }
   vector<scoped_refptr<RTCRtpReceiver>> receivers() override {
     return std::vector<scoped_refptr<RTCRtpReceiver>>();
@@ -1382,6 +1388,68 @@ void ShareMute() {
   });
 }
 
+// The app names a sender once this answers, so the zero must be in the engine
+// by then, and a section it cannot find must not pass for a silent one.
+void Silence() {
+  App app;
+  FakePeerConnection* connection;
+  const std::string pc = app.Connect(&connection);
+  const auto section = [&](const std::string& mid,
+                           scoped_refptr<RTCMediaTrack> track) {
+    connection->sections.push_back(new RefCountedObject<FakeTransceiver>(
+        new RefCountedObject<FakeReceiver>(track), mid));
+  };
+  scoped_refptr<FakeAudioTrack> a = new RefCountedObject<FakeAudioTrack>("a");
+  scoped_refptr<FakeAudioTrack> b = new RefCountedObject<FakeAudioTrack>("b");
+  section("0", a);
+  section("1", scoped_refptr<RTCMediaTrack>(
+                   new RefCountedObject<FakeVideoTrack>("picture")));
+  section("2", b);
+  const auto call = [&](std::vector<std::string> mids, const std::string& id) {
+    EncodableList list;
+    for (const auto& mid : mids) list.push_back(EncodableValue(mid));
+    return Map({{"peerConnectionId", id}, {"mids", list}});
+  };
+
+  // An engine slow to take it: the answer waits.
+  auto outcome = std::make_shared<Outcome>();
+  std::atomic<bool> landed{false};
+  a->on_volume = [&] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    app.tasks.Pump();
+    Check(!outcome->answered, "answered before the volume landed");
+    landed = true;
+  };
+  MethodCall method("silenceReceivers",
+                    std::make_unique<EncodableValue>(call({"0"}, pc)));
+  app.plugin->HandleMethodCall(*MethodCallProxy::Create(method),
+                               std::make_unique<ResultProxy>(outcome));
+  Check(!outcome->answered, "answered while the volume was still queued");
+  for (int i = 0; i < 5000 && !outcome->answered; i++) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    if (landed) app.tasks.Pump();
+  }
+  Check(outcome->answered && outcome->error.empty(), "not answered");
+  a->on_volume = nullptr;
+  Signaling().BlockingCall([&] {
+    Check(a->volumes == std::vector<double>{0.0}, "the section kept playing");
+    Check(b->volumes.empty(), "a section nobody named was touched");
+  });
+
+  Check(app.CallAndWait("silenceReceivers", call({"0", "2"}, pc)).error.empty(),
+        "two sections were refused");
+  Signaling().BlockingCall([&] {
+    Check(a->volumes.size() == 2 && b->volumes == std::vector<double>{0.0},
+          "one of two sections kept playing");
+  });
+
+  for (const auto& refused :
+       {call({"0", "9"}, pc), call({"1"}, pc), call({"0"}, "gone")}) {
+    Check(!app.CallAndWait("silenceReceivers", refused).error.empty(),
+          "a section that is not there passed for silent");
+  }
+}
+
 // ---- share-audio tracks -----------------------------------------------------
 
 struct HelperStub {
@@ -1620,6 +1688,8 @@ int main(int argc, char** argv) {
     LogSink();
   } else if (name == "sharemute") {
     ShareMute();
+  } else if (name == "silence") {
+    Silence();
   } else if (name == "shareswitch") {
     ShareSwitch();
   } else if (name == "shareslot") {

@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter_webrtc/flutter_webrtc.dart';
+import 'package:hollow/src/core/services/remote_audio_guard.dart';
 
 /// A peer connection that negotiates audio and video sections the way
 /// libwebrtc's Unified Plan does, for the parts the live mic swap and the
@@ -29,7 +30,10 @@ import 'package:flutter_webrtc/flutter_webrtc.dart';
 /// SDP is a minimal text form (`m=<kind>`, `a=mid`, a direction) both ends
 /// parse.
 class FakeJsepPc implements RTCPeerConnection {
-  FakeJsepPc(this.name);
+  FakeJsepPc(this.name) {
+    // No plugin made this one: the guard's native call has nothing to reach.
+    RemoteAudioGuard.debugSilence ??= (_, _) async {};
+  }
 
   final String name;
   static int _mids = 0;
@@ -43,6 +47,9 @@ class FakeJsepPc implements RTCPeerConnection {
 
   @override
   Function(RTCTrackEvent event)? onTrack;
+
+  @override
+  Function(RTCIceCandidate candidate)? onIceCandidate;
 
   final List<FakeJsepTransceiver> all = [];
   RTCSignalingState _state = RTCSignalingState.RTCSignalingStateStable;
@@ -260,6 +267,11 @@ class FakeJsepPc implements RTCPeerConnection {
   Future<void> setRemoteDescription(RTCSessionDescription d) async {
     await _hop();
     if (d.type == 'rollback') {
+      // The track event it brought is taken back and fires again next time.
+      for (final t in live) {
+        final now = t.current;
+        t.firedRecv = t.firedRecv && now != null && _receives(now);
+      }
       _remoteOffer = null;
       _state = RTCSignalingState.RTCSignalingStateStable;
       return;
@@ -267,7 +279,9 @@ class FakeJsepPc implements RTCPeerConnection {
     remoteApplied++;
     final parsed = _read(d.sdp!);
     if (d.type == 'offer') {
-      if (_state != RTCSignalingState.RTCSignalingStateStable) {
+      // A second offer in a row replaces the first, as in the engine.
+      if (_state != RTCSignalingState.RTCSignalingStateStable &&
+          _state != RTCSignalingState.RTCSignalingStateHaveRemoteOffer) {
         throw StateError('$name: setRemote(offer) in $_state');
       }
       parsed.forEach((mid, s) {

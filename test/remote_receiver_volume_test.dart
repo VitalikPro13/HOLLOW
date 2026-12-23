@@ -3,10 +3,12 @@ import 'dart:io';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:hollow/src/core/services/overlay_mic.dart';
 import 'package:hollow/src/core/services/voice_service.dart';
 import 'package:hollow/src/rust/frb_generated.dart';
 
+import 'helpers/fake_frame_cryptor.dart';
 import 'helpers/fake_mic.dart';
 
 class _Api implements RustLibApi {
@@ -79,6 +81,17 @@ void main() {
     const events = EventChannel('FlutterWebRTC/peerConnectionEventpc0');
     final volumeCalls = <(String?, String?, double)>[];
     final receivers = <Map<String, dynamic>>[];
+    final silenced = <String>[];
+
+    /// One section per receiver, as either end describes the call.
+    String describe(String direction) => [
+          'v=0',
+          for (final r in receivers) ...[
+            'm=${(r['track'] as Map)['kind']} 9 UDP/TLS/RTP/SAVPF 111',
+            'a=mid:m-${r['receiverId']}',
+            'a=$direction',
+          ],
+        ].map((l) => '$l\r\n').join();
     final redirectStarts = <Map<dynamic, dynamic>>[];
     // setVolume and voiceRedirectStop in the order native receives them.
     final order = <String>[];
@@ -89,6 +102,7 @@ void main() {
 
     setUp(() {
       volumeCalls.clear();
+      silenced.clear();
       redirectStarts.clear();
       order.clear();
       gate = null;
@@ -124,12 +138,30 @@ void main() {
               'ownsTrack': false,
             };
           case 'createOffer':
-            return {
-              'sdp': 'v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n',
-              'type': 'offer'
-            };
+            return {'sdp': describe('recvonly'), 'type': 'offer'};
           case 'getReceivers':
             return {'receivers': receivers};
+          case 'getTransceivers':
+            return {
+              'transceivers': [
+                for (final r in receivers)
+                  {
+                    'transceiverId': 'm-${r['receiverId']}',
+                    'direction': 'recvonly',
+                    'mid': 'm-${r['receiverId']}',
+                    'sender': {
+                      'senderId': 's-${r['receiverId']}',
+                      'track': {},
+                      'rtpParameters': _params(),
+                      'ownsTrack': false,
+                    },
+                    'receiver': r,
+                  },
+              ],
+            };
+          case 'silenceReceivers':
+            silenced.addAll((args['mids'] as List).cast<String>());
+            return null;
           case 'setVolume':
             volumeCalls.add((
               args['peerConnectionId'] as String?,
@@ -163,7 +195,11 @@ void main() {
       final svc = VoiceService(localPeerId: 'me', iceServers: const {})
         ..isCallLive = () => true;
       await svc.createOffer('peer', 'call');
+      svc.debugFrameCryptor = OpensEveryVoice();
+      await svc.handleAnswer(describe('sendonly'));
       await pumpEventQueue();
+      volumeCalls.clear();
+      order.clear();
       return svc;
     }
 
@@ -182,7 +218,14 @@ void main() {
       await svc.endCall();
     });
 
-    void voiceArrives(String track) => sink!.success({
+    /// The far side offers [track] on a section of its own.
+    Future<void> voiceArrives(VoiceService svc, String track) async {
+      if (!receivers.any((r) => r['receiverId'] == 'r-$track')) {
+        receivers.add(_receiver(track, 'audio'));
+      }
+      final offered = svc.debugAudioGuard!
+          .setRemote(RTCSessionDescription(describe('sendonly'), 'offer'));
+      sink!.success({
           'event': 'onTrack',
           'streams': [
             {
@@ -196,15 +239,19 @@ void main() {
           'track': _track(track, 'audio'),
           'transceiver': null,
         });
+      await offered;
+      await pumpEventQueue();
+    }
 
     test('a voice that arrives after the call was turned down takes that volume',
         () async {
       final svc = await call();
       await svc.setRemoteAudioVolume(0.0);
       volumeCalls.clear();
-      voiceArrives('t-new');
+      await voiceArrives(svc, 't-new');
       await pumpEventQueue();
-      expect(volumeCalls, contains(('pc0', 'r-t-new', 0.0)),
+      expect(silenced, contains('m-r-t-new'));
+      expect(volumeCalls.where((c) => c.$3 != 0.0), isEmpty,
           reason: 'a new audio section played through deafen');
       await svc.endCall();
     });
@@ -214,11 +261,12 @@ void main() {
       await first.setRemoteAudioVolume(0.0);
       await first.endCall();
       await first.createOffer('peer', 'call-2');
+      first.debugFrameCryptor = OpensEveryVoice();
       await pumpEventQueue();
       volumeCalls.clear();
-      voiceArrives('t-next');
+      await voiceArrives(first, 't-next');
       await pumpEventQueue();
-      expect(volumeCalls, isEmpty,
+      expect(volumeCalls, contains(('pc0', 'r-t-next', 1.0)),
           reason: 'the last call\'s deafen carried into the next call');
       await first.endCall();
     });
@@ -274,10 +322,12 @@ void main() {
       await svc.startVoiceRedirect();
       redirectStarts.clear();
       receivers.add(_receiver('t-new', 'audio'));
-      voiceArrives('t-new');
+      await voiceArrives(svc, 't-new');
       await pumpEventQueue();
-      expect(redirectStarts.expand(redirected), [('pc0', 'r-t-new', 0.5)],
+      expect([for (final r in redirectStarts.expand(redirected)) r.$2],
+          ['r-t-new'],
           reason: 'a new voice played from hollow.exe into the shared screen');
+      expect(volumeCalls, contains(('pc0', 'r-t-new', 0.5)));
       await svc.endCall();
     });
 
@@ -294,7 +344,7 @@ void main() {
       await pumpEventQueue();
       // Native is still spawning the child when the far side's voice lands.
       receivers.add(_receiver('t-mid', 'audio'));
-      voiceArrives('t-mid');
+      await voiceArrives(svc, 't-mid');
       await pumpEventQueue();
       held.complete();
       expect(await arming, 4242);
@@ -314,7 +364,7 @@ void main() {
       final held = gate = Completer<void>();
       final arming = svc.startVoiceRedirect();
       await pumpEventQueue();
-      voiceArrives('t-early');
+      await voiceArrives(svc, 't-early');
       await pumpEventQueue();
       held.complete();
       await arming;
@@ -336,7 +386,7 @@ void main() {
       await svc.createOffer('peer', 'call-2');
       await pumpEventQueue();
       redirectStarts.clear();
-      voiceArrives('t-next');
+      await voiceArrives(svc, 't-next');
       await pumpEventQueue();
       expect(redirectStarts, isEmpty,
           reason: 'the ended call\'s redirect took the next call\'s voice');
@@ -353,7 +403,7 @@ void main() {
               'share falls back to excluding hollow.exe and never stops it');
       expect(order, contains('setVolume:r-mic-track:0.5'));
       redirectStarts.clear();
-      voiceArrives('t-late');
+      await voiceArrives(svc, 't-late');
       await pumpEventQueue();
       expect(redirectStarts, isEmpty);
       await svc.endCall();
@@ -366,7 +416,7 @@ void main() {
       await svc.createOffer('peer', 'call-2');
       await pumpEventQueue();
       redirectStarts.clear();
-      voiceArrives('t-next');
+      await voiceArrives(svc, 't-next');
       await pumpEventQueue();
       expect(redirectStarts, isEmpty);
       await svc.endCall();

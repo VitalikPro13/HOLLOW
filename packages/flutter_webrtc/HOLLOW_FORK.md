@@ -61,6 +61,13 @@ audio such a connection receives starts at volume 0.
   `OrientationAwareScreenCapturer`'s delayed resize does nothing once the
   capture is stopping: waiting on that ended thread would freeze the app.
 
+## Ours: silence that has landed (all ports)
+
+`silenceReceivers {peerConnectionId, mids}` (Dart `Helper.silenceReceivers`) sets whole audio sections to
+volume 0 and answers once the engine holds it, an error when a mid is missing. `setVolume` answers while
+its set is still queued. It reaches a section that has not fired `onTrack`. Hollow silences a new section
+with it before the peer's sender id is named (`remote_audio_guard.dart` in the app).
+
 ## Upstream changes taken with a change
 
 - **#2145** (Windows: AddTransceiver/AddTrack on a worker thread, so a first

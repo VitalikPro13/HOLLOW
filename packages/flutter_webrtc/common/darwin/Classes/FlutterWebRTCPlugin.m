@@ -1857,6 +1857,12 @@ static __weak id<RTCAudioDeviceModuleDelegate> gAudioDeviceModuleObserver = nil;
     } else {
       result([FlutterError errorWithCode:@"setVolume" message:@"receiver not found" details:nil]);
     }
+  } else if ([@"silenceReceivers" isEqualToString:call.method]) {
+    NSDictionary* argsMap = call.arguments;
+    id mids = argsMap[@"mids"];
+    [self silenceReceivers:[mids isKindOfClass:[NSArray class]] ? mids : @[]
+          peerConnectionId:HollowStringArg(argsMap[@"peerConnectionId"])
+                    result:result];
   } else if ([@"setVoiceChain" isEqualToString:call.method]) {
     // Hollow fork: the whole voice chain's settings (one versioned JSON) for
     // the capture post-processor; sent at every capture start and on every
@@ -2805,6 +2811,41 @@ static __weak id<RTCAudioDeviceModuleDelegate> gAudioDeviceModuleObserver = nil;
     }
   });
   return YES;
+}
+
+// Volume 0 on the audio sections `mids`, answered only once the engine holds
+// it: the caller names the sender next, and a zero landing after that leaves
+// the connection's default for unnamed senders at full volume.
+- (void)silenceReceivers:(NSArray*)mids
+        peerConnectionId:(NSString*)peerConnectionId
+                  result:(FlutterResult)result {
+  RTCPeerConnection* peerConnection =
+      peerConnectionId != nil ? _peerConnections[peerConnectionId] : nil;
+  NSMutableArray<RTCAudioTrack*>* tracks = [NSMutableArray array];
+  NSArray<RTCRtpTransceiver*>* transceivers = peerConnection.transceivers;
+  for (id mid in mids) {
+    for (RTCRtpTransceiver* transceiver in transceivers) {
+      RTCMediaStreamTrack* track = transceiver.receiver.track;
+      if ([transceiver.mid isEqual:mid] && [track isKindOfClass:[RTCAudioTrack class]]) {
+        [tracks addObject:(RTCAudioTrack*)track];
+        break;
+      }
+    }
+  }
+  if (peerConnection == nil || tracks.count != mids.count) {
+    result([FlutterError errorWithCode:@"silenceReceivers"
+                               message:@"audio section not found"
+                               details:nil]);
+    return;
+  }
+  HollowRunAudioTrackOp(@"silenceReceivers", ^{
+    for (RTCAudioTrack* audioTrack in tracks) {
+      audioTrack.source.volume = 0;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+      result(nil);
+    });
+  });
 }
 
 - (RTCMediaStreamTrack*)trackForId:(NSString*)trackId peerConnectionId:(NSString*)peerConnectionId {

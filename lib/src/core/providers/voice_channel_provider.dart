@@ -551,6 +551,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
   /// so no cryptor-state callback ever arms the heal ladder and the identity
   /// transmits plaintext against peers' ciphertext. Ticks until the first key.
   Timer? _sframeKeylessTimer;
+  DateTime? _sframeKeylessAskedAt;
   int _sframeKeylessTicks = 0;
 
   /// Whether a channel is cryptographically isolated in its own MLS subgroup:
@@ -1179,6 +1180,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
 
     // Cryptor failure states drive recovery instead of playing garbage.
     svc.onSframeCryptorState = _onSframeCryptorState;
+    svc.onVoiceKeyless = _onVoiceKeyless;
     // A camera the service could not seal toward someone is off, not in clear.
     svc.onCameraUnsealed = () {
       if (state.isCameraOn && !_leaving) {
@@ -5354,6 +5356,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     _sframeKeylessTimer?.cancel();
     _sframeKeylessTimer = null;
     _sframeKeylessTicks = 0;
+    _sframeKeylessAskedAt = null;
     _sframeFailures.clear();
     _sframeHealProgress.clear();
     _sframeEscalations.clear();
@@ -5365,6 +5368,20 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     _sframeKeylessTicks = 0;
     _sframeKeylessTimer =
         Timer.periodic(const Duration(seconds: 5), (_) => _sframeKeylessTick());
+  }
+
+  /// A voice is still silent for want of a room key. The watchdog asks every
+  /// 5 s after a join; once it has stopped, this asks twice a minute.
+  void _onVoiceKeyless() {
+    final now = DateTime.now();
+    final last = _sframeKeylessAskedAt;
+    if (!state.isInVoiceChannel ||
+        _sframeKeylessTimer != null ||
+        (last != null && now.difference(last) < const Duration(seconds: 30))) {
+      return;
+    }
+    _sframeKeylessAskedAt = now;
+    _sframeHealRust('', escalate: false);
   }
 
   void _sframeKeylessTick() {

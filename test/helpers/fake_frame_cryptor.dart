@@ -2,6 +2,17 @@ import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
+import 'package:hollow/src/core/services/frame_cryptor_service.dart';
+
+/// Opens every voice, for tests of how loud one plays: the app opens one per
+/// leg and plays nothing without a decryptor (`voice_opens_test.dart`).
+class OpensEveryVoice extends FrameCryptorService {
+  OpensEveryVoice({FrameCryptorFactory? factory})
+      : super(factory: factory ?? FakeFrameCryptorFactory());
+
+  @override
+  bool opens(String peerId, String receiverId, {String kind = 'audio'}) => true;
+}
 
 /// The native side of SFrame, recording every call in order.
 class FakeFrameCryptorFactory implements FrameCryptorFactory {

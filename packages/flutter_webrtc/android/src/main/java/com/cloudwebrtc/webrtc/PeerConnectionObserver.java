@@ -548,6 +548,34 @@ class PeerConnectionObserver implements PeerConnection.Observer, EventChannel.St
     return tracks;
   }
 
+  /** Volume 0 on the audio sections [mids], in the engine when this returns;
+   *  false when any is missing. The caller names the sender next, and a zero
+   *  landing after that leaves the connection's default for unnamed senders at
+   *  full volume. A section that never fired onTrack is known only to
+   *  getTransceivers(), whose objects the next such call disposes, so this
+   *  stays on the platform thread and off the audio op queue. */
+  boolean silenceReceivers(List<String> mids) {
+    if (peerConnection == null) return false;
+    List<AudioTrack> tracks = new ArrayList<>();
+    try {
+      List<RtpTransceiver> transceivers = peerConnection.getTransceivers();
+      for (String mid : mids) {
+        for (RtpTransceiver transceiver : transceivers) {
+          if (!mid.equals(transceiver.getMid())) continue;
+          MediaStreamTrack track = transceiver.getReceiver().track();
+          if (track instanceof AudioTrack) tracks.add((AudioTrack) track);
+          break;
+        }
+      }
+      if (tracks.size() != mids.size()) return false;
+      for (AudioTrack track : tracks) track.setVolume(0);
+      return true;
+    } catch (IllegalStateException e) {
+      Log.w(TAG, "silenceReceivers: " + e.getMessage());
+      return false;
+    }
+  }
+
   @Override
   public void onAddTrack(RtpReceiver receiver, MediaStream[] mediaStreams) {
     Log.d(TAG, "onAddTrack");

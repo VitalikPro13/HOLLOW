@@ -45,6 +45,10 @@ class FlutterWebRTC : public FlutterWebRTCBase,
                         std::unique_ptr<MethodResultProxy> result);
 
  private:
+  void SilenceReceivers(const std::string& pc_id,
+                        const std::vector<std::string>& mids,
+                        std::unique_ptr<MethodResultProxy> result);
+
   bool ReceiverSetVolume(const std::string& pc_id,
                          const std::string& receiver_id,
                          const std::string& track_id,

@@ -26,6 +26,10 @@ class RTCPeerConnectionNative extends RTCPeerConnection {
 
   // private:
   final String _peerConnectionId;
+
+  /// What a native call names this connection by (Hollow fork addition).
+  String get peerConnectionId => _peerConnectionId;
+
   StreamSubscription<dynamic>? _eventSubscription;
   final _localStreams = <MediaStream>[];
   final _remoteStreams = <MediaStream>[];

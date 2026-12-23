@@ -740,6 +740,19 @@ void FlutterWebRTC::HandleMethodCall(
       return;
     }
     result->Success();
+  } else if (method_call.method_name().compare("silenceReceivers") == 0) {
+    if (!method_call.arguments()) {
+      result->Error("Bad Arguments", "silenceReceivers() Null arguments");
+      return;
+    }
+    const EncodableMap params =
+        GetValue<EncodableMap>(*method_call.arguments());
+    std::vector<std::string> mids;
+    for (const EncodableValue& mid : findList(params, "mids")) {
+      if (TypeIs<std::string>(mid)) mids.push_back(GetValue<std::string>(mid));
+    }
+    SilenceReceivers(findString(params, "peerConnectionId"), mids,
+                     std::move(result));
   } else if (method_call.method_name().compare("setVoiceChain") == 0) {
     // Hollow fork: the whole voice chain's settings (one versioned JSON) for
     // the capture post-processor; sent at every capture start and on every
@@ -1864,6 +1877,53 @@ bool FlutterWebRTC::ReceiverSetVolume(const std::string& pc_id,
     for (const auto& track : redirected) track->SetVolume(0.0);
   });
   return true;
+}
+
+// Volume 0 on the audio sections `mids`, answered only once the engine holds
+// it: the caller names the sender next, and a zero landing after that leaves
+// the connection's default for unnamed senders at full volume.
+void FlutterWebRTC::SilenceReceivers(
+    const std::string& pc_id,
+    const std::vector<std::string>& mids,
+    std::unique_ptr<MethodResultProxy> result) {
+  RTCPeerConnection* pc = PeerConnectionForId(pc_id);
+  if (pc == nullptr) {
+    result->Error("silenceReceivers", "peerConnection not found");
+    return;
+  }
+  std::vector<scoped_refptr<RTCAudioTrack>> tracks;
+  size_t found = 0;
+  auto transceivers = pc->transceivers();
+  for (const std::string& mid : mids) {
+    for (scoped_refptr<RTCRtpTransceiver> transceiver :
+         transceivers.std_vector()) {
+      if (transceiver->mid().std_string() != mid) continue;
+      auto receiver = transceiver->receiver();
+      scoped_refptr<RTCMediaTrack> track = receiver->track();
+      if (!track || track->kind().std_string() != "audio") continue;
+#ifdef _WIN32
+      // The share redirect gives this volume back when it stops.
+      if (voice_redirect_) {
+        voice_redirect_->SetWantedVolume(pc_id, receiver->id().std_string(),
+                                         0.0);
+      }
+#endif
+      tracks.push_back(scoped_refptr<RTCAudioTrack>(
+          static_cast<RTCAudioTrack*>(track.get())));
+      ++found;
+      break;
+    }
+  }
+  if (found != mids.size()) {
+    result->Error("silenceReceivers", "audio section not found");
+    return;
+  }
+  auto reply = std::shared_ptr<MethodResultProxy>(std::move(result));
+  TaskRunner* runner = task_runner_;
+  audio_op_queue().Post("silenceReceivers", [tracks, reply, runner]() {
+    for (const auto& track : tracks) track->SetVolume(0.0);
+    runner->EnqueueTask([reply]() { reply->Success(); });
+  });
 }
 
 void FlutterWebRTC::initLoggerCallback(RTCLoggingSeverity severity) {

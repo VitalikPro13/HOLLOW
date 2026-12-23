@@ -78,7 +78,7 @@ void main() {
             'ownsTrack': false,
           };
         case 'createOffer':
-          return {'sdp': 'v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n', 'type': 'offer'};
+          return {'sdp': 'v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:0\r\n', 'type': 'offer'};
         case 'getTransceivers':
           return {
             'transceivers': [

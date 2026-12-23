@@ -155,8 +155,8 @@ Four methods manage per-peer, per-kind SFrame encryption:
 - `setMuted(bool)`: Toggles `track.enabled` on local audio tracks
 - `setDeafened(bool)`: Sets volume 0.0 or the wanted volume on every remote audio receiver, per peer
 - `setRemoteVolume(peerId, volume)`: Per-peer volume control; while deafened it only records the value, un-deafen applies it
-- **Both go through `setRemoteReceiverVolume()`** (`core/services/remote_track_volume.dart`), keyed by (connection, receiver), never a track id (HOL-SEC-190: the sender writes the track id, and the old native lookup checked local tracks first, then every connection). Both cover EVERY audio receiver of the leg but accepted forwards, and `_onPeerTrack` puts the wanted volume on a receiver opened later. Each peer's block is individually try/caught: an unknown receiver comes back as an error, and unguarded that threw out of the whole loop and left every peer after it audible while the user believed they were deafened. `voice_service.setRemoteAudioVolume` (DM calls) uses the same helper. See memory `feedback_remote_track_volume_not_found`.
-- **Native threading (2026-07-18, dispose path 2026-07-19):** audio-track `setEnabled`/`setVolume`/dispose-path `RemoveTrack` are SYNCHRONOUS WebRTC signaling-thread hops, and the LiveKit core releases the microphone while all audio tracks are disabled/removed (mic indicator off on mute = full audio-HAL teardown/open per toggle; 662 ms `trackDispose` hangup stall on Windows). On the merged UI/platform thread that froze the UI 2+ s (Pixel). The fork runs these ops on serial background workers — `audioTrackOpExecutor` (Android MethodCallHandlerImpl) / `HollowAudioTrackOpQueue` (darwin) / `HollowAudioOpQueue` (desktop C++, flutter_webrtc_base) — order preserved, camera-track paths stay synchronous. Desktop lesson: even the track-vector GETTERS (`audio_tracks()`/`video_tracks()`) hop — the platform thread does map-only work and the entire stream walk runs on the worker. NEVER call audio track proxy methods on the platform thread. Known open cost: camera-OFF `trackDispose` ~633 ms (sync video path). See memory `feedback_android_audio_track_proxy_ui_freeze`.
+- **Both go through the leg's `RemoteAudioGuard`** ("The audio guard" below), which sends each volume with `setRemoteReceiverVolume()` (`core/services/remote_track_volume.dart`), keyed by (connection, receiver), never a track id (HOL-SEC-190: the sender writes the track id, and the old native lookup checked local tracks first, then every connection). Both cover EVERY audio receiver of the leg but accepted forwards, and the pass after each description puts the wanted volume on a receiver opened later. The legs are done side by side and an unknown receiver only makes its own leg report false: an error that threw out of the loop once left every peer after it audible while the user believed they were deafened. `voice_service.setRemoteAudioVolume` (DM calls) uses the same guard. See memory `feedback_remote_track_volume_not_found`.
+- **Native threading (2026-07-18, dispose path 2026-07-19):** audio-track `setEnabled`/`setVolume`/dispose-path `RemoveTrack` are SYNCHRONOUS WebRTC signaling-thread hops, and the LiveKit core releases the microphone while all audio tracks are disabled/removed (mic indicator off on mute = full audio-HAL teardown/open per toggle; 662 ms `trackDispose` hangup stall on Windows). On the merged UI/platform thread that froze the UI 2+ s (Pixel). The fork runs these ops on serial background workers — `audioTrackOpExecutor` (Android MethodCallHandlerImpl) / `HollowAudioTrackOpQueue` (darwin) / `HollowAudioOpQueue` (desktop C++, flutter_webrtc_base) — order preserved, camera-track paths stay synchronous. Desktop lesson: even the track-vector GETTERS (`audio_tracks()`/`video_tracks()`) hop — the platform thread does map-only work and the entire stream walk runs on the worker. NEVER call audio track proxy methods on the platform thread (one exception, Android's `silenceReceivers`: see "The audio guard"). Known open cost: camera-OFF `trackDispose` ~633 ms (sync video path). See memory `feedback_android_audio_track_proxy_ui_freeze`.
 
 ### Live Device Switching (2026-07-10)
 
@@ -304,7 +304,7 @@ Non-relay remote candidates are still added under the "Always relay" policy: a s
 
 `toggleMute()`: Toggles `track.enabled` on first audio track. Returns void.
 
-`setRemoteAudioVolume(volume)`: Sets the volume of every remote audio receiver via `setRemoteReceiverVolume()` (connection + receiver id, HOL-SEC-190) and remembers it for receivers the far side opens later in the same call. Range: 0.0 (silent) to 2.0 (2x).
+`setRemoteAudioVolume(volume)`: Sets the volume of every remote audio receiver through the call's `RemoteAudioGuard` (connection + receiver id, HOL-SEC-190; "The audio guard" below) and remembers it for receivers the far side opens later in the same call. Range: 0.0 (silent) to 2.0 (2x).
 
 `toggleVideo()`: SERIALIZED via a chained-future `_videoToggleLock` (each toggle awaits the prior one's full completion) so rapid on/off can't overlap. Delegates to `_toggleVideoInner()`. On **non-Linux** (Windows/macOS) uses the addTrack/removeTrack pattern (NEVER replaceTrack):
 - **Disable**: Gets senders, finds video sender, retires it (`_sectionBook`) and `pc.removeTrack(sender)`; the caller's re-offer stops that section if only we sent on it (#176 round 3: a sender that once sent is never reused, so every toggle used to leave one more video section on both ends). Stops tracks, disposes `_localVideoStream`. Disposes `_localRenderer`. Sets `_isVideoEnabled = false`.
@@ -490,6 +490,10 @@ the leave and hides the bug).
 `force` matters: `setMuted` early-returns when its cached flag agrees, and the
 flag describes the track it was last applied to, which the rebuild replaced.
 
+- Closing the connection a rebuild replaces makes the engine report THAT one `closed` (seen on the m150
+  desktop build). `closed` means "the far side is gone" to the call's owner, so
+  `_onConnectionStateChanged` listens to the live connection only; without that every rebuilt call
+  ended with "hold-open window spent" (`test/call_rebuild_closed_event_test.dart`).
 - The camera flag is a LATCH (`_claimVideoRestore()`), never an assignment: a
   rebuild clears `isVideoEnabled` as it starts, so a second claim on the same
   recovery would read the cleared flag and forget the camera. The restore is
@@ -497,9 +501,80 @@ flag describes the track it was last applied to, which the rebuild replaced.
   BOTH ends audio-only and both restores are renegotiations onto the same PC.
 - The mesh keeps ONE `_localAudioStream` across every leg, so mute survives a
   leg rebuild untouched. **Deafen and per-peer volume do not** — they are set on
-  the RECEIVER, which the rebuild replaced, so `_restorePeerAudioState` puts
-  them back on connect (twice: a receiver volume set on a receiver that has not yet carried
-  media is a tolerated no-op, not an error).
+  the RECEIVER, which the rebuild replaced, so the guard of
+  the new connection puts them on every voice as its description is applied, and
+  `_restorePeerAudioState` (DM twin `_restoreVolume`) asks again on connect, once more 800 ms
+  later only when a voice refused its volume.
+
+### The audio guard (HOL-SEC-313)
+
+`RemoteAudioGuard` (`core/services/remote_audio_guard.dart`), one per peer connection, is the only
+way a voice leg (DM call, room, meeting) applies a description or sets a volume. Why: libwebrtc ties
+a receiver's volume and its decryptor to the ONE sender id (`a=ssrc`) the peer's description names.
+Sound under any other id gets a stream of its own at the connection's default for unnamed senders,
+volume 1.0 and no decryptor, so until 0.15.2 a changed client was heard through deafen and the slider,
+and unsealed. That default takes the volume of a receiver whose sender is not named yet, and nothing
+else ever sets it. So:
+
+- **Silence first, name second.** A peer's offer that opens audio sections is applied without their
+  ids, the sections are set to 0 (`Helper.silenceReceivers`, by mid), then it is applied in full. Our
+  own offer's new sections are silenced right after it is applied: nothing plays before the answer.
+  A section handled once goes in once, so re-offers and ICE restarts never touch playing sound.
+- **Read once, written back** (`GuardedSdp`): each audio section that sends names exactly one id (its
+  first valid one, else a made-up one), any other names none; one direction line; no `rid` layers. A
+  camera that names no id gets a made-up one. Lines the engine could read differently are refused
+  (a port `00` is live for the engine and 0 for a parser).
+- **Our own name for each section.** The engine names a receiver after the track id in `a=msid`, and
+  level and decryptor go by that name, so two sections stating one id were played on one decryptor.
+  Each audio section is written back with a track id of ours (a random tag per connection, then the
+  mid), so a track id you see on a received voice is never the sender's (`withOurTrackIds` gives an
+  SDP the names our receivers have; a forward's origin rides the stream id, which stays).
+- **A section with no named sender stays at 0** (`volumeNow`), for the slider, undeafen AND the
+  Windows share redirect, which gives its volume back to the receiver when it stops: a volume above 0
+  there would open the default again.
+- **Forgotten when stopped.** Rejected by either end or lost to a rollback, a mid is new next time.
+- **Held:** track events until the sender is named (a decryptor bound earlier misses the stream), our
+  ICE candidates until the caller of `setLocal` had its turn (one that overtakes its offer is dropped
+  with the leg the offer replaces).
+- **Volume = a wish read at the last moment** (`volumeOf`): passes never overlap, one asked for during
+  a pass makes it run again, so an older wish cannot land last. Turning down never waits; a raise
+  waits for the description under way, and one already sent is answered before the next description
+  goes in. No description waits for the pass (a slider in motion keeps it going, and the answer and
+  the peer's candidates would wait too). A level a voice did not take is sent again every 6 s. On the
+  way out the wish is reset only AFTER the legs are closed, and a closed guard sends nothing: reset
+  first, a deafened member heard the room while leaving.
+- **Any failure fails the description** and puts the connection back to stable.
+- **No decryptor, no sound.** libwebrtc plays sealed frames that no decryptor touches as if they were
+  speech: loud noise (100-200 ms at every remake, up to -2 dBFS, measured). `volumeNow` is therefore 0
+  unless an enabled decryptor sits on that very receiver, read live from `FrameCryptorService.opens`
+  each time, never kept as a flag. The service awaits `onClosing` before it drops one (the zero has
+  landed) and calls `onOpened` after it attached one, on EVERY path (`SealedPlayback`); a voice opened
+  on a connected leg waits until what plays came in after that (`_settle` reads the jitter buffer's
+  age from getStats: over half a second after an ICE restart), at least 200 ms, 2 s at most, 200-300 ms
+  when the engine gives no figures. A voice sent unsealed is not played either. With a key missing or wrong the decryptor drops the frames itself.
+- **Silence is never the quiet end.** A voice the peer sends that has no decryptor for 3 s is logged
+  once with its reason and handed on every 6 s for as long as it lasts: a DM call remakes it and puts
+  the call key on again; a room remakes it and enters the heal ladder; a room without a key asks Rust
+  (the 5 s watchdog after a join, then twice a minute, `_onVoiceKeyless`). The person sees nothing of
+  this: the member looks connected and is silent.
+- **Which section** (`voiceToOpen`): the one the peer SENDS on, never the newest. A microphone change
+  leaves an idle section behind, and it is the newest at the end that changed; a heal or an ICE
+  restart that moved the decryptor there left the live voice as noise until a rebuild (calls and rooms,
+  v0.8.0 to v0.15.2). When several sections send, or none, the bound one stays. Putting a call's key
+  on uses the same rule. The DM camera's decryptor follows `videoReceiverInUse`, and the newest section
+  only while nothing has settled yet (`_cameraToOpen`).
+
+`silenceReceivers` answers once the zero is IN the engine; `setVolume` answers while its set is still
+queued, and a zero landing 30 ms late brought the whole flaw back (measured). Desktop and Apple run it
+on the audio op queue. Android runs it on the platform thread: a section that never fired `onTrack`
+is known only to `getTransceivers()`, whose objects the next such call disposes; it first lets the volume
+ops already queued go by, else an older raise lands after the silence. A leg that must stay silent until
+something opens it (a share) gives the guard its own cryptor name, answers 0 from `volumeOf` and calls
+`refreshVolumes()` when it opens; the rest comes with the guard. `close()` it before the connection.
+Proof: `test/remote_audio_guard_test.dart`, `test/remote_audio_guard_edges_test.dart`,
+`test/voice_leg_audio_guard_test.dart`,
+`test/voice_opens_test.dart`, `test/sframe_voice_section_test.dart`,
+`run_native_tests.sh data-channels` (case `silence`), `audio-guard-ios-sim` (the real engine).
 
 ### Relay reconnect is call-aware
 
