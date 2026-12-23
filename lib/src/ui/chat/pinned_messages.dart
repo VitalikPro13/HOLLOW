@@ -27,6 +27,7 @@ import 'package:hollow/src/ui/components/hollow_list_row.dart';
 import 'package:hollow/src/ui/components/hollow_pressable.dart';
 import 'package:hollow/src/ui/components/hollow_sheet.dart';
 import 'package:hollow/src/ui/components/hollow_toast.dart';
+import 'package:hollow/src/ui/components/leaves_with_channel.dart';
 import 'package:hollow/src/core/providers/name_color_provider.dart';
 import 'package:hollow/src/ui/components/name_text.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
@@ -94,7 +95,10 @@ void showPinnedMessages(
 }) {
   final container = ProviderScope.containerOf(context, listen: false);
 
-  Widget list(BuildContext listContext) => _PinnedList(
+  Widget list(BuildContext listContext) => LeavesWithChannel(
+      serverId: serverId,
+      channelId: channelId,
+      child: _PinnedList(
         serverId: serverId,
         channelId: channelId,
         pinnedIds: pinnedIds,
@@ -112,7 +116,7 @@ void showPinnedMessages(
           }
           onJump(id);
         },
-      );
+      ));
 
   if (touch) {
     showHollowSheet(

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/age_gate.dart';
@@ -9,6 +11,7 @@ import 'package:hollow/src/core/providers/identity_provider.dart';
 import 'package:hollow/src/core/providers/local_nickname_provider.dart';
 import 'package:hollow/src/core/providers/profile_provider.dart';
 import 'package:hollow/src/core/providers/settings_provider.dart';
+import 'package:hollow/src/core/providers/unsent_files_provider.dart';
 import 'package:hollow/src/rust/api/crdt.dart' as crdt_api;
 
 /// [serverListProvider]'s load, kept apart so its many readers keep the map.
@@ -180,6 +183,11 @@ class ServerListNotifier extends Notifier<Map<String, ServerInfo>> {
           // the next AgeGateChanged. The hold is kept as it is.
           if (ref.read(ageGateModeProvider) != AgeGateMode.desktop) {
             await ref.read(ageGateProvider.notifier).load();
+          } else {
+            // A computer hides no server, only channels, which nothing here waits for.
+            for (final id in ids) {
+              unawaited(ref.read(ageGateProvider.notifier).loadChannels(id));
+            }
           }
           final servers = await crdt_api.getJoinedServers();
           _applyUpdates(ids, servers);
@@ -221,6 +229,10 @@ class ServerListNotifier extends Notifier<Map<String, ServerInfo>> {
   void onServerDeleted(String serverId) {
     _unlisted = Map.of(_unlisted)..remove(serverId);
     state = Map.of(state)..remove(serverId);
+    ref
+        .read(unsentFilesProvider.notifier)
+        .dropServer(serverId)
+        .catchError((_) {});
   }
 }
 

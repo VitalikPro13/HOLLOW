@@ -532,6 +532,18 @@ Future<void> setChannelMediaOnly({
   mediaOnly: mediaOnly,
 );
 
+/// Mark a channel NSFW, or lift the mark (#137): every member's devices hide it until
+/// that person turns on "Show NSFW channels" there. MANAGE_CHANNELS, as media-only.
+Future<void> setChannelNsfw({
+  required String serverId,
+  required String channelId,
+  required bool nsfw,
+}) => RustLib.instance.api.crateApiCrdtSetChannelNsfw(
+  serverId: serverId,
+  channelId: channelId,
+  nsfw: nsfw,
+);
+
 /// Set a voice channel's text chat (#107): `mode` is "server" (follow the
 /// server's setting), "on" or "off".
 Future<void> setChannelVoiceChat({
@@ -651,7 +663,8 @@ Future<String> vaultDownloadFile({
 /// `me_can_see` / `me_can_post` are computed HERE with the full Rust predicate (tier
 /// ladder, label gates, unexpired grants, SEND_MESSAGES bit) so Dart never
 /// re-implements the access ladder. Mute is NOT folded into `me_can_post`: it stays
-/// a separate signal.
+/// a separate signal. Both are false for a channel this device hides as NSFW: a surface
+/// that must list such a channel (a manager's page) asks `me_can_see || nsfw_hidden`.
 class ChannelFfi {
   final String channelId;
   final String name;
@@ -672,6 +685,13 @@ class ChannelFfi {
   /// A voice channel's own setting: "server" (follow it), "on" or "off".
   final String voiceChat;
 
+  /// Marked NSFW by who manages the server's channels.
+  final bool nsfw;
+
+  /// Marked, hidden on this device, and one we have access to otherwise: what "2 NSFW
+  /// channels hidden" may count, so a channel we may not see is never given away.
+  final bool nsfwHidden;
+
   const ChannelFfi({
     required this.channelId,
     required this.name,
@@ -687,6 +707,8 @@ class ChannelFfi {
     required this.meCanPost,
     required this.chatOpen,
     required this.voiceChat,
+    required this.nsfw,
+    required this.nsfwHidden,
   });
 
   @override
@@ -704,7 +726,9 @@ class ChannelFfi {
       meCanSee.hashCode ^
       meCanPost.hashCode ^
       chatOpen.hashCode ^
-      voiceChat.hashCode;
+      voiceChat.hashCode ^
+      nsfw.hashCode ^
+      nsfwHidden.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -724,7 +748,9 @@ class ChannelFfi {
           meCanSee == other.meCanSee &&
           meCanPost == other.meCanPost &&
           chatOpen == other.chatOpen &&
-          voiceChat == other.voiceChat;
+          voiceChat == other.voiceChat &&
+          nsfw == other.nsfw &&
+          nsfwHidden == other.nsfwHidden;
 }
 
 /// A temporary channel access grant for FFI (Dart-visible). `permanent` =

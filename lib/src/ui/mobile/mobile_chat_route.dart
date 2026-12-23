@@ -1,4 +1,6 @@
-﻿import 'package:hollow/src/ui/chat/attachment_actions.dart';
+﻿import 'package:hollow/src/core/providers/hidden_channels_provider.dart';
+import 'package:hollow/src/core/age_gate.dart';
+import 'package:hollow/src/ui/chat/attachment_actions.dart';
 import 'package:hollow/src/ui/chat/file_attachment_widget.dart';
 import 'package:hollow/src/ui/chat/save_asset_action.dart';
 import 'package:hollow/src/ui/chat/expression_manage.dart';
@@ -39,6 +41,7 @@ import 'package:hollow/src/core/providers/local_nickname_provider.dart';
 import 'package:hollow/src/core/providers/relay_domain_provider.dart';
 import 'package:hollow/src/core/providers/event_provider.dart';
 import 'package:hollow/src/core/providers/file_transfer_provider.dart';
+import 'package:hollow/src/core/providers/unsent_files_provider.dart';
 import 'package:hollow/src/core/providers/identity_provider.dart';
 import 'package:hollow/src/core/providers/connection_status_provider.dart';
 import 'package:hollow/src/core/providers/device_link_provider.dart';
@@ -1219,6 +1222,8 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
                 // a dedicated flag (auto-download gate exemption, issue #41).
                 isVoice: item.name == _kVoiceMessageName,
                 album: albumId,
+                name: item.name,
+                isImage: item.isImage,
               );
         if (!read) unread++;
         if (read) readItems.add(item);
@@ -1841,6 +1846,12 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
     // this route.
     if (ref.read(selectedServerProvider) != widget.serverId) return;
     if (next.containsKey(widget.channelId)) return;
+    final gate = ref.read(ageGateProvider);
+    final now = ref.read(channelListProvider)[widget.channelId];
+    // Off the lists only until the relay has told this phone what our computers
+    // said meanwhile: a page stays, as a server's does.
+    if (now != null && gate.withHeld(false).showsChannel(now)) return;
+    sayChannelHidden(ref.read, before: prev?[widget.channelId], now: now);
     WidgetsBinding.instance.addPostFrameCallback((_) => _closeHidden());
   }
 
@@ -1961,6 +1972,7 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
   }
 
   void _setReplyTo(String messageId) {
+    if (_notSent(messageId)) return;
     final profiles = ref.read(profileProvider);
     if (widget.isDm) {
       final msg = _dmMessageById(messageId);
@@ -2669,6 +2681,7 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
   }
 
   Future<void> _toggleDmReaction(ChatMessage msg, String emoji) async {
+    if (_notSent(msg.messageId)) return;
     final localPeerId = ref.read(identityProvider).peerId ?? '';
     final hasReacted = msg.reactions[emoji]?.contains(localPeerId) ?? false;
     final notifier = ref.read(chatProvider.notifier);
@@ -2687,6 +2700,7 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
   }
 
   Future<void> _toggleChannelReaction(ChannelChatMessage msg, String emoji) async {
+    if (_notSent(msg.messageId)) return;
     final localPeerId = ref.read(identityProvider).peerId ?? '';
     final hasReacted = msg.reactions[emoji]?.contains(localPeerId) ?? false;
     final notifier = ref.read(channelChatProvider.notifier);
@@ -2945,10 +2959,10 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
       onDownload: _downloadActionFor(file),
       fileAction: _fileActionFor(file),
       onStopWaiting: _stopWaitingActionFor(file),
-      onReaction: msg.messageId != null
+      onReaction: msg.messageId != null && !_notSent(msg.messageId)
           ? (emoji) => _toggleDmReaction(msg, emoji)
           : null,
-      onInfo: msg.messageId != null
+      onInfo: msg.messageId != null && !_notSent(msg.messageId)
           ? () => _showDmProof(msg, senderName, localPeerId)
           : null,
       onReport: reportMessageAction(context,
@@ -2997,10 +3011,10 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
       onDownload: _downloadActionFor(file),
       fileAction: _fileActionFor(file),
       onStopWaiting: _stopWaitingActionFor(file),
-      onReaction: msg.messageId != null
+      onReaction: msg.messageId != null && !_notSent(msg.messageId)
           ? (emoji) => _toggleChannelReaction(msg, emoji)
           : null,
-      onInfo: msg.messageId != null
+      onInfo: msg.messageId != null && !_notSent(msg.messageId)
           ? () => _showChannelProof(msg, senderName)
           : null,
       onPin: _pinActionFor(msg.messageId),
@@ -3036,9 +3050,16 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
 
   // Action-sheet callback factories; null hides the affordance.
 
+  /// Whether [messageId] is a file of ours that was not sent: with no post
+  /// anywhere, it can only be sent again or deleted.
+  bool _notSent(String? messageId) =>
+      ref.read(unsentFilesProvider).containsKey(messageId);
+
   VoidCallback? _replyActionFor(String? messageId, String senderName,
       String text) =>
-      messageId != null ? () => _setReply(messageId, senderName, text) : null;
+      messageId != null && !_notSent(messageId)
+          ? () => _setReply(messageId, senderName, text)
+          : null;
 
   VoidCallback? _editActionFor(
           String? messageId, bool isMe, FileAttachment? attachment) =>
@@ -3101,7 +3122,7 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
 
   VoidCallback? _pinActionFor(String? messageId) {
     // messageId first, THEN the permission read.
-    if (messageId == null) return null;
+    if (messageId == null || _notSent(messageId)) return null;
     final canPin = ref.read(myPermissionsProvider(widget.serverId!)).whenOrNull(
             data: (perms) => (perms & Permission.manageChannels) != 0) ??
         false;
@@ -3623,7 +3644,9 @@ class _MobileChatHeader extends ConsumerWidget {
     }
     final nsfw = !isDm &&
         serverId != null &&
-        (ref.watch(serverIsNsfwProvider(serverId!)).valueOrNull ?? false);
+        ((ref.watch(serverIsNsfwProvider(serverId!)).valueOrNull ?? false) ||
+            ref.watch(channelListProvider
+                .select((c) => c[channelId]?.nsfw ?? false)));
 
     final leading = isSaved
         ? const SavedMessagesAvatar(size: 32)

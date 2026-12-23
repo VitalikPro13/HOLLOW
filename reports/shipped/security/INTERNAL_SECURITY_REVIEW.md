@@ -1223,7 +1223,7 @@ the client release.
 | HOL-SEC-311 to 313 | Reserved | | | | |
 | HOL-SEC-314 | Making an access label cosmetic opened its channels, and the app said it opened none | Low | C | Fixed | 0.15.3 (34c18fb5) |
 | HOL-SEC-315 to 316 | Reserved | | | | |
-| HOL-SEC-317 | In split view, editing one server's channel list sent it another server's category names | Low | C | Fixed | 0.15.3 |
+| HOL-SEC-317 | In split view, editing one server's channel list sent it another server's category names | Low | C | Fixed | 0.15.3 (347f8fbd) |
 
 ## 5. Findings
 

@@ -57,6 +57,7 @@ import 'package:hollow/src/core/providers/app_lifecycle_provider.dart';
 import 'package:hollow/src/core/providers/member_panel_provider.dart';
 import 'package:hollow/src/core/providers/unread_marker_provider.dart';
 import 'package:hollow/src/core/providers/unread_provider.dart';
+import 'package:hollow/src/core/providers/hidden_channels_provider.dart';
 import 'package:hollow/src/core/providers/mention_preview_provider.dart';
 import 'package:hollow/src/core/providers/vault_status_provider.dart';
 import 'package:hollow/src/core/providers/download_manager_provider.dart';
@@ -80,6 +81,7 @@ import 'package:hollow/src/core/providers/room_budget_provider.dart';
 import 'package:hollow/src/core/providers/temporary_nickname_provider.dart';
 import 'package:hollow/src/core/album_notification_gate.dart';
 import 'package:hollow/src/core/message_preview.dart';
+import 'package:hollow/src/core/message_tokens.dart';
 import 'package:hollow/src/core/models/file_attachment.dart';
 import 'package:hollow/src/core/models/pending_join_info.dart';
 import 'package:hollow/src/rust/api/storage.dart' as storage_api;
@@ -216,10 +218,9 @@ void _openJoinedServer(ProviderRead read, String serverId) {
     await read(channelLayoutProvider.notifier).loadForServer(serverId);
     final joinedChannels = read(channelListProvider);
     if (joinedChannels.isNotEmpty) {
-      final layout = read(channelLayoutProvider);
-      read(selectedChannelProvider.notifier).state =
-          firstTextChannelInLayout(joinedChannels, layout) ??
-              joinedChannels.keys.first;
+      read(selectedChannelProvider.notifier).state = channelToOpen(
+          shownChannels(read(ageGateProvider), joinedChannels),
+          read(channelLayoutProvider));
     }
   }).catchError((_) {});
 }
@@ -266,6 +267,7 @@ class EventStreamNotifier extends Notifier<bool> {
       }
       _syncTimeouts.clear();
     });
+    ref.listen(hiddenChannelsEffectsProvider, (_, _) {});
     return false; // streaming?
   }
 
@@ -412,7 +414,7 @@ class EventStreamNotifier extends Notifier<bool> {
     }
     if (openHere || inRoom) {
       showEventToast(
-          'This server is now age-restricted and hidden on this device.',
+          'This server was marked NSFW and is hidden on this device.',
           kind: 'age_hidden');
     }
   }
@@ -443,6 +445,8 @@ class EventStreamNotifier extends Notifier<bool> {
   /// up: the UI equivalent of pressing Disconnect. Belt-and-suspenders next to
   /// the Rust auto-leave, so the call genuinely ends whether or not that event
   /// lands. Re-checks on a ramp because role state lands via the CrdtStore.
+  /// A room marked NSFW while we sit in it is still ours to be in, unless this
+  /// phone may not show one ([hiddenChannelsEffectsProvider] leaves it first).
   void _evictVoiceIfInvisible(String serverId) {
     const delays = [Duration(milliseconds: 150), Duration(milliseconds: 600),
         Duration(milliseconds: 1400)];
@@ -458,9 +462,10 @@ class EventStreamNotifier extends Notifier<bool> {
         if (channels == null) return; // not loaded yet — a later tick re-checks
         final ch = channels[cid];
         // Channel gone (deleted / kicked) or the Rust-computed predicate now
-        // excludes us. This snapshot re-reads post-ramp, so meCanSee is fresh.
-        final canSee = ch?.meCanSee ?? false;
-        if (!canSee) {
+        // excludes us. This snapshot re-reads post-ramp, so access is fresh.
+        final canStay = ch != null &&
+            ref.read(ageGateProvider).showsChannel(ch, ownRoom: cid);
+        if (!canStay) {
           debugPrint('[HOLLOW-VC] Lost visibility to active voice channel $cid — hanging up');
           ref.read(voiceChannelProvider.notifier).leaveChannel();
         }
@@ -574,14 +579,8 @@ class EventStreamNotifier extends Notifier<bool> {
         // ACTIVE: alt-tabbed away or backgrounded is not reading, and without the
         // active check a backgrounded open chat suppressed its OS notification.
         final windowVisible = ref.read(windowVisibleProvider);
-        final appActive = (Platform.isAndroid || Platform.isIOS)
-            ? !ref.read(appLifecycleProvider).isBackground
-            : ref.read(windowFocusedProvider);
-        final isViewingDm = windowVisible &&
-            appActive &&
-            ref.read(selectedPeerProvider) == dmMaster &&
-            ref.read(selectedServerProvider) == null &&
-            ref.read(chatAtBottomProvider);
+        final appActive = _appActive;
+        final isViewingDm = _isViewingDm(dmMaster);
         // Landed in front of the person (scrolled up or not): never "new".
         if (windowVisible && appActive) {
           ref
@@ -604,13 +603,7 @@ class EventStreamNotifier extends Notifier<bool> {
               for (final m in ref.read(chatProvider)[fromPeer] ?? const [])
                 if (m.albumId == albumId) m.fileAttachment,
             ]),
-            fire: (body) =>
-                ref.read(systemNotificationProvider.notifier).notifyDm(
-                      fromPeerId: dmMaster,
-                      text: body,
-                      replyToMid: replyToMid,
-                      messageId: messageId,
-                    ),
+            fire: (body) => _notifyDm(dmMaster, body, replyToMid, messageId),
           );
         } else if (isViewingDm && !Platform.isAndroid && !Platform.isIOS) {
           // The one path that produces NO notification and NO log downstream. If this
@@ -899,16 +892,16 @@ class EventStreamNotifier extends Notifier<bool> {
         if (_ageHidden(serverId)) break;
         // Recompute server unread counts for ALL servers (including selected) to
         // pick up messages that arrived while offline.
-        crdt_api.getServerChannels(serverId: serverId).then((channels) {
-          final channelIds = channels.map((c) => c.channelId).toList();
-          ref.read(unreadProvider.notifier).recomputeServerUnread(
-              serverId, channelIds);
-        }).catchError((_) {});
+        crdt_api
+            .getServerChannels(serverId: serverId)
+            .then((channels) => _recountUnread(serverId, channels))
+            .catchError((_) {});
 
       case NetworkEvent_ServerJoined(
             :final serverId, :final name, :final quiet, :final fromSibling):
         debugPrint('[HOLLOW] Server joined: $name ($serverId)'
             '${quiet ? ' quietly' : fromSibling ? ' by our other device' : ''}');
+        ref.read(ageGateProvider.notifier).loadChannels(serverId, true);
         applyServerJoined(ref.read,
             serverId: serverId, name: name, quiet: quiet, fromSibling: fromSibling);
         if (_offerPhonesAfterJoin == serverId && !quiet && !fromSibling) {
@@ -1003,10 +996,8 @@ class EventStreamNotifier extends Notifier<bool> {
         if (newMessageCount > 0 && !_ageHidden(serverId)) {
           debugPrint('[HOLLOW] Triggering recomputeServerUnread for $serverId (newMsgCount=$newMessageCount)');
           crdt_api.getServerChannels(serverId: serverId).then((channels) {
-            final channelIds = channels.map((c) => c.channelId).toList();
-            debugPrint('[HOLLOW] recomputeServerUnread: ${channelIds.length} channels for $serverId');
-            ref.read(unreadProvider.notifier).recomputeServerUnread(
-                serverId, channelIds);
+            debugPrint('[HOLLOW] recomputeServerUnread: ${channels.length} channels for $serverId');
+            _recountUnread(serverId, channels);
           }).catchError((e) {
             debugPrint('[HOLLOW] recomputeServerUnread failed: $e');
           });
@@ -1526,13 +1517,6 @@ class EventStreamNotifier extends Notifier<bool> {
             :final contentId, :final error):
         ref.read(vaultStatusProvider.notifier).onUploadFailed(
               serverId, contentId, error);
-        if (error == kVaultUploadLost) {
-          showEventToast(
-              vaultUploadLostText(
-                  ref.read(fileTransferProvider).values, contentId),
-              kind: 'vault_upload_lost',
-              type: HollowToastType.error);
-        }
       case NetworkEvent_VaultDownloadProgress(:final serverId,
             :final contentId, :final phase, :final progress):
         ref.read(vaultStatusProvider.notifier).onDownloadProgress(
@@ -1671,14 +1655,14 @@ class EventStreamNotifier extends Notifier<bool> {
           if (!serverId.startsWith('conf:') &&
               ref.read(selectedChannelProvider) == channelId) {
             final cached = vcNotifier.preVcChannelId;
-            final channels = ref.read(channelListProvider);
-            if (cached != null && channels.containsKey(cached)) {
-              ref.read(selectedChannelProvider.notifier).state = cached;
-            } else {
-              final layout = ref.read(channelLayoutProvider);
-              ref.read(selectedChannelProvider.notifier).state =
-                  firstTextChannelInLayout(channels, layout);
-            }
+            // Without the room just left, which a mark may hide from here on.
+            final shown = shownChannels(
+                ref.read(ageGateProvider), ref.read(channelListProvider));
+            ref.read(selectedChannelProvider.notifier).state =
+                cached != null && shown.containsKey(cached)
+                    ? cached
+                    : firstTextChannelInLayout(
+                        shown, ref.read(channelLayoutProvider));
           }
           vcNotifier.preVcChannelId = null;
           vcNotifier.onLocalLeft();
@@ -2167,6 +2151,75 @@ class EventStreamNotifier extends Notifier<bool> {
     }
   }
 
+  bool get _appActive => (Platform.isAndroid || Platform.isIOS)
+      ? !ref.read(appLifecycleProvider).isBackground
+      : ref.read(windowFocusedProvider);
+
+  bool _isViewingDm(String dmMaster) =>
+      ref.read(windowVisibleProvider) &&
+      _appActive &&
+      ref.read(selectedPeerProvider) == dmMaster &&
+      ref.read(selectedServerProvider) == null &&
+      ref.read(chatAtBottomProvider);
+
+  /// Per person, the words of the newest DM banner still being read.
+  final _dmBannerWords = <String, Future<String>>{};
+
+  /// Notify a DM. Banners of one person keep the order of their messages, because the
+  /// last one is what a collapsed banner shows.
+  Future<void> _notifyDm(String peerId, String body, String replyToMid,
+      String messageId) async {
+    final before = _dmBannerWords[peerId];
+    if (before != null || _loneFileId(body) != null) {
+      final words = Future.wait([?before, _bannerWords(body)])
+          .then((all) => all.last);
+      _dmBannerWords[peerId] = words;
+      body = await words;
+      if (identical(_dmBannerWords[peerId], words)) {
+        _dmBannerWords.remove(peerId);
+      }
+      // Opened while the card was read.
+      if (_isViewingDm(peerId)) return;
+    }
+    await ref.read(systemNotificationProvider.notifier).notifyDm(
+          fromPeerId: peerId,
+          text: body,
+          replyToMid: replyToMid,
+          messageId: messageId,
+        );
+  }
+
+  String? _loneFileId(String body) {
+    final file = fileTokenRegex.matchAsPrefix(body);
+    return file != null && file.end == body.length ? file.group(1) : null;
+  }
+
+  /// A lone photo reads "Photo", as a push wake's banner does: the event names only the
+  /// file, and its card is on disk by then for a photo sent while this device slept.
+  /// Never throws, and a slow read gives up: neither may cost a banner.
+  Future<String> _bannerWords(String body) async {
+    final fileId = _loneFileId(body);
+    if (fileId == null) return body;
+    try {
+      final info = await storage_api
+          .getFileMetadata(fileId: fileId)
+          .timeout(const Duration(seconds: 2));
+      if (info == null || !info.isImage) return body;
+      return messagePreviewText(body,
+          attachment: FileAttachment(
+            fileId: info.fileId,
+            fileName: info.fileName,
+            fileExt: info.fileExt,
+            mimeType: info.mimeType,
+            sizeBytes: info.sizeBytes.toInt(),
+            isImage: true,
+            totalChunks: info.chunkCount,
+          ));
+    } catch (_) {
+      return body;
+    }
+  }
+
   /// Resolve channel name and show notification. `isMention` is the ONE
   /// authoritative mention decision, computed at the event gate (#42).
   /// A sibling read further than this device (#80): move the pointers, then
@@ -2193,6 +2246,18 @@ class EventStreamNotifier extends Notifier<bool> {
         }
       }
     }
+  }
+
+  /// Recounts a server from the list Rust just gave. A channel that list marks
+  /// NSFW waits for the switch even when the hidden set has not heard of it yet.
+  void _recountUnread(String serverId, List<crdt_api.ChannelFfi> channels) {
+    final show = ref.read(ageGateProvider).showNsfwChannels;
+    ref.read(unreadProvider.notifier).recomputeServerUnread(
+        serverId, [for (final c in channels) c.channelId],
+        notCounted: {
+          for (final c in channels)
+            if (!show && c.nsfw) c.channelId,
+        });
   }
 
   Future<void> _notifyChannelWithName(String serverId, String channelId,

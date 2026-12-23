@@ -195,6 +195,9 @@ enum RefoldItemKind {
   joinRules,
   channelDeleted,
   channelCreated,
+
+  /// A channel was marked NSFW, or the mark was taken off.
+  channelNsfw,
   labelChanged,
   labelDeleted,
   other,

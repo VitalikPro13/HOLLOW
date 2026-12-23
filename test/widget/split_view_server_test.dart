@@ -89,6 +89,8 @@ class _Store implements RustLibApi {
     return [
       for (final e in names[serverId]!.entries)
         crdt_api.ChannelFfi(
+          nsfw: false,
+          nsfwHidden: false,
           channelId: e.key,
           name: e.value,
           channelType: 'text',

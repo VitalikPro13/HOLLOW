@@ -8,6 +8,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:hollow/src/core/age_gate.dart';
 import 'package:hollow/src/core/models/channel_chat_message.dart';
 import 'package:hollow/src/core/models/server_info.dart';
 import 'package:hollow/src/core/models/strip_item.dart';
@@ -21,6 +22,7 @@ import 'package:hollow/src/rust/api/crdt.dart' as crdt_api;
 import 'package:hollow/src/rust/api/storage.dart' as storage_api;
 import 'package:hollow/src/rust/frb_generated.dart';
 import 'package:hollow/src/theme/hollow_theme_data.dart';
+import 'package:hollow/src/ui/mobile/server/mobile_server_sheet.dart';
 import 'package:hollow/src/ui/shell/channel_context_menus.dart';
 import 'package:hollow/src/ui/shell/server_context_menus.dart';
 import 'package:hollow/src/core/models/channel_info.dart';
@@ -38,6 +40,10 @@ class _Store implements RustLibApi {
   final synced = <String>[];
   final slow = <String, Completer<void>>{};
   Completer<void>? slowPosts;
+
+  /// Channels marked NSFW, and whether this device shows them.
+  final marked = <String>{};
+  bool showsMarked = false;
   bool unreadable = false;
   bool canPost = true;
   int grantMs = 0;
@@ -49,6 +55,8 @@ class _Store implements RustLibApi {
       ..[_other] = ['club', 'quiet'];
     newest.clear();
     seen.clear();
+    marked.clear();
+    showsMarked = false;
     synced.clear();
     slow.clear();
     unreadable = false;
@@ -63,6 +71,8 @@ class _Store implements RustLibApi {
     return [
       for (final id in channels[serverId]!)
         crdt_api.ChannelFfi(
+          nsfw: marked.contains(id),
+          nsfwHidden: marked.contains(id) && !showsMarked,
           channelId: id,
           name: id,
           channelType: 'text',
@@ -136,6 +146,13 @@ class _Store implements RustLibApi {
   dynamic noSuchMethod(Invocation invocation) => Completer<Never>().future;
 }
 
+class _Gate extends AgeGateNotifier {
+  _Gate(this.initial);
+  final AgeGateState initial;
+  @override
+  AgeGateState build() => initial;
+}
+
 class _Servers extends ServerListNotifier {
   @override
   Map<String, ServerInfo> build() => testServers;
@@ -166,7 +183,7 @@ void main() {
 
   /// A button per menu, over [_open] as the selected server.
   Future<ProviderContainer> pump(WidgetTester tester,
-      {Map<String, String> shown = const {}}) async {
+      {Map<String, String> shown = const {}, AgeGateState? gate}) async {
     final c = ProviderContainer(
         overrides: hollowTestOverrides(extra: [
       serverListProvider.overrideWith(_Servers.new),
@@ -176,6 +193,7 @@ void main() {
       serverStripLayoutProvider.overrideWith(_Strip.new),
       myRoleProvider.overrideWith((ref, id) async => 'member'),
       serverLabelsProvider.overrideWith((ref, id) async => const []),
+      if (gate != null) ageGateProvider.overrideWith(() => _Gate(gate)),
     ]));
     addTearDown(c.dispose);
     c.read(selectedServerProvider.notifier).state = _open;
@@ -212,6 +230,20 @@ void main() {
                       canManage: false,
                       anchor: const Offset(300, 100)),
                   child: const Text('channel')),
+              for (final (name, id) in [('list', _open), ('other list', _other)])
+                TextButton(
+                    onPressed: () => showChannelSidebarMenu(
+                        context: context,
+                        ref: ref,
+                        serverId: id,
+                        canManage: false,
+                        onOpenSettings: () {},
+                        onInvite: () {},
+                        anchor: const Offset(300, 100)),
+                    child: Text(name)),
+              TextButton(
+                  onPressed: () => showMobileServerActions(context, ref, _other),
+                  child: const Text('phone')),
             ]),
           ),
         ),
@@ -253,6 +285,58 @@ void main() {
       // The channel with nothing new sends the other devices nothing.
       expect(store.synced, ['ch:$_other:club=stored']);
     });
+  }
+
+  // Nobody read it, so on the day it shows it counts from where they left off.
+  for (final (what, menu, row) in [
+    ('the open server', 'list', 'Mark server as read'),
+    ('another server', 'server', 'Mark as read'),
+    ("another server's list, in a split", 'other list', 'Mark server as read'),
+    ('a folder', 'folder', 'Mark all as read'),
+    ('a phone', 'phone', 'Mark as read'),
+  ]) {
+    for (final (state, gate, showsMarked) in [
+      (
+        'hidden as NSFW',
+        const AgeGateState(allowedHere: true, hiddenChannels: {
+          '$_open:general',
+          '$_other:club'
+        }),
+        false
+      ),
+      ('marked a moment ago', const AgeGateState(allowedHere: true), false),
+      if (menu == 'phone')
+        (
+          'marked, on a phone that waits for the relay',
+          const AgeGateState(
+              allowedHere: true, showNsfwChannels: true, held: true),
+          true
+        ),
+    ]) {
+      testWidgets('path 38: "$row" on $what keeps the place of a channel $state',
+          (tester) async {
+        if (menu == 'phone') {
+          tester.view.physicalSize = const Size(400, 850);
+          tester.view.devicePixelRatio = 1;
+          addTearDown(tester.view.reset);
+        }
+        store.channels[_open] = ['general', 'news'];
+        store.marked.addAll(['general', 'club']);
+        store.showsMarked = showsMarked;
+        final c = await pump(tester, gate: gate, shown: {
+          for (final id in ['general', 'news']) '$_open:$id': 'new-$id',
+          for (final id in ['club', 'quiet']) '$_other:$id': 'new-$id',
+        });
+        await press(tester, menu, row);
+        final marked = {
+          if (menu == 'list' || menu == 'folder') '$_open:news': 'new-news',
+          if (menu != 'list') '$_other:quiet': 'new-quiet',
+        };
+        expect(c.read(unreadProvider).channelLastSeen, marked);
+        expect(store.seen,
+            {for (final e in marked.entries) 'seen:ch:${e.key}': e.value});
+      });
+    }
   }
 
   testWidgets('a folder clears the open server too', (tester) async {

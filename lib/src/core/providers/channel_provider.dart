@@ -2,11 +2,14 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:hollow/src/core/age_gate.dart';
 import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/models/channel_info.dart';
 import 'package:hollow/src/core/models/channel_layout.dart';
 import 'package:hollow/src/core/providers/device_link_provider.dart';
 import 'package:hollow/src/core/providers/server_provider.dart';
+import 'package:hollow/src/core/providers/unsent_files_provider.dart';
+import 'package:hollow/src/core/providers/voice_channel_provider.dart';
 import 'package:hollow/src/rust/api/crdt.dart' as crdt_api;
 
 class ChannelListNotifier extends Notifier<Map<String, ChannelInfo>> {
@@ -63,6 +66,8 @@ class ChannelListNotifier extends Notifier<Map<String, ChannelInfo>> {
         meCanPost: ch.meCanPost,
         chatOpen: ch.chatOpen,
         voiceChat: ch.voiceChat,
+        nsfw: ch.nsfw,
+        nsfwHidden: ch.nsfwHidden,
       );
     }
     return map;
@@ -100,6 +105,10 @@ class ChannelListNotifier extends Notifier<Map<String, ChannelInfo>> {
   }
 
   void onChannelRemoved(String serverId, String channelId) {
+    ref
+        .read(unsentFilesProvider.notifier)
+        .dropChannel(serverId, channelId)
+        .catchError((_) {});
     if (_serverId != serverId) return;
 
     state = Map.of(state)..remove(channelId);
@@ -135,15 +144,43 @@ final serverChannelsProvider = FutureProvider.autoDispose
   return ChannelListNotifier.fetchChannels(serverId);
 });
 
-/// Channels filtered by the user's visibility permissions. `meCanSee` is
-/// computed Rust-side with the FULL predicate; never re-implement the ladder.
-final visibleChannelsProvider = Provider<Map<String, ChannelInfo>>((ref) {
+/// The voice room of a server this device sits in, if any.
+final ownVoiceRoomProvider = Provider.family<String?, String>((ref, serverId) =>
+    ref.watch(voiceChannelProvider.select((v) =>
+        v.isInVoiceChannel && v.currentServerId == serverId
+            ? v.currentChannelId
+            : null)));
+
+/// The [channels] of a server this device lists: access is Rust's whole
+/// predicate (never re-implement the ladder), hiding is
+/// [AgeGateState.showsChannel].
+Map<String, ChannelInfo> shownChannels(
+        AgeGateState gate, Map<String, ChannelInfo> channels,
+        {String? ownRoom}) =>
+    {
+      for (final e in channels.entries)
+        if (gate.showsChannel(e.value, ownRoom: ownRoom)) e.key: e.value,
+    };
+
+Map<String, ChannelInfo> _shown(
+        Ref ref, String serverId, Map<String, ChannelInfo> channels) =>
+    shownChannels(ref.watch(ageGateProvider), channels,
+        ownRoom: channels.values.any((c) => c.nsfw)
+            ? ref.watch(ownVoiceRoomProvider(serverId))
+            : null);
+
+/// [shownChannels] of the selected server.
+final visibleChannelsProvider =
+    Provider<Map<String, ChannelInfo>>(visibleChannels);
+
+/// [visibleChannelsProvider]'s own reading, for a scope with a list of its own to
+/// override it with: without that it would answer for the open server there.
+Map<String, ChannelInfo> visibleChannels(Ref ref) {
   final channels = ref.watch(channelListProvider);
   final selectedServer = ref.watch(selectedServerProvider);
-  if (selectedServer == null) return channels;
-
-  return Map.fromEntries(channels.entries.where((e) => e.value.meCanSee));
-});
+  if (selectedServer == null) return const {};
+  return _shown(ref, selectedServer, channels);
+}
 
 /// One channel of any server: from the loaded list, else (a split's right pane,
 /// a call elsewhere) from its own server's. Never watches the selection, which a
@@ -156,12 +193,71 @@ final channelInfoProvider =
                 .watch(serverChannelsProvider(args.serverId))
                 .valueOrNull?[args.channelId]);
 
+/// [shownChannels] of any server, null until its list is read. A surface that
+/// names a channel by its id reads this, never [serverChannelsProvider].
+final shownServerChannelsProvider = Provider.autoDispose
+    .family<Map<String, ChannelInfo>?, String>((ref, serverId) {
+  final channels = ref.watch(serverChannelsProvider(serverId)).valueOrNull;
+  return channels == null ? null : _shown(ref, serverId, channels);
+});
+
+/// Whether what is open from a channel has to go: this device hides it as NSFW, or its
+/// whole server. The room it sits in stays, and so does everything on a phone that only
+/// waits for the relay or has not read the marks yet.
+final channelGoneProvider = Provider.autoDispose
+    .family<bool, ({String serverId, String channelId})>((ref, at) {
+  final gate = ref.watch(ageGateProvider);
+  if (gate.hidden.contains(at.serverId)) return true;
+  return gate.hiddenChannels.contains('${at.serverId}:${at.channelId}') &&
+      (!gate.allowedHere ||
+          ref.watch(ownVoiceRoomProvider(at.serverId)) != at.channelId);
+});
+
+/// Whether a surface that knows a channel only by its id leaves it out, the phone that
+/// waits for the relay included: only the channel's own mark tells it there, so one it
+/// cannot read yet stays out. A channel its server no longer has is no NSFW channel.
+final channelUnlistedProvider = Provider.autoDispose
+    .family<bool, ({String serverId, String channelId})>((ref, at) {
+  final gate = ref.watch(ageGateProvider);
+  if (gate.hidden.contains(at.serverId) ||
+      gate.hidesChannel(at.serverId, at.channelId)) {
+    return true;
+  }
+  if (!gate.held) return false;
+  final channels = ref.watch(serverChannelsProvider(at.serverId)).valueOrNull;
+  return channels == null || (channels[at.channelId]?.nsfw ?? false);
+});
+
+/// How many channels the person has access to and does not see because they are
+/// NSFW. Zero where this device may not speak of them.
+int hiddenChannelCount(AgeGateState gate, Map<String, ChannelInfo> channels,
+        {String? ownRoom}) =>
+    !gate.namesMarked
+        ? 0
+        : channels.values
+            .where((c) =>
+                c.hasAccess && !gate.showsChannel(c, ownRoom: ownRoom))
+            .length;
+
+/// The channel a server opens on: the one last open there, else its first text
+/// channel, else any. [shown] holds only what this device lists.
+String? channelToOpen(Map<String, ChannelInfo> shown, String layoutJson,
+        {String? last}) =>
+    shown.containsKey(last)
+        ? last
+        : firstTextChannelInLayout(shown, layoutJson) ?? shown.keys.firstOrNull;
+
 /// Whether the user can post here. `meCanPost` folds in the posting
 /// tier/labels/grants and SEND_MESSAGES; mute is a separate composer check.
 final canPostInChannelProvider =
     Provider.family<bool, ({String serverId, String channelId})>((ref, args) {
   final channel = ref.watch(channelInfoProvider(args));
-  return channel?.meCanPost ?? true;
+  if (channel == null) return true;
+  // A room marked NSFW while we sit in it keeps its chat. Rust answers no for a
+  // hidden channel whoever may post there, and checks every post itself.
+  return channel.meCanPost ||
+      (channel.nsfwHidden &&
+          ref.watch(ownVoiceRoomProvider(args.serverId)) == args.channelId);
 });
 
 /// Whether this channel's text chat shows: false for a voice room whose chat is
@@ -423,14 +519,31 @@ List<LayoutItem> effectiveLayoutFrom(
 
 /// The rows of a channel list, each with its place in the FULL effective layout:
 /// an edit addresses that one, so a list that leaves channels out never moves or
-/// renames the wrong item.
+/// renames the wrong item. A category left empty by hiding NSFW channels goes
+/// too, since its name would tell.
 List<({int index, LayoutItem item})> shownLayout(List<LayoutItem> base,
-        Map<String, ChannelInfo> channels, Map<String, ChannelInfo> shown) =>
-    [
-      for (final (index, item) in effectiveLayoutFrom(base, channels).indexed)
-        if (item is! ChannelItem || shown.containsKey(item.channelId))
-          (index: index, item: item),
-    ];
+    Map<String, ChannelInfo> channels, Map<String, ChannelInfo> shown) {
+  final full = effectiveLayoutFrom(base, channels);
+  final rows = <({int index, LayoutItem item})>[];
+  for (final (index, item) in full.indexed) {
+    switch (item) {
+      case ChannelItem(:final channelId):
+        if (!shown.containsKey(channelId)) continue;
+      case CategoryItem():
+        final under = [
+          for (final i in full.skip(index + 1).takeWhile((i) => i is ChannelItem))
+            channels[(i as ChannelItem).channelId]!,
+        ];
+        if (!under.any((c) => shown.containsKey(c.channelId)) &&
+            under.any((c) => c.nsfw)) {
+          continue;
+        }
+      case SeparatorItem():
+    }
+    rows.add((index: index, item: item));
+  }
+  return rows;
+}
 
 List<LayoutItem> effectiveLayout(
         String layoutJson, Map<String, ChannelInfo> channels) =>

@@ -2593,6 +2593,15 @@ async fn run_event_loop(
                         ).await { continue; }
                     }
 
+                    NodeCommand::SetChannelNsfw { server_id, channel_id, nsfw } => {
+                        if sync_handler::handle_set_channel_nsfw(
+                            &mut server_states, &mut mls, &event_tx, &ws_cmd_tx,
+                            &ws_room_peers, &mut gossip_overlays, &local_peer_str,
+                            server_id, channel_id, nsfw,
+                            &crypto_store, &crdt_store,
+                        ).await { continue; }
+                    }
+
                     NodeCommand::SetChannelVoiceChat { server_id, channel_id, mode } => {
                         if sync_handler::handle_set_channel_voice_chat(
                             &mut server_states, &mut mls, &event_tx, &ws_cmd_tx,
@@ -3081,13 +3090,13 @@ async fn run_event_loop(
                     NodeCommand::VaultUploadFile(box_payload) => {
                         let VaultUploadFilePayload {
                             server_id, channel_id, file_name, mime_type, message_id,
-                            ciphertext, aes_key, aes_nonce, original_size, content_id,
+                            ciphertext, aes_key, aes_nonce, original_size, content_id, ended,
                         } = *box_payload;
                         vault_ops::handle_vault_upload_file(
                             &server_states, &event_tx, &ws_room_peers, &cmd_tx,
                             &local_peer_str,
                             server_id, channel_id, file_name, mime_type, message_id,
-                            ciphertext, aes_key, aes_nonce, original_size, content_id,
+                            ciphertext, aes_key, aes_nonce, original_size, content_id, ended,
                             &db_path, &db_passphrase,
                         ).await;
                     }
@@ -3096,14 +3105,14 @@ async fn run_event_loop(
                     // on the blocking pool; resume distribution/broadcast.
                     NodeCommand::VaultUploadPrepared(box_payload) => {
                         let VaultUploadPreparedPayload {
-                            server_id, channel_id, content_id, message_id, plan, fallback_info,
+                            server_id, channel_id, content_id, message_id, plan, fallback_info, ended,
                         } = *box_payload;
                         vault_ops::handle_vault_upload_prepared(
                             &server_states, &mut olm, &crypto_store, &mut mls,
                             &event_tx, &ws_cmd_tx, &ws_room_peers,
                             &webrtc_peers, &mut pending_webrtc_sends,
                             &local_peer_str, &device_peer_id,
-                            server_id, channel_id, content_id, message_id, plan, fallback_info,
+                            server_id, channel_id, content_id, message_id, plan, fallback_info, ended,
                             &db_path, &db_passphrase,
                         ).await;
                     }
@@ -3168,7 +3177,8 @@ async fn run_event_loop(
                             vthumb, original_name, is_image,
                             final_data, final_ext, width, height, thumb, voice, album, order_us,
                         } = *box_payload;
-                        file_handler::finish_send_file(
+                        // A refusal has already gone out as `FileFailed`.
+                        let _ = file_handler::finish_send_file(
                             peer_id, server_id, channel_id, message_id, message_text,
                             vthumb, original_name, is_image,
                             final_data, final_ext, width, height, thumb, voice, album, order_us,
@@ -7343,9 +7353,7 @@ async fn run_event_loop(
                         hollow_log!("[HOLLOW-VAULT] Found {} under-replicated items in {server_id}", under_rep.len());
 
                         let members: Vec<String> = state.members.keys().cloned().collect();
-                        let pledges: HashMap<String, u64> = state.storage_pledges.iter()
-                            .map(|(k, v)| (k.clone(), *v.read()))
-                            .collect();
+                        let pledges = state.pledges_by_member();
 
                         let mut total_requested = 0u32;
                         for item in &under_rep {
@@ -7461,9 +7469,7 @@ async fn run_event_loop(
                             }
 
                             let members: Vec<String> = state.members.keys().cloned().collect();
-                            let pledges: HashMap<String, u64> = state.storage_pledges.iter()
-                                .map(|(k, v)| (k.clone(), *v.read()))
-                                .collect();
+                            let pledges = state.pledges_by_member();
 
                             let mut total_requested = 0u32;
 
@@ -7515,7 +7521,7 @@ async fn run_event_loop(
                                     Some(p) => p,
                                     None => continue,
                                 };
-                                let n = if manifest.k > 0 { (manifest.k + manifest.m) as usize } else { old_placements.len() };
+                                let Some(n) = crate::vault::rebalancer::shards_to_replace(manifest, old_placements) else { continue };
                                 let new_placements = crate::vault::placement::compute_shard_placements(
                                     &manifest.content_id, n, &members, &pledges,
                                 );
@@ -9016,6 +9022,9 @@ async fn apply_remote_crdt_op_inner(
                 CrdtPayload::PinnedPostAuthor { .. } => {
                     let _ = event_tx.send(NetworkEvent::ServerUpdated { server_id: server_id.clone() }).await;
                 }
+                CrdtPayload::ChannelNsfwChanged { .. } => {
+                    let _ = event_tx.send(NetworkEvent::ServerUpdated { server_id: server_id.clone() }).await;
+                }
                 // Refused by `op_allowed` since public channels went; never applied.
                 CrdtPayload::ChannelPublicChanged { .. } => {
                     let _ = event_tx.send(NetworkEvent::ServerUpdated {
@@ -9470,7 +9479,9 @@ fn peek_start(
     let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) else {
         return Some(super::history_peek::told(&cmd, PeekEnd::Unavailable));
     };
-    let hidden = super::age_gate::server_hidden_in(&store, super::age_gate::Platform::current(), &cmd.sid);
+    let platform = super::age_gate::Platform::current();
+    let hidden = super::age_gate::server_hidden_in(&store, platform, &cmd.sid)
+        || server_states.get(&cmd.sid).is_some_and(|s| super::age_gate::channel_hidden(&store, platform, s, &cmd.cid));
     let room = super::history_peek::Room { ws_room_peers, local_master: local_peer_str, own_device: device_peer_id };
     let out = super::history_peek::start(channel_asks, &store, server_states.get(&cmd.sid), &room, hidden, cmd, std::time::Instant::now());
     drop(store);
@@ -11739,6 +11750,12 @@ async fn handle_incoming_request_inner(
                 // -- File transfer receive handlers --
                 Ok(MessageEnvelope::FileHeader { inner }) => {
                     let FileHeaderPayload { fid, name, ext, mime, size, chunks, img, w, h, mid, sid, cid, ts, sig, pk, aes_key, aes_nonce, vthumb, order_us, album, inline_bytes, thumb, voice, author, sha256, meta_dev, blob_pin, msg_ext, held_ref, .. } = *inner;
+                    // Its DMs are dropped (PHANTOM-CHAT GUARD), so its photo makes no chat
+                    // and no alert either.
+                    if sid.is_none() && super::resolver::is_revoked(peer_str) {
+                        hollow_log!("[HOLLOW-REVOKE] Dropped DM file from revoked-but-alive device {peer_str}");
+                        return;
+                    }
                     // Envelope-borne thumb: image blur placeholder or video
                     // poster, size-capped — see accept_header_thumb.
                     let thumb = file_handler::accept_header_thumb(thumb, img, &mime);
@@ -11955,6 +11972,8 @@ async fn handle_incoming_request_inner(
 
                     // Only a DM header inlines bytes (an offline image).
                     let mut inline_done = false;
+                    // The DM this header itself brought, told to the app once its card is.
+                    let mut new_dm: Option<Box<NetworkEvent>> = None;
                     if !already_complete && !card_only && ctx_type == "dm" {
                         if let (Some(b64), Some(ak), Some(an)) =
                             (inline_bytes.as_ref(), aes_key.as_ref(), aes_nonce.as_ref())
@@ -12015,12 +12034,32 @@ async fn handle_incoming_request_inner(
                                             .map(|m| store.dm_message_exists(m))
                                             .unwrap_or(false)
                                     {
-                                        let _ = store.insert_dm(
-                                            master_peer_str, &dm_convo, &sentinel_text, false, ts,
+                                        let inserted = store.insert_dm(
+                                            master_peer_str, &dm_convo, &sentinel_text, from_sibling, ts,
                                             sig.as_deref(), pk.as_deref(),
                                             mid.as_deref(), None, Some(&fid), order_us,
                                             album.as_deref(), crate::storage::messages::RowV4::new(blob_pin.as_deref().map(String::as_str), msg_ext.as_deref()),
-                                        );
+                                        ).is_ok_and(|row| row > 0);
+                                        // No companion DM announces this message, so the
+                                        // header does, for the copy that made the row only: a
+                                        // held row was announced, or read, already. A
+                                        // sibling's is our own words under a waived
+                                        // signature, never news.
+                                        if inserted && !from_sibling {
+                                            new_dm = Some(Box::new(NetworkEvent::MessageReceived {
+                                                from_peer: dm_convo.clone(),
+                                                text: sentinel_text,
+                                                timestamp: ts,
+                                                message_id: mid.clone().unwrap_or_default(),
+                                                reply_to_mid: String::new(),
+                                                link_preview: None,
+                                                signature: sig.clone(),
+                                                public_key: pk.clone(),
+                                                album_id: album.clone().map(Box::new),
+                                                is_own: false,
+                                                duplicate: false,
+                                            }));
+                                        }
                                     }
                                 }
                                 if !auto_ok {
@@ -12158,6 +12197,9 @@ async fn handle_incoming_request_inner(
                         video_thumb: vthumb,
                         thumb_b64: thumb,
                     }).await;
+                    if let Some(dm) = new_dm {
+                        let _ = event_tx.send(*dm).await;
+                    }
                 }
 
                 // -- Vault shard receive handlers --

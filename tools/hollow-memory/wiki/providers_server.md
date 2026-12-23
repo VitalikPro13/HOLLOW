@@ -424,13 +424,19 @@ Provider<Map<String, ChannelInfo>>
 
 File: `lib/src/core/providers/channel_provider.dart`
 
-Filters the `channelListProvider` on `ChannelInfo.meCanSee` — a Rust-computed field on `ChannelFfi` evaluated with the FULL access predicate (tier ladder + label gates + unexpired temporary grants). Issue #32 DELETED the old Dart role-priority ladder here (and its fail-open on unknown visibility values): **Dart must never re-implement the access ladder** — every consumer reads `meCanSee`/`meCanPost`.
+The channels of the selected server this device LISTS: `shownChannels` over `AgeGateState.showsChannel`, THE one list rule (#137) = access (`ChannelInfo.hasAccess`, Rust's whole predicate) and not hidden as NSFW, plus the voice room this device sits in (`ownVoiceRoomProvider`), which stays listed until the person leaves it. `shownServerChannelsProvider(id)` is the same for any server: a surface that names a channel by its id reads that, never `serverChannelsProvider` (guard and allow list in `test/nsfw_channels_test.dart`). `hiddenChannelCount` is the number under a list, `channelToOpen` the one way to pick the channel a server opens on.
+
+Id-only surfaces (counts, levels, notifications, storage rows) ask `AgeGateState.hidesChannel(server, channel)`, the set `AgeGateNotifier.loadChannels` reads from Rust: whole in `load()` (before the unread counts at start), one server on `ServerUpdated`, `SyncCompleted` and `ServerJoined`; a read that a newer one overtook lands nothing. An error is never "nothing hidden": a failed read keeps the last set, and before any read landed (or for a server just joined) every MARKED channel is hidden from the channel lists' own `nsfw`; with those unreadable too, `marksUnread` counts every channel as hidden by id. It is read again every 3 s until it answers, and the counts are taken then. `hiddenChannelsEffectsProvider` (kept alive by the event stream) acts on every move: drops counts and previews, withdraws banners, reloads the lists, recounts from the last read when channels show again, and leaves the room on a phone whose gate closed. `sayChannelHidden` is the one toast of a page that leaves.
+
+`effectiveChannelLevel` / `effectiveUnreadLevel` answer nothing for a hidden channel and NEVER write it into the stored levels: `pushPrefsForRelay` is built from those, and would tell the relay which channel is NSFW.
+
+**Access**: `ChannelInfo.meCanSee` is a Rust-computed field on `ChannelFfi` evaluated with the FULL access predicate (tier ladder + label gates + unexpired temporary grants). Issue #32 DELETED the old Dart role-priority ladder here (and its fail-open on unknown visibility values): **Dart must never re-implement the access ladder** — every consumer reads `meCanSee`/`meCanPost`.
 
 ### Dependencies (watched)
 1. `channelListProvider` — the full channel map (meCanSee mapped in `fetchChannels`, the only mapping site)
 2. `selectedServerProvider` — current server ID
 
-If `selectedServer` is `null`, returns the unfiltered channel map.
+If `selectedServer` is `null`, returns nothing.
 
 Other `meCanSee` consumers: mobile Chats-tab `_buildDisplayItems`, `archiveChannelListProvider`, voice eviction in event_provider, split-view right-pane sidebar, bottom_bar split-pane channel pick, both notification-override lists (restricted channel names must not leak). Grant expiry emits NO event — `myChannelGrantProvider` (watched by both composers) runs a self-invalidating Timer that reloads channels when MY grant lapses.
 
@@ -671,7 +677,7 @@ Takes a map of `serverId -> List<channelId>` and a list of DM peer IDs. For each
 
 ### Recomputation Methods
 
-**`recomputeServerUnread(serverId, channelIds)`** — re-queries the DB for all channels of a server. Called after message sync completes to catch messages that arrived while offline. Updates `channelUnreadCounts` only (does not modify `channelLastSeen`).
+**`recomputeServerUnread(serverId, channelIds)`** — re-queries the DB for all channels of a server. Called after message sync completes to catch messages that arrived while offline. Does not modify `channelLastSeen`. **Judged as it lands (#137):** the DB answers later, so levels, the hidden server and the read place are asked again then, and the results go into the state as it is then: a channel hidden meanwhile gets nothing back (its leftover count goes), one read meanwhile stays read, a post that came in is kept. Pass every channel of the server, never a filtered list, or a count that slipped in for a hidden one has nothing to clear it; `notCounted` holds those the fresh list marks before the hidden set heard. `loadAll()` puts the read places into the state FIRST and then runs the same method per server.
 
 **`recomputeDmUnread(peerId)`** — same pattern for a single DM peer. Called after DM sync completes.
 
@@ -699,7 +705,7 @@ Takes a map of `serverId -> List<channelId>` and a list of DM peer IDs. For each
   anything that only knows a PEER has to resolve a watermark first (below).
 - **Called on SEND, not just on view:** `chatProvider.sendMessage` calls `markDmSeen(peerId, messageId)` after adding the sent message. Without this, the `seen:dm:{peer}` pointer never advanced when the local user was the last to speak, so after a restart `recomputeDmUnread` could re-light the unread pill on a conversation where the user's OWN message is the newest (the "self-message unread pill" bug). The Rust counts already filter `is_mine = 0`, so the only missing piece was advancing the seen-pointer on send. `chatProvider.loadHistory` additionally self-heals stale pointers from older builds: if the newest loaded message `isMe`, it calls `markDmSeen` on open. NOT a read-receipt feature.
 
-**`markChannelSeenLatest(serverId, channelId, shownId)`**: the channel twin of `markDmSeenLatest`, behind every "Mark as read" row. `shownId` is `latestIdOf`; null (a channel never opened this session, any channel of a server that is not open) takes the newest stored post, and with no post at all drops the count. A channel with neither a post in memory nor a count is skipped, because each mark is sent to the person's other devices.
+**`markChannelSeenLatest(serverId, channelId, shownId)`**: the channel twin of `markDmSeenLatest`, behind every "Mark as read" row. `shownId` is `latestIdOf`; null (a channel never opened this session, any channel of a server that is not open) takes the newest stored post, and with no post at all drops the count. A channel with neither a post in memory nor a count is skipped, because each mark is sent to the person's other devices. `markServerRead` skips a channel hidden here as NSFW, judged by the list it just read (`AgeGateState.showsChannel`), so what the person never saw still counts on the day it shows.
 
 **`markDmSeenLatest(peerId)` / `markAllDmsSeen()`** (issue #61 phase 4):
 - For surfaces that know only the peer: a DM tile's context menu, and the Home button's "Mark all DMs as read".

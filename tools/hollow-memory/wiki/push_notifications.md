@@ -305,7 +305,18 @@ db_passphrase) -> Vec<FetchedDm>`.
   one we do not hold, the NSE shows a neutral banner for a hidden server
   (`hollow_push_server_hidden`), and asks `hollow_push_server_age_restricted` so a wake
   whose posts could not be read names nothing (no server ids in userInfo) when the
-  server is flagged 18+ or not yet known not to be. A denied login (`account_denied`,
+  server is flagged 18+ or not yet known not to be.
+- **A channel this device hides as NSFW (#137, 0.15.3):** the wake fetches and stores as
+  always (members host each other's history, and the switch must not open on a hole), then
+  `try_process_channel_msg` reports the post as nothing new, a mention too.
+  `channel_notification_level` takes the stored server state and answers "nothing" for a
+  hidden channel, which also covers a post it could not open but whose frame names the
+  channel; the stored `notif:` choice is never touched, so nothing reaches the relay's
+  filters. A switch that will not read is not "hidden": the post comes back as the nameless
+  unread entry. `push_channel_meta_in` gives no channel name. One wake covers the server, so
+  another channel's post still banners from it. The iPhone extension needed no Swift change
+  (its nothing-new branch), Android no Kotlin change. Wiki `security_write_gates` §111.
+- A denied login (`account_denied`,
   `network_denied`) is a quiet empty fetch.
 
 ## FFI surface — api/network.rs
@@ -1019,5 +1030,6 @@ Android keeps the FULL node registered while backgrounded, so `start_fetch_node`
 
 - DM: `nudge_live_dm_fetch(sender)` (api/network.rs) — resolves masters, computes `dm_room_code`, sends `NodeCommand::JoinRoom` to the LIVE node. Channel wake: `nudge_live_room_join(server)` joins the server room. Ok(false) = no node running → normal fetch-node path.
 - The relay replays buffered ciphertext on room join; a doze-killed zombie WS reconnects via the queued command. The live node decrypts + persists + emits; the MAIN isolate posts the real notification through normal routing (mute/prefs/mentions + message-id dedup respected).
+- **The wake is silent because a row landed, so every row a live frame makes must be told to the app** (Dec 23, 0.15.3). A photo with no caption sent to a sleeping device travels as its FileHeader alone; the live node filed the row and emitted only `FileCompleted`/`FileHeaderReceived`, so the wake saw the row, stayed quiet, and nobody posted a banner or counted it unread (v0.8.0 to 0.15.2). The FileHeader arm now emits `MessageReceived` for the copy that made the row, after `FileHeaderReceived`; a held row, a refused signature, a blocked sender and a sibling's copy tell nothing. The event's text is the `[file:id]` marker, so `EventStreamNotifier._notifyDm` reads the card and says "Photo", as the fetch's banner does ("File" when the card is not there yet). Harness `photo_alert_*`, `test/dm_photo_announce_test.dart`.
 - **Resumable sessions (wave 2):** a backgrounded phone suspends its socket 10 s after leaving the screen and stays closed until told otherwise, so both nudges go through `rejoinThroughLiveNode`, which sends `relay_nudge('push')` FIRST: the session resumes, the relay replays its ring (where a DM to a device in grace lands, not `offline_buffer`), and `RelayTriggers.onRelayConnected` closes the socket again 10 s later. A fetch socket (iOS NSE, an Android fetch node in a dead process) finds a DM to a device in grace only once the relay shows it that session's ring (a relay change requested in wave 2); until then it gets nothing and the banner falls back to name only.
 - The handler only CONFIRMS delivery by polling SQLCipher (`_waitForLiveDmArrival` / `_waitForLiveChannelArrival` in push_notification_service.dart: baseline max rowid, 500ms poll up to 10s, 60s already-arrived recency check) and stays silent on success. Placeholder = timeout fallback only.

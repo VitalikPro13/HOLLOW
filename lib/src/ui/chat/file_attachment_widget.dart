@@ -10,11 +10,13 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/models/file_attachment.dart';
 import 'package:hollow/src/core/providers/file_transfer_provider.dart';
 import 'package:hollow/src/core/providers/profile_provider.dart';
+import 'package:hollow/src/core/providers/unsent_files_provider.dart';
 import 'package:hollow/src/core/providers/vault_status_provider.dart';
 import 'package:hollow/src/rust/api/network.dart' as network_api;
 import 'package:hollow/src/rust/api/storage.dart' as storage_api;
 import 'package:hollow/src/rust/api/storage.dart'
     show VaultCardPress, VaultCardPress_Linked, VaultCardPress_NotVaulted, VaultCardPress_Pulling;
+import 'package:hollow/src/ui/components/hollow_badge.dart';
 import 'package:hollow/src/ui/components/hollow_toast.dart';
 import 'package:hollow/src/ui/components/hollow_focus_ring.dart';
 import 'package:hollow/src/ui/components/hollow_pressable.dart';
@@ -25,6 +27,7 @@ import 'package:hollow/src/ui/chat/attachment_actions.dart';
 import 'package:hollow/src/ui/chat/audio_message_bubble.dart';
 import 'package:hollow/src/ui/chat/file_card_status.dart';
 import 'package:hollow/src/ui/chat/sticker_pack_card.dart';
+import 'package:hollow/src/ui/chat/unsent_file_line.dart';
 import 'package:hollow/src/ui/chat/video_message_bubble.dart';
 import 'package:hollow/src/ui/components/attachment_image.dart';
 import 'package:hollow/src/ui/media/fullscreen_media_chrome.dart'
@@ -77,15 +80,42 @@ class FileAttachmentWidget extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    // Our own file that was not sent goes by its message id.
+    final notSent = isMine &&
+        ref.watch(unsentFilesProvider
+            .select((files) => files.containsKey(attachment.fileId)));
+    final body = _buildBody(context, ref, notSent: notSent);
+    if (!notSent) return body;
+    if (tileSize != null) {
+      return Stack(children: [body, _NotSentMark(tile: tileSize!)]);
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        body,
+        UnsentFilesLine(messageIds: [attachment.fileId]),
+      ],
+    );
+  }
+
+  Widget _buildBody(BuildContext context, WidgetRef ref,
+      {required bool notSent}) {
     final hollow = HollowTheme.of(context);
 
     final transfer = ref.watch(
       fileTransferProvider.select((s) => s[attachment.fileId]),
     );
 
-    // The attachment's own state wins for a sender's optimistic message.
-    final isComplete = attachment.isComplete || (transfer?.isComplete ?? false);
-    final diskPath = attachment.diskPath ?? transfer?.diskPath;
+    // The attachment's own state wins for a sender's optimistic message, unless
+    // the file behind one that was not sent has gone.
+    final gone = notSent &&
+        !(attachment.diskPath != null &&
+            File(attachment.diskPath!).existsSync());
+    final isComplete =
+        !gone && (attachment.isComplete || (transfer?.isComplete ?? false));
+    final diskPath =
+        gone ? null : attachment.diskPath ?? transfer?.diskPath;
     final isDownloading = !isComplete && (transfer?.isDownloading ?? false);
     final vaultPhase = transfer?.vaultPhase;
     final progress = (transfer != null && transfer.progress > 0)
@@ -104,11 +134,14 @@ class FileAttachmentWidget extends ConsumerWidget {
     final statusProfile = statusPeer.isEmpty
         ? null
         : ref.watch(profileProvider.select((p) => p[statusPeer]));
-    final status = fileCardStatus(
-      attachment: attachment,
-      transfer: transfer,
-      nameOf: (master) => displayNameForPeer(statusProfile, master),
-    );
+    // Nobody has a file that was not sent, so there is nothing to ask for.
+    final status = notSent
+        ? const FileCardStatus(control: FileCardControl.none)
+        : fileCardStatus(
+            attachment: attachment,
+            transfer: transfer,
+            nameOf: (master) => displayNameForPeer(statusProfile, master),
+          );
 
     if (attachment.isExpired) {
       return _buildExpiredCard(hollow, status);
@@ -157,7 +190,7 @@ class FileAttachmentWidget extends ConsumerWidget {
     }
 
     if (attachment.isImage) {
-      return _buildImagePreview(context, hollow, isComplete, diskPath, isDownloading, progress, bytesReceived, vaultPhase, status, onDownload, transfer?.error);
+      return _buildImagePreview(context, hollow, isComplete, diskPath, isDownloading, progress, bytesReceived, vaultPhase, status, onDownload, notSent ? null : transfer?.error);
     }
     final onSave = isComplete && diskPath != null
         ? () => unawaited(saveAttachment(context, ref, attachment,
@@ -626,6 +659,48 @@ class FileAttachmentWidget extends ConsumerWidget {
       'txt' || 'md' || 'log' => LucideIcons.fileText,
       _ => LucideIcons.file,
     };
+  }
+}
+
+/// The badge on an album tile of ours that was not sent; a [tile] where the
+/// word would run out or cover the play mark takes the sign alone.
+class _NotSentMark extends StatelessWidget {
+  final Size tile;
+
+  const _NotSentMark({required this.tile});
+
+  /// Half the play mark.
+  static const double _playHalf = 14;
+
+  bool _hasRoom(BuildContext context) =>
+      HollowBadge.plainWidthOf(context, kNotSentMark) + 2 * HollowSpacing.xs <=
+          tile.width &&
+      HollowBadge.heightOf(context) + HollowSpacing.xs <=
+          tile.height / 2 - _playHalf;
+
+  @override
+  Widget build(BuildContext context) {
+    final hollow = HollowTheme.of(context);
+    return Positioned(
+      left: HollowSpacing.xs,
+      top: HollowSpacing.xs,
+      // The badge's own fill is too thin to read over a picture.
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: hollow.overlay,
+          borderRadius: BorderRadius.circular(hollow.radiusXs),
+        ),
+        child: _hasRoom(context)
+            ? const HollowBadge(kNotSentMark, kind: HollowBadgeKind.error)
+            : Padding(
+                padding: const EdgeInsets.all(HollowSpacing.xxs),
+                child: Icon(LucideIcons.circleAlert,
+                    size: 14,
+                    color: hollow.error,
+                    semanticLabel: kNotSentMark),
+              ),
+      ),
+    );
   }
 }
 

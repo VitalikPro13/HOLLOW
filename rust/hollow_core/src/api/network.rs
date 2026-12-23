@@ -3261,14 +3261,16 @@ pub(crate) fn push_channel_meta_in(
         return Ok(None);
     }
     let server_name = state.name.read().clone();
-    // Empty for one we may not see now: the caller's banner then names the server alone.
+    // Empty for one we may not see now, or hidden here as NSFW (a switch that will not read
+    // counts as hiding it): the caller's banner then names the server alone.
+    let named = node::age_gate::channel_hidden_verdict(store, platform, &state, channel_id) == Some(false);
     let channel_name = state
         .channels
         .get(channel_id)
-        .filter(|_| state.can_see_channel(local_master, channel_id))
+        .filter(|_| named && state.can_see_channel(local_master, channel_id))
         .map(|c| c.name.clone())
         .unwrap_or_default();
-    let notif_level = node::fetch::channel_notification_level(store, server_id, channel_id);
+    let notif_level = node::fetch::channel_notification_level(store, Some(&state), server_id, channel_id);
     let age_restricted = node::age_gate::hidden_when_closed(store, server_id, &state);
 
     Ok(Some(PushChannelMeta {
@@ -4263,6 +4265,9 @@ pub fn voice_channel_join(
     server_id: String,
     channel_id: String,
 ) -> Result<(), String> {
+    if super::age_gate::channel_hidden_here(&server_id, &channel_id) {
+        return Err("This channel is hidden on this device".to_string());
+    }
     let node = get_node();
     let guard = node.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
     let cmd_tx = guard.as_ref().ok_or("Node is not running")?.cmd_tx.clone();
@@ -4863,6 +4868,32 @@ mod tests_w4_iospush {
         assert_eq!(named(ChannelVisibility::Everyone).channel_name, "layoffs");
         let hidden = named(ChannelVisibility::AdminPlus);
         assert_eq!((hidden.server_name.as_str(), hidden.channel_name.as_str()), ("Crew", ""), "a hidden channel is named");
+    }
+
+    /// #137: a wake for a channel this device hides as NSFW gives no name, and "nothing" so
+    /// Android posts no fallback banner; where the switch will not read, no name either.
+    #[test]
+    fn nsfwch_a_push_names_no_channel_hidden_as_nsfw() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let store = MessageStore::open(tmp.path().join("meta.db").to_str().unwrap(), &"ab".repeat(32)).unwrap();
+        let (mut state, me) = crate::crdt::testkeys::owned_state("srv", "Crew", 1);
+        let cid = state.channels.keys().next().unwrap().clone();
+        let op = state.create_op(crate::crdt::operations::CrdtPayload::ChannelNsfwChanged { channel_id: cid.clone(), nsfw: true });
+        state.apply_op(&op).unwrap();
+        store.save_server_state("srv", &serde_json::to_string(&state).unwrap()).unwrap();
+        store.save_setting("notif:srv", "all").unwrap();
+        store.save_setting(node::age_gate::PHONES_KEY, r#"{"allow":true,"at":1}"#).unwrap();
+        let meta = |p: Platform| {
+            let m = push_channel_meta_in(&store, &me, "srv", &cid, p).unwrap().unwrap();
+            (m.server_name, m.channel_name, m.notif_level)
+        };
+        assert_eq!(meta(Platform::Android), ("Crew".into(), String::new(), "nothing".into()));
+        store.save_setting(node::age_gate::SHOW_CHANNELS_KEY, "true").unwrap();
+        assert_eq!(meta(Platform::Android), ("Crew".into(), state.channels[&cid].name.clone(), "all".into()), "shown: as any channel");
+        store.save_setting(node::age_gate::PHONES_KEY, "{broken").unwrap();
+        // The server gate reads a broken entry as closed; its own rule is tested above.
+        store.save_setting("age_settled:srv", "1").unwrap();
+        assert_eq!(meta(Platform::Android), ("Crew".into(), String::new(), "all".into()), "unknown: loud and nameless");
     }
 
     /// A push names a server only where this device shows it: a phone that hides it as

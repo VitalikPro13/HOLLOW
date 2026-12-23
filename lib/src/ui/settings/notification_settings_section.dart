@@ -586,7 +586,7 @@ class _ServerNotificationRowState
             padding: const EdgeInsets.only(
                 left: HollowSpacing.xxl + HollowSpacing.md,
                 bottom: HollowSpacing.sm),
-            child: _ChannelOverrideList(
+            child: ChannelOverrideList(
               serverId: widget.serverId,
               onChanged: _setOverride,
             ),
@@ -598,12 +598,14 @@ class _ServerNotificationRowState
 
 /// The expanded half of a server row. Its own widget so the channel query is
 /// only subscribed while the row is open.
-class _ChannelOverrideList extends ConsumerWidget {
+@visibleForTesting
+class ChannelOverrideList extends ConsumerWidget {
   final String serverId;
   final void Function(String channelId, ChannelNotificationLevel level)
       onChanged;
 
-  const _ChannelOverrideList({
+  const ChannelOverrideList({
+    super.key,
     required this.serverId,
     required this.onChanged,
   });
@@ -621,12 +623,11 @@ class _ChannelOverrideList extends ConsumerWidget {
         onRetry: () => ref.invalidate(serverChannelsProvider(serverId)),
       ),
       data: (all) {
-        // Only channels the local user can see: naming a restricted channel
+        // Only channels this device lists: naming a restricted or hidden one
         // here would leak that it exists.
-        final visible = <ChannelInfo>[
-          for (final c in all.values)
-            if (c.meCanSee) c,
-        ];
+        final visible =
+            ref.watch(shownServerChannelsProvider(serverId))?.values ??
+                const <ChannelInfo>[];
         if (visible.isEmpty) {
           return const HollowEmptyState(
               dense: true, title: 'No channels you can see');

@@ -308,6 +308,9 @@ Watches `fileTransferProvider.select((s) => s[attachment.fileId])` for live down
 - `progress` — transfer progress or attachment progress (0..1 ratio).
 - `bytesReceived` — `(progress * totalBytes).round()`.
 
+### Not sent
+For our own message (`isMine`) whose id is in `unsentFilesProvider`, `build` puts `UnsentFilesLine` (`unsent_file_line.dart`) under the usual card, whatever its kind: "This file wasn't sent." plus the reason (`notSentReason`) in the error colour, and an outline "Try again" while `canSendAgain` and the file still exists. The card's own status is `FileCardControl.none`, and with the file gone it draws as incomplete (no Save, no Download, no play). An album tile gets a "Not sent" badge (the sign alone where the word would run out or cover the play mark) and the album ONE line under its mosaic ("2 files weren't sent.", or the file's name for one, cut in the middle past 36 characters). Photos used to be the only kind that said anything (`CantShowImage` with Rust's raw reason).
+
 ### Expired Card
 
 `_buildExpiredCard(hollow)`:
@@ -317,7 +320,7 @@ Watches `fileTransferProvider.select((s) => s[attachment.fileId])` for live down
 ### Manual Download (issue #41)
 
 `startManualAttachmentDownload(context, ref, attachment, {fromVault})` is the ONE manual download: the card and the album chip call it, the channel pane's hover bar and menu and the phone's message sheet through `saveOrDownloadAttachment`, which saves instead when the file is here or is a vaulted video (`test/attachment_download_test.dart` guards the last two). It resolves the conversation from the file's own metadata row (`getFileMetadata`), calls `clearDeclined` first, then routes:
-- a channel file with a vault content id (`getContentIdForFile`) that is not a picture → `fetchVaultFile` + `saveAttachment` (`ui/chat/attachment_actions.dart`). Nobody holds such a file whole, its SENDER included (`use_vault_only`, six members and up), so a FileRequest for it is always answered "gone". Until 0.15.2 the card and the phone sheet asked anyway: the button vanished behind "no longer has this file", and a phone had no way to the file at all. A vaulted picture is held whole too, so it is asked of a holder, which fills the bubble; `fromVault: true` (the desktop hover bar and menu) takes its shards and saves;
+- a channel file with a vault content id (`getContentIdForFile`) that is not a picture → `fetchVaultFile` + `saveAttachment` (`ui/chat/attachment_actions.dart`). Nobody holds such a file whole, its SENDER included once it is uploaded (`use_vault_only`, six members and up), so a FileRequest for it is always answered "gone". Until 0.15.2 the card and the phone sheet asked anyway: the button vanished behind "no longer has this file", and a phone had no way to the file at all. A vaulted picture is held whole too, so it is asked of a holder, which fills the bubble; `fromVault: true` (the desktop hover bar and menu) takes its shards and saves;
 - otherwise → `requestFileFromPeer` (DM: contextId master; channel: senderId — Rust reroutes to another holder when offline).
 
 While shards are fetched the card reads `Requesting...` (`onFileAvailability`), and "Stop waiting for this file" ends the fetch. A rebuilt file lives in the vault cache, never in the message row, so its card keeps Download: the next press is instant.

@@ -159,9 +159,12 @@ class _Rail extends StatelessWidget {
 
 /// What a settings search for `query` finds on a build in `mode`.
 /// [earpiece] = this device has one, so phone-only rows exist (#154).
+/// [nsfwNamed] = `AgeGateState.namesMarked`: a closed phone finds nothing.
 /// [fixedTheme] = Dark or Light is in use, so their accent row exists (#156).
 List<SettingsSearchEntry> settingsSearchHits(String query, AgeGateMode mode,
-        {bool earpiece = false, bool fixedTheme = true}) =>
+        {bool earpiece = false,
+        bool nsfwNamed = true,
+        bool fixedTheme = true}) =>
     [
       for (final c in SettingsCategory.values)
         if (c.label.toLowerCase().contains(query.toLowerCase()))
@@ -169,7 +172,12 @@ List<SettingsSearchEntry> settingsSearchHits(String query, AgeGateMode mode,
       for (final e in kSettingsSearchIndex)
         if (e.matches(query) &&
             e.label != e.category.label &&
-            (!e.ageGateSetting || mode != AgeGateMode.phoneRemote) &&
+            switch (e.nsfwRow) {
+              null => true,
+              NsfwRow.channels => nsfwNamed,
+              NsfwRow.phones => mode == AgeGateMode.desktop,
+              NsfwRow.thisPhone => mode == AgeGateMode.phoneLocal,
+            } &&
             (!e.phoneOnly || earpiece) &&
             (!e.fixedThemeOnly || fixedTheme))
           e,
@@ -186,6 +194,7 @@ class _SearchResults extends ConsumerWidget {
     final hollow = HollowTheme.of(context);
     final hits = settingsSearchHits(query, ref.watch(ageGateModeProvider),
         earpiece: ref.watch(hasEarpieceProvider).valueOrNull ?? false,
+        nsfwNamed: ref.watch(ageGateProvider.select((g) => g.namesMarked)),
         fixedTheme:
             ref.watch(themeInUseProvider.select((theme) => theme.isFixed)));
     return Column(

@@ -2,6 +2,7 @@
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:hollow/src/core/providers/channel_navigation.dart';
 import 'package:hollow/src/core/providers/app_lock_provider.dart';
 import 'package:hollow/src/core/providers/channel_provider.dart';
 import 'package:hollow/src/core/providers/selected_peer_provider.dart';
@@ -171,28 +172,9 @@ class _NotificationCardWidgetState
       ref.read(serverSettingsOpenProvider.notifier).state = false;
       ref.read(unreadProvider.notifier).markDmSeen(card.peerId!, null);
     } else if (card.serverId != null && card.channelId != null) {
-      final channels =
-          await ChannelListNotifier.fetchChannels(card.serverId!);
-      final layout =
-          await ChannelLayoutNotifier.fetchLayout(card.serverId!);
-
+      await openServerChannel(ProviderScope.containerOf(context, listen: false),
+          card.serverId!, card.channelId!);
       if (!mounted) return;
-
-      setShellTab(ref.read, null);
-      ref.read(selectedPeerProvider.notifier).state = null;
-      ref.read(serverSettingsOpenProvider.notifier).state = false;
-      ref
-          .read(channelListProvider.notifier)
-          .setChannels(channels, serverId: card.serverId!);
-      ref.read(channelLayoutProvider.notifier)
-          .setLayout(layout, serverId: card.serverId!);
-      ref.read(selectedChannelProvider.notifier).state = card.channelId;
-      ref.read(selectedServerProvider.notifier).state = card.serverId;
-
-      final map = Map<String, String>.from(
-          ref.read(lastChannelPerServerProvider));
-      map[card.serverId!] = card.channelId!;
-      ref.read(lastChannelPerServerProvider.notifier).state = map;
     }
 
     ref

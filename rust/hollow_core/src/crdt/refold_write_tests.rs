@@ -1113,3 +1113,90 @@ fn a_continuation_with_no_walkable_lane_lists_its_last_item_again() {
     };
     assert_eq!(w.owner.continue_from(&e, &page, &stamp(50), &stamp(70)), Some(item("y", 50)));
 }
+
+/// A stolen device's unmarking goes back to marked by itself, an honest mark held on top
+/// of it stays, and undoing its deletion brings the channel back marked (#137).
+#[test]
+fn nsfwch_a_refold_puts_the_mark_back() {
+    let mark = |c: &str, nsfw| P::ChannelNsfwChanged { channel_id: c.into(), nsfw };
+    let mut w = World::new();
+    let general = w.general.clone();
+    w.write(true, mark(&general, true));
+    w.write(true, mark("c-two", true));
+    // R holds both marks.
+    w.cp_r = checkpoint(&mut w.owner);
+    w.phone.ingest_remote(&log_of(&w.owner));
+    w.laptop.ingest_remote(&log_of(&w.owner));
+    w.write(false, mark(&general, false));
+    w.write(false, P::ChannelRemoved { channel_id: "c-two".into() });
+    assert!(!w.owner.is_channel_nsfw(&general), "precondition: the thief unmarked it");
+    let restore = Some(w.r_hex());
+    w.steal(restore, &laptop_counted());
+    let entries = w.refold();
+    assert!(w.owner.is_channel_nsfw(&general), "the thief's unmark stands");
+    let e = &entries[0];
+    let mark_key = ElementKey::Setting(crate::crdt::limits::nsfw_key(&general));
+    assert!(!e.review.iter().any(|i| i.key == mark_key.to_key()), "a mark its author may write again waits for no review");
+    w.owner.refold_answers.push(answer_of(e, &[ElementKey::ChannelExist("c-two".into())]));
+    w.refold();
+    assert!(w.owner.channels.contains_key("c-two") && w.owner.is_channel_nsfw("c-two"), "the channel came back unmarked");
+}
+
+/// Undoing a stolen device's deletion folds the honest writes still held on top, the mark
+/// of someone who had not heard of the deletion included: only the thief's deletion goes.
+#[test]
+fn nsfwch_an_undone_deletion_keeps_the_honest_mark_still_held() {
+    let mut w = World::new();
+    let mut away = w.laptop.clone();
+    w.write(false, P::ChannelRemoved { channel_id: "c-two".into() });
+    let restore = Some(w.r_hex());
+    w.steal(restore, &laptop_counted());
+    let mark = away.author_checked(P::ChannelNsfwChanged { channel_id: "c-two".into(), nsfw: true }).expect("the channel stands there");
+    w.owner.ingest_remote(std::slice::from_ref(&mark));
+    assert!(!w.owner.has_nsfw_channel(), "precondition: refused, its channel is gone");
+    let entries = w.refold();
+    w.owner.refold_answers.push(answer_of(&entries[0], &[ElementKey::ChannelExist("c-two".into())]));
+    w.refold();
+    let written = &w.owner.base.as_ref().expect("the re-fold checkpoint").state;
+    assert!(written.channels.contains_key("c-two"), "precondition: the deletion is undone");
+    assert!(written.is_channel_nsfw("c-two"), "the channel came back without the mark its staff put on it");
+}
+
+/// Undoing a channel a stolen device made takes the mark staff put on it out of the
+/// checkpoint too. An owner's 0.15.2 device keeps such a leftover in its 4 KiB of unknown settings, where it
+/// would crowd out the mark of a channel that exists.
+#[test]
+fn nsfwch_an_undone_channel_leaves_no_mark_in_the_checkpoint() {
+    let mut w = World::new();
+    w.write(false, P::ChannelAdded { channel_id: "c-new".into(), name: "new".into(), category: None, channel_type: "text".into() });
+    w.write(true, P::ChannelNsfwChanged { channel_id: "c-new".into(), nsfw: true });
+    let restore = Some(w.r_hex());
+    w.steal(restore, &laptop_counted());
+    let entries = w.refold();
+    assert!(w.owner.is_channel_nsfw("c-new"), "precondition: an honest mark no revert of the thief's writes takes back");
+    w.owner.refold_answers.push(answer_of(&entries[0], &[ElementKey::ChannelExist("c-new".into())]));
+    w.refold();
+    assert!(!w.owner.channels.contains_key("c-new"), "precondition: the thief's channel is undone");
+    let json = w.owner.op_log.iter().filter_map(|o| match &o.payload {
+        P::ServerCheckpoint { state, .. } => Some((&o.hlc, state)),
+        _ => None,
+    });
+    let (_, newest) = json.max_by(|a, b| a.0.cmp(b.0)).expect("the re-fold checkpoint");
+    assert!(!newest.contains(&crate::crdt::limits::nsfw_key("c-new")), "the checkpoint carries the mark of a channel that is gone");
+}
+
+/// What an honest hand wrote after the restore point lands again on top of the revert.
+#[test]
+fn nsfwch_a_refold_keeps_the_honest_mark_on_top() {
+    let mark = |c: &str, nsfw| P::ChannelNsfwChanged { channel_id: c.into(), nsfw };
+    let mut w = World::new();
+    let general = w.general.clone();
+    w.write(true, mark(&general, true));
+    w.write(false, mark(&general, false));
+    let restore = Some(w.r_hex());
+    w.steal(restore, &laptop_counted());
+    w.refold();
+    assert!(w.owner.is_channel_nsfw(&general), "the laptop's own mark was lost with the thief's unmark");
+    let written = &w.owner.base.as_ref().expect("the re-fold checkpoint").state;
+    assert!(written.is_channel_nsfw(&general), "the checkpoint a joiner installs shows a channel its staff marked");
+}

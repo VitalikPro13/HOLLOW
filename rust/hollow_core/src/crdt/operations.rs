@@ -754,6 +754,13 @@ pub enum CrdtPayload {
         pin: HlcTimestamp,
         author: String,
     },
+    /// A channel is NSFW, or no longer (#137): every device hides it until its person
+    /// asks to see such channels. Folds into a setting register, never into `ChannelInfo`
+    /// ([`super::limits::nsfw_key`]). A 0.15.2 build keeps it unread.
+    ChannelNsfwChanged {
+        channel_id: String,
+        nsfw: bool,
+    },
 }
 
 /// A joiner's own signed word that it gave up its ask to join one server, made at `at`

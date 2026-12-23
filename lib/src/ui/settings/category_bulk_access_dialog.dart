@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/models/channel_info.dart';
+import 'package:hollow/src/core/age_gate.dart';
 import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/providers/channel_provider.dart';
 import 'package:hollow/src/core/providers/shell_tab.dart';
@@ -47,6 +48,9 @@ class CategoryBulkAccess {
 /// reads the layout from a different place. Each channel is updated
 /// optimistically and rolled back individually, so one failure never leaves the
 /// list showing a change that did not happen.
+///
+/// A phone that may not say a channel is NSFW changes only the channels it lists and
+/// says just that, whether or not it leaves one out.
 Future<void> runCategoryBulkAccess({
   required BuildContext context,
   required WidgetRef ref,
@@ -54,6 +58,12 @@ Future<void> runCategoryBulkAccess({
   required String categoryName,
   required List<String> channelIds,
 }) async {
+  final namesMarked = ref.read(ageGateProvider).namesMarked;
+  final channels = ref.read(channelListProvider);
+  channelIds = [
+    for (final id in channelIds)
+      if (namesMarked || !(channels[id]?.nsfw ?? false)) id,
+  ];
   if (channelIds.isEmpty) {
     HollowToast.show(context, 'No channels in this category');
     return;
@@ -68,6 +78,7 @@ Future<void> runCategoryBulkAccess({
     serverId: serverId,
     categoryName: categoryName,
     channelCount: channelIds.length,
+    onlyListed: !namesMarked,
     onApply: (access) => applyCategoryBulkAccess(
       read: read,
       serverId: serverId,
@@ -85,8 +96,8 @@ Future<void> runCategoryBulkAccess({
 }
 
 /// Writes [access] to each of [channelIds], optimistically, one at a time.
-/// Throws a [FriendlyException] naming the channels that did not change; the
-/// others keep their new setting.
+/// Throws a [FriendlyException] naming the channels that did not change, but for one
+/// this phone may not name; the others keep their new setting.
 Future<void> applyCategoryBulkAccess({
   required ProviderRead read,
   required String serverId,
@@ -95,6 +106,7 @@ Future<void> applyCategoryBulkAccess({
 }) async {
   final notifier = read(channelListProvider.notifier);
   final failed = <String>[];
+  var unnamed = false;
 
   for (final id in channelIds) {
     final info = read(channelListProvider)[id];
@@ -116,10 +128,15 @@ Future<void> applyCategoryBulkAccess({
       }
     } catch (_) {
       notifier.updateChannel(id, (_) => prev);
-      failed.add('#${prev.name}');
+      prev.nsfw && !read(ageGateProvider).namesMarked
+          ? unnamed = true
+          : failed.add('#${prev.name}');
     }
   }
 
+  if (unnamed) {
+    throw const FriendlyException("Not every channel changed. Try again.");
+  }
   if (failed.isNotEmpty) {
     throw FriendlyException("${failed.join(', ')} didn't change. Try again.");
   }
@@ -133,6 +150,7 @@ Future<CategoryBulkAccess?> showCategoryBulkAccessDialog(
   required String serverId,
   required String categoryName,
   required int channelCount,
+  bool onlyListed = false,
   Future<void> Function(CategoryBulkAccess access)? onApply,
 }) {
   return showHollowDialog<CategoryBulkAccess>(
@@ -141,6 +159,7 @@ Future<CategoryBulkAccess?> showCategoryBulkAccessDialog(
       serverId: serverId,
       categoryName: categoryName,
       channelCount: channelCount,
+      onlyListed: onlyListed,
       onApply: onApply,
     ),
   );
@@ -150,12 +169,14 @@ class _CategoryBulkAccessDialog extends StatefulWidget {
   final String serverId;
   final String categoryName;
   final int channelCount;
+  final bool onlyListed;
   final Future<void> Function(CategoryBulkAccess access)? onApply;
 
   const _CategoryBulkAccessDialog({
     required this.serverId,
     required this.categoryName,
     required this.channelCount,
+    required this.onlyListed,
     required this.onApply,
   });
 
@@ -206,7 +227,8 @@ class _CategoryBulkAccessDialogState extends State<_CategoryBulkAccessDialog>
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           HollowDialogText(
-            'Changes the $n channel${n == 1 ? '' : 's'} in this category now. '
+            'Changes the $n channel${n == 1 ? '' : 's'} '
+            '${widget.onlyListed ? 'listed under ${widget.categoryName}' : 'in this category now'}. '
             "Nothing stays linked, so a channel added later won't follow this "
             'setting.',
           ),

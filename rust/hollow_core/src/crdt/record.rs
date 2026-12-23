@@ -68,7 +68,8 @@ fn out_of_record(p: &CrdtPayload) -> bool {
         | P::StickerAdded { .. }
         | P::StickerRemoved { .. }
         | P::DeviceRetired { .. }
-        | P::JoinWithdrawn { .. } => false,
+        | P::JoinWithdrawn { .. }
+        | P::ChannelNsfwChanged { .. } => false,
     }
 }
 
@@ -335,6 +336,8 @@ pub(crate) mod tests {
             let op = by_phone.create_op(p.clone());
             assert!(!scope(&op), "out of every record: {p:?}");
         }
+        // An NSFW mark is a setting like any other: a server restored from a record keeps it.
+        assert!(scope(&by_phone.create_op(P::ChannelNsfwChanged { channel_id: "c".into(), nsfw: true })), "the dropped phone's mark");
         let checkpoint = w.log.iter().find(|o| matches!(o.payload, P::ServerCreated { .. })).unwrap();
         assert!(!scope(checkpoint), "the founding op");
         let ban = w.log.iter().find(|o| matches!(o.payload, P::MemberBanned { .. })).unwrap();

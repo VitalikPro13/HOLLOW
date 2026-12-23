@@ -1292,6 +1292,11 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
 - Server voice seats are re-judged at the loop head (`voice_handler::unseat_unqualified`):
   a kick, ban, lost channel sight or roster removal drops the device from the call at
   every member. HOL-SEC-138.
+- A voice room marked NSFW while someone sits in it (#137): a computer or an open phone STAYS until
+  the person leaves (everyone starts with the switch off, so leaving at once would empty the room);
+  a phone with 18+ closed leaves at once (`hiddenChannelsEffectsProvider`). `_evictVoiceIfInvisible`
+  asks `showsChannel(ownRoom:)`, never `meCanSee`, which is false for a hidden room; a real loss of
+  access still ends the call. The phone's system call screen never names a hidden room.
 - Our OWN seat ends with the server: `auto_leave_invisible_voice_channels` treats a server
   whose state is gone as one we are out of, and the kick/ban teardown, the delete op (both
   twins) and the sync-reconciled eviction all call it. A teardown that removes the state

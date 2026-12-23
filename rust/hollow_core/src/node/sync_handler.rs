@@ -5055,6 +5055,38 @@ pub(crate) async fn handle_set_channel_media_only(
     ).await
 }
 
+/// Mark a channel NSFW, or lift the mark (#137). Boxed in this frame: the event loop's own
+/// has no room left for one more authoring future in a Windows debug build.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn handle_set_channel_nsfw<'a>(
+    server_states: &'a mut ServerStates,
+    mls: &'a mut Option<MlsManager>,
+    event_tx: &'a EventTx,
+    ws_cmd_tx: &'a WsCmdTx,
+    ws_room_peers: &'a WsRoomPeers,
+    gossip_overlays: &'a mut GossipOverlays,
+    local_peer_str: &'a str,
+    server_id: String,
+    channel_id: String,
+    nsfw: bool,
+    crypto_store: &'a CryptoStore,
+    crdt_store: &'a CrdtStore,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+    Box::pin(async move {
+        author_broadcast_op(
+            server_states, event_tx, ws_cmd_tx, ws_room_peers, gossip_overlays, local_peer_str,
+            &server_id,
+            OpGate::Perm(Permission::MANAGE_CHANNELS),
+            Some("Permission denied: cannot manage channels"),
+            CrdtPayload::ChannelNsfwChanged { channel_id: channel_id.clone(), nsfw },
+            &format!("Setting nsfw={nsfw} on {channel_id}"),
+            NetworkEvent::ServerUpdated { server_id: server_id.clone() },
+            OpBroadcast::MlsFirst { mls, crypto_store },
+            crdt_store,
+        ).await
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_set_channel_voice_chat(
     server_states: &mut ServerStates,
@@ -7691,6 +7723,7 @@ async fn emit_crdt_apply_event(
             | CrdtPayload::ChannelPostingChanged { .. }
             | CrdtPayload::ChannelSlowModeChanged { .. }
             | CrdtPayload::ChannelMediaOnlyChanged { .. }
+            | CrdtPayload::ChannelNsfwChanged { .. }
             | CrdtPayload::ChannelVoiceChatChanged { .. }
             | CrdtPayload::ChannelVisibilityLabelsChanged { .. }
             | CrdtPayload::ChannelPostingLabelsChanged { .. }
@@ -9240,6 +9273,33 @@ mod roster_ask_tests {
         let HavenMessage::SyncRequest { server_id, x, .. } = &asks[0].1 else { panic!("a sync ask") };
         assert_eq!(server_id, &sid);
         assert_eq!(x.as_ref().map(|x| x.rosters_wanted.clone()), Some(vec![member]));
+    }
+
+    /// A mark that arrives over MLS tells the app to read the server again (`ServerUpdated`),
+    /// not that a catch-up ended (#137).
+    #[tokio::test]
+    async fn nsfwch_a_live_mark_over_mls_says_the_server_changed() {
+        let (kp, owner, pk) = crate::crdt::testkeys::keys(1);
+        let (mut theirs, _) = crate::crdt::server_state::ServerState::found("S".into(), owner.clone(), kp, pk);
+        let ours = theirs.clone();
+        let (sid, cid) = (theirs.server_id.clone(), theirs.channels.keys().next().unwrap().clone());
+        let op = theirs.author_checked(CrdtPayload::ChannelNsfwChanged { channel_id: cid.clone(), nsfw: true }).unwrap();
+        let dir = crate::test_tmp::tempdir().expect("tmp");
+        let crdt_store = CrdtStore::open(dir.path().join("c.db").to_string_lossy().to_string(), "ab".repeat(32)).expect("store");
+        let mut states: ServerStates = HashMap::from([(sid.clone(), ours)]);
+        let mut resync = super::super::crdt_resync::CrdtResync::for_test();
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(64);
+        handle_envelope_crdt_op(
+            &mut states, &mut resync, &crate::crdt::testkeys::keys(40).0, &event_tx, sid.clone(), serde_json::to_string(&op).unwrap(),
+            &crdt_store, &owner, &HashMap::new(), "us",
+        )
+        .await;
+        assert!(states[&sid].is_channel_nsfw(&cid));
+        assert!(matches!(event_rx.try_recv(), Ok(NetworkEvent::ServerUpdated { server_id }) if server_id == sid));
+        // The other block, for the Olm twin and the catch-up, names the mark too.
+        let swarm = include_str!("swarm.rs").replace("\r\n", "\n");
+        let arm = &swarm[swarm.find("                CrdtPayload::ChannelNsfwChanged { .. } => {").expect("swarm.rs names the mark")..];
+        assert!(arm[..arm.find("\n                }\n").expect("the arm ends")].contains("NetworkEvent::ServerUpdated"));
     }
 
     /// A live MLS op whose device the view does not count asks its carrier and one other

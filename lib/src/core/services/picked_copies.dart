@@ -273,6 +273,16 @@ class PickedCopies {
     return keep(path, ringtone: true);
   }
 
+  /// Whether [path] is a copy the picker made, in a folder a launch empties.
+  static Future<bool> isPickerCopy(String path) async {
+    try {
+      return _rootOf(path, [for (final d in await _ownFolders()) d.path]) !=
+          null;
+    } catch (_) {
+      return false;
+    }
+  }
+
   /// Deletes each of [paths] that is a picker copy or a kept pick (with its
   /// key), judged by where it lies: a path anywhere else (a desktop pick is the
   /// person's own file) is left alone. A pick's own folder goes with its last

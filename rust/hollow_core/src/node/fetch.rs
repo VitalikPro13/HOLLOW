@@ -816,7 +816,7 @@ fn try_process_channel_msg(
                 let mentions_me = fetched_post_mentions(
                     state, local_master, &inner.text, inner.reply_to.as_deref(), db_path, db_passphrase,
                 );
-                return unplaced_post(&server_id, &inner.cid, &sender.master, mentions_me, db_path, db_passphrase);
+                return unplaced_post(state, &server_id, &inner.cid, &sender.master, mentions_me, db_path, db_passphrase);
             }
             match envelope {
                 MessageEnvelope::ChannelMessage { inner } => {
@@ -894,13 +894,21 @@ fn try_process_channel_msg(
                         state, local_master, &text, reply_to.as_deref(), db_path, db_passphrase,
                     );
                     let held = inserted == Some(ChannelInsert::Duplicate);
+                    // Hidden on this device as NSFW: stored, and nothing new to tell. A switch
+                    // that will not read keeps the wake loud and names nothing.
+                    let hidden = crate::storage::MessageStore::lease(db_path, db_passphrase).ok().and_then(|store| {
+                        super::age_gate::channel_hidden_verdict(&store, super::age_gate::Platform::current(), state, &cid)
+                    });
+                    if hidden == Some(true) {
+                        return None;
+                    }
                     // Our stored state hides the channel, its sender's does not, and a
                     // sleeping phone's is the older one (a grant renewed meanwhile).
-                    if !state.can_see_channel(local_master, &cid) {
+                    if hidden.is_none() || !state.can_see_channel(local_master, &cid) {
                         return if held {
                             None
                         } else {
-                            unplaced_post(&sid, &cid, &sender_master, mentions_me, db_path, db_passphrase)
+                            unplaced_post(state, &sid, &cid, &sender_master, mentions_me, db_path, db_passphrase)
                         };
                     }
                     banner_worthy(&sender_master).then_some(FetchedDm {
@@ -1019,6 +1027,7 @@ pub(crate) fn push_sender_known(
 /// wake stays loud and hands nothing of the post over, not even which channel it is in.
 /// Its author and the channel's level are judged here, where they are still known.
 fn unplaced_post(
+    state: &crate::crdt::server_state::ServerState,
     server_id: &str,
     channel_id: &str,
     sender_master: &str,
@@ -1027,7 +1036,7 @@ fn unplaced_post(
     db_passphrase: &str,
 ) -> Option<FetchedDm> {
     let level = crate::storage::MessageStore::lease(db_path, db_passphrase)
-        .map_or_else(|_| "all".to_string(), |store| channel_notification_level(&store, server_id, channel_id));
+        .map_or_else(|_| "all".to_string(), |store| channel_notification_level(&store, Some(state), server_id, channel_id));
     (banner_worthy(sender_master) && level_shows(&level, mentions_me))
         .then(|| FetchedDm::unread(sender_master, Some(server_id.to_string()), None))
 }
@@ -1071,6 +1080,7 @@ fn filter_by_notification_level(
     let Ok(store) = crate::storage::MessageStore::open(db_path, db_passphrase) else {
         return messages;
     };
+    let mut states: std::collections::HashMap<String, Option<crate::crdt::server_state::ServerState>> = std::collections::HashMap::new();
     let mut levels: std::collections::HashMap<(String, String), String> = std::collections::HashMap::new();
     messages
         .into_iter()
@@ -1078,7 +1088,12 @@ fn filter_by_notification_level(
             let (Some(sid), Some(cid)) = (&m.server_id, &m.channel_id) else { return true };
             let level = levels
                 .entry((sid.clone(), cid.clone()))
-                .or_insert_with(|| channel_notification_level(&store, sid, cid));
+                .or_insert_with(|| {
+                    let state = states.entry(sid.clone()).or_insert_with(|| {
+                        store.load_server_state(sid).ok().flatten().and_then(|json| serde_json::from_str(&json).ok())
+                    });
+                    channel_notification_level(&store, state.as_ref(), sid, cid)
+                });
             // What could not be read may mention us.
             level_shows(level, m.mentions_me || m.unread)
         })
@@ -1097,12 +1112,19 @@ fn level_shows(level: &str, may_mention: bool) -> bool {
 /// Effective local level: the channel's own setting, else the server's, else the
 /// never-set default "mentions" (as Dart's `defaultServerLevel`; a stored "default"
 /// means never set). A setting that will not read is "all": unjudged, everything
-/// shows, since a filtered-out post reads as nothing new.
+/// shows, since a filtered-out post reads as nothing new. A channel `state` marks NSFW and
+/// this device hides is "nothing" whatever was chosen; the stored choice stays as it is, so
+/// nothing of the hiding reaches the push filters the relay gets.
 pub(crate) fn channel_notification_level(
     store: &crate::storage::MessageStore,
+    state: Option<&crate::crdt::server_state::ServerState>,
     server_id: &str,
     channel_id: &str,
 ) -> String {
+    let platform = super::age_gate::Platform::current();
+    if state.is_some_and(|s| super::age_gate::channel_hidden_verdict(store, platform, s, channel_id) == Some(true)) {
+        return "nothing".to_string();
+    }
     let level = |key: String| -> Result<Option<String>, String> {
         Ok(store.load_setting(&key)?.filter(|v| v == "all" || v == "mentions" || v == "nothing"))
     };
@@ -3165,16 +3187,16 @@ mod tests {
     fn t18_a_server_never_set_banners_mentions_only() {
         let (_tmp, path, pass) = temp_store();
         let store = crate::storage::MessageStore::open(&path, &pass).unwrap();
-        assert_eq!(channel_notification_level(&store, "srv-unset", "c"), "mentions");
+        assert_eq!(channel_notification_level(&store, None, "srv-unset", "c"), "mentions");
         store.save_setting("notif:srv-reset", "default").unwrap();
-        assert_eq!(channel_notification_level(&store, "srv-reset", "c"), "mentions");
+        assert_eq!(channel_notification_level(&store, None, "srv-reset", "c"), "mentions");
         store.save_setting("notif:srv-all", "all").unwrap();
-        assert_eq!(channel_notification_level(&store, "srv-all", "c"), "all");
+        assert_eq!(channel_notification_level(&store, None, "srv-all", "c"), "all");
         store.save_setting("notif:srv-unset:loud", "all").unwrap();
-        assert_eq!(channel_notification_level(&store, "srv-unset", "loud"), "all");
+        assert_eq!(channel_notification_level(&store, None, "srv-unset", "loud"), "all");
         // A level that will not read filters nothing: a dropped post reads as nothing new.
         store.conn_for_test().execute_batch("DROP TABLE app_settings").unwrap();
-        assert_eq!(channel_notification_level(&store, "srv-unset", "c"), "all");
+        assert_eq!(channel_notification_level(&store, None, "srv-unset", "c"), "all");
     }
 
     /// J4. The push payload names the server room, and a server we are not a
@@ -4757,6 +4779,116 @@ mod lgpush2_replays {
             assert!(body.contains("MlsManager::load_groups("), "{entry} loads every server's rows");
             assert!(!body.contains("load_from("), "{entry} loads every server's rows");
         }
+    }
+
+    // #137: channels marked NSFW
+
+    fn mark_nsfw(push: &ChannelPush) {
+        push.edit(|state, cid| {
+            let reg = crate::crdt::admin_lww::AdminLwwReg::new("true".into(), crate::crdt::hlc::HlcTimestamp::zero(""), 0);
+            state.settings.insert(crate::crdt::limits::nsfw_key(cid), reg);
+        });
+    }
+
+    /// A post, a mention too, in a channel this device hides is stored and tells nothing
+    /// new, whatever the channel's level; a post beside it from the same wake still banners.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // the resolver guard is process-global
+    async fn nsfwch_a_hidden_channels_post_is_stored_and_told_to_nobody() {
+        let _g = crate::node::resolver::test_lock();
+        crate::node::resolver::clear_all();
+        crate::node::blocklist::clear_for_test();
+        let mut push = ChannelPush::new();
+        let general = push.cid.clone();
+        push.edit(|state, cid| {
+            let mut info = state.channels[cid].clone();
+            info.channel_id = "adult".into();
+            state.channels.insert("adult".into(), info);
+        });
+        push.cid = "adult".into();
+        mark_nsfw(&push);
+        let plain = push.post("nsfw-1");
+        assert!(push.read(&plain).is_none(), "the fetch handed a hidden channel's post on");
+        assert!(push.holds("nsfw-1"), "the post was dropped: the switch would open on a hole");
+        let at_us = push.post_text("nsfw-2", "@everyone look");
+        assert_eq!(push.wake(&[&at_us]), Ok(0), "a mention in a hidden channel");
+        let again = push.post("nsfw-3");
+        push.cid = general.clone();
+        let other = push.post("plain-1");
+        let shown = push.answer(&[&again, &other]).expect("an answer");
+        assert_eq!(shown.iter().map(|m| m.channel_id.clone().unwrap()).collect::<Vec<_>>(), vec![general]);
+        // The switch on: the channel is like any other.
+        crate::storage::MessageStore::open(&push.path, &push.pass).unwrap()
+            .save_setting(crate::node::age_gate::SHOW_CHANNELS_KEY, "true").unwrap();
+        push.cid = "adult".into();
+        let now = push.post("nsfw-4");
+        assert_eq!(push.wake(&[&now]), Ok(1), "control: shown once the person asks for it");
+        crate::node::resolver::clear_all();
+    }
+
+    /// A hidden channel with a group of its own, whose post this wake could not open: the
+    /// frame names the channel, so the level says nothing for it too.
+    #[tokio::test]
+    async fn nsfwch_an_unread_post_of_a_hidden_channel_is_nothing_new() {
+        let mut push = ChannelPush::new();
+        push.edit(|state, cid| state.channels.get_mut(cid).unwrap().visibility_labels = vec!["l".into()]);
+        push.subgroup = Some(push.cid.clone());
+        assert!(push.wake(&[b"not a frame".as_slice()]).is_err(), "control: an unread post is loud");
+        mark_nsfw(&push);
+        assert_eq!(push.wake(&[b"not a frame".as_slice()]), Ok(0));
+    }
+
+    /// A post in a hidden channel that reached this phone under the wrong group (a channel
+    /// opened to everyone while it slept) is judged by the channel's level like any other.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // the resolver guard is process-global
+    async fn nsfwch_an_unplaced_post_of_a_hidden_channel_is_nothing_new() {
+        let _g = crate::node::resolver::test_lock();
+        crate::node::resolver::clear_all();
+        crate::node::blocklist::clear_for_test();
+        let mut push = ChannelPush::new();
+        push.edit(|state, cid| state.channels.get_mut(cid).unwrap().visibility_labels = vec!["l".into()]);
+        let post = push.post("unplaced-1");
+        assert!(push.read(&post).is_some_and(|m| m.unread), "control: a post nobody can place is loud");
+        mark_nsfw(&push);
+        let post = push.post("unplaced-2");
+        assert!(push.read(&post).is_none(), "a hidden channel's post raised a banner");
+        crate::node::resolver::clear_all();
+    }
+
+    /// The switch would not read: the wake stays loud and hands over neither the post nor
+    /// the channel it is in.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // the resolver guard is process-global
+    async fn nsfwch_a_switch_that_will_not_read_gives_the_nameless_banner() {
+        let _g = crate::node::resolver::test_lock();
+        crate::node::resolver::clear_all();
+        crate::node::blocklist::clear_for_test();
+        let mut push = ChannelPush::new();
+        mark_nsfw(&push);
+        crate::storage::MessageStore::open(&push.path, &push.pass).unwrap()
+            .conn_for_test().execute_batch("DROP TABLE app_settings").unwrap();
+        let post = push.post("nsfw-u");
+        let read = push.read(&post).expect("silence for a post nobody judged");
+        assert!(read.unread && read.channel_id.is_none() && read.text.is_empty(), "the nameless entry names the channel: {read:?}");
+        crate::node::resolver::clear_all();
+    }
+
+    /// The level both push processes judge by, with the stored choice left as it is.
+    #[tokio::test]
+    async fn nsfwch_a_hidden_channels_level_is_nothing_and_its_choice_stays() {
+        let push = ChannelPush::new();
+        mark_nsfw(&push);
+        let store = crate::storage::MessageStore::open(&push.path, &push.pass).unwrap();
+        let key = format!("notif:{}:{}", push.sid, push.cid);
+        store.save_setting(&key, "all").unwrap();
+        let state: crate::crdt::server_state::ServerState =
+            serde_json::from_str(&store.load_server_state(&push.sid).unwrap().unwrap()).unwrap();
+        let level = || channel_notification_level(&store, Some(&state), &push.sid, &push.cid);
+        assert_eq!(level(), "nothing");
+        assert_eq!(store.load_setting(&key).unwrap().as_deref(), Some("all"), "the hiding was written into the choice the relay gets");
+        store.save_setting(crate::node::age_gate::SHOW_CHANNELS_KEY, "true").unwrap();
+        assert_eq!(level(), "all");
     }
 }
 

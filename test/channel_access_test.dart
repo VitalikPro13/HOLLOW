@@ -56,9 +56,9 @@ void main() {
             'Dart-side role knowledge');
   });
 
-  test('visibleChannelsProvider is unfiltered with no selected server', () {
+  test('visibleChannelsProvider lists nothing with no selected server', () {
     final c = container();
-    expect(c.read(visibleChannelsProvider).length, 3);
+    expect(c.read(visibleChannelsProvider), isEmpty);
   });
 
   test('canPostInChannelProvider reads meCanPost', () {

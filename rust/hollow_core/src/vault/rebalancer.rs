@@ -41,7 +41,8 @@ pub struct ShardMigration {
 /// Scan manifests for under-replicated content.
 ///
 /// Erasure-coded content is at risk when fewer than k placements are both confirmed
-/// and online; a full-replication manifest needs at least 2 peers holding the file.
+/// and online; a full-replication manifest needs at least 2 peers holding the file. A
+/// manifest stored before its shape was judged can name any counts, and is passed over.
 pub fn scan_under_replicated(
     manifests: &[VaultManifest],
     placements: &HashMap<String, Vec<PlacementRecord>>,
@@ -50,6 +51,9 @@ pub fn scan_under_replicated(
     let mut result = Vec::new();
 
     for manifest in manifests {
+        if manifest.shape_refused().is_some() {
+            continue;
+        }
         let records = match placements.get(&manifest.content_id) {
             Some(r) => r,
             None => continue,
@@ -177,6 +181,16 @@ pub fn compute_repair_plan(
         available_shards: available,
         new_targets,
     })
+}
+
+/// How many shards of `manifest` a migration places anew, `None` when nothing of it is
+/// ours to move: only an uploader holds placements, and a manifest stored before its
+/// shape was judged names any counts, for our own content too.
+pub fn shards_to_replace(manifest: &VaultManifest, held: &[PlacementRecord]) -> Option<usize> {
+    if held.is_empty() || manifest.shape_refused().is_some() {
+        return None;
+    }
+    Some(if manifest.k > 0 { manifest.k as usize + manifest.m as usize } else { held.len() })
 }
 
 /// Compute a migration plan when a new member joins.
@@ -436,5 +450,25 @@ mod tests {
         for m in &migrations {
             assert_ne!(m.from_peer, m.to_peer, "Migration shouldn't be from/to same peer");
         }
+    }
+
+    /// The counts in a manifest another member sent add up past `u16`.
+    #[test]
+    fn a_manifest_of_huge_counts_stops_no_scan() {
+        let mut manifest = make_manifest("cid1", 3, 2);
+        (manifest.k, manifest.m) = (u16::MAX, u16::MAX);
+        let map = HashMap::from([("cid1".to_string(), Vec::new())]);
+        assert!(scan_under_replicated(&[manifest], &map, &HashSet::new()).is_empty());
+    }
+
+    #[test]
+    fn a_migration_places_only_what_we_uploaded() {
+        let ours: Vec<PlacementRecord> = (0..5).map(|i| make_placement("cid1", i, "p", true)).collect();
+        assert_eq!(shards_to_replace(&make_manifest("cid1", 3, 2), &ours), Some(5));
+        assert_eq!(shards_to_replace(&make_manifest("cid1", 0, 0), &ours[..4]), Some(4));
+        let mut huge = make_manifest("cid1", 3, 2);
+        (huge.k, huge.m) = (u16::MAX, u16::MAX);
+        assert_eq!(shards_to_replace(&huge, &[]), None);
+        assert_eq!(shards_to_replace(&huge, &ours), None);
     }
 }

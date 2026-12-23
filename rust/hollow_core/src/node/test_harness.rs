@@ -9698,6 +9698,7 @@ async fn vault_upload(owner: &mut TestNode, server_id: &str, sealed: crate::vaul
             aes_nonce: sealed.nonce.to_vec(),
             original_size: size as u64,
             content_id: cid.clone(),
+            ended: None,
         })))
         .await
         .unwrap();
@@ -27935,7 +27936,9 @@ fn harness_fixed_sleep_budget_does_not_grow() {
     // 2026-12-22 (c-optin): one absence proof that an offline pick reaches nobody, one
     // that a label turned back to Access cannot be picked, and a settle for rows that are
     // only on disk, which a poll would starve (5.5 s).
-    const BUDGET_MS: u64 = 1_483_900;
+    // 2026-12-22 (c-nsfw): one absence proof over the 2 s ticks, that the relay learns
+    // nothing new from a mark, sleeps twice (5.0 s).
+    const BUDGET_MS: u64 = 1_488_900;
 
     let src = include_str!("test_harness.rs");
     // Built from pieces so this scan does not count its own source text.
@@ -88013,44 +88016,32 @@ async fn v181_a_voice_note_on_a_server_of_six_is_kept_by_its_sender_and_pulled_b
     .await;
     assert!(held, "a member could not get the voice note from its sender");
 
-    // Any other file went to the vault alone: its sender has no whole copy either, so a
-    // person asked for it can only say it is gone. The app rebuilds it from its shards
-    // instead of asking (#206, Dart `startManualAttachmentDownload`).
-    let doc = global_tmp.path().join("report-206.pdf");
-    std::fs::write(&doc, vec![7u8; 50_000]).unwrap();
-    o.cmd_tx
-        .send(NodeCommand::SendFile(Box::new(super::types::SendFilePayload {
-            peer_id: None,
-            server_id: Some(sid.clone()),
-            channel_id: Some(general.clone()),
-            file_path: doc.to_str().unwrap().to_string(),
-            message_id: "lg206-vaulted".into(),
-            message_text: String::new(),
-            vthumb: None,
-            override_width: None,
-            override_height: None,
-            voice: false,
-            poster: None,
-            album: None,
-            read: None,
-        })))
-        .await
-        .unwrap();
-    let mut card = None;
-    wait_event(&mut m, std::time::Duration::from_secs(15), |ev| {
-        if let NetworkEvent::FileHeaderReceived { file_id, file_name, .. } = ev {
-            if file_name == "report-206.pdf" {
-                card = Some(file_id.clone());
-            }
-        }
-        card.is_some()
-    })
-    .await;
-    let fid = card.expect("the member got the file's card");
-    m.cmd_tx
-        .send(NodeCommand::RequestFile { file_id: fid.clone(), peer_id: o_master.clone(), chunks: Vec::new() })
-        .await
-        .unwrap();
+    // Any other file is left to the vault. Until the vault has it the sender's copy is its
+    // only holder: with no upload at all, a member who asks still gets it.
+    let doc_bytes = vec![7u8; 50_000];
+    let lost = fns_post_doc(&o, &mut m, &sid, &general, global_tmp.path(), "lost.pdf", &doc_bytes).await;
+    fns_ask(&m, &lost, &o_master).await;
+    let got = async || {
+        m.file_meta(&lost)
+            .and_then(|f| f.disk_path)
+            .and_then(|p| super::at_rest::read_all(std::path::Path::new(&p)).ok())
+            .is_some_and(|b| b == doc_bytes)
+    };
+    assert!(wait_until(15, got).await, "a member could not get the file the vault never got");
+    // Nor does an upload that fails take the copy.
+    let failed = fns_vault_upload(&mut o, &sid, &general, "lost.pdf", &doc_bytes, false).await;
+    assert!(failed.is_err(), "precondition: the upload fails");
+    assert!(o.file_meta(&lost).is_some_and(|f| f.disk_path.is_some()), "a failed upload took the only copy");
+
+    // Once the vault has it the sender keeps no whole copy, so a person asked for it can
+    // only say it is gone. The app rebuilds it from its shards instead of asking (#206,
+    // Dart `startManualAttachmentDownload`).
+    let fid = fns_post_doc(&o, &mut m, &sid, &general, global_tmp.path(), "report-206.pdf", &doc_bytes).await;
+    let own = o.file_meta(&fid).and_then(|f| f.disk_path).expect("the sender holds the file until the vault does");
+    fns_vault_upload(&mut o, &sid, &general, "report-206.pdf", &doc_bytes, true).await.expect("the upload");
+    assert!(!std::path::Path::new(&own).exists(), "the sender keeps a whole copy of a vaulted file");
+    assert!(o.file_meta(&fid).is_some_and(|f| f.disk_path.is_none()), "the sender's card names a copy that is gone");
+    fns_ask(&m, &fid, &o_master).await;
     let mut gone = false;
     wait_event(&mut m, std::time::Duration::from_secs(20), |ev| {
         gone |= matches!(ev, NetworkEvent::FileAvailability { file_id, state, peer_id }
@@ -88060,6 +88051,23 @@ async fn v181_a_voice_note_on_a_server_of_six_is_kept_by_its_sender_and_pulled_b
     .await;
     assert!(gone, "the sender of a vaulted file answered an ask with something else");
     assert!(m.file_meta(&fid).is_some_and(|f| f.disk_path.is_none()), "nobody served the vaulted file whole");
+
+    // With nobody giving room, no upload can land: the sender's copy stays the file, and
+    // the card keeps naming no vault content, or its Download would ask only the vault.
+    for n in std::iter::once(&o).chain(std::iter::once(&m)).chain(&members) {
+        n.cmd_tx.send(NodeCommand::SetStoragePledge { server_id: sid.clone(), pledge_bytes: 0 }).await.unwrap();
+    }
+    assert!(
+        wait_until(20, async || {
+            o.live_server_state(&sid).await.is_some_and(|s| s.members.keys().all(|p| s.get_storage_pledge(p) == 0))
+        })
+        .await,
+        "precondition: nobody pledges room"
+    );
+    let unheld = fns_post_doc(&o, &mut m, &sid, &general, global_tmp.path(), "unheld.pdf", &doc_bytes).await;
+    assert!(fns_vault_upload(&mut o, &sid, &general, "unheld.pdf", &doc_bytes, true).await.is_err(), "an upload nobody holds");
+    assert!(o.file_meta(&unheld).is_some_and(|f| f.disk_path.is_some()), "the only copy went");
+    assert_eq!(o.store().get_content_id_for_file(&unheld).unwrap(), None, "the card names content nobody holds");
     drop((o, m, members, relay, global_tmp));
 }
 
@@ -88201,7 +88209,7 @@ async fn v181_a_send_whose_file_is_missing_returns_at_once() {
         },
     )
     .await
-    .expect("the send call");
+    .expect_err("a file that is not there");
     assert!(started.elapsed() < std::time::Duration::from_secs(3), "a failed read held the call {:?}", started.elapsed());
 }
 
@@ -89839,6 +89847,7 @@ async fn w2files_a_member_away_at_the_post_can_still_download_a_vaulted_file() {
             aes_nonce: sealed.nonce.to_vec(),
             original_size: bytes.len() as u64,
             content_id: cid.clone(),
+            ended: None,
         })))
         .await
         .unwrap();
@@ -89903,6 +89912,7 @@ async fn w2files_a_channel_restricted_during_the_upload_sends_nothing_and_says_s
         aes_nonce: sealed.nonce.to_vec(),
         original_size: bytes.len() as u64,
         content_id: cid.clone(),
+        ended: None,
     }));
     let restrict = NodeCommand::SetChannelVisibility {
         server_id: sid.clone(),
@@ -90956,6 +90966,7 @@ async fn x2v_away_at_the_post(case: X2vAway, tags: [u8; 4]) {
         server_id: sid.clone(), channel_id: general.clone(), file_name: "away.pdf".into(), mime_type: "application/pdf".into(),
         message_id: "x2v-away".into(), ciphertext: sealed.ciphertext, aes_key: sealed.key.to_vec(), aes_nonce: sealed.nonce.to_vec(),
         original_size: bytes.len() as u64, content_id: cid.clone(),
+        ended: None,
     }))).await.unwrap();
     assert!(wait_event(&mut o, std::time::Duration::from_secs(20), |ev| {
         matches!(ev, NetworkEvent::VaultUploadComplete { content_id, .. } if *content_id == cid)
@@ -91109,6 +91120,7 @@ async fn x2v_a_wrong_handed_manifest_costs_one_download_and_keeps_our_copy() {
         server_id: sid.clone(), channel_id: general.clone(), file_name: "kept.pdf".into(), mime_type: "application/pdf".into(),
         message_id: "x2v-kept".into(), ciphertext: sealed.ciphertext, aes_key: sealed.key.to_vec(), aes_nonce: sealed.nonce.to_vec(),
         original_size: bytes.len() as u64, content_id: cid.clone(),
+        ended: None,
     }))).await.unwrap();
     let shard = crate::vault::content_store::shard_key(&cid, 0);
     assert!(
@@ -91179,6 +91191,7 @@ async fn x2v_a_card_held_without_its_manifest_asks_for_it() {
         server_id: sid.clone(), channel_id: general.clone(), file_name: "held.pdf".into(), mime_type: "application/pdf".into(),
         message_id: "x2v-held".into(), ciphertext: sealed.ciphertext, aes_key: sealed.key.to_vec(), aes_nonce: sealed.nonce.to_vec(),
         original_size: bytes.len() as u64, content_id: cid.clone(),
+        ended: None,
     }))).await.unwrap();
     assert!(
         wait_until(20, async || {
@@ -91930,6 +91943,983 @@ async fn optin_a_burst_of_flips_settles_on_the_last_one() {
     assert!(optin_worn(&[&v, &o, &m], &sid, &v, &label, false, 60).await);
     expect_no_mls_leaf(&o, &sub, &v.device_id, 60).await;
     drop((o, v, m, global_tmp));
+}
+
+// c-nsfw
+
+/// Whether `node`'s running loop holds `cid` as marked NSFW.
+async fn nsfwch_marked(node: &TestNode, sid: &str, cid: &str) -> bool {
+    node.live_server_state(sid).await.is_some_and(|s| s.is_channel_nsfw(cid))
+}
+
+async fn nsfwch_set(node: &TestNode, sid: &str, cid: &str, nsfw: bool) {
+    node.cmd_tx.send(NodeCommand::SetChannelNsfw { server_id: sid.into(), channel_id: cid.into(), nsfw }).await.unwrap();
+}
+
+/// #137: a mark reaches members live and a returning one from a member that hides the
+/// channel itself, and that member goes on receiving, keeping and serving its posts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn nsfwch_a_mark_reaches_everyone_and_the_channel_is_still_kept_and_served() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, mut m, x, sid) = three_member_server(&relay, 91, 92, 97).await;
+    let cid = general_channel_of(&sid);
+    relay.set_online(&x.device_id, false);
+    drain_events(&mut m);
+    nsfwch_set(&o, &sid, &cid, true).await;
+    assert!(
+        wait_event(&mut m, std::time::Duration::from_secs(10), |ev| matches!(ev, NetworkEvent::ServerUpdated { server_id } if *server_id == sid)).await,
+        "M's app is told to read the server again",
+    );
+    assert!(wait_until(10, async || nsfwch_marked(&m, &sid, &cid).await).await, "the mark reached M");
+    let state = m.live_server_state(&sid).await.unwrap();
+    assert!(super::age_gate::channel_hidden(&m.store(), super::age_gate::Platform::Desktop, &state, &cid), "precondition: M hides it");
+
+    post_in(&o, &sid, &cid, "written while hidden").await;
+    let has = async |n: &TestNode| n.channel_messages(&sid, &cid).iter().any(|r| r.text == "written while hidden");
+    assert!(wait_until(15, async || has(&m).await).await, "a device that hides a channel keeps its posts");
+
+    // Only M, which hides the channel, is there when X comes back.
+    relay.set_online(&o.device_id, false);
+    relay.set_online(&x.device_id, true);
+    assert!(wait_until(40, async || nsfwch_marked(&x, &sid, &cid).await).await, "the mark came with the catch-up");
+    assert!(wait_until(40, async || has(&x).await).await, "a device that hides a channel serves its history");
+    relay.set_online(&o.device_id, true);
+    nsfwch_set(&o, &sid, &cid, false).await;
+    for n in [&m, &x] {
+        assert!(wait_until(40, async || !nsfwch_marked(n, &sid, &cid).await).await, "the mark lifted on {}", n.device_id);
+    }
+    drop((o, m, x));
+}
+
+/// A plain member marks nothing: refused where it asks, and nobody hears of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn nsfwch_a_plain_member_marks_nothing() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, mut m, x, sid) = three_member_server(&relay, 98, 99, 101).await;
+    let cid = general_channel_of(&sid);
+    drain_events(&mut m);
+    nsfwch_set(&m, &sid, &cid, true).await;
+    assert!(
+        wait_event(&mut m, std::time::Duration::from_secs(10), |ev| matches!(ev, NetworkEvent::Error { message } if message.contains("Permission denied"))).await,
+        "M is told no",
+    );
+    // M's next post follows whatever the ask sent, so nothing needs waiting out.
+    post_in(&m, &sid, &cid, "after the refusal").await;
+    for n in [&o, &x] {
+        assert!(wait_until(15, async || n.channel_messages(&sid, &cid).iter().any(|r| r.text == "after the refusal")).await);
+    }
+    for n in [&o, &m, &x] {
+        assert!(!nsfwch_marked(n, &sid, &cid).await, "{} took a member's mark", n.device_id);
+    }
+    drop((o, m, x));
+}
+
+/// A server that holds a marked channel is never settled by its owner's word: a locked
+/// phone lists it only once its catch-up ended, the mark in hand.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn nsfwch_a_phone_joining_waits_for_its_catch_up() {
+    use super::age_gate::{channel_hidden, hidden, is_settled, Platform};
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, mut j, sid) = joinfix_pair(&relay, 102, 103).await;
+    let cid = general_channel_of(&sid);
+    // A server that was 18+ once and moved to marked channels holds a "false" register.
+    o.cmd_tx.send(NodeCommand::UpdateServerSetting { server_id: sid.clone(), key: "is_nsfw".into(), value: "false".into() }).await.unwrap();
+    nsfwch_set(&o, &sid, &cid, true).await;
+    assert!(wait_until(10, async || nsfwch_marked(&o, &sid, &cid).await).await);
+    drain_events(&mut j);
+    j.cmd_tx.send(joinfix_join(&sid, false)).await.unwrap();
+    assert!(
+        wait_event(&mut j, std::time::Duration::from_secs(15), |ev| matches!(ev, NetworkEvent::ServerJoined { server_id, .. } if *server_id == sid)).await,
+        "the join completes",
+    );
+    // Read at the event, as the control `joinfix_the_owners_answer_settles_a_clean_server_with_the_join` does.
+    assert!(!is_settled(&j.store(), &sid), "the owner's word settled a server with a marked channel");
+    let state = j.server_state(&sid).expect("held");
+    assert!(state.settings.contains_key("is_nsfw") && !state.is_nsfw(), "precondition: the answer brought the register");
+    assert!(hidden(&j.store(), Platform::Ios, &sid, &state), "a locked phone lists it before it knows the marks");
+    assert!(wait_until(40, async || is_settled(&j.store(), &sid)).await, "the catch-up settles it");
+    let state = j.live_server_state(&sid).await.expect("held");
+    assert!(!hidden(&j.store(), Platform::Ios, &sid, &state), "the server itself is no 18+ server");
+    assert!(channel_hidden(&j.store(), Platform::Ios, &state, &cid), "its marked channel stays hidden");
+    drop((o, j));
+}
+
+/// A computer says no and then yes again while the phone is away: back online the phone
+/// allows 18+, and its "Show NSFW channels" switch is off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn nsfwch_an_off_a_closed_phone_missed_turns_its_switch_off() {
+    use super::age_gate::{allowed_here, set_show_channels, shows_channels, Platform};
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (b, mut c) = sibling_pair(&relay, 113, 114, 115).await;
+    ag_author(&b, true).await;
+    assert!(wait_until(15, async || ag_held(&c).is_some_and(|e| e.allow)).await, "precondition: the phone hears ON");
+    set_show_channels(&c.store(), Platform::Ios, true).unwrap();
+    assert!(shows_channels(&c.store(), Platform::Ios), "precondition: the switch is on");
+
+    relay.set_online(&c.device_id, false);
+    assert!(wait_until(10, async || !relay.online_devices().contains(&c.device_id)).await);
+    ag_author(&b, false).await;
+    ag_author(&b, true).await;
+    let last = ag_held(&b).expect("held").at;
+    let carried = async || b.carried_to(&c.device_id).await.iter().any(|m| {
+        matches!(m, super::types::HavenMessage::AgeGateSync { entry } if entry.at == last)
+    });
+    assert!(wait_until(10, carried).await, "precondition: the last choice was carried");
+    expect_relay_drained(&relay, &b, "nsfwch-off-on").await;
+    relay.set_online(&b.device_id, false);
+    assert!(wait_until(10, async || !relay.online_devices().contains(&b.device_id)).await);
+
+    let _phone = ag_phone();
+    drain_events(&mut c);
+    relay.set_online(&c.device_id, true);
+    assert!(
+        wait_event(&mut c, std::time::Duration::from_secs(20), |ev| matches!(ev, NetworkEvent::AgeGateChanged { .. })).await,
+        "the phone's app is told to read the gate again",
+    );
+    assert!(wait_until(20, async || ag_held(&c).is_some_and(|e| e.at == last)).await, "held {:?}", ag_held(&c));
+    assert!(allowed_here(&c.store(), Platform::Ios));
+    assert!(!shows_channels(&c.store(), Platform::Ios), "18+ allowed again showed the NSFW channels by itself");
+    drop((b, c));
+}
+
+/// The relay reads nothing new when a channel is marked: the same kinds of frames as any
+/// channel setting, the word nowhere, and no push filter from the devices that now hide it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn nsfwch_the_relay_learns_nothing_new() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, m, x, sid) = three_member_server(&relay, 104, 105, 106).await;
+    let cid = general_channel_of(&sid);
+    let _phones = ag_phone();
+    m.cmd_tx.send(NodeCommand::SetPushPrefs { prefs_json: "{}".into() }).await.unwrap();
+    assert!(wait_until(10, async || ag_prefs_sent(&relay, &m, 0) > 0).await, "precondition: M's app gave its filters");
+    let kinds = |t: &Wiretap| -> std::collections::BTreeSet<String> { t.frames.iter().map(TapFrame::kind).collect() };
+
+    relay.start_wiretap();
+    o.cmd_tx.send(NodeCommand::SetChannelMediaOnly { server_id: sid.clone(), channel_id: cid.clone(), media_only: true }).await.unwrap();
+    assert!(wait_until(10, async || m.channel_media_only(&sid, &cid) == Some(true) && x.channel_media_only(&sid, &cid) == Some(true)).await);
+    sleep_ms(2500).await; // BUDGET: 2500, whatever a setting sets off on the 2 s ticks after it
+    let usual = kinds(&relay.wiretap());
+
+    relay.start_wiretap();
+    let mark = relay.log_mark();
+    nsfwch_set(&o, &sid, &cid, true).await;
+    assert!(wait_until(10, async || nsfwch_marked(&m, &sid, &cid).await && nsfwch_marked(&x, &sid, &cid).await).await);
+    sleep_ms(2500).await; // BUDGET: 2500, absence proof over the same ticks: no new kind of frame, no filter
+    let tap = relay.wiretap();
+    assert!(!tap.frames.is_empty(), "precondition: the tap saw the mark go by");
+    assert!(tap.readable("nsfw").is_empty() && tap.readable("Nsfw").is_empty(), "{:?}", tap.readable("nsfw"));
+    assert_eq!(tap.lane_leaks(), Vec::<String>::new());
+    let new: Vec<String> = kinds(&tap).difference(&usual).cloned().collect();
+    assert!(new.is_empty(), "a mark sends kinds of frames no other channel setting sends: {new:?}");
+    for n in [&o, &m, &x] {
+        assert_eq!(ag_prefs_sent(&relay, n, mark), 0, "{} told the relay a filter moved", n.device_id);
+    }
+    drop((o, m, x));
+}
+
+/// A member whose older build kept the mark unread, as 0.15.2 does: its first start on a
+/// build with a newer version folds it in with nobody online.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn nsfwch_a_mark_an_older_build_kept_folds_in_at_the_update() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, m, x, sid) = three_member_server(&relay, 107, 108, 109).await;
+    let cid = general_channel_of(&sid);
+    nsfwch_set(&o, &sid, &cid, true).await;
+    assert!(wait_until(10, async || nsfwch_marked(&m, &sid, &cid).await).await);
+    let is_mark = |op: &crate::crdt::operations::CrdtOp| matches!(op.payload, crate::crdt::operations::CrdtPayload::ChannelNsfwChanged { .. });
+    assert!(wait_until(10, async || m.store().load_ops_for_server(&sid, None).unwrap().iter().any(is_mark)).await);
+    relay.set_online(&o.device_id, false);
+    relay.set_online(&x.device_id, false);
+    let m = restart_node_with(&relay, m, 108, 108, |db, pass| {
+        let store = crate::storage::MessageStore::open(db, pass).unwrap();
+        let op = store.load_ops_for_server(&sid, None).unwrap().into_iter().find(is_mark).unwrap();
+        let older = "0.0.1".to_string();
+        let kept = vec![super::crdt_resync::Kept {
+            author: op.author.clone(), hlc: op.hlc.clone(), build: older.clone(), raw: serde_json::to_string(&op).unwrap(),
+        }];
+        let lacks = super::crdt_resync::Mark { lacks: Some(older), ..Default::default() };
+        drop(store);
+        b1_forget_op(db, pass, &sid, is_mark, |s| {
+            s.settings.remove(&crate::crdt::limits::nsfw_key(&cid));
+        });
+        let store = crate::storage::MessageStore::open(db, pass).unwrap();
+        store.save_server_blob(&sid, super::crdt_resync::KEPT_KEY, &serde_json::to_string(&kept).unwrap()).unwrap();
+        store.save_server_blob(&sid, super::crdt_resync::MARK_KEY, &serde_json::to_string(&lacks).unwrap()).unwrap();
+    })
+    .await;
+    assert!(nsfwch_marked(&m, &sid, &cid).await, "the kept mark folded in at start");
+    assert!(b1_kept(&m, &sid).is_empty(), "the kept row is gone");
+    drop((o, x, m));
+}
+
+/// Older history is not fetched for a channel this device hides, and is once it shows it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn nsfwch_a_hidden_channel_fetches_no_older_history() {
+    use super::history_peek::{PeekDir, PeekEnd};
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let mut t = e15_t5::t5_setup(&relay, (110, 111, 112), 30).await;
+    nsfwch_set(&t.o, &t.sid, &t.cid, true).await;
+    assert!(wait_until(10, async || nsfwch_marked(&t.m, &t.sid, &t.cid).await).await);
+    let page = e15_t5::t5_peek(&mut t, 1, PeekDir::Older, None).await;
+    assert!(page.rows.is_empty() && matches!(page.end, PeekEnd::Unavailable), "a hidden channel's older posts came");
+    t.m.store().save_setting(super::age_gate::SHOW_CHANNELS_KEY, "true").unwrap();
+    let page = e15_t5::t5_peek(&mut t, 2, PeekDir::Older, None).await;
+    assert!(!page.rows.is_empty(), "control: shown, its older posts come");
+    drop(t);
+}
+
+// b-photo-alert
+
+/// One DM a node told its app of: id, text, album, whether as our own words, whether as a
+/// second copy.
+type PaTold = (String, String, Option<String>, bool, bool);
+
+/// A photo DM from the app itself; an empty `caption` leaves the picture alone.
+async fn pa_send_photo(from: &TestNode, to: &TestNode, dir: &std::path::Path, mid: &str, caption: &str, album: Option<&str>) {
+    let src = dir.join(format!("{mid}.png"));
+    std::fs::write(&src, album_test_png()).unwrap();
+    from.cmd_tx
+        .send(NodeCommand::SendFile(Box::new(super::types::SendFilePayload {
+            peer_id: Some(to.master_id.clone()), server_id: None, channel_id: None,
+            file_path: src.to_str().unwrap().to_string(), message_id: mid.to_string(), message_text: caption.to_string(),
+            vthumb: None, override_width: None, override_height: None, voice: false, poster: None, album: album.map(str::to_owned), read: None,
+        })))
+        .await
+        .unwrap();
+}
+
+/// Every DM `to` told its app of before the text DM `marker` that `from` sends now.
+async fn pa_told(from: &TestNode, to: &mut TestNode, marker: &str) -> Vec<PaTold> {
+    send_dm_burst(from, to, marker, 1).await;
+    let mut told = Vec::new();
+    let last = format!("{marker}-0");
+    assert!(
+        wait_event(to, std::time::Duration::from_secs(20), |ev| {
+            let NetworkEvent::MessageReceived { from_peer, message_id, text, album_id, is_own, duplicate, .. } = ev else { return false };
+            if *message_id == last {
+                return true;
+            }
+            assert_eq!(*from_peer, from.master_id, "{message_id}: told in the person's conversation, never a device's");
+            told.push((message_id.clone(), text.clone(), album_id.as_deref().cloned(), *is_own, *duplicate));
+            false
+        })
+        .await,
+        "premise: the DM behind them arrives"
+    );
+    told
+}
+
+/// A photo's header as an offline photo sends it: bytes inside, signed by `kp` over
+/// `words`, or over the photo's own marker when None. Returns it with that marker and
+/// the caption DM an app would send behind it.
+fn pa_header(kp: &NativeKeypair, to_master: &str, mid: &str, words: Option<&str>) -> (super::types::FileHeaderPayload, String, super::types::MessageEnvelope) {
+    use base64::Engine as _;
+    let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+    let (author, plain, ts) = (kp.peer_id(), format!("photo {mid}").into_bytes(), super::types::now_ms());
+    let sha = super::file_commit::sha256_hex(&plain);
+    let fid = super::file_commit::file_id_for(&super::file_commit::FileCommit {
+        author: &author, mid, size: plain.len() as u64, sha256: &sha, name: "p.png", ext: "png", vthumb: None,
+    });
+    let marker = format!("[file:{fid}]");
+    let text = words.unwrap_or(&marker);
+    let x = super::crypto_handler::SignedExtras { mid: Some(mid), file_id: Some(&fid), order_us: Some(ts * 1000), ..Default::default() };
+    let (sig, pk) = super::crypto_handler::sign_message_versioned(kp, &b64(&kp.public_key_protobuf()), "dm", to_master, &author, ts, &x, text);
+    assert!(sig.is_some(), "the test signs the photo");
+    let sealed = crate::vault::pipeline::aes_encrypt(&plain).expect("seal");
+    let header = serde_json::from_value(serde_json::json!({
+        "fid": fid, "name": "p.png", "ext": "png", "mime": "image/png", "size": plain.len(), "chunks": 0, "img": true,
+        "mid": mid, "ts": ts, "sig": sig, "pk": pk, "order_us": ts * 1000, "author": author, "sha256": sha,
+        "aes_key": hex::encode(sealed.key), "aes_nonce": hex::encode(sealed.nonce), "inline_bytes": b64(&sealed.ciphertext),
+    }))
+    .expect("header");
+    let dm = serde_json::from_value(serde_json::json!({
+        "text": text, "ts": ts, "sig": sig, "pk": pk, "mid": mid, "file_id": fid, "order_us": ts * 1000,
+    }))
+    .expect("dm");
+    (header, marker, super::types::MessageEnvelope::DirectMessage { inner: Box::new(dm) })
+}
+
+async fn pa_send_header(from: &TestNode, to: &TestNode, header: &super::types::FileHeaderPayload) {
+    olm_envelope_as(from, to, super::types::MessageEnvelope::FileHeader { inner: Box::new(header.clone()) }).await;
+}
+
+/// A photo sent while the phone's socket sleeps is told to the app once, as news, with
+/// or without a caption, in an album, and with auto-download off (which holds back only
+/// the bytes). Without a caption no DM follows the photo, and its row lands silently:
+/// a push wake that finds the row stays quiet, so nobody was ever told.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests vs the global resolver
+async fn photo_alert_a_photo_without_a_caption_is_announced_to_a_phone_that_slept() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (mut a, mut b) = friend_pair(&relay, 187, 188).await;
+    dm_read(&a, &mut b, "awake").await;
+    dm_read(&b, &mut a, "back").await;
+    let gate = format!("dm:{}", a.master_id);
+    let mut wrong = Vec::new();
+    for (mid, caption, album, gated) in [
+        ("pa-captioned", "look", None, false),
+        ("pa-bare", "", None, false),
+        ("pa-album", "", Some("9f1c2a34-5b6d-4e7f-8a9b-0c1d2e3f4a5b"), false),
+        ("pa-gated", "", None, true),
+    ] {
+        relay.suspend(&b.device_id);
+        assert!(wait_until(10, async || !a.sees_peer(&b.device_id).await).await, "{mid}: premise, A sees B gone");
+        drain_events(&mut b);
+        if gated {
+            super::file_handler::set_auto_download_conf(169, HashMap::from([(gate.clone(), false)]));
+        }
+        pa_send_photo(&a, &b, global_tmp.path(), mid, caption, album).await;
+        assert!(
+            wait_until(20, async || a.store().get_dm_message_sig_row(mid).is_some()).await,
+            "{mid}: premise, A sent it"
+        );
+        relay.resume(&b.device_id);
+        assert!(wait_until(20, async || b.store().get_dm_message_sig_row(mid).is_some()).await, "{mid}: premise, the row lands");
+        assert!(wait_until(10, async || a.sees_peer(&b.device_id).await).await, "{mid}: premise, B is back");
+        let row = b.store().get_dm_message_sig_row(mid).unwrap();
+        let fid = row.file_id.clone().expect("a photo's row names its file");
+        let words = if caption.is_empty() { format!("[file:{fid}]") } else { caption.to_string() };
+        let told = pa_told(&a, &mut b, &format!("after-{mid}")).await;
+        if told != [(mid.to_string(), words, album.map(str::to_owned), false, false)] {
+            wrong.push((mid, told));
+        }
+        let landed = b.file_meta(&fid).is_some_and(|m| m.completed_at.is_some());
+        assert_eq!(landed, !gated, "{mid}: only the gate holds the bytes back");
+    }
+    super::file_handler::set_auto_download_conf(169, HashMap::new());
+    assert!(wrong.is_empty(), "each photo is told to the app exactly once, as new: {wrong:?}");
+}
+
+/// Only the copy that made the row is news. A header sent again, one whose row a sync
+/// brought first, one the store refuses and one unsigned tell the app nothing; beside a
+/// companion DM the photo still raises one alert, whichever of the two says it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests vs the global resolver
+async fn photo_alert_only_the_copy_that_made_the_row_is_announced() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    // A writes from a device that is not its master, as every fresh install does.
+    let (a_master, a_dev) = (tag_kp(189).peer_id(), tag_kp(199).peer_id());
+    super::resolver::seed_self(&a_master, std::slice::from_ref(&a_dev));
+    let a = spawn_node_with_friends(&relay, 189, 199, &[&tag_kp(190).peer_id()]).await;
+    let mut b = spawn_node_with_friends(&relay, 190, 190, &[&a_master]).await;
+    expect_dm_pair_ready(&relay, &a, &b, 20).await;
+    dm_read(&a, &mut b, "awake").await;
+    let kp = NativeKeypair::from_secret_bytes(&seed_bytes(189));
+    // No bytes land, so every copy reaches the row and none stops at "already on disk".
+    super::file_handler::set_auto_download_conf(169, HashMap::from([(format!("dm:{}", a.master_id), false)]));
+
+    let (twice, twice_words, _) = pa_header(&kp, &b.master_id, "pa-twice", None);
+    pa_send_header(&a, &b, &twice).await;
+    pa_send_header(&a, &b, &twice).await;
+
+    let (synced, synced_words, _) = pa_header(&kp, &b.master_id, "pa-synced", None);
+    b.store()
+        .insert_dm(
+            &b.master_id, &a.master_id, &synced_words, false, synced.ts, synced.sig.as_deref(), synced.pk.as_deref(),
+            Some("pa-synced"), None, Some(&synced.fid), synced.order_us, None, crate::storage::messages::RowV4::NONE,
+        )
+        .expect("the row a sync brought");
+    pa_send_header(&a, &b, &synced).await;
+
+    // A channel post holds the id, so the store refuses the row.
+    b.store()
+        .insert_channel_message("srv", "ch", &a.master_id, "post", false, 1_000, None, None, Some("pa-taken"), None, None, None, None, crate::storage::messages::RowV4::NONE)
+        .expect("the channel post");
+    let (taken, ..) = pa_header(&kp, &b.master_id, "pa-taken", None);
+    pa_send_header(&a, &b, &taken).await;
+
+    let (mut unsigned, ..) = pa_header(&kp, &b.master_id, "pa-unsigned", None);
+    (unsigned.sig, unsigned.pk) = (None, None);
+    pa_send_header(&a, &b, &unsigned).await;
+
+    // As an app sends a captioned photo: the header signs the caption, the DM follows.
+    let (captioned, _, caption) = pa_header(&kp, &b.master_id, "pa-words", Some("look at this"));
+    pa_send_header(&a, &b, &captioned).await;
+    olm_envelope_as(&a, &b, caption).await;
+
+    let (both, both_words, companion) = pa_header(&kp, &b.master_id, "pa-both", None);
+    pa_send_header(&a, &b, &both).await;
+    olm_envelope_as(&a, &b, companion).await;
+
+    let told = pa_told(&a, &mut b, "after-copies").await;
+    super::file_handler::set_auto_download_conf(169, HashMap::new());
+    assert!(b.store().get_dm_message_sig_row("pa-unsigned").is_none(), "an unsigned photo builds no row");
+    let new = |mid: &str, text: &str| (mid.to_string(), text.to_string(), None, false, false);
+    assert_eq!(
+        told,
+        [
+            new("pa-twice", &twice_words),
+            new("pa-words", "look at this"),
+            new("pa-both", &both_words),
+            // The companion found the row: an open chat may redraw, nobody is alerted.
+            ("pa-both".to_string(), both_words.clone(), None, false, true),
+        ],
+        "one alert a photo, and only for the copy that made its row"
+    );
+}
+
+/// A blocked person's photo is dropped whole: no row, and the app hears nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests vs the global resolver
+async fn photo_alert_a_blocked_senders_photo_is_never_announced() {
+    let _g = test_guard();
+    super::blocklist::clear_for_test();
+    let _block_guard = BlocklistClearGuard;
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    relay.start_wiretap();
+    let kp = NativeKeypair::from_secret_bytes(&seed_bytes(191));
+    relay.set_recording(&kp.peer_id(), true);
+    let (a, mut b) = friend_pair(&relay, 191, 192).await;
+    dm_read(&a, &mut b, "awake").await;
+
+    super::blocklist::block(&a.master_id);
+    let sent = olm_frames_for(&relay, &a.device_id, &b).len();
+    let (blocked, ..) = pa_header(&kp, &b.master_id, "pa-blocked", None);
+    pa_send_header(&a, &b, &blocked).await;
+    assert!(wait_until(10, async || olm_frames_for(&relay, &a.device_id, &b).len() > sent).await, "premise: it reached B");
+    let told = seen_before_flush(&relay, &mut b, |ev| matches!(ev, NetworkEvent::MessageReceived { .. })).await;
+    assert!(!told, "a blocked person's photo alerted");
+    assert!(b.store().get_dm_message_sig_row("pa-blocked").is_none(), "a blocked person's photo was kept");
+
+    super::blocklist::unblock(&a.master_id);
+    let (after, words, _) = pa_header(&kp, &b.master_id, "pa-unblocked", None);
+    pa_send_header(&a, &b, &after).await;
+    assert_eq!(
+        pa_told(&a, &mut b, "after-unblock").await,
+        [("pa-unblocked".to_string(), words, None, false, false)],
+        "control: the same photo from someone not blocked is announced"
+    );
+}
+
+/// A sibling's copy of a photo we sent is our own message: filed as ours, never told to
+/// the app as news.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests vs the global resolver
+async fn photo_alert_a_siblings_photo_is_ours_and_no_news() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let friend = tag_kp(196).peer_id();
+    super::resolver::seed_self(&tag_kp(193).peer_id(), &[tag_kp(194).peer_id(), tag_kp(195).peer_id()]);
+    let mut b = spawn_node_with_friends(&relay, 193, 194, &[&friend]).await;
+    let c = spawn_node_with_friends(&relay, 193, 195, &[&friend]).await;
+    expect_siblings_ready(&relay, &b, &c, 20).await;
+    drain_events(&mut b);
+
+    let (own, ..) = pa_header(&NativeKeypair::from_secret_bytes(&seed_bytes(193)), &b.master_id, "pa-sibling", None);
+    pa_send_header(&c, &b, &own).await;
+    let mut news = false;
+    assert!(
+        wait_event(&mut b, std::time::Duration::from_secs(15), |ev| {
+            news |= matches!(ev, NetworkEvent::MessageReceived { .. });
+            matches!(ev, NetworkEvent::FileHeaderReceived { message_id, .. } if message_id == "pa-sibling")
+        })
+        .await,
+        "premise: the sibling's photo arrives"
+    );
+    news |= seen_before_flush(&relay, &mut b, |ev| matches!(ev, NetworkEvent::MessageReceived { .. })).await;
+    assert!(!news, "our own photo was announced to us");
+    assert_eq!(b.store().get_dm_message_is_mine("pa-sibling"), Some(true), "our own photo is filed as ours");
+}
+
+/// A photo the push fetch read while the app slept already had its banner: the app that
+/// comes back and hears the same frame says nothing more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests vs the global resolver
+async fn photo_alert_a_photo_the_push_fetch_read_is_not_announced_again() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    relay.start_wiretap();
+    for tag in [197, 198] {
+        relay.set_recording(&tag_kp(tag).peer_id(), true);
+    }
+    let (mut a, mut b) = friend_pair(&relay, 197, 198).await;
+    dm_read(&a, &mut b, "awake").await;
+    dm_read(&b, &mut a, "back").await;
+
+    relay.suspend(&b.device_id);
+    assert!(wait_until(10, async || !a.sees_peer(&b.device_id).await).await, "premise: A sees B gone");
+    let mut fetch = push_fetch_of(&b);
+    let since = olm_frames_for(&relay, &a.device_id, &b).len();
+    pa_send_photo(&a, &b, global_tmp.path(), "pa-fetched", "", None).await;
+    assert!(wait_until(20, async || olm_frames_for(&relay, &a.device_id, &b).len() > since).await, "premise: A sent it");
+    assert!(push_fetch_reads(&relay, &a, &b, &mut fetch, since).await >= 1, "premise: the push fetch reads the photo");
+    drop(fetch);
+    assert!(b.store().get_dm_message_sig_row("pa-fetched").is_some(), "premise: the push fetch files the photo");
+    drain_events(&mut b);
+    relay.resume(&b.device_id);
+    assert!(wait_until(10, async || a.sees_peer(&b.device_id).await).await, "premise: B is back");
+    assert_eq!(pa_told(&a, &mut b, "after-fetch").await, [], "the photo was announced twice");
+}
+
+/// A device its owner removed files no photo here and raises no alert, as its
+/// text DMs already do not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests vs the global resolver
+async fn photo_alert_a_removed_devices_photo_tells_nothing() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (a_master, a_dev) = (tag_kp(189).peer_id(), tag_kp(199).peer_id());
+    super::resolver::seed_self(&a_master, std::slice::from_ref(&a_dev));
+    let a = spawn_node_with_friends(&relay, 189, 199, &[&tag_kp(190).peer_id()]).await;
+    let mut b = spawn_node_with_friends(&relay, 190, 190, &[&a_master]).await;
+    expect_dm_pair_ready(&relay, &a, &b, 20).await;
+    dm_read(&a, &mut b, "awake").await;
+
+    super::resolver::mark_revoked(std::slice::from_ref(&a_dev));
+    let dev_kp = tag_kp(199);
+    let (_, _, text) = pa_header(&dev_kp, &b.master_id, "rv-text", None);
+    olm_envelope_as(&a, &b, text).await;
+    let (photo, ..) = pa_header(&dev_kp, &b.master_id, "rv-photo", None);
+    pa_send_header(&a, &b, &photo).await;
+    let mut told = Vec::new();
+    wait_event(&mut b, std::time::Duration::from_secs(6), |ev| {
+        if let NetworkEvent::MessageReceived { from_peer, message_id, .. } = ev { told.push((from_peer.clone(), message_id.clone())); }
+        false
+    }).await;
+    let rows = (b.store().dm_message_exists("rv-text"), b.store().dm_message_exists("rv-photo"));
+    super::resolver::unmark_revoked(std::slice::from_ref(&a_dev));
+    assert_eq!((rows, told), ((false, false), vec![]), "(text row, photo row), told");
+}
+
+// file-notsent
+
+/// `node` hands `src` to the send call the composer uses, to a DM friend or a channel.
+async fn fns_send(
+    node: &TestNode,
+    to: Result<&str, (&str, &str)>,
+    src: &std::path::Path,
+    mid: &str,
+) -> Result<bool, String> {
+    super::file_handler::send_file_after_read(
+        &node.cmd_tx,
+        super::types::SendFilePayload {
+            peer_id: to.ok().map(str::to_string),
+            server_id: to.err().map(|(sid, _)| sid.to_string()),
+            channel_id: to.err().map(|(_, cid)| cid.to_string()),
+            file_path: src.to_str().unwrap().to_string(),
+            message_id: mid.to_string(),
+            message_text: format!("caption of {mid}"),
+            vthumb: None,
+            override_width: None,
+            override_height: None,
+            voice: false,
+            poster: None,
+            album: None,
+            read: None,
+        },
+    )
+    .await
+}
+
+/// Waits for `node`'s `FileFailed` of the send `mid` and returns its reason.
+async fn fns_failed(node: &mut TestNode, mid: &str) -> Option<String> {
+    let mut why = None;
+    wait_event(node, std::time::Duration::from_secs(10), |ev| match ev {
+        NetworkEvent::FileFailed { file_id, error } if file_id == mid => {
+            why = Some(error.clone());
+            true
+        }
+        _ => false,
+    })
+    .await;
+    why
+}
+
+/// A file a channel refuses (media-only, slow mode, no right to post) answers the send
+/// call with the reason instead of "read", so the composer keeps a voice recording it
+/// would delete; nobody stores a post for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other test
+async fn fns_a_file_a_channel_refuses_answers_the_send_call_with_the_reason() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, mut m, x, sid) = three_member_server(&relay, 201, 202, 203).await;
+    let cid = general_channel_of(&sid);
+    // The control post below rides the server's group.
+    expect_mls_leaf(&m, &sid, &o.device_id, 30).await;
+    expect_mls_leaf(&o, &sid, &m.device_id, 30).await;
+    let src = global_tmp.path().join("notes.txt");
+    std::fs::write(&src, b"plain notes").unwrap();
+
+    o.cmd_tx
+        .send(NodeCommand::SetChannelMediaOnly { server_id: sid.clone(), channel_id: cid.clone(), media_only: true })
+        .await
+        .unwrap();
+    assert!(wait_until(10, async || m.channel_media_only(&sid, &cid) == Some(true)).await, "media-only reaches the member");
+    let why = fns_send(&m, Err((&sid, &cid)), &src, "fns-media").await.expect_err("a text file in a media-only channel");
+    assert!(why.contains("media-only"), "the reason: {why}");
+    assert_eq!(fns_failed(&mut m, "fns-media").await.as_deref(), Some(why.as_str()), "the event says the same");
+
+    o.cmd_tx
+        .send(NodeCommand::SetChannelMediaOnly { server_id: sid.clone(), channel_id: cid.clone(), media_only: false })
+        .await
+        .unwrap();
+    o.cmd_tx
+        .send(NodeCommand::SetChannelSlowMode { server_id: sid.clone(), channel_id: cid.clone(), seconds: 600 })
+        .await
+        .unwrap();
+    assert!(
+        wait_until(10, async || m.channel_media_only(&sid, &cid) == Some(false) && m.channel_slow_mode(&sid, &cid) == Some(600)).await,
+        "slow mode reaches the member"
+    );
+    assert_eq!(fns_send(&m, Err((&sid, &cid)), &src, "fns-first").await, Ok(true), "the first file of the window goes out");
+    let why = fns_send(&m, Err((&sid, &cid)), &src, "fns-second").await.expect_err("a second file inside the window");
+    assert!(why.starts_with("Slow mode is on"), "the reason: {why}");
+
+    let has = |n: &TestNode, mid: &str| n.channel_messages(&sid, &cid).iter().any(|r| r.text == format!("caption of {mid}"));
+    assert!(wait_until(15, async || has(&o, "fns-first")).await, "the control post reaches the owner");
+    for (node, who) in [(&o, "the owner"), (&m, "the sender")] {
+        for mid in ["fns-media", "fns-second"] {
+            assert!(!has(node, mid), "{who} stores a post for the refused {mid}");
+        }
+    }
+    drop((o, m, x, global_tmp));
+}
+
+/// A send whose own copy cannot be saved (a full disk) goes to nobody: whoever is not
+/// online pulls the file from that copy, so its card would never load.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other test
+async fn fns_a_file_the_sender_cannot_keep_is_sent_to_nobody() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    const A_MASTER: u8 = 204;
+    const B_MASTER: u8 = 205;
+    let a_master = tag_kp(A_MASTER).peer_id();
+    let b_master = tag_kp(B_MASTER).peer_id();
+    let mut a = spawn_node_with_friends(&relay, A_MASTER, A_MASTER, &[&b_master]).await;
+    let mut b = spawn_node_with_friends(&relay, B_MASTER, B_MASTER, &[&a_master]).await;
+    expect_dm_pair_ready(&relay, &a, &b, 15).await;
+    drain_events(&mut a);
+    drain_events(&mut b);
+    let src = global_tmp.path().join("notes.txt");
+    std::fs::write(&src, b"plain notes").unwrap();
+
+    // A file where the folder of kept files belongs: nothing can be written below it.
+    let files = global_tmp.path().join("files");
+    let _ = std::fs::remove_dir_all(&files);
+    std::fs::write(&files, b"in the way").unwrap();
+    let why = fns_send(&a, Ok(&b_master), &src, "fns-full").await.expect_err("a file the sender cannot keep");
+    assert!(why.starts_with("Failed to save the file"), "the reason: {why}");
+    assert_eq!(fns_failed(&mut a, "fns-full").await.as_deref(), Some(why.as_str()), "the event says the same");
+
+    std::fs::remove_file(&files).unwrap();
+    assert_eq!(fns_send(&a, Ok(&b_master), &src, "fns-room").await, Ok(true), "the same file goes out once there is room");
+    let has = |n: &TestNode, peer: &str, mid: &str| {
+        n.store().load_for_peer(peer, 50).unwrap_or_default().iter().any(|r| r.message_id.as_deref() == Some(mid))
+    };
+    assert!(wait_until(20, async || has(&b, &a_master, "fns-room")).await, "the control file reaches the friend");
+    assert!(!has(&b, &a_master, "fns-full"), "the friend holds a post for a file that was never sent");
+    assert!(!has(&a, &b_master, "fns-full"), "the sender holds a post for it");
+    drop((a, b, global_tmp));
+}
+
+/// `from` posts `bytes` as the file `name` (its message id too); its card at member `to`.
+async fn fns_post_doc(from: &TestNode, to: &mut TestNode, sid: &str, cid: &str, dir: &std::path::Path, name: &str, bytes: &[u8]) -> String {
+    let src = dir.join(name);
+    std::fs::write(&src, bytes).unwrap();
+    assert_eq!(fns_send(from, Err((sid, cid)), &src, name).await, Ok(true), "{name} goes out");
+    let mut card = None;
+    wait_event(to, std::time::Duration::from_secs(15), |ev| {
+        if let NetworkEvent::FileHeaderReceived { file_id, file_name, .. } = ev
+            && file_name == name
+        {
+            card = Some(file_id.clone());
+        }
+        card.is_some()
+    })
+    .await;
+    card.expect("the member got the file's card")
+}
+
+async fn fns_ask(node: &TestNode, fid: &str, holder: &str) {
+    node.cmd_tx
+        .send(NodeCommand::RequestFile { file_id: fid.to_string(), peer_id: holder.to_string(), chunks: Vec::new() })
+        .await
+        .unwrap();
+}
+
+/// Puts `bytes` in the vault for the message `mid`, as the app does behind a post, and
+/// waits for how it ended; not `whole` = with a key no upload takes.
+async fn fns_vault_upload(node: &mut TestNode, sid: &str, chid: &str, mid: &str, bytes: &[u8], whole: bool) -> Result<(), String> {
+    let (mut upload, answer) = fns_sealed_upload(sid, chid, mid, bytes);
+    if !whole {
+        upload.aes_key.clear();
+    }
+    let cid = upload.content_id.clone();
+    node.cmd_tx.send(NodeCommand::VaultUploadFile(Box::new(upload))).await.unwrap();
+    let mut ended = None;
+    wait_event(node, std::time::Duration::from_secs(20), |ev| {
+        match ev {
+            NetworkEvent::VaultUploadFailed { content_id, error, .. } if *content_id == cid => ended = Some(Err(error.clone())),
+            NetworkEvent::VaultUploadComplete { content_id, .. } if *content_id == cid => ended = Some(Ok(())),
+            _ => {}
+        }
+        ended.is_some()
+    })
+    .await;
+    let ended = ended.expect("the upload ends");
+    assert_eq!(answer.await.expect("the call waiting for it is answered"), ended);
+    ended
+}
+
+/// The upload of `bytes` the app makes for the message `mid`, and the call waiting for it.
+fn fns_sealed_upload(
+    sid: &str,
+    chid: &str,
+    mid: &str,
+    bytes: &[u8],
+) -> (super::types::VaultUploadFilePayload, tokio::sync::oneshot::Receiver<Result<(), String>>) {
+    let sealed = crate::vault::pipeline::aes_encrypt(bytes).expect("encrypt");
+    let content_id = crate::vault::content_store::content_id(&sealed.ciphertext);
+    let (tell, answer) = tokio::sync::oneshot::channel();
+    let upload = super::types::VaultUploadFilePayload {
+        server_id: sid.to_string(),
+        channel_id: chid.to_string(),
+        file_name: mid.to_string(),
+        mime_type: "application/pdf".into(),
+        message_id: mid.to_string(),
+        ciphertext: sealed.ciphertext,
+        aes_key: sealed.key.to_vec(),
+        aes_nonce: sealed.nonce.to_vec(),
+        original_size: bytes.len() as u64,
+        content_id,
+        ended: Some(tell),
+    };
+    (upload, answer)
+}
+
+/// A plain file posted while nobody else is online opens for a member who comes back
+/// while the sender is there: too few members were here for a split upload, and nobody
+/// who was away could work out who got the copies made instead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other test
+async fn fns_a_file_posted_while_the_others_are_away_opens_when_they_return() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let tags: [u8; 6] = [184, 185, 186, 187, 188, 189];
+    let o_master = tag_kp(tags[0]).peer_id();
+    let friends: Vec<String> = tags[1..].iter().map(|t| tag_kp(*t).peer_id()).collect();
+    let friend_refs: Vec<&str> = friends.iter().map(String::as_str).collect();
+    let mut o = spawn_node_with_friends(&relay, tags[0], tags[0], &friend_refs).await;
+    let mut members = Vec::new();
+    for t in &tags[1..] {
+        members.push(spawn_node_with_friends(&relay, *t, *t, &[&o_master]).await);
+    }
+    for n in &members {
+        expect_dm_pair_ready(&relay, &o, n, 15).await;
+    }
+    let sid = create_server_and_wait(&mut o, "Six").await;
+    for n in &members {
+        n.cmd_tx
+            .send(NodeCommand::JoinServer { server_id: sid.clone(), twitch_proof_json: None, nsfw_confirmed: false, owner_pin: None, join_key: invite_key(&sid) })
+            .await
+            .unwrap();
+        let who = n.master_id.clone();
+        assert!(wait_until(30, async || n.live_server_state(&sid).await.is_some_and(|s| s.is_member(&who))).await, "precondition: {who} joined");
+    }
+    let all_pledged = async |n: &TestNode| {
+        n.live_server_state(&sid).await.is_some_and(|s| s.members.len() == 6 && s.members.keys().all(|p| s.get_storage_pledge(p) > 0))
+    };
+    assert!(wait_until(30, async || all_pledged(&o).await).await, "precondition: the sender knows every pledge");
+    let mut m = members.remove(0);
+    assert!(wait_until(30, async || all_pledged(&m).await).await, "precondition: the member knows every pledge");
+    expect_mls_leaf(&o, &sid, &m.device_id, 30).await;
+    expect_mls_leaf(&m, &sid, &o.device_id, 30).await;
+    let general = general_channel_of(&sid);
+    post_in(&o, &sid, &general, "before").await;
+    assert!(reads_live(&mut m, "before").await, "precondition: the channel works");
+    drain_events(&mut o);
+    let mut here: HashSet<String> = std::iter::once(&m).chain(&members).map(|n| n.device_id.clone()).collect();
+    for n in std::iter::once(&m).chain(&members) {
+        go_offline(&relay, n, &sid).await;
+    }
+    wait_event(&mut o, std::time::Duration::from_secs(20), |ev| {
+        if let NetworkEvent::PeerDisconnected { peer_id } = ev {
+            here.remove(peer_id);
+        }
+        here.is_empty()
+    })
+    .await;
+    assert!(here.is_empty(), "precondition: the sender knows it is alone, still sees {here:?}");
+    drain_events(&mut o);
+    drain_events(&mut m);
+
+    let bytes = vec![7u8; 50_000];
+    let src = global_tmp.path().join("alone.pdf");
+    std::fs::write(&src, &bytes).unwrap();
+    assert_eq!(fns_send(&o, Err((&sid, &general)), &src, "fns-alone").await, Ok(true));
+    // A content id whose first holder, as a reader works it out, is a member still away.
+    let st = o.live_server_state(&sid).await.unwrap();
+    let all: Vec<String> = st.members.keys().cloned().collect();
+    let pledges: HashMap<String, u64> = all.iter().map(|p| (p.clone(), st.get_storage_pledge(p))).collect();
+    let mode = crate::vault::adaptive::compute_adaptive_params(6);
+    let (upload, answer) = loop {
+        let (upload, answer) = fns_sealed_upload(&sid, &general, "fns-alone", &bytes);
+        let holders = crate::vault::placement::place(&upload.content_id, &mode, &all, &pledges);
+        let first = &holders.iter().find(|p| p.shard_index == 0).unwrap().target_peer;
+        if *first != o_master && *first != m.master_id {
+            break (upload, answer);
+        }
+    };
+    let cid = upload.content_id.clone();
+    o.cmd_tx.send(NodeCommand::VaultUploadFile(Box::new(upload))).await.unwrap();
+    let _ = answer.await.expect("the upload ends");
+
+    relay.set_online(&m.device_id, true);
+    let fid = o.store().get_files_for_message("fns-alone").unwrap().remove(0).file_id;
+    assert!(wait_until(30, async || m.file_meta(&fid).is_some()).await, "precondition: the member gets the card");
+    let vault = press_download(&mut m, &sid, &fid, &cid).await;
+    fns_ask(&m, &fid, &o_master).await;
+    let whole = wait_until(15, async || {
+        m.file_meta(&fid)
+            .and_then(|f| f.disk_path)
+            .and_then(|p| super::at_rest::read_all(std::path::Path::new(&p)).ok())
+            .is_some_and(|b| b == bytes)
+    })
+    .await;
+    assert!(vault.is_ok() || whole, "the sender is here, yet a member cannot open its file: {vault:?}");
+    drop((o, m, members, relay, global_tmp));
+}
+
+/// An upload whose caller has stopped waiting stores and sends nothing: the app has
+/// called the file not sent, and Try again uploads it anew.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other test
+async fn fns_an_upload_nobody_waits_for_leaves_nothing_behind() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (mut o, m, x, sid) = three_member_server(&relay, 206, 207, 208).await;
+    let general = general_channel_of(&sid);
+    expect_mls_leaf(&o, &sid, &m.device_id, 30).await;
+    expect_mls_leaf(&m, &sid, &o.device_id, 30).await;
+    let bytes = vec![9u8; 20_000];
+
+    let (upload, answer) = fns_sealed_upload(&sid, &general, "fns-given-up", &bytes);
+    let given_up = upload.content_id.clone();
+    drop(answer);
+    o.cmd_tx.send(NodeCommand::VaultUploadFile(Box::new(upload))).await.unwrap();
+    let mut failed = None;
+    wait_event(&mut o, std::time::Duration::from_secs(20), |ev| {
+        match ev {
+            NetworkEvent::VaultUploadFailed { content_id, .. } if *content_id == given_up => failed = Some(true),
+            NetworkEvent::VaultUploadComplete { content_id, .. } if *content_id == given_up => failed = Some(false),
+            _ => {}
+        }
+        failed.is_some()
+    })
+    .await;
+
+    let (upload, answer) = fns_sealed_upload(&sid, &general, "fns-again", &bytes);
+    let again = upload.content_id.clone();
+    o.cmd_tx.send(NodeCommand::VaultUploadFile(Box::new(upload))).await.unwrap();
+    assert_eq!(answer.await.expect("answered"), Ok(()), "the second try");
+    let holds = |n: &TestNode, cid: &str| vault_store_of(n).load_manifest(cid).unwrap().is_some();
+    assert!(wait_until(20, async || holds(&m, &again)).await, "the member hears of the second try");
+    assert!(!holds(&m, &given_up), "a member heard of an upload the app called not sent");
+    assert!(!holds(&o, &given_up), "the sender keeps the record of an upload it gave up");
+    let shard = crate::vault::content_store::shard_key(&given_up, 0);
+    assert!(!vault_store_of(&o).has_shard(&shard).unwrap(), "the sender keeps a shard of it");
+    assert_eq!(failed, Some(true), "the given-up upload is told as failed");
+    drop((o, m, x, relay, global_tmp));
+}
+
+/// A send whose own copy has no row in the database goes to nobody, as when the copy
+/// itself cannot be written: an ask finds the file by that row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other test
+async fn fns_a_file_whose_row_cannot_be_written_is_sent_to_nobody() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let a_master = tag_kp(209).peer_id();
+    let b_master = tag_kp(210).peer_id();
+    let mut a = spawn_node_with_friends(&relay, 209, 209, &[&b_master]).await;
+    let mut b = spawn_node_with_friends(&relay, 210, 210, &[&a_master]).await;
+    expect_dm_pair_ready(&relay, &a, &b, 15).await;
+    drain_events(&mut a);
+    drain_events(&mut b);
+    let src = global_tmp.path().join("notes.txt");
+    std::fs::write(&src, b"plain notes").unwrap();
+    let kept = || {
+        std::fs::read_dir(global_tmp.path().join("files"))
+            .map(|d| d.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "txt")).count())
+            .unwrap_or(0)
+    };
+
+    for (mid, when) in [("fns-no-row", "INSERT"), ("fns-no-path", "UPDATE")] {
+        a.store()
+            .conn_for_test()
+            .execute_batch(&format!("CREATE TRIGGER fns_stop BEFORE {when} ON files BEGIN SELECT RAISE(ABORT, 'disk full'); END;"))
+            .unwrap();
+        let why = fns_send(&a, Ok(&b_master), &src, mid).await.expect_err("a file whose row cannot be written");
+        assert!(why.starts_with("Failed to save the file"), "{when}: the reason: {why}");
+        assert_eq!(fns_failed(&mut a, mid).await.as_deref(), Some(why.as_str()), "{when}: the event says the same");
+        assert_eq!(kept(), 0, "{when}: the copy stays on disk with no row to serve it by");
+        a.store().conn_for_test().execute_batch("DROP TRIGGER fns_stop;").unwrap();
+    }
+
+    assert_eq!(fns_send(&a, Ok(&b_master), &src, "fns-row").await, Ok(true), "the same file goes out once it can be written");
+    let has = |n: &TestNode, peer: &str, mid: &str| {
+        n.store().load_for_peer(peer, 50).unwrap_or_default().iter().any(|r| r.message_id.as_deref() == Some(mid))
+    };
+    assert!(wait_until(20, async || has(&b, &a_master, "fns-row")).await, "the control file reaches the friend");
+    for mid in ["fns-no-row", "fns-no-path"] {
+        assert!(!has(&b, &a_master, mid), "the friend holds a post for {mid}");
+        assert!(!has(&a, &b_master, mid), "the sender holds a post for {mid}");
+    }
+    drop((a, b, global_tmp));
 }
 
 // legs-fix

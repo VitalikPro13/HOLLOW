@@ -5,6 +5,10 @@ import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:hollow/src/ui/components/server_name_text.dart';
+import 'package:hollow/src/ui/server_settings/nsfw_channel.dart' show markedHereText;
+import 'package:hollow/src/core/label_channels.dart' show joinNames;
+import 'package:hollow/src/core/age_gate.dart';
 import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/models/channel_info.dart';
 import 'package:hollow/src/core/models/server_info.dart';
@@ -84,12 +88,14 @@ class TemplateChannel {
   final String name;
   final String channelType; // "text" or "voice"
   final String? category;
+  final bool nsfw;
 
   const TemplateChannel({
     required this.templateId,
     required this.name,
     required this.channelType,
     this.category,
+    this.nsfw = false,
   });
 
   factory TemplateChannel.fromJson(Map<String, dynamic> json) {
@@ -98,6 +104,7 @@ class TemplateChannel {
       name: json['name'] as String? ?? '',
       channelType: json['channel_type'] as String? ?? 'text',
       category: json['category'] as String?,
+      nsfw: json['nsfw'] == true,
     );
   }
 
@@ -106,6 +113,7 @@ class TemplateChannel {
         'name': name,
         'channel_type': channelType,
         'category': category,
+        if (nsfw) 'nsfw': true,
       };
 }
 
@@ -120,6 +128,14 @@ class TemplateDiff {
   /// template_id -> real channel_id for channels that already exist.
   final Map<String, String> matchedChannels;
 
+  /// Channels the server has that the template marks NSFW and it does not. The
+  /// other way round is left alone: a template never opens a marked channel.
+  final List<ChannelInfo> channelsToMark;
+
+  /// Hidden channels the template lacks, on a phone that may not name them: it leaves
+  /// them be, since removing one unseen cannot be undone.
+  final List<ChannelInfo> channelsKept;
+
   const TemplateDiff({
     this.nameChange,
     this.descriptionChange,
@@ -128,6 +144,8 @@ class TemplateDiff {
     this.channelsToRemove = const [],
     this.layoutChanged = false,
     this.matchedChannels = const {},
+    this.channelsToMark = const [],
+    this.channelsKept = const [],
   });
 
   bool get isEmpty =>
@@ -136,6 +154,7 @@ class TemplateDiff {
       !iconChanged &&
       channelsToAdd.isEmpty &&
       channelsToRemove.isEmpty &&
+      channelsToMark.isEmpty &&
       !layoutChanged;
 }
 
@@ -179,6 +198,7 @@ Future<void> exportServerTemplate(
         name: ch.name,
         channelType: ch.channelType,
         category: ch.category,
+        nsfw: ch.nsfw,
       ));
     }
 
@@ -323,6 +343,7 @@ Future<void> importServerTemplate(
               channelType: ch.channelType == 'voice'
                   ? ChannelType.voice
                   : ChannelType.text,
+              nsfw: ch.nsfw,
             ))
         .toList();
 
@@ -339,12 +360,15 @@ Future<void> importServerTemplate(
       if (val.isNotEmpty) currentIcon = val;
     } catch (_) {}
 
-    final diff = _computeDiff(
+    if (!context.mounted) return;
+    final namesMarked = ref.read(ageGateProvider).namesMarked;
+    final diff = computeTemplateDiff(
       template: template,
       currentName: server.name,
       currentDescription: currentDesc,
       currentIcon: currentIcon,
       currentChannels: currentChannelInfos,
+      namesMarked: namesMarked,
     );
 
     if (!context.mounted) return;
@@ -352,12 +376,12 @@ Future<void> importServerTemplate(
     if (diff.isEmpty) {
       showHollowDialog(
         context: context,
-        builder: (ctx) => const HollowDialog(
+        builder: (ctx) => HollowDialog(
           title: 'No changes needed',
           showClose: true,
-          content: HollowDialogText(
-            'This template matches your current server structure.',
-          ),
+          content: HollowDialogText(namesMarked
+              ? 'This template matches your current server structure.'
+              : 'Applying it from this phone would change nothing.'),
         ),
       );
       return;
@@ -379,7 +403,7 @@ Future<void> importServerTemplate(
       },
     ));
     try {
-      await _applyTemplate(context, ref, server.serverId, template, diff);
+      await applyServerTemplate(context, ref, server.serverId, template, diff);
     } finally {
       final route = progress;
       if (route != null && route.isActive) route.navigator?.removeRoute(route);
@@ -395,28 +419,42 @@ Future<void> importServerTemplate(
   }
 }
 
-TemplateDiff _computeDiff({
+@visibleForTesting
+TemplateDiff computeTemplateDiff({
   required ServerTemplate template,
   required String currentName,
   required String currentDescription,
   required String? currentIcon,
   required List<ChannelInfo> currentChannels,
+  bool namesMarked = true,
 }) {
   final unmatched = List<ChannelInfo>.from(currentChannels);
   final matched = <String, String>{}; // template_id -> channel_id
   final toAdd = <TemplateChannel>[];
+  final toMark = <ChannelInfo>[];
 
   for (final tch in template.channels) {
-    final idx = unmatched.indexWhere((c) =>
+    bool same(ChannelInfo c) =>
         c.name.toLowerCase() == tch.name.toLowerCase() &&
-        (c.channelType == ChannelType.voice) == (tch.channelType == 'voice'));
+        (c.channelType == ChannelType.voice) == (tch.channelType == 'voice');
+    // Of two channels with one name, the one marked alike, or the mark would land on
+    // the other.
+    var idx = unmatched.indexWhere((c) => same(c) && c.nsfw == tch.nsfw);
+    if (idx < 0) idx = unmatched.indexWhere(same);
     if (idx >= 0) {
       matched[tch.templateId] = unmatched[idx].channelId;
+      if (tch.nsfw && !unmatched[idx].nsfw) toMark.add(unmatched[idx]);
       unmatched.removeAt(idx);
     } else {
       toAdd.add(tch);
     }
   }
+
+  final kept = [
+    for (final c in unmatched)
+      if (!namesMarked && c.nsfw) c,
+  ];
+  unmatched.removeWhere(kept.contains);
 
   bool layoutChanged = toAdd.isNotEmpty || unmatched.isNotEmpty;
   if (!layoutChanged && template.channelLayout.isNotEmpty) {
@@ -429,8 +467,10 @@ TemplateDiff _computeDiff({
         }
       }
     }
-    final currentOrder =
-        currentChannels.map((c) => c.channelId).toList();
+    final currentOrder = [
+      for (final c in currentChannels)
+        if (!kept.contains(c)) c.channelId,
+    ];
     if (templateOrder.length != currentOrder.length ||
         !_listEquals(templateOrder, currentOrder)) {
       layoutChanged = true;
@@ -451,6 +491,8 @@ TemplateDiff _computeDiff({
     channelsToRemove: unmatched,
     layoutChanged: layoutChanged,
     matchedChannels: matched,
+    channelsToMark: toMark,
+    channelsKept: kept,
   );
 }
 
@@ -462,7 +504,7 @@ bool _listEquals<T>(List<T> a, List<T> b) {
   return true;
 }
 
-/// Blocking progress dialog shown while [_applyTemplate] runs.
+/// Blocking progress dialog shown while [applyServerTemplate] runs.
 class _TemplateApplyProgressDialog extends StatelessWidget {
   const _TemplateApplyProgressDialog();
 
@@ -486,13 +528,52 @@ class _TemplateApplyProgressDialog extends StatelessWidget {
   }
 }
 
-Future<void> _applyTemplate(
+/// How long the node may take to hold what a template wrote. The writes only queue, so
+/// nothing is called applied before it is read back.
+const _templateLands = Duration(seconds: 10);
+const _templateLook = Duration(milliseconds: 100);
+
+/// Whether every one of [made] and [marked] is there, asked until it is or [within]
+/// ran out. [left] holds the marks still missing.
+Future<bool> _templateLanded(String serverId,
+    {required Iterable<String> made,
+    required Set<String> marked,
+    Duration within = _templateLands,
+    required void Function(Set<String> missing) left}) async {
+  for (var waited = Duration.zero;; waited += _templateLook) {
+    try {
+      final held = {
+        for (final c in await crdt_api.getServerChannels(serverId: serverId))
+          c.channelId: c.nsfw,
+      };
+      left({for (final id in marked) if (held[id] != true) id});
+      if (made.every(held.containsKey) &&
+          marked.every((id) => held[id] == true)) {
+        return true;
+      }
+    } catch (_) {
+      // Asked again.
+    }
+    if (waited >= within) return false;
+    await Future.delayed(_templateLook);
+  }
+}
+
+/// Writes [diff] and says how it went. A channel that came up without its NSFW mark is
+/// the one thing a person must not miss, so that is said in a dialog, never a toast.
+@visibleForTesting
+Future<void> applyServerTemplate(
   BuildContext context,
   WidgetRef ref,
   String serverId,
   ServerTemplate template,
   TemplateDiff diff,
 ) async {
+  // Channel names by the id that has to end up marked.
+  final toMark = {for (final ch in diff.channelsToMark) ch.channelId: ch.name};
+  var unmarked = {...toMark.keys};
+  final namesMarked = ref.read(ageGateProvider).namesMarked;
+  Object? failure;
   try {
     final settingsFutures = <Future>[];
     if (diff.nameChange != null) {
@@ -527,34 +608,24 @@ Future<void> _applyTemplate(
     }
 
     final newChannelMap = <String, String>{}; // template_id -> channel_id
-    if (diff.channelsToAdd.isNotEmpty) {
-      final existingIds =
-          ref.read(channelListProvider).keys.toSet();
-
-      for (final ch in diff.channelsToAdd) {
-        await crdt_api.createChannel(
-          serverId: serverId,
-          name: ch.name,
-          category: ch.category,
-          channelType: ch.channelType,
-        );
-      }
-
-      for (var attempt = 0; attempt < 50; attempt++) {
-        await Future.delayed(const Duration(milliseconds: 100));
-        final current = ref.read(channelListProvider);
-        for (final ch in diff.channelsToAdd) {
-          if (newChannelMap.containsKey(ch.templateId)) continue;
-          final match = current.entries.firstWhereOrNull((e) =>
-              !existingIds.contains(e.key) &&
-              !newChannelMap.containsValue(e.key) &&
-              e.value.name == ch.name);
-          if (match != null) {
-            newChannelMap[ch.templateId] = match.key;
-          }
-        }
-        if (newChannelMap.length == diff.channelsToAdd.length) break;
-      }
+    for (final ch in diff.channelsToAdd) {
+      final id = await crdt_api.createChannel(
+        serverId: serverId,
+        name: ch.name,
+        category: ch.category,
+        channelType: ch.channelType,
+      );
+      newChannelMap[ch.templateId] = id;
+      if (!ch.nsfw) continue;
+      // Right behind its channel, on the id the node was given for it.
+      toMark[id] = ch.name;
+      unmarked.add(id);
+      await crdt_api.setChannelNsfw(
+          serverId: serverId, channelId: id, nsfw: true);
+    }
+    for (final ch in diff.channelsToMark) {
+      await crdt_api.setChannelNsfw(
+          serverId: serverId, channelId: ch.channelId, nsfw: true);
     }
 
     if (diff.layoutChanged && template.channelLayout.isNotEmpty) {
@@ -576,6 +647,10 @@ Future<void> _applyTemplate(
           resolvedLayout.add(Map<String, dynamic>.from(item));
         }
       }
+      // A channel missing from the layout is dropped from it for everyone.
+      for (final ch in diff.channelsKept) {
+        resolvedLayout.add({'type': 'channel', 'channel_id': ch.channelId});
+      }
 
       await crdt_api.updateChannelLayout(
         serverId: serverId,
@@ -583,25 +658,58 @@ Future<void> _applyTemplate(
       );
     }
 
-    await ref.read(channelListProvider.notifier).loadForServer(serverId);
-    await ref.read(channelLayoutProvider.notifier).loadForServer(serverId);
-    ref.read(serverListProvider.notifier).onServerUpdated(serverId);
+    if (!await _templateLanded(serverId,
+        made: newChannelMap.values,
+        marked: toMark.keys.toSet(),
+        left: (missing) => unmarked = missing)) {
+      failure = const FriendlyException(_templateNotWhole);
+    }
 
     if (context.mounted) {
-      HollowToast.show(context, 'Template applied',
-          type: HollowToastType.success);
+      if (ref.read(selectedServerProvider) == serverId) {
+        await ref.read(channelListProvider.notifier).loadForServer(serverId);
+        await ref.read(channelLayoutProvider.notifier).loadForServer(serverId);
+      }
+      ref.read(serverListProvider.notifier).onServerUpdated(serverId);
     }
   } catch (e) {
-    if (context.mounted) {
-      HollowToast.show(
-          context,
-          friendlyError(e,
-              fallback: "Couldn't apply the whole template. Check the "
-                  'channels and try again.'),
-          type: HollowToastType.error);
+    failure = e;
+    if (unmarked.isNotEmpty) {
+      // It stopped half way: which marks did land is worth a short look.
+      await _templateLanded(serverId,
+          made: const [],
+          marked: toMark.keys.toSet(),
+          within: const Duration(seconds: 2),
+          left: (missing) => unmarked = missing);
     }
   }
+  if (!context.mounted) return;
+
+  if (failure == null) {
+    HollowToast.show(context, 'Template applied', type: HollowToastType.success);
+  } else if (unmarked.isEmpty) {
+    HollowToast.show(
+        context, friendlyError(failure, fallback: _templateNotWhole),
+        type: HollowToastType.error);
+  } else {
+    unawaited(showHollowDialog<void>(
+      context: context,
+      builder: (_) => HollowDialog(
+        title: 'An NSFW mark is missing',
+        showClose: true,
+        content: HollowDialogText(namesMarked
+            ? '${joinNames([for (final id in unmarked) '#${toMark[id]}'], most: 20)} '
+                '${unmarked.length == 1 ? "isn't marked NSFW yet, so it isn't hidden from anyone. Mark it" : "aren't marked NSFW yet, so they aren't hidden from anyone. Mark them"} '
+                'in Server settings, Channels.'
+            : "Not every channel the template marks NSFW got its mark, so some aren't "
+                'hidden from anyone. Check them in Server settings, Channels.'),
+      ),
+    ));
+  }
 }
+
+const _templateNotWhole =
+    "Couldn't apply the whole template. Check the channels and try again.";
 
 /// Asks before a template changes the server, listing what changes. When it
 /// removes channels the confirm says so and is the danger button.
@@ -616,6 +724,10 @@ Future<bool?> showTemplateConfirmDialog(
     builder: (ctx) {
       final hollow = HollowTheme.of(ctx);
       final removing = diff.channelsToRemove.length;
+      final gate = ProviderScope.containerOf(context, listen: false);
+      final namesMarked = gate.read(ageGateProvider).namesMarked;
+      final unlisted =
+          namesMarked ? 0 : diff.channelsToAdd.where((c) => c.nsfw).length;
       return HollowDialog(
         title: 'Apply template',
         width: 480,
@@ -639,14 +751,37 @@ Future<bool?> showTemplateConfirmDialog(
             if (diff.channelsToAdd.isNotEmpty) ...[
               const HollowSectionHeader('Channels to add', dense: true),
               for (final ch in diff.channelsToAdd)
-                _changeRow(hollow, ch.name, voice: ch.channelType == 'voice'),
+                if (namesMarked || !ch.nsfw)
+                  _changeRow(hollow, ch.name,
+                      voice: ch.channelType == 'voice', badge: ch.nsfw),
+              if (unlisted > 0) ...[
+                if (unlisted < diff.channelsToAdd.length)
+                  const SizedBox(height: HollowSpacing.sm),
+                HollowDialogText(unlisted == 1
+                    ? '1 new channel is marked NSFW. This phone hides those, so it '
+                        "won't be in your list here."
+                    : '$unlisted new channels are marked NSFW. This phone hides those, '
+                        "so they won't be in your list here."),
+              ],
+              const SizedBox(height: HollowSpacing.lg),
+            ],
+            if (diff.channelsToMark.isNotEmpty) ...[
+              const HollowSectionHeader('Channels to mark NSFW', dense: true),
+              for (final ch in diff.channelsToMark)
+                _changeRow(hollow, ch.name,
+                    voice: ch.channelType == ChannelType.voice),
+              if (!namesMarked) ...[
+                const SizedBox(height: HollowSpacing.sm),
+                HollowDialogText(markedHereText(gate.read,
+                    one: diff.channelsToMark.length == 1)),
+              ],
               const SizedBox(height: HollowSpacing.lg),
             ],
             if (removing > 0) ...[
               const HollowSectionHeader('Channels to remove', dense: true),
               for (final ch in diff.channelsToRemove)
                 _changeRow(hollow, ch.name,
-                    voice: ch.channelType == ChannelType.voice),
+                    voice: ch.channelType == ChannelType.voice, badge: ch.nsfw),
               const SizedBox(height: HollowSpacing.sm),
               const HollowDialogText(
                   'Removed channels disappear for everyone. Their messages '
@@ -683,7 +818,8 @@ Future<bool?> showTemplateConfirmDialog(
 }
 
 /// One line of the change list; a channel carries its kind's glyph.
-Widget _changeRow(HollowTheme hollow, String text, {bool? voice}) {
+Widget _changeRow(HollowTheme hollow, String text,
+    {bool? voice, bool badge = false}) {
   return Padding(
     padding: const EdgeInsets.symmetric(vertical: HollowSpacing.xxs),
     child: Row(
@@ -699,16 +835,8 @@ Widget _changeRow(HollowTheme hollow, String text, {bool? voice}) {
             style: HollowTypography.label.copyWith(color: hollow.textPrimary),
           ),
         ),
+        if (badge) const NsfwBadge(),
       ],
     ),
   );
-}
-
-extension _IterableExt<T> on Iterable<T> {
-  T? firstWhereOrNull(bool Function(T) test) {
-    for (final element in this) {
-      if (test(element)) return element;
-    }
-    return null;
-  }
 }

@@ -4,6 +4,10 @@
 //! The identity's choice is one stamped entry every device of ours holds; only a
 //! computer authors it, and it reaches our phones only from our own devices
 //! (`AgeGateSync`, judged by [`outranks`]). Hidden servers stay joined.
+//!
+//! A single channel marked NSFW (#137) is hidden on every device until its person turns on
+//! "Show NSFW channels" there, a switch a phone has only while this gate is open. Hiding is
+//! about this screen: what we store, serve and hold keys for never asks [`channel_hidden`].
 
 use serde::{Deserialize, Serialize};
 
@@ -18,6 +22,10 @@ pub(crate) const LOCAL_KEY: &str = "age_gate_local";
 pub(crate) const ASKED_KEY: &str = "age_gate_asked";
 /// Set by an Android build installed from a store: it behaves like an iPhone.
 pub(crate) const STORE_INSTALL_KEY: &str = "age_gate_store_install";
+/// This device's "Show NSFW channels" switch: off until its person turns it on, never
+/// shared with our other devices, never copied to a new one, and off again on a phone
+/// whose gate closed.
+pub(crate) const SHOW_CHANNELS_KEY: &str = "nsfw_channels_show";
 /// The relay refuses a longer list whole (`sib_mute.h`).
 const MAX_SIB_SERVERS: usize = 256;
 /// One row per server whose flags this device has caught up on.
@@ -149,15 +157,33 @@ fn save(store: &MessageStore, entry: AgeGateEntry) -> Result<(), String> {
     store.save_setting(PHONES_KEY, &json)
 }
 
+/// Turn the "Show NSFW channels" switch back off. True when it was on.
+fn drop_show_switch(store: &MessageStore) -> Result<bool, String> {
+    let on = store.load_setting(SHOW_CHANNELS_KEY)?.as_deref() == Some("true");
+    store.delete_setting(SHOW_CHANNELS_KEY)?;
+    Ok(on)
+}
+
 /// Take the entry one of our own devices shared. `Some(allow)` when what this device
 /// shows may have changed.
-pub(crate) fn take_sibling(store: &MessageStore, incoming: AgeGateEntry, ceiling: i64, now_ms: i64) -> Option<bool> {
-    let before = held(store);
-    if !outranks(before, incoming, ceiling, now_ms) || save(store, incoming).is_err() {
-        return None;
-    }
+///
+/// A phone whose own toggle does not hold the gate open drops its NSFW switch with every
+/// new choice, a yes over a yes too: a computer normally says yes again only after a no,
+/// and a phone that was away may never hear that no.
+pub(crate) fn take_sibling(store: &MessageStore, platform: Platform, incoming: AgeGateEntry, ceiling: i64, now_ms: i64) -> Option<bool> {
+    let moved = store.in_one_write(|| {
+        let before = held(store);
+        if !outranks(before, incoming, ceiling, now_ms) {
+            return Ok(None);
+        }
+        save(store, incoming)?;
+        let stays_open = platform == Platform::Desktop || local_allowed(store, platform);
+        let dropped = !stays_open && drop_show_switch(store)?;
+        Ok(Some(dropped || before.map(|e| e.allow) != Some(incoming.allow)))
+    });
+    let moved = moved.ok().flatten()?;
     hollow_log!("[HOLLOW-AGEGATE] Our other device set age-restricted servers on phones to {}", incoming.allow);
-    (before.map(|e| e.allow) != Some(incoming.allow)).then_some(incoming.allow)
+    moved.then_some(incoming.allow)
 }
 
 /// Author the identity's choice. Only a computer may: a phone hides by default and
@@ -181,7 +207,14 @@ pub(crate) fn set_local(store: &MessageStore, platform: Platform, allow: bool) -
     if platform != Platform::Android || flag(store, STORE_INSTALL_KEY) {
         return Err("This phone has no setting for this".into());
     }
-    store.save_setting(LOCAL_KEY, if allow { "true" } else { "false" })
+    store.in_one_write(|| {
+        let open = allowed_here(store, platform);
+        store.save_setting(LOCAL_KEY, if allow { "true" } else { "false" })?;
+        if !(open && allowed_here(store, platform)) {
+            drop_show_switch(store)?;
+        }
+        Ok(())
+    })
 }
 
 /// An Android build says at every start whether a store installed it: a store build
@@ -191,13 +224,71 @@ pub(crate) fn mark_store_install(store: &MessageStore, store_install: bool) -> R
     if flag(store, STORE_INSTALL_KEY) == store_install {
         return Ok(false);
     }
-    if store_install {
-        store.save_setting(STORE_INSTALL_KEY, "true")?;
-    } else {
-        store.delete_setting(STORE_INSTALL_KEY)?;
+    store.in_one_write(|| {
+        if store_install {
+            store.save_setting(STORE_INSTALL_KEY, "true")?;
+        } else {
+            store.delete_setting(STORE_INSTALL_KEY)?;
+        }
+        store.delete_setting(LOCAL_KEY)?;
+        if !allowed_here(store, Platform::Android) {
+            drop_show_switch(store)?;
+        }
+        Ok(true)
+    })
+}
+
+/// Whether this device shows channels marked NSFW: its own switch, and on a phone only
+/// while the gate is open, so a planted switch never opens a closed phone.
+pub(crate) fn shows_channels(store: &MessageStore, platform: Platform) -> bool {
+    allowed_here(store, platform) && flag(store, SHOW_CHANNELS_KEY)
+}
+
+/// Turn the switch. A phone with the gate closed has none to turn on, and one closing at
+/// this moment either refuses it or turns it off again.
+pub(crate) fn set_show_channels(store: &MessageStore, platform: Platform, on: bool) -> Result<(), String> {
+    store.in_one_write(|| {
+        if on && !allowed_here(store, platform) {
+            return Err("Only Hollow on a computer can change this".into());
+        }
+        store.save_setting(SHOW_CHANNELS_KEY, if on { "true" } else { "false" })
+    })
+}
+
+/// THE rule for one channel: marked NSFW, and this device does not show such channels. An
+/// unreadable switch hides.
+pub(crate) fn channel_hidden(store: &MessageStore, platform: Platform, state: &ServerState, channel_id: &str) -> bool {
+    state.is_channel_nsfw(channel_id) && !shows_channels(store, platform)
+}
+
+/// [`channel_hidden`] that tells a failed read apart (`None`): a push may say nothing only
+/// for a channel it KNOWS this device hides, and then never names the channel either.
+pub(crate) fn channel_hidden_verdict(store: &MessageStore, platform: Platform, state: &ServerState, channel_id: &str) -> Option<bool> {
+    if !state.is_channel_nsfw(channel_id) || !allowed_here_read(store, platform)? {
+        return Some(state.is_channel_nsfw(channel_id));
     }
-    store.delete_setting(LOCAL_KEY)?;
-    Ok(true)
+    Some(store.load_setting(SHOW_CHANNELS_KEY).ok()?.as_deref() != Some("true"))
+}
+
+/// Every channel of `state` [`channel_hidden`] keeps off this device's screen, in id order.
+pub(crate) fn hidden_channels(store: &MessageStore, platform: Platform, state: &ServerState) -> Vec<String> {
+    if !state.has_nsfw_channel() || shows_channels(store, platform) {
+        return Vec::new();
+    }
+    let mut out: Vec<String> = state.channels.keys().filter(|c| state.is_channel_nsfw(c)).cloned().collect();
+    out.sort_unstable();
+    out
+}
+
+/// [`channel_hidden`] for a channel of a server read from `store`; one we do not hold (a
+/// meeting) hides nothing.
+pub(crate) fn channel_hidden_in(store: &MessageStore, platform: Platform, server_id: &str, channel_id: &str) -> bool {
+    store
+        .load_server_state(server_id)
+        .ok()
+        .flatten()
+        .and_then(|json| serde_json::from_str::<ServerState>(&json).ok())
+        .is_some_and(|s| channel_hidden(store, platform, &s, channel_id))
 }
 
 /// Start tracking settled servers: the ones held now were held fully by an older build.
@@ -264,9 +355,12 @@ pub(crate) fn own_consent_at(db_path: &str, db_passphrase: &str, server_id: &str
 }
 
 /// What our answer to a join says of the server's 18+ flag (HOL-SEC-285): our own fold's
-/// bit, and only while we are the owner of an anchored server.
+/// bit, and only while we are the owner of an anchored server. None while a channel is
+/// marked NSFW: our answer is budgeted and may miss the mark, so a phone that joins waits
+/// for its catch-up before it lists the server, as it does for any other answer.
 pub(crate) fn owner_word(state: &ServerState, local_master: &str) -> Option<bool> {
-    (state.anchor() != Anchor::Legacy && state.current_owner().as_deref() == Some(local_master)).then(|| state.is_nsfw())
+    (state.anchor() != Anchor::Legacy && state.current_owner().as_deref() == Some(local_master) && !state.has_nsfw_channel())
+        .then(|| state.is_nsfw())
 }
 
 /// How old a join answer's seal may be for its owner's word to count (the live join
@@ -318,8 +412,10 @@ pub(crate) fn hidden(store: &MessageStore, platform: Platform, server_id: &str, 
     !allowed_here(store, platform) && hidden_when_closed(store, server_id, state)
 }
 
+/// A held "not 18+" register settles nothing: a join answer may be cut short of a newer
+/// flag or of the marks of its NSFW channels (#137), so only a settle says it is whole.
 pub(crate) fn hidden_when_closed(store: &MessageStore, server_id: &str, state: &ServerState) -> bool {
-    state.is_nsfw() || !(state.settings.contains_key("is_nsfw") || is_settled(store, server_id))
+    state.is_nsfw() || !is_settled(store, server_id)
 }
 
 /// [`hidden`] for a server read from `store`; one we do not hold counts as hidden.
@@ -343,7 +439,7 @@ pub(crate) fn server_hidden_verdict(store: &MessageStore, platform: Platform, se
     }
     let Some(json) = store.load_server_state(server_id).ok()? else { return Some(true) };
     let state = serde_json::from_str::<ServerState>(&json).ok()?;
-    Some(state.is_nsfw() || !(state.settings.contains_key("is_nsfw") || is_settled_read(store, server_id)?))
+    Some(state.is_nsfw() || !is_settled_read(store, server_id)?)
 }
 
 /// [`allowed_here`], `None` when a setting it needs could not be read.
@@ -636,8 +732,9 @@ pub(crate) fn take_sibling_at(
     }
     let store = MessageStore::lease(db_path, db_passphrase).ok()?;
     let ceiling = super::frame_auth::stamp_ceiling(frame_ts_ms);
-    take_sibling(&store, entry, ceiling, super::types::now_ms())?;
-    Some(allowed_here(&store, Platform::current()))
+    let platform = Platform::current();
+    take_sibling(&store, platform, entry, ceiling, super::types::now_ms())?;
+    Some(allowed_here(&store, platform))
 }
 
 #[cfg(test)]
@@ -696,7 +793,7 @@ mod tests {
         assert!(!outranks(None, entry(true, NOW + 11), NOW + 10, NOW));
         assert!(!outranks(Some(entry(false, NOW)), entry(true, NOW + 11), NOW + 10, NOW));
         let (_t, st) = store();
-        assert_eq!(take_sibling(&st, entry(true, NOW + 11), NOW + 10, NOW), None);
+        assert_eq!(take_sibling(&st, Platform::Ios, entry(true, NOW + 11), NOW + 10, NOW), None);
         assert_eq!(held(&st), None, "nothing stored");
     }
 
@@ -709,12 +806,12 @@ mod tests {
     #[test]
     fn agegate_take_sibling_stores_the_newest_and_reports_a_change() {
         let (_t, st) = store();
-        assert_eq!(take_sibling(&st, entry(true, NOW), NOW + 10, NOW), Some(true));
-        assert_eq!(take_sibling(&st, entry(true, NOW + 1), NOW + 10, NOW), None, "newer, same value");
+        assert_eq!(take_sibling(&st, Platform::Ios, entry(true, NOW), NOW + 10, NOW), Some(true));
+        assert_eq!(take_sibling(&st, Platform::Ios, entry(true, NOW + 1), NOW + 10, NOW), None, "newer, same value");
         assert_eq!(held(&st), Some(entry(true, NOW + 1)));
-        assert_eq!(take_sibling(&st, entry(false, NOW + 2), NOW + 10, NOW), Some(false));
-        assert_eq!(take_sibling(&st, entry(false, NOW + 2), NOW + 10, NOW), None, "a repeat of the same entry");
-        assert_eq!(take_sibling(&st, entry(true, NOW + 1), NOW + 10, NOW), None, "older");
+        assert_eq!(take_sibling(&st, Platform::Ios, entry(false, NOW + 2), NOW + 10, NOW), Some(false));
+        assert_eq!(take_sibling(&st, Platform::Ios, entry(false, NOW + 2), NOW + 10, NOW), None, "a repeat of the same entry");
+        assert_eq!(take_sibling(&st, Platform::Ios, entry(true, NOW + 1), NOW + 10, NOW), None, "older");
         assert_eq!(held(&st), Some(entry(false, NOW + 2)));
     }
 
@@ -751,13 +848,15 @@ mod tests {
         let sid = |s: &str| s.to_string();
         assert!(hidden(&st, Platform::Ios, "new", &unknown), "a server not caught up hides");
         assert!(!hidden(&st, Platform::Ios, "old", &unknown), "one held before tracking began shows");
-        assert!(!hidden(&st, Platform::Ios, "new", &clean), "the register says what it is");
+        assert!(hidden(&st, Platform::Ios, "new", &clean), "a register an answer cut short may hold settled it");
+        assert!(!hidden(&st, Platform::Ios, "old", &clean));
         assert!(hidden(&st, Platform::Ios, "old", &flagged));
         assert!(!hidden(&st, Platform::Desktop, "new", &flagged));
         assert!(note_settled(&st, "new") && !note_settled(&st, "new"));
         assert!(!hidden(&st, Platform::Ios, "new", &unknown));
         unsettle(&st, "new");
         assert!(hidden(&st, Platform::Ios, "new", &unknown), "a new join forgets it");
+        note_settled(&st, "x");
         let states = [(sid("new"), unknown), (sid("old"), flagged), (sid("x"), clean)];
         assert_eq!(hidden_servers(&st, Platform::Ios, states.iter().map(|(a, b)| (a, b))), vec![sid("new"), sid("old")]);
         save(&st, entry(true, NOW)).unwrap();
@@ -1102,7 +1201,7 @@ mod tests {
         let (_t, st) = store();
         st.save_setting(SETTLED_INIT_KEY, "1").unwrap();
         st.save_setting(&format!("{SETTLED_PREFIX}clean"), "1").unwrap();
-        for (sid, nsfw) in [("clean", Some(false)), ("adult", Some(true)), ("unsettled", None)] {
+        for (sid, nsfw) in [("clean", Some(false)), ("adult", Some(true)), ("unsettled", None), ("cut", Some(false))] {
             st.save_server_state(sid, &serde_json::to_string(&server(nsfw)).unwrap()).unwrap();
         }
         st.save_server_state("broken", "not a server").unwrap();
@@ -1111,6 +1210,7 @@ mod tests {
             assert_eq!(both(p, "clean"), (Some(false), false));
             assert_eq!(both(p, "adult"), (Some(true), true));
             assert_eq!(both(p, "unsettled"), (Some(true), true));
+            assert_eq!(both(p, "cut"), (Some(true), true), "a held \"false\" settles nothing");
             assert_eq!(both(p, "not-held"), (Some(true), true), "a server we do not hold");
             assert_eq!(both(p, "broken"), (None, true), "a state this build cannot read");
         }
@@ -1122,5 +1222,232 @@ mod tests {
         st.save_setting(PHONES_KEY, &serde_json::to_string(&entry(false, NOW)).unwrap()).unwrap();
         st.conn_for_test().execute_batch("DROP TABLE app_settings").unwrap();
         assert_eq!(both(Platform::Ios, "adult"), (None, true), "settings that will not read");
+    }
+
+    // #137: channels marked NSFW
+
+    /// An anchored server owned by "owner" with channels `c1` (marked as given) and `c2`.
+    fn marked_server(nsfw: bool) -> ServerState {
+        let mut s = joinfix_state(None);
+        for c in ["c1", "c2"] {
+            let mut info = s.channels.values().next().unwrap().clone();
+            info.channel_id = c.into();
+            s.channels.insert(c.into(), info);
+        }
+        s.settings.insert(crate::crdt::limits::nsfw_key("c1"), AdminLwwReg::new(nsfw.to_string(), HlcTimestamp::zero(""), 0));
+        s
+    }
+
+    /// Hidden = marked, and not (18+ open here and the switch on). Every surface asks this
+    /// one table.
+    #[test]
+    fn nsfwch_the_rule_hides_a_marked_channel_until_this_device_shows_them() {
+        for (what, platform, store_install) in [
+            ("desktop", Platform::Desktop, false),
+            ("iPhone", Platform::Ios, false),
+            ("store Android", Platform::Android, true),
+            ("sideloaded Android", Platform::Android, false),
+        ] {
+            for open in [false, true] {
+                for switch in [None, Some("false"), Some("true")] {
+                    let (_t, st) = store();
+                    if store_install {
+                        mark_store_install(&st, true).unwrap();
+                    }
+                    if open {
+                        save(&st, entry(true, NOW)).unwrap();
+                    }
+                    if let Some(v) = switch {
+                        st.save_setting(SHOW_CHANNELS_KEY, v).unwrap();
+                    }
+                    let shows = switch == Some("true") && (open || platform == Platform::Desktop);
+                    let row = format!("{what}, 18+ open {open}, switch {switch:?}");
+                    assert_eq!(shows_channels(&st, platform), shows, "{row}");
+                    let marked = marked_server(true);
+                    assert_eq!(channel_hidden(&st, platform, &marked, "c1"), !shows, "{row}");
+                    assert_eq!(channel_hidden_verdict(&st, platform, &marked, "c1"), Some(!shows), "{row}");
+                    let hidden: Vec<String> = if shows { vec![] } else { vec!["c1".into()] };
+                    assert_eq!(hidden_channels(&st, platform, &marked), hidden, "{row}");
+                    for (s, c) in [(&marked, "c2"), (&marked_server(false), "c1"), (&marked, "no-such")] {
+                        assert!(!channel_hidden(&st, platform, s, c), "{row}: {c} is not marked");
+                        assert_eq!(channel_hidden_verdict(&st, platform, s, c), Some(false), "{row}: {c}");
+                    }
+                    assert!(hidden_channels(&st, platform, &marked_server(false)).is_empty(), "{row}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nsfwch_a_closed_phone_has_no_switch_to_turn_on() {
+        let (_t, st) = store();
+        for p in [Platform::Ios, Platform::Android] {
+            assert!(set_show_channels(&st, p, true).is_err(), "{p:?} turned it on with 18+ closed");
+            assert_eq!(st.load_setting(SHOW_CHANNELS_KEY).unwrap(), None);
+        }
+        save(&st, entry(true, NOW)).unwrap();
+        set_show_channels(&st, Platform::Ios, true).unwrap();
+        assert!(shows_channels(&st, Platform::Ios));
+        // A switch left on under a closed gate shows nothing.
+        save(&st, entry(false, NOW + 1)).unwrap();
+        assert!(!shows_channels(&st, Platform::Ios) && channel_hidden(&st, Platform::Ios, &marked_server(true), "c1"));
+        set_show_channels(&st, Platform::Ios, false).unwrap();
+        set_show_channels(&st, Platform::Desktop, true).unwrap();
+        assert!(shows_channels(&st, Platform::Desktop));
+    }
+
+    fn switch(st: &MessageStore) -> bool {
+        flag(st, SHOW_CHANNELS_KEY)
+    }
+
+    /// The gate closing turns the switch off for good: 18+ allowed again shows no channel by
+    /// itself. A computer's own gate never closes, so its switch follows none of this.
+    #[test]
+    fn nsfwch_the_gate_closing_turns_the_switch_off() {
+        for (p, store_install) in [(Platform::Ios, false), (Platform::Android, true), (Platform::Android, false)] {
+            let row = format!("{p:?}, store {store_install}");
+            let (_t, st) = store();
+            if store_install {
+                mark_store_install(&st, true).unwrap();
+            }
+            let take = |allow, at| take_sibling(&st, p, entry(allow, at), NOW + 100, NOW);
+            take(true, NOW).unwrap();
+            set_show_channels(&st, p, true).unwrap();
+            assert_eq!(take(true, NOW), None);
+            assert_eq!(take(false, NOW - 1), None);
+            assert!(shows_channels(&st, p), "{row}: a copy or an older choice moved the switch");
+            assert_eq!(take(false, NOW + 1), Some(false));
+            assert!(!switch(&st), "{row}: the switch outlived the gate");
+            assert_eq!(take(true, NOW + 2), Some(true));
+            assert!(allowed_here(&st, p) && !shows_channels(&st, p), "{row}: 18+ allowed again showed the channels");
+            // An OFF and the ON after it, both while the phone was away: only the ON is held
+            // for it, or the OFF comes second and is refused as older.
+            set_show_channels(&st, p, true).unwrap();
+            assert_eq!(take(true, NOW + 4), Some(true), "{row}: the app is not told");
+            assert!(!switch(&st), "{row}: a yes given again after a no it never heard kept the switch");
+            assert_eq!(take(false, NOW + 3), None);
+        }
+        let (_t, st) = store();
+        set_show_channels(&st, Platform::Desktop, true).unwrap();
+        for (allow, at) in [(true, NOW), (false, NOW + 1), (true, NOW + 2), (true, NOW + 3)] {
+            take_sibling(&st, Platform::Desktop, entry(allow, at), NOW + 100, NOW);
+            assert!(shows_channels(&st, Platform::Desktop), "a computer's switch followed the phones' gate");
+        }
+    }
+
+    /// A sideloaded Android holds two keys to its gate: the switch goes only when the last
+    /// one does.
+    #[test]
+    fn nsfwch_a_sideloaded_phones_own_toggle_turns_the_switch_off_with_the_gate() {
+        let p = Platform::Android;
+        let (_t, st) = store();
+        set_local(&st, p, true).unwrap();
+        set_show_channels(&st, p, true).unwrap();
+        set_local(&st, p, true).unwrap();
+        take_sibling(&st, p, entry(true, NOW), NOW + 100, NOW);
+        take_sibling(&st, p, entry(false, NOW + 1), NOW + 100, NOW);
+        take_sibling(&st, p, entry(true, NOW + 2), NOW + 100, NOW);
+        assert!(shows_channels(&st, p), "a computer's choice closed a gate this phone's own toggle holds open");
+        set_local(&st, p, false).unwrap();
+        assert!(shows_channels(&st, p), "the computer still allows it");
+        take_sibling(&st, p, entry(false, NOW + 3), NOW + 100, NOW);
+        assert!(!switch(&st));
+        set_local(&st, p, true).unwrap();
+        assert!(allowed_here(&st, p) && !shows_channels(&st, p));
+        set_show_channels(&st, p, true).unwrap();
+        set_local(&st, p, false).unwrap();
+        assert!(!switch(&st), "the toggle closed the gate and the switch stayed");
+        // One left on under a closed gate, however it got there, is off once the gate opens.
+        st.save_setting(SHOW_CHANNELS_KEY, "true").unwrap();
+        set_local(&st, p, true).unwrap();
+        assert!(!shows_channels(&st, p), "opening the gate showed the channels by itself");
+        // A store build has no toggle, so taking one over closes the gate.
+        set_show_channels(&st, p, true).unwrap();
+        mark_store_install(&st, true).unwrap();
+        assert!(!allowed_here(&st, p) && !switch(&st));
+    }
+
+    /// The gate and the switch move in one commit: where the switch will not go off, the
+    /// choice is not taken either and comes again with the next meeting.
+    #[test]
+    fn nsfwch_the_gate_never_closes_without_its_switch() {
+        let (_t, st) = store();
+        take_sibling(&st, Platform::Ios, entry(true, NOW), NOW, NOW).unwrap();
+        set_show_channels(&st, Platform::Ios, true).unwrap();
+        st.conn_for_test()
+            .execute_batch(&format!(
+                "CREATE TRIGGER stuck BEFORE DELETE ON app_settings WHEN old.key = '{SHOW_CHANNELS_KEY}' BEGIN SELECT RAISE(ABORT, 'stuck'); END"
+            ))
+            .unwrap();
+        assert_eq!(take_sibling(&st, Platform::Ios, entry(false, NOW + 1), NOW + 1, NOW), None);
+        assert!(held(&st).is_some_and(|e| e.allow), "the gate closed alone: the next yes would show the channels");
+        st.conn_for_test().execute_batch("DROP TRIGGER stuck").unwrap();
+        assert_eq!(take_sibling(&st, Platform::Ios, entry(false, NOW + 1), NOW + 1, NOW), Some(false));
+        assert!(!switch(&st));
+    }
+
+    /// A list hides what it cannot judge; a push must know, and says so when it does not.
+    #[test]
+    fn nsfwch_a_switch_that_will_not_read_hides_and_is_told_apart() {
+        let (_t, st) = store();
+        set_show_channels(&st, Platform::Desktop, true).unwrap();
+        st.save_setting(PHONES_KEY, "{broken").unwrap();
+        assert_eq!(channel_hidden_verdict(&st, Platform::Ios, &marked_server(true), "c1"), None, "an unreadable 18+ entry");
+        assert!(channel_hidden(&st, Platform::Ios, &marked_server(true), "c1"));
+        st.conn_for_test().execute_batch("DROP TABLE app_settings").unwrap();
+        for p in [Platform::Desktop, Platform::Ios, Platform::Android] {
+            assert_eq!(channel_hidden_verdict(&st, p, &marked_server(true), "c1"), None, "{p:?}");
+            assert!(channel_hidden(&st, p, &marked_server(true), "c1"), "{p:?}");
+            assert_eq!(hidden_channels(&st, p, &marked_server(true)), vec!["c1".to_string()], "{p:?}");
+            assert_eq!(channel_hidden_verdict(&st, p, &marked_server(false), "c1"), Some(false), "an unmarked channel asks no setting");
+        }
+    }
+
+    /// A join answer may be cut short of the mark, so the owner's word settles no server
+    /// that holds one: the phone waits for its catch-up.
+    #[test]
+    fn nsfwch_an_owner_with_a_marked_channel_gives_no_word() {
+        assert_eq!(owner_word(&marked_server(false), "owner"), Some(false), "control: a lifted mark is none");
+        assert_eq!(owner_word(&marked_server(true), "owner"), None);
+        assert!(!settles(&marked_server(false), Some("owner"), owner_word(&marked_server(true), "owner")));
+    }
+
+    #[test]
+    fn nsfwch_a_channel_of_a_stored_server_is_judged_by_its_mark() {
+        let (_t, st) = store();
+        st.save_server_state("sid", &serde_json::to_string(&marked_server(true)).unwrap()).unwrap();
+        assert!(channel_hidden_in(&st, Platform::Desktop, "sid", "c1"));
+        assert!(!channel_hidden_in(&st, Platform::Desktop, "sid", "c2"));
+        assert!(!channel_hidden_in(&st, Platform::Desktop, "conf:abc", "c1"), "a meeting is no server of ours");
+        set_show_channels(&st, Platform::Desktop, true).unwrap();
+        assert!(!channel_hidden_in(&st, Platform::Desktop, "sid", "c1"));
+    }
+
+    /// The relay hears nothing of a mark or of the hiding: not in the filters this device
+    /// sends for itself, nor in what a computer silences on its siblings.
+    #[test]
+    fn nsfwch_the_relays_filters_say_nothing_of_a_hidden_channel() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let path = tmp.path().join("prefs.db").to_string_lossy().into_owned();
+        let pass = "ab".repeat(32);
+        let st = MessageStore::open(&path, &pass).unwrap();
+        let sid = "ab".repeat(20);
+        let out = |s: ServerState, platform| {
+            let states = super::super::types::ServerStates::from([(sid.clone(), s)]);
+            set_test_platform(Some(platform));
+            let prefs = Sent::default().due(&path, &pass, &states, "owner", Some("{}"), true, false).0;
+            let siblings = sibling_mute(&st, platform, states.iter(), "owner");
+            set_test_platform(None);
+            (prefs, siblings)
+        };
+        let marked = marked_server(true);
+        let mut plain = marked.clone();
+        plain.settings.remove(&crate::crdt::limits::nsfw_key("c1"));
+        for p in [Platform::Desktop, Platform::Android] {
+            assert!(channel_hidden(&st, p, &marked, "c1"), "precondition: hidden here");
+            assert_eq!(out(marked.clone(), p), out(plain.clone(), p), "{p:?}: the mark reached the relay");
+        }
+        note_settled(&st, &sid);
+        assert_eq!(out(marked, Platform::Ios), out(plain, Platform::Ios));
     }
 }

@@ -559,7 +559,11 @@ class _VideoMessageBubbleState extends ConsumerState<VideoMessageBubble> {
               Center(
                 child: _CenterCircle(
                   child: Icon(
-                    canPlay ? LucideIcons.play : LucideIcons.download,
+                    canPlay
+                        ? LucideIcons.play
+                        : control == FileCardControl.none
+                            ? LucideIcons.videoOff
+                            : LucideIcons.download,
                     color: HollowColors.onMedia,
                     size: 28,
                   ),

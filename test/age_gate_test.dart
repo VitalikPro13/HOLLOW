@@ -31,6 +31,7 @@ import 'package:hollow/src/ui/components/hollow_toggle.dart';
 import 'package:hollow/src/ui/mobile/mobile_shell.dart' show debugPushTapsOnHost;
 import 'package:hollow/src/ui/settings/network_section.dart';
 import 'package:hollow/src/ui/settings/pages/network_page.dart';
+import 'package:hollow/src/ui/dialogs/age_gate_dialogs.dart' show kAgeRestrictedTitle;
 import 'package:hollow/src/ui/settings/settings_place.dart' show settingsSearchHits;
 import 'package:hollow/src/ui/settings/storage_section.dart';
 import 'package:hollow/src/core/providers/channel_provider.dart';
@@ -60,6 +61,14 @@ class _Api implements RustLibApi {
     hiddenReads.add(c);
     return c.future;
   }
+
+  /// The channels Rust hides as NSFW.
+  List<String> hiddenChannels = const [];
+
+  @override
+  Future<List<String>> crateApiAgeGateNsfwHiddenChannels(
+          {String? serverId}) async =>
+      hiddenChannels;
 
   @override
   Future<List<ServerFfi>> crateApiCrdtGetJoinedServers() async => servers;
@@ -209,7 +218,8 @@ void main() {
     _api.gateReads.clear();
     _api.hiddenReads.clear();
     AgeGateFfi gate(bool allowed) => AgeGateFfi(
-        platform: 'ios', phonesAllow: allowed, localAllow: false, allowedHere: allowed, asked: false);
+        platform: 'ios', phonesAllow: allowed, localAllow: false, allowedHere: allowed, asked: false,
+        showNsfwChannels: false);
     final notifier = c.read(ageGateProvider.notifier);
     final older = notifier.load();
     await pumpEventQueue();
@@ -285,7 +295,7 @@ void main() {
         const NetworkEvent.twitchJoinRejected(
             serverId: 'srv', reason: 'nsfw_confirm:Adult'));
     await tester.pump(const Duration(milliseconds: 400));
-    expect(find.text('Age-restricted server'), findsOneWidget);
+    expect(find.text(kAgeRestrictedTitle), findsOneWidget);
     expect(find.text('Sensitive content warning'), findsNothing);
     expect(find.text('Open settings'), findsNothing, reason: 'no setting on an iPhone');
   });
@@ -366,7 +376,7 @@ void main() {
 
   test("an iPhone's settings search has no age-restricted entry", () {
     bool lists(AgeGateMode mode) =>
-        settingsSearchHits('adult', mode).any((e) => e.label == 'Age-restricted servers');
+        settingsSearchHits('adult', mode).any((e) => e.label.startsWith('Allow NSFW'));
     expect(lists(AgeGateMode.phoneRemote), isFalse);
     expect(lists(AgeGateMode.phoneLocal), isTrue);
     expect(lists(AgeGateMode.desktop), isTrue);
@@ -397,19 +407,38 @@ void main() {
   testWidgets('Settings: the computer row, the Android toggle, nothing on iPhone',
       (tester) async {
     await pumpWith(tester, AgeGateMode.phoneRemote, _closed,
-        const AgeRestrictedSection());
-    expect(find.text('Age-restricted servers'), findsNothing);
+        const NsfwSection());
+    expect(find.textContaining('NSFW'), findsNothing);
 
     await pumpWith(tester, AgeGateMode.phoneLocal, _closed,
-        const AgeRestrictedSection());
-    expect(find.text('Allow age-restricted servers'), findsOneWidget);
+        const NsfwSection());
+    expect(find.text('Allow NSFW on this phone'), findsOneWidget);
+    expect(find.textContaining('hides NSFW'), findsOneWidget);
 
+    await tester.pumpWidget(const SizedBox());
+    await pumpWith(tester, AgeGateMode.phoneLocal,
+        const AgeGateState(allowedHere: true, localAllow: true),
+        const NsfwSection());
+    expect(find.textContaining('hides NSFW'), findsNothing,
+        reason: 'it hides nothing once the person allowed it');
+    expect(find.textContaining('can show NSFW'), findsOneWidget);
+
+    await tester.pumpWidget(const SizedBox());
+    await pumpWith(tester, AgeGateMode.desktop,
+        const AgeGateState(allowedHere: true, phonesAllow: true),
+        const NsfwSection());
+    expect(find.textContaining('phones hide NSFW'), findsNothing,
+        reason: 'they hide nothing once the person allowed it');
+    expect(find.textContaining('phones can show NSFW'), findsOneWidget);
+
+    await tester.pumpWidget(const SizedBox());
     await pumpWith(tester, AgeGateMode.desktop, _open,
-        const AgeRestrictedSection());
-    expect(find.text('Allow age-restricted servers on my phones'), findsOneWidget);
-    await tester.tap(find.byType(HollowToggle));
+        const NsfwSection());
+    expect(find.textContaining('phones hide NSFW'), findsOneWidget);
+    expect(find.text('Allow NSFW on my phones'), findsOneWidget);
+    await tester.tap(find.byType(HollowToggle).last);
     await tester.pump(const Duration(milliseconds: 400));
-    expect(find.text('Allow on your phones?'), findsOneWidget,
+    expect(find.text('Allow NSFW on your phones?'), findsOneWidget,
         reason: 'turning it on asks first');
   });
 
@@ -417,12 +446,12 @@ void main() {
       (tester) async {
     await pumpWith(tester, AgeGateMode.phoneRemote, _closed,
         const NetworkSettingsPage());
-    expect(find.byType(AgeRestrictedSection), findsNothing,
+    expect(find.byType(NsfwSection), findsNothing,
         reason: 'an empty child still gets a divider on each side');
 
     await pumpWith(tester, AgeGateMode.desktop, _open,
         const NetworkSettingsPage());
-    expect(find.byType(AgeRestrictedSection), findsOneWidget,
+    expect(find.byType(NsfwSection), findsOneWidget,
         reason: 'control: a computer keeps it');
   });
 
@@ -472,7 +501,8 @@ void main() {
     ChannelFfi channel(String id, {required bool seen}) => ChannelFfi(
         channelId: id, name: id, category: '', channelType: 'text', visibility: 'everyone',
         posting: 'everyone', slowMode: 0, mediaOnly: false, visibilityLabels: const [],
-        postingLabels: const [], meCanSee: seen, meCanPost: seen, chatOpen: true, voiceChat: '');
+        postingLabels: const [], meCanSee: seen, meCanPost: seen, chatOpen: true, voiceChat: '',
+        nsfw: false, nsfwHidden: false);
     _api.channels = [channel('open', seen: true), channel('layoffs', seen: false)];
     addTearDown(() {
       debugPushTapsOnHost = false;
@@ -493,6 +523,43 @@ void main() {
     await tester.pump(const Duration(milliseconds: 300));
     expect(container.read(selectedChannelProvider), 'open', reason: 'control');
   });
+
+  for (final (what, gate, shown) in [
+    ('hides', const AgeGateState(allowedHere: true), false),
+    ('may not show', _closed, false),
+    ('shows', const AgeGateState(allowedHere: true, showNsfwChannels: true), true),
+  ]) {
+    testWidgets('path 19: a banner tap on an NSFW channel this phone $what',
+        (tester) async {
+      debugPushTapsOnHost = true;
+      _api.channels = [
+        ChannelFfi(
+            channelId: 'dark', name: 'after-dark', category: '', channelType: 'text',
+            visibility: 'everyone', posting: 'everyone', slowMode: 0, mediaOnly: false,
+            visibilityLabels: const [], postingLabels: const [], meCanSee: shown,
+            meCanPost: shown, chatOpen: true, voiceChat: '', nsfw: true, nsfwHidden: !shown),
+      ];
+      addTearDown(() {
+        debugPushTapsOnHost = false;
+        _api.channels = const [];
+      });
+      await pumpHollowMobile(tester, extraOverrides: [
+        ageGateModeProvider.overrideWithValue(AgeGateMode.phoneRemote),
+        ageGateProvider.overrideWith(() => _Gate(gate)),
+      ]);
+      final container =
+          ProviderScope.containerOf(tester.element(find.byType(MaterialApp)));
+      PushNotificationService.debugDeliverOpenChannel('crew', 'dark');
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.byType(MobileServerRoute, skipOffstage: false), findsOneWidget,
+          reason: 'the server opens either way');
+      expect(find.byType(MobileChatRoute, skipOffstage: false),
+          shown ? findsOneWidget : findsNothing);
+      expect(container.read(selectedChannelProvider), shown ? 'dark' : null);
+      expect(find.textContaining('after-dark', skipOffstage: false),
+          shown ? findsWidgets : findsNothing);
+    });
+  }
 
   test('no banner names a hidden server or one a closed phone does not list',
       () async {

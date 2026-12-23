@@ -6,6 +6,7 @@ import 'package:hollow/src/core/models/history_statement.dart';
 import 'package:hollow/src/core/providers/channel_chat_provider.dart';
 import 'package:hollow/src/core/providers/channel_peek_provider.dart';
 import 'package:hollow/src/core/providers/server_provider.dart';
+import 'package:hollow/src/core/providers/unsent_files_provider.dart';
 import 'package:hollow/src/core/services/at_rest.dart';
 import 'package:hollow/src/core/services/relay_triggers.dart'
     show holdingStorageTask;
@@ -164,6 +165,10 @@ class StorageActions {
     }
   }
 
+  List<String> _clearedServers(String? serverId) => serverId == null
+      ? _ref.read(serverListProvider).keys.toList()
+      : [serverId];
+
   /// Clear one server's messages ([serverId]) or every server's from this
   /// device (DMs stay). Throws on a failure so the confirm shows it; open
   /// channels reload from the cleared database.
@@ -171,19 +176,23 @@ class StorageActions {
     String? serverId,
   }) async {
     try {
-      return await holdingStorageTask(
+      final cleared = await holdingStorageTask(
         () => storage_api.clearServerMessages(serverId: serverId),
       );
+      for (final id in _clearedServers(serverId)) {
+        _ref
+            .read(unsentFilesProvider.notifier)
+            .dropServer(id)
+            .catchError((_) {});
+      }
+      return cleared;
     } finally {
       _refresh();
       _ref.invalidate(channelHistoryCoverageProvider);
       _ref.invalidate(channelHistoryCheckProvider);
       final chats = _ref.read(channelChatProvider.notifier);
       final peeks = _ref.read(channelPeekProvider.notifier);
-      final servers = serverId == null
-          ? _ref.read(serverListProvider).keys.toList()
-          : [serverId];
-      for (final id in servers) {
+      for (final id in _clearedServers(serverId)) {
         chats.clearServerCache(id);
         peeks.dropServer(id);
       }

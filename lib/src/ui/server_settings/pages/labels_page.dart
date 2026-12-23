@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:hollow/src/core/age_gate.dart';
 import 'package:hollow/src/core/fold_text.dart';
 import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/label_channels.dart';
@@ -43,16 +44,18 @@ class LabelsPage extends ConsumerWidget {
 
   /// "Access · opens #patreon-lounge · 3 members".
   String _subtitle(crdt_api.LabelFfi label, Map<String, ChannelInfo> channels,
-      List<crdt_api.MemberFfi> members) {
+      List<crdt_api.MemberFfi> members, bool namesMarked) {
     final count = _holders(label.labelId, members);
     String some(List<ChannelInfo> list) =>
         list.length == 1 ? '#${list.single.name}' : '${list.length} channels';
-    final opens = LabelChannels.of(label.labelId, channels.values);
+    final opens =
+        LabelChannels.of(label.labelId, channels.values).sayable(namesMarked);
     return [
       label.access ? 'Access' : 'Cosmetic',
       if (opens.see.isNotEmpty) 'opens ${some(opens.see)}',
       if (opens.post.isNotEmpty) 'posting in ${some(opens.post)}',
-      if (label.access && opens.isEmpty) 'no channels yet',
+      // Its absence would tell on a hidden channel, so a closed phone never says it.
+      if (label.access && namesMarked && opens.isEmpty) 'no channels yet',
       '$count ${count == 1 ? 'member' : 'members'}',
     ].join(' · ');
   }
@@ -72,6 +75,7 @@ class LabelsPage extends ConsumerWidget {
     final members =
         ref.watch(serverMembersProvider(serverId)).valueOrNull ?? const [];
     final channels = ref.watch(channelListProvider);
+    final namesMarked = ref.watch(ageGateProvider.select((g) => g.namesMarked));
     final stored = labelsAsync.valueOrNull;
     final labels = stored == null ? null : overlay.over(stored);
 
@@ -110,10 +114,11 @@ class LabelsPage extends ConsumerWidget {
               for (final label in labels)
                 SettingsRow(
                   key: ValueKey(label.labelId),
+                  stackWhenNarrow: true,
                   title: label.name,
                   subtitle: LabelWrites.isPending(label)
                       ? 'Saving…'
-                      : _subtitle(label, channels, members),
+                      : _subtitle(label, channels, members, namesMarked),
                   leading: LabelDot(color: parseLabelColor(label.color)),
                   trailing: LabelWrites.isPending(label)
                       ? null
@@ -188,8 +193,10 @@ class LabelsPage extends ConsumerWidget {
   Future<void> _delete(
       BuildContext context, WidgetRef ref, crdt_api.LabelFfi label) async {
     final writes = ref.read(labelWritesProvider(serverId).notifier);
+    final namesMarked = ref.read(ageGateProvider).namesMarked;
     final opens =
-        LabelChannels.of(label.labelId, ref.read(channelListProvider).values);
+        LabelChannels.of(label.labelId, ref.read(channelListProvider).values)
+            .sayable(namesMarked);
     final loses = [
       if (opens.see.isNotEmpty) 'their way into ${nameChannels(opens.see)}',
       if (opens.post.isNotEmpty)
@@ -199,7 +206,10 @@ class LabelsPage extends ConsumerWidget {
     final ok = await showHollowConfirm(
       context: context,
       title: 'Delete ${label.name}?',
-      message: "Everyone who has it loses it$channels. This can't be undone.",
+      message: namesMarked
+          ? "Everyone who has it loses it$channels. This can't be undone."
+          : 'Everyone who has it loses it, and with it any channel it opens for '
+              "them.${_includes(opens)} This can't be undone.",
       confirmLabel: 'Delete label',
       destructive: true,
       onConfirm: () =>
@@ -207,6 +217,14 @@ class LabelsPage extends ConsumerWidget {
     );
     if (ok) writes.removed(label.labelId);
   }
+}
+
+/// The channels a closed phone may name, after a sentence that holds for every channel
+/// of the label. The sentence comes for every label, or its coming would tell that a
+/// channel is left out.
+String _includes(LabelChannels opens) {
+  final named = {...opens.see, ...opens.post}.toList();
+  return named.isEmpty ? '' : ' That includes ${nameChannels(named, most: 20)}.';
 }
 
 /// This page's own label writes, drawn over the stored list until a refetch
@@ -425,8 +443,8 @@ class _LabelEditDialogState extends ConsumerState<_LabelEditDialog>
   }
 
   /// Turning a label cosmetic opens its channels, history included, to anyone
-  /// who picks it, so the person says yes to the channels by name. False also
-  /// when they cannot be read: nothing opens unnamed.
+  /// who picks it, so the person says yes to the channels by name, on a closed phone
+  /// to every channel of the label. False also when they cannot be read.
   Future<bool> _confirmOpening(String labelId, String name) async {
     var opens = const LabelChannels();
     final read = await runDialogAction(
@@ -438,6 +456,16 @@ class _LabelEditDialogState extends ConsumerState<_LabelEditDialog>
     );
     if (!read || !mounted) return false;
     setState(() => actionRunning = false);
+    if (!ref.read(ageGateProvider).namesMarked) {
+      return showHollowConfirm(
+        context: context,
+        title: 'Make $name cosmetic?',
+        message: 'Anyone in the server can then pick it on their Profile page and '
+            'use any channel it opens, older messages too.'
+            '${_includes(opens.sayable(false))}',
+        confirmLabel: 'Make it cosmetic',
+      );
+    }
     if (opens.isEmpty) return true;
     final see = nameChannels(opens.see);
     final post = nameChannels(opens.post);
@@ -498,7 +526,8 @@ class _LabelEditDialogState extends ConsumerState<_LabelEditDialog>
         : LabelChannels.of(
             id,
             ref.watch(serverChannelsProvider(widget.serverId)).valueOrNull?.values ??
-                const []);
+                const []).sayable(
+            ref.watch(ageGateProvider.select((g) => g.namesMarked)));
     final holders = id == null
         ? 0
         : _holders(

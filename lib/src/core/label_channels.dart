@@ -27,6 +27,15 @@ class LabelChannels {
     );
   }
 
+  /// Without the channels a phone may not say are NSFW, [namesMarked] being
+  /// `AgeGateState.namesMarked`.
+  LabelChannels sayable(bool namesMarked) => namesMarked
+      ? this
+      : LabelChannels(
+          see: [for (final c in see) if (!c.nsfw) c],
+          post: [for (final c in post) if (!c.nsfw) c],
+        );
+
   bool get isEmpty => see.isEmpty && post.isEmpty;
 }
 

@@ -12,6 +12,7 @@ import 'package:hollow/src/core/providers/device_link_provider.dart';
 import 'package:hollow/src/core/providers/file_transfer_provider.dart';
 import 'package:hollow/src/core/providers/server_provider.dart';
 import 'package:hollow/src/core/providers/settings_provider.dart';
+import 'package:hollow/src/core/providers/unsent_files_provider.dart';
 import 'package:hollow/src/rust/api/conference.dart' as conference_api;
 import 'package:hollow/src/rust/api/network.dart' as network_api;
 import 'package:hollow/src/rust/api/storage.dart' as storage_api;
@@ -214,6 +215,8 @@ class ChannelChatNotifier
   /// Delete (hide) a channel message.
   Future<void> deleteMessage(String serverId, String channelId,
       String messageId) async {
+    final unsent = ref.read(unsentFilesProvider.notifier);
+    if (unsent.has(messageId)) return unsent.discard(messageId);
     await network_api.deleteChannelMessage(
       serverId: serverId,
       channelId: channelId,
@@ -455,10 +458,16 @@ class ChannelChatNotifier
   /// mode counts from it).
   DateTime? newestOwnAt(String serverId, String channelId) {
     final key = _key(serverId, channelId);
+    // What was not sent starts no slow mode.
+    final unsent = ref.read(unsentFilesProvider);
     var at = _window(key).ownPastEndMs;
     for (final m in state[key] ?? const <ChannelChatMessage>[]) {
       final ms = m.timestamp.millisecondsSinceEpoch;
-      if (m.isMe && (at == null || ms > at)) at = ms;
+      if (m.isMe &&
+          !unsent.containsKey(m.messageId) &&
+          (at == null || ms > at)) {
+        at = ms;
+      }
     }
     return at == null ? null : DateTime.fromMillisecondsSinceEpoch(at);
   }
@@ -477,6 +486,97 @@ class ChannelChatNotifier
         for (final key in _openPanes.keys)
           if (key.startsWith('$serverId:')) key.substring(serverId.length + 1),
       ];
+
+  /// The newest post of a channel in memory that was sent, which is what a read
+  /// marker may name.
+  String? newestSentId(String serverId, String channelId) {
+    final unsent = ref.read(unsentFilesProvider);
+    final rows =
+        state[_key(serverId, channelId)] ?? const <ChannelChatMessage>[];
+    for (final m in rows.reversed) {
+      if (m.messageId != null && !unsent.containsKey(m.messageId)) {
+        return m.messageId;
+      }
+    }
+    return null;
+  }
+
+  /// [rows] (oldest first) with our files that were not sent to this channel, which
+  /// no store holds, put where their time belongs: those from [from] on and before
+  /// [before], less the ones in [held].
+  List<ChannelChatMessage> _withUnsent(
+      String serverId, String channelId, List<ChannelChatMessage> rows,
+      {DateTime? from,
+      DateTime? before,
+      List<ChannelChatMessage> held = const []}) {
+    final ids = {for (final m in held) m.messageId};
+    final me = ref.read(identityProvider).peerId ?? '';
+    return withUnsent(
+        rows,
+        [
+          for (final f in ref.read(unsentFilesProvider).values)
+            if (f.serverId == serverId &&
+                f.channelId == channelId &&
+                !ids.contains(f.messageId) &&
+                (from == null || !f.at.isBefore(from)) &&
+                (before == null || f.at.isBefore(before)))
+              _unsentRow(f, me),
+        ],
+        idOf: (m) => m.messageId,
+        atOf: (m) => m.timestamp);
+  }
+
+  static ChannelChatMessage _unsentRow(UnsentFile f, String me) =>
+      ChannelChatMessage(
+        senderId: me,
+        text: f.text,
+        isMe: true,
+        timestamp: f.at,
+        messageId: f.messageId,
+        albumId: f.albumId,
+        fileAttachment: f.attachment,
+      );
+
+  /// Redraws the card in memory as [file] and puts it where a restart will: a
+  /// sent row's time is the node's, later than the card's own.
+  void placeUnsent(UnsentFile file) {
+    final key = _key(file.serverId!, file.channelId!);
+    final rows = state[key] ?? const <ChannelChatMessage>[];
+    final others = [
+      for (final m in rows)
+        if (m.messageId != file.messageId) m,
+    ];
+    if (others.length == rows.length) return;
+    final me = ref.read(identityProvider).peerId ?? '';
+    state = {
+      ...state,
+      key: withUnsent(others, [_unsentRow(file, me)],
+          idOf: (m) => m.messageId, atOf: (m) => m.timestamp),
+    };
+  }
+
+  /// The unsent files of [channels] were read after their rows: they join the
+  /// ones already in memory. A window far back takes them on its way down.
+  void showUnsent(Set<(String, String)> channels) {
+    final updated = Map.of(state);
+    for (final (serverId, channelId) in channels) {
+      final key = _key(serverId, channelId);
+      final rows = state[key];
+      if (rows == null || rows.isEmpty) {
+        // With nothing in memory, only an open channel has a pane to show it.
+        if (!_openPanes.containsKey(key)) continue;
+      } else if (_window(key).detached) {
+        continue;
+      }
+      updated[key] = _withUnsent(serverId, channelId, rows ?? const [],
+          from: rows == null ||
+                  rows.length < firstLoad ||
+                  _window(key).olderDone
+              ? null
+              : rows.first.timestamp);
+    }
+    state = updated;
+  }
 
   /// Load history for a channel from SQLCipher.
   /// Also requests a background sync from connected peers.
@@ -499,6 +599,7 @@ class ChannelChatNotifier
 
     final key = _key(serverId, channelId);
     if (!reopen && _window(key).detached) return true;
+    ref.read(unsentFilesProvider.notifier).ensureLoaded().catchError((_) {});
     final mark = _pruneSeq;
     try {
       final stored =
@@ -525,21 +626,33 @@ class ChannelChatNotifier
           .toSet();
       final full = reopen && stored.length >= firstLoad && messages.isNotEmpty;
       final floor = full ? messages.first.timestamp : null;
+      final unsent = ref.read(unsentFilesProvider);
       final carryOver = existing
           .where((m) =>
               m.messageId != null &&
               loadedIds.add(m.messageId!) &&
-              (floor == null || !m.timestamp.isBefore(floor)))
+              (floor == null || !m.timestamp.isBefore(floor)) &&
+              !unsent.containsKey(m.messageId))
           .toList();
       if (reopen) {
         // A new generation: a page still in flight for the old window lands nowhere.
         _held.remove(key);
         _setWindow(key, ChannelWindow(resetSeq: ++_seq));
       }
-      if (stored.isEmpty) return true;
+      if (stored.isEmpty &&
+          _withUnsent(serverId, channelId, const []).isEmpty) {
+        return true;
+      }
       // STABLE sort (index tie-break): same-millisecond messages must not
       // shuffle on reload — see _stableSortByTimestamp.
-      final merged = _stableSortByTimestamp([...messages, ...carryOver]);
+      final sent = _stableSortByTimestamp([...messages, ...carryOver]);
+      // Our unsent files older than every row in memory come with the page they
+      // belong to: at the top now, a scroll-up would page from them past
+      // everything between.
+      final merged = _withUnsent(serverId, channelId, sent,
+          from: stored.length < firstLoad || messages.isEmpty
+              ? null
+              : sent.first.timestamp);
       final updated = Map.of(state);
       updated[key] = merged;
       state = updated;
@@ -691,11 +804,17 @@ class ChannelChatNotifier
       if (!_sameRow(_oldestOf(current), cursor)) return 0;
       again = _prunedSince(key, mark);
       final fresh = again ? const <ChannelChatMessage>[] : _fresh(page, current);
-      added = fresh.length;
-      done = !again && (stored.length < pageSize || added == 0);
-      if (fresh.isNotEmpty) {
+      done = !again && (stored.length < pageSize || fresh.isEmpty);
+      final rows = again
+          ? fresh
+          : _withUnsent(serverId, channelId, fresh,
+              from: done || page.isEmpty ? null : page.first.timestamp,
+              before: cursor.timestamp,
+              held: current);
+      added = rows.length;
+      if (rows.isNotEmpty) {
         final updated = Map.of(state);
-        updated[key] = [...fresh, ...current];
+        updated[key] = [...rows, ...current];
         state = updated;
       }
     } catch (e) {
@@ -779,10 +898,16 @@ class ChannelChatNotifier
                 if (!h.persisted) h.message,
             ], [...current, ...fresh])
           : const <ChannelChatMessage>[];
-      added = fresh.length + held.length;
+      final rows = again
+          ? fresh
+          : _withUnsent(serverId, channelId, [...fresh, ...held],
+              from: cursor.timestamp,
+              before: live || page.isEmpty ? null : page.last.timestamp,
+              held: current);
+      added = rows.length;
       if (added > 0) {
         final updated = Map.of(state);
-        updated[key] = [...current, ...fresh, ...held];
+        updated[key] = [...current, ...rows];
         state = updated;
       }
       if (live) _held.remove(key);
@@ -827,13 +952,18 @@ class ChannelChatNotifier
 
   /// [window] once [cut] (the newest rows of [list]) is let go: detached, remembering
   /// the newest row and the newest own post past its new bottom.
-  static ChannelWindow _pastEnd(ChannelWindow window,
+  ChannelWindow _pastEnd(ChannelWindow window,
       List<ChannelChatMessage> list, List<ChannelChatMessage> cut) {
     if (cut.isEmpty) return window;
+    final unsent = ref.read(unsentFilesProvider);
     var own = window.ownPastEndMs;
     for (final m in cut) {
       final ms = m.timestamp.millisecondsSinceEpoch;
-      if (m.isMe && (own == null || ms > own)) own = ms;
+      if (m.isMe &&
+          !unsent.containsKey(m.messageId) &&
+          (own == null || ms > own)) {
+        own = ms;
+      }
     }
     return window.copyWith(
       detached: true,
@@ -892,7 +1022,9 @@ class ChannelChatNotifier
           : const <ChannelChatMessage>[];
       if (live) _held.remove(key);
       final updated = Map.of(state);
-      updated[key] = [...rows, ...held];
+      updated[key] = _withUnsent(serverId, channelId, [...rows, ...held],
+          from: before.length < pageSize ? null : rows.first.timestamp,
+          before: live ? null : rows.last.timestamp);
       state = updated;
       if (live) mergeFromDb(serverId, channelId).catchError((_) {});
       return true;
@@ -946,7 +1078,8 @@ class ChannelChatNotifier
           : const <ChannelChatMessage>[];
       if (live) _held.remove(key);
       final updated = Map.of(state);
-      updated[key] = [...rows, ...held];
+      updated[key] = _withUnsent(serverId, channelId, [...rows, ...held],
+          before: live || rows.isEmpty ? null : rows.last.timestamp);
       state = updated;
       return true;
     } catch (e) {
@@ -1263,6 +1396,10 @@ class ChannelChatNotifier
       {required bool whole}) {
     final key = _key(serverId, channelId);
     _prunedAt[key] = ++_pruneSeq;
+    ref
+        .read(unsentFilesProvider.notifier)
+        .dropSpan(serverId, channelId, fromMs, toMs)
+        .catchError((_) {});
     bool inSpan(ChannelChatMessage m) {
       final at = m.timestamp.millisecondsSinceEpoch;
       return at >= fromMs && at <= toMs;

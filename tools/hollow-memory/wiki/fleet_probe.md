@@ -2006,3 +2006,16 @@ newest `reports/reference/gate_baselines/<version>.json`, a failing metric rerun
 - Peer letters: G1/G3 use a,b, G2 a,b,c and G4 d,e. From a Mac driver the PC run dirs
   (`%TEMP%\hollow_fleet\run\<letter>`) are shared by every PC tree in lane 0: concurrent fleets keep
   to their own letters.
+
+## NSFW channels (`nsfw_channels_*.json`, #137, Dec 23)
+
+- `nsfw_channels_desktop` (macOS a=u, b=v): a mark while b reads the channel, the line, the setting, split view with the
+  marked server on the right, a room marked while b sits in it. `nsfw_channels_android` (one sideloaded emulator, its own
+  permission; not yet run to its end, Dec 23). `nsfw_channels_iphone1` + `2` (an empty simulator linked by a computer: locked, unlocked, locked again):
+  b `-Live`, the phone `-Live -Empty -KeepOthers`, part 1 with `-Attach`, the phone again with `-Live -ReuseData
+  -KeepOthers`, part 2 with `-Attach`. All need FRESH identities.
+- `wait_for` with `provider: showsNsfw | ageGateAllowed` reads the switch and the phone's 18+ gate by state.
+- `expect_no_text` reads `value` only. With a `target` it looks for the word "null" and always passes: a target that must
+  be absent is `expect_count` with `value: 0`.
+- The phone's Settings list is lazy and Network sits below the fold: `reveal` finds nothing there. Drag to the top, then
+  a slow `drag_at` (1500 ms, no fling).

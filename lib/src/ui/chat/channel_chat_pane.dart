@@ -31,6 +31,7 @@ import 'package:hollow/src/ui/dialogs/report_user_dialog.dart';
 import 'package:hollow/src/core/providers/composer_focus_provider.dart';
 import 'package:hollow/src/core/providers/composer_insert_provider.dart';
 import 'package:hollow/src/core/providers/file_transfer_provider.dart';
+import 'package:hollow/src/core/providers/unsent_files_provider.dart';
 import 'package:hollow/src/core/providers/identity_provider.dart';
 import 'package:hollow/src/core/providers/layout_provider.dart';
 import 'package:hollow/src/core/providers/member_panel_provider.dart';
@@ -1183,6 +1184,8 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
               // dedicated flag (auto-download gate exemption, issue #41).
               isVoice: item.name == 'Voice message.ogg',
               album: albumId,
+              name: item.name,
+              isImage: item.isImage,
             );
         // Only once the node has read it: a recording deleted first never
         // sends (#181).
@@ -1516,8 +1519,12 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
                   "Meeting chat isn't stored. It disappears when the meeting ends",
               child: HollowBadge('Ephemeral'),
             ),
-          if (ref.watch(serverIsNsfwProvider(widget.serverId)).valueOrNull ??
-              false)
+          if ((ref.watch(serverIsNsfwProvider(widget.serverId)).valueOrNull ??
+                  false) ||
+              ref.watch(channelInfoProvider((
+                serverId: widget.serverId,
+                channelId: widget.channelId
+              )).select((c) => c?.nsfw ?? false)))
             const NsfwBadge(),
         ],
         status: width >= 480
@@ -1871,7 +1878,7 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
       onEditCancel: _endEdit,
       onDelete: _deleteFor(msg),
       onReply: _replyFor(msg),
-      onReaction: !_isConference && msg.messageId != null
+      onReaction: !_isConference && msg.messageId != null && !_notSent(msg)
           ? (emoji) => _toggleReaction(msg, emoji)
           : null,
       onPin: _pinFor(msg),
@@ -2136,8 +2143,13 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
     }
   }
 
+  /// Whether [msg] is a file of ours that was not sent: with no post anywhere,
+  /// it can only be sent again or deleted.
+  bool _notSent(ChannelChatMessage msg) =>
+      ref.read(unsentFilesProvider).containsKey(msg.messageId);
+
   VoidCallback? _replyFor(ChannelChatMessage msg) {
-    if (_isConference || msg.messageId == null) return null;
+    if (_isConference || msg.messageId == null || _notSent(msg)) return null;
     return () {
       // Collapse device to master so the reply banner shows the person, not a
       // raw device id.
@@ -2163,6 +2175,7 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
   }
 
   Future<void> _toggleReaction(ChannelChatMessage msg, String emoji) async {
+    if (_notSent(msg)) return;
     // A click outside the composer drops its focus on desktop; reacting is not
     // leaving the conversation, so the next keystroke still lands in it.
     if (_editingMessageId == null) _focusNode.requestFocus();
@@ -2194,7 +2207,7 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
   }
 
   VoidCallback? _pinFor(ChannelChatMessage msg) {
-    if (_isConference || msg.messageId == null) return null;
+    if (_isConference || msg.messageId == null || _notSent(msg)) return null;
     final canPin = ref.watch(myPermissionsProvider(widget.serverId)).whenOrNull(
             data: (perms) => (perms & Permission.manageChannels) != 0) ??
         false;
@@ -2291,7 +2304,7 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
   }
 
   VoidCallback? _infoFor(BuildContext context, ChannelChatMessage msg) {
-    if (_isConference) return null;
+    if (_isConference || _notSent(msg)) return null;
     return () {
       final localPeerId = ref.read(identityProvider).peerId ?? '';
       // The send side signs with the MASTER id, so the proof must verify

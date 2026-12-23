@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:hollow/src/core/age_gate.dart';
 import 'package:hollow/src/core/providers/name_color_provider.dart';
 import 'package:hollow/src/core/message_preview.dart';
 import 'package:hollow/src/core/providers/avatar_provider.dart';
@@ -1036,11 +1037,15 @@ List<HomeConversation> homeMentionConversations(WidgetRef ref) {
     final channelId = key.substring(split + 1);
     final server = servers[serverId];
     if (server == null) continue;
-    final channelName = ref
-            .watch(serverChannelsProvider(serverId))
-            .valueOrNull?[channelId]
-            ?.name ??
-        '';
+    // The counts skip a hidden channel already; this row prints its name and a
+    // message, so it asks for itself.
+    if (ref.watch(ageGateProvider
+        .select((g) => g.hidesChannel(serverId, channelId)))) {
+      continue;
+    }
+    final shown = ref.watch(shownServerChannelsProvider(serverId));
+    if (shown != null && !shown.containsKey(channelId)) continue;
+    final channelName = shown?[channelId]?.name ?? '';
     final preview = previews[key];
     rows.add(HomeConversation(
       key: 'mention:$key',
