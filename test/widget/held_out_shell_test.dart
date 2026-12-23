@@ -236,7 +236,7 @@ void main() {
               e.key: e.key == kChannelId1
                   ? e.value.copyWith(meCanSee: see)
                   : e.value,
-          });
+          }, serverId: kServerId1);
 
       openServerSettings(c.read, kServerId1);
       await tester.pump();
@@ -277,7 +277,7 @@ void main() {
       c.read(channelListProvider.notifier).setChannels(const {
         'club-lobby': ChannelInfo(channelId: 'club-lobby', name: 'lobby'),
         'club-general': ChannelInfo(channelId: 'club-general', name: 'general'),
-      });
+      }, serverId: kServerId2);
       await tester.pump();
       await tester.pump();
       expect(c.read(selectedChannelProvider), 'club-general');

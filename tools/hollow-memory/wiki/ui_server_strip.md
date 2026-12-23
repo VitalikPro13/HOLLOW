@@ -158,8 +158,8 @@ The following writes happen in one synchronous block (one microtask, one rebuild
 1. `setShellTab(ref.read, null)` — closes EVERY centre tab (archive / conference / shop / settings) in one call. Clearing them by hand is what caused issue #28: both `_selectServer`s missed `conferenceTabOpenProvider`, so the conference dashboard stayed on top of the server that had just been selected.
 2. `selectedPeerProvider` = null
 3. `serverSettingsOpenProvider` = false
-4. `channelListProvider.notifier.setChannels(channels)` — **CRITICAL**: must come before `selectedChannelProvider`
-5. `channelLayoutProvider.notifier.setLayout(layout)` — **CRITICAL**: must come before `selectedChannelProvider`
+4. `channelListProvider.notifier.setChannels(channels, serverId:)` — **CRITICAL**: must come before `selectedChannelProvider`
+5. `channelLayoutProvider.notifier.setLayout(layout, serverId:)` — **CRITICAL**: must come before `selectedChannelProvider`
 6. `selectedChannelProvider` = channelToSelect
 7. `selectedServerProvider` = serverId
 
@@ -386,8 +386,11 @@ through `ContextMenuTarget` so each one also answers Menu / Shift+F10 and a "Sho
 
 **Server icon** — Mark as read, Mute/Unmute server, Invite people, Server settings, **Move to folder**, then
 Delete server for the owner (an owner cannot leave; Rust refuses it) or Leave server for everyone else. Before this the strip had no menu at all and folder membership was drag-only.
-- `Mark as read` uses the shared `markServerRead(ref, serverId)` (also used by the channel sidebar's background
-  menu): the watermark per channel is the LAST message of the in-memory list, the ms-timestamp rule.
+- `Mark as read` uses the shared `markServerRead(ref, serverId)` (also the folder's "Mark all as read", the
+  channel sidebar's background menu and the phone sheet). It reads THAT server's channels from the device, never
+  `channelListProvider` (the open server's: until 0.15.2 the row did nothing for any other server), and marks each
+  through `markChannelSeenLatest`: the newest post in memory, else the newest stored one. It never throws; a
+  channel that cannot be read keeps its badge. `test/other_server_channels_test.dart`.
 - `Server settings` goes through each shell's `_openServerSettings`, which **selects the server first**. The
   settings panel reads the SELECTED server, so flipping `serverSettingsOpenProvider` alone would open the
   settings of whatever was already on screen.

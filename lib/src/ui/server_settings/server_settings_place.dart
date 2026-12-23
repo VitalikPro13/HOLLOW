@@ -172,12 +172,7 @@ class ServerSettingsUnsavedBar extends ConsumerWidget {
         resetLabel: 'Discard',
         saveLabel: 'Save layout',
         onReset: layout.discard,
-        onSave: () {
-          layout.save(
-              channels, ref.read(channelLayoutProvider.notifier));
-          HollowToast.show(context, 'Channel list saved',
-              type: HollowToastType.success);
-        },
+        onSave: () => saveChannelLayout(context, ref, serverId),
       );
     }
 
@@ -190,6 +185,18 @@ class ServerSettingsUnsavedBar extends ConsumerWidget {
       onReset: notifier.reset,
       onSave: () => saveServerDraft(context, notifier),
     );
+  }
+}
+
+/// Saves the staged channel list and says how it went; a refused one stays staged.
+void saveChannelLayout(BuildContext context, WidgetRef ref, String serverId) {
+  try {
+    ref.read(channelLayoutDraftProvider(serverId).notifier).save(
+        ref.read(channelListProvider), ref.read(channelLayoutProvider.notifier));
+    HollowToast.show(context, 'Channel list saved',
+        type: HollowToastType.success);
+  } on FriendlyException catch (e) {
+    HollowToast.show(context, e.message, type: HollowToastType.error);
   }
 }
 
@@ -216,8 +223,9 @@ Future<void> saveServerDraft(
   }
 }
 
-/// Settings for a server that is not the selected one (a split's right pane):
-/// its own channel list and layout, so the pages never edit the left pane's.
+/// Anything that edits a server that is not the selected one (a split's right
+/// channel list, its settings): its own channel list and layout, so an edit never
+/// reads the left pane's.
 class ForeignServerSettingsScope extends StatelessWidget {
   final String serverId;
   final Widget child;

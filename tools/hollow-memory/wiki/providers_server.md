@@ -305,11 +305,13 @@ Holds the channel map for the currently selected server. State is `Map<String, C
 
 ### Loading
 
-**`loadForServer(serverId)`** — calls the static `fetchChannels(serverId)` and replaces state. Used during normal server selection.
+**`loadForServer(serverId)`** — calls the static `fetchChannels(serverId)` and replaces state. Used during normal server selection. A read that ends after another server was asked for is dropped.
+
+**`serverId`** — whose channels the state is, null until some are loaded. NOT the selected server: a load can be on its way or have failed. `ChannelLayoutNotifier` keeps the same for the layout.
 
 **`fetchChannels(serverId)`** — static method, callable without a notifier instance. Calls `crdt_api.getServerChannels(serverId:)`, maps each `ChannelFfi` to `ChannelInfo`. Channel type is determined by string comparison: `"voice"` -> `ChannelType.voice`, anything else -> `ChannelType.text`. Returns the map without updating state. This enables batched provider updates (caller can fetch channels and set them atomically with other provider writes).
 
-**`setChannels(channels)`** — direct state setter for batched updates. Used by the server-switching code to avoid async gaps between provider writes.
+**`setChannels(channels, serverId:)`** — direct state setter for batched updates. Used by the server-switching code to avoid async gaps between provider writes.
 
 ### Event Handlers
 
@@ -341,17 +343,17 @@ A JSON array string. Each element has a `"type"` field. Known types include `"ch
 
 ### Methods
 
-**`mutate(serverId, channels, mutator)`** — **the ONLY way to change a layout** (issue #61). Everything that edits the layout goes through it: the sidebar's category context menu and the Channels settings editor both call it. It owns three things that must happen together, each of which was a live bug when it was left to call sites:
+**`mutate(serverId, mutator)`** — **the ONLY way to change a layout** (issue #61). It edits the layout and channel list it finds loaded, so it first checks that BOTH are `serverId`'s and else throws a `FriendlyException` (`kChannelsNotLoaded`) and writes nothing: a layout write reaches every member, and from 0.10.1 to 0.15.2 the split view's right pane wrote the LEFT server's layout into the right server (`ui_channel_sidebar`, "Whose layout an edit writes"). Call it where a dialog shows the failure. Everything that edits the layout goes through it: the sidebar's category context menu and the Channels settings editor both call it. It owns three things that must happen together, each of which was a live bug when it was left to call sites:
 
 1. **Normalisation.** `mutator` receives an EFFECTIVE layout (`effectiveLayoutFrom`): the stored layout plus every channel not yet in it, appended in the order the sidebar renders unplaced channels (alphabetical by name), with references to deleted channels dropped. A server that never had an explicit layout has `"[]"`, so without this, appending a category wrote "one category and no channels" — the sidebar drew an empty category while the settings editor, which normalises on read, drew every channel nested under it.
 2. **Optimistic publish, before the FFI.** `updateChannelLayout` only QUEUES a CRDT op, so a read-back returns the previous value.
 3. **A pending-write guard** (`_pendingServerId` + generation). See below.
 
-**`loadForServer(serverId)`** — calls `fetchLayout(serverId)` and sets state. Falls back to `"[]"` on error. **Suppressed while that server has a pending local write**, because server events fire this constantly and the DB still holds the pre-write layout.
+**`loadForServer(serverId)`** — calls `fetchLayout(serverId)` and sets state. On error it shows `"[]"`, which counts as NOT loaded (no edit may build on it), or keeps the layout already held for the same server. **Suppressed while that server has a pending local write**, because server events fire this constantly and the DB still holds the pre-write layout.
 
 **`fetchLayout(serverId)`** — static method. Calls `crdt_api.getChannelLayout(serverId:)`. Returns the raw JSON string.
 
-**`setLayout(json, {serverId})`** — direct state setter for batched updates. **Pass the server it was read for.** Every caller is a "navigate to server X" flow that just read the DB, so a read for the server mid-write is stale by construction and is ignored; a read for any other server applies and ends the guard (we are leaving). Omitting `serverId` is what made a category created in the sidebar jump back to the top and re-swallow every channel after a server switch.
+**`setLayout(json, serverId:)`** — direct state setter for batched updates, with the server it was read for. Every caller is a "navigate to server X" flow that just read the DB, so a read for the server mid-write is stale by construction and is ignored; a read for any other server applies and ends the guard (we are leaving). Leaving `serverId` out is what once made a category created in the sidebar jump back to the top and re-swallow every channel after a server switch.
 
 **`clear()`** — resets to `"[]"`.
 
@@ -697,6 +699,8 @@ Takes a map of `serverId -> List<channelId>` and a list of DM peer IDs. For each
   anything that only knows a PEER has to resolve a watermark first (below).
 - **Called on SEND, not just on view:** `chatProvider.sendMessage` calls `markDmSeen(peerId, messageId)` after adding the sent message. Without this, the `seen:dm:{peer}` pointer never advanced when the local user was the last to speak, so after a restart `recomputeDmUnread` could re-light the unread pill on a conversation where the user's OWN message is the newest (the "self-message unread pill" bug). The Rust counts already filter `is_mine = 0`, so the only missing piece was advancing the seen-pointer on send. `chatProvider.loadHistory` additionally self-heals stale pointers from older builds: if the newest loaded message `isMe`, it calls `markDmSeen` on open. NOT a read-receipt feature.
 
+**`markChannelSeenLatest(serverId, channelId, shownId)`**: the channel twin of `markDmSeenLatest`, behind every "Mark as read" row. `shownId` is `latestIdOf`; null (a channel never opened this session, any channel of a server that is not open) takes the newest stored post, and with no post at all drops the count. A channel with neither a post in memory nor a count is skipped, because each mark is sent to the person's other devices.
+
 **`markDmSeenLatest(peerId)` / `markAllDmsSeen()`** (issue #61 phase 4):
 - For surfaces that know only the peer: a DM tile's context menu, and the Home button's "Mark all DMs as read".
 - Resolves the newest message id from `dmLatestId` first (live, set by `onDmMessage`), then from the DB via
@@ -884,8 +888,8 @@ The canonical server-switching sequence (implemented in `server_strip.dart:_sele
 
 1. **Prefetch** (async): `ChannelListNotifier.fetchChannels(serverId)` and `ChannelLayoutNotifier.fetchLayout(serverId)` — both are static methods that return data without touching provider state.
 2. **Batch write** (synchronous, single frame):
-   - `ref.read(channelListProvider.notifier).setChannels(channels)`
-   - `ref.read(channelLayoutProvider.notifier).setLayout(layout)`
+   - `ref.read(channelListProvider.notifier).setChannels(channels, serverId: serverId)`
+   - `ref.read(channelLayoutProvider.notifier).setLayout(layout, serverId: serverId)`
    - `ref.read(selectedServerProvider.notifier).state = serverId`
    - `ref.read(selectedChannelProvider.notifier).state = channelId`
 3. **Channel selection**: check `lastChannelPerServerProvider` for a remembered channel. If valid, use it. Otherwise call `firstTextChannelInLayout(channels, layout)`.

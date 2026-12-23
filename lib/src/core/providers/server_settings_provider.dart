@@ -375,11 +375,11 @@ class ChannelLayoutDraftNotifier
 
   /// Writes the staged layout through [layout], the one layout write path.
   /// It is the caller's `channelLayoutProvider`, which a split's right pane
-  /// scopes to its own server.
+  /// scopes to its own server. A refused write throws and stays staged.
   void save(Map<String, ChannelInfo> channels, ChannelLayoutNotifier layout) {
     final staged = state;
     if (staged == null) return;
-    layout.mutate(arg, channels, (_) => effectiveLayoutFrom(staged, channels));
+    layout.mutate(arg, (_) => effectiveLayoutFrom(staged, channels));
     state = null;
   }
 }

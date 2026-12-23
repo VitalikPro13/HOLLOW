@@ -192,14 +192,22 @@ List<HollowMenuEntry> _folderSubmenu(
   ];
 }
 
-/// Marks every channel of [serverId] seen, each up to the newest message this device
-/// has shown (`latestIdOf`, the same read channel selection uses).
-void markServerRead(WidgetRef ref, String serverId) {
+/// Marks every channel of [serverId] seen, open or not, each up to its newest
+/// message (`latestIdOf`, the same read channel selection uses, else the stored
+/// one). Never throws; a channel that could not be read keeps its badge.
+Future<void> markServerRead(WidgetRef ref, String serverId) async {
+  // Read before the first await: the menu's ref may be gone after it.
   final chats = ref.read(channelChatProvider.notifier);
   final unread = ref.read(unreadProvider.notifier);
-  for (final channelId in ref.read(channelListProvider).keys) {
-    unread.markChannelSeen(
-        serverId, channelId, chats.latestIdOf(serverId, channelId));
+  final channelIds = unread.countedChannels(serverId);
+  try {
+    channelIds.addAll((await ChannelListNotifier.fetchChannels(serverId)).keys);
+  } catch (_) {}
+  for (final channelId in channelIds) {
+    try {
+      await unread.markChannelSeenLatest(
+          serverId, channelId, chats.latestIdOf(serverId, channelId));
+    } catch (_) {}
   }
 }
 

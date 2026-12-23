@@ -336,6 +336,15 @@ Every one of them is opened through **`ContextMenuTarget`** (`hollow_menu.dart`)
 
 `markServerRead` lives in `lib/src/ui/shell/server_context_menus.dart` so the strip menus can use the same definition. The shared name prompt is `promptForName` in `components/hollow_dialog.dart` (autofocus, Enter submits, `onSubmit` runs inside the dialog with the error on the field, `validator`, `maxLength`, `allowEmpty`).
 
+### Whose layout an edit writes
+A layout op replaces the whole layout for every member, and Rust cannot tell a wrong one from a right one, so the menus must edit the server they were opened on:
+- The menus take the caller's `ref`, and the two list providers resolve in ITS scope. A sidebar for a server that is not the selected one goes inside `ForeignServerSettingsScope`.
+- `ChannelLayoutNotifier.mutate` refuses a write whose loaded list or layout is another server's, or not read yet; the dialog stays open and says so.
+- A category's index is its place in the effective layout over ALL channels (`shownLayout(base, allChannels, shown)`; `ChannelSidebar.allChannels`), because that is what `mutate` edits. Counting only the listed rows made staff who cannot see one channel edit the wrong category.
+- Tests: `test/widget/split_view_server_test.dart` (the real shell, two servers), `test/channel_layout_mutation_test.dart`.
+
+**What 0.10.1 to 0.15.2 did.** A category created, renamed or deleted, or "Create channel here", in the right pane wrote the LEFT server's layout (or, with a direct message on the left, the category names of the server open before it) into the right server. Its members then hold the other server's category names, order and channel ids (each starts with the first 8 characters of that server's id), never its channel names or posts. (By reading: from 0.4.0 to 0.11.1 "Save" in the settings dialog the right pane opened did a smaller version: it kept the right server's categories, dropped its channels from them and added the left server's channel ids.) On screen they see those categories empty, with every channel of their own under the last one, sorted by name. By hand: delete or rename the foreign categories, make the old ones again and drag the channels back (the sidebar menus or Server settings, Channels); a server template exported earlier brings names and order back (Overview, Import template), but it also DELETES channels made since the export and puts back its name, icon and description. No screen shows an earlier layout. The old op stays in the members' databases (`crdt_ops`): folded but outranked until the owner's device writes a checkpoint, stored unapplied (dormant) until the next one, then deleted (a person's own ops stay 30 days longer on their own devices). A checkpoint comes at the earliest an hour after the last one, once anything but pins and lock moves has changed (`cadence_op`), and never while no owner device is on, so there is no fixed date. Nothing in the app reads the old op back: the lost-device review can put a layout back, but only one written by a device its member marked lost.
+
 Management rows appear only with `Permission.manageChannels`; Rust re-checks every op regardless. Layout edits go through `ChannelLayoutNotifier.mutate` -- never a direct `updateChannelLayout` (see `providers_server.md`). "Set access for all channels" shares `runCategoryBulkAccess` with the settings editor, so the two cannot disagree about what a category contains.
 
 Deleting a category removes only the header; its channels survive and become uncategorised.
@@ -354,9 +363,9 @@ When `dockMode` is `true`:
 - **Width:** 200px (narrower than the primary 240px).
 - **dockMode:** `true`.
 - **showUserBar:** `false`.
-- **Channel loading:** Independently loads channels from FFI via `crdt_api.getServerChannels()` and `crdt_api.getChannelLayout()`, not from the global `channelListProvider`. Caches the loaded server ID in `_loadedServerId` to avoid redundant FFI calls.
+- **Channel loading:** it sits in a `ForeignServerSettingsScope` (`server_settings_place.dart`), which overrides `channelListProvider` and `channelLayoutProvider` with copies loaded for the right server and reloads both on every change to it. The sidebar AND its menus read those two, so an edit is always built on the right server's own list.
 - **Channel selection:** Calls `splitViewProvider.notifier.setRightChannel(channelId)` instead of the global `selectedChannelProvider`.
-- **Settings:** Opens settings via `_showServerSettingsDialog()` dialog (not the panel toggle used in non-split mode).
+- **Settings:** `openServerSettings(ref.read, serverId)`, the settings place over both panes, in a scope of its own for that server (`ui_server_settings`).
 - **Home mode props:** All zeroed out (`peers: const {}`, `chatHistory: const {}`, etc.) since the right pane is server-only.
 - **Permission check:** Same `myPermissionsProvider` + `Permission.manageChannels` check as the primary sidebar.
 - Hides entirely when no server is selected (`selectedServerId == null` returns `SizedBox.shrink()`).

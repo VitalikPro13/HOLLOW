@@ -18,8 +18,8 @@ Comprehensive reference of every known non-obvious coupling, critical rule, and 
 1. Prefetch channels and layout via static methods (async, before touching state): `ChannelListNotifier.fetchChannels(serverId)` and `ChannelLayoutNotifier.fetchLayout(serverId)`.
 2. Batch write all four providers synchronously in one frame:
    ```dart
-   ref.read(channelListProvider.notifier).setChannels(channels);
-   ref.read(channelLayoutProvider.notifier).setLayout(layout);
+   ref.read(channelListProvider.notifier).setChannels(channels, serverId: serverId);
+   ref.read(channelLayoutProvider.notifier).setLayout(layout, serverId: serverId);
    ref.read(selectedServerProvider.notifier).state = serverId;
    ref.read(selectedChannelProvider.notifier).state = channelId;
    ```

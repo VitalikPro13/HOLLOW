@@ -1018,7 +1018,7 @@ void main() {
       if (f is! File || !f.path.endsWith('.dart')) continue;
       final lines = f.readAsStringSync().replaceAll('\r\n', '\n').split('\n');
       for (var i = 0; i < lines.length; i++) {
-        if (!lines[i].contains('markChannelSeen(')) continue;
+        if (!lines[i].contains(RegExp(r'markChannelSeen(Latest)?\('))) continue;
         final near = lines
             .sublist(max(0, i - 4), min(lines.length, i + 7))
             .join('\n');

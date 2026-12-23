@@ -479,31 +479,35 @@ class VcCallStageSource extends CallStageSource {
       deafened: audio.isDeafened,
       speaking: vcSpeakingProvider.select((s) => s.contains(device)),
       link: vcLinkHealthProvider.select((m) => m[device]),
-      onMenu: (menuContext, anchor) => showHollowMenu(
-        context: menuContext,
-        anchor: anchor,
-        // menuRef watches, `ref` acts: rows run after the menu is gone.
-        builder: (_, menuRef) => [
-          if (cameraOn) ...[
-            HollowMenuItem(
-              icon: LucideIcons.scanEye,
-              label: 'Focus',
-              onTap: () => focusOn(CallSourceId.camera(device)),
+      onMenu: (menuContext, anchor) {
+        final openChannel = openChannelAt(menuContext, ref);
+        showHollowMenu(
+          context: menuContext,
+          anchor: anchor,
+          // menuRef watches, `ref` acts: rows run after the menu is gone.
+          builder: (_, menuRef) => [
+            if (cameraOn) ...[
+              HollowMenuItem(
+                icon: LucideIcons.scanEye,
+                label: 'Focus',
+                onTap: () => focusOn(CallSourceId.camera(device)),
+              ),
+              const HollowMenuDivider(),
+            ],
+            ...userMenuEntries(
+              context: menuContext,
+              menuRef: menuRef,
+              ref: ref,
+              peerId: master,
+              anchor: anchor,
+              serverId: isConference ? null : serverId,
+              surface: UserMenuSurface.voice,
+              routablePeerId: device,
+              openChannel: openChannel,
             ),
-            const HollowMenuDivider(),
           ],
-          ...userMenuEntries(
-            context: menuContext,
-            menuRef: menuRef,
-            ref: ref,
-            peerId: master,
-            anchor: anchor,
-            serverId: isConference ? null : serverId,
-            surface: UserMenuSurface.voice,
-            routablePeerId: device,
-          ),
-        ],
-      ),
+        );
+      },
     );
   }
 

@@ -31,10 +31,11 @@ released on 2026-12-13, and 0.15.2 (2026-12-14 to 2026-12-17).
 
 ### Headline numbers
 
-This edition reports 279 advisories, numbered between HOL-SEC-001 and HOL-SEC-314. Each
+This edition reports 280 advisories, numbered between HOL-SEC-001 and HOL-SEC-317. Each
 one was in a version of Hollow that people could install, or in the official relay while
-it ran the flawed code. The numbers 166 to 169 were never used, 298, 299 and 311 to 313 are
-reserved, and 26 numbers went to flaws the reviews caught before a release (see section 3.10).
+it ran the flawed code. The numbers 166 to 169 were never used, 298, 299, 311 to 313,
+315 and 316 are reserved, and 26 numbers went to flaws the reviews caught before a release
+(see section 3.10).
 Every advisory reported here is fixed. What a fix did not remove is recorded as a residual
 in the finding and, where it is a decision, in the accepted-risk register (section 6).
 
@@ -48,9 +49,9 @@ so the tables below leave them out, and the review records in
 | Critical | 8 |
 | High | 33 |
 | Medium | 108 |
-| Low | 126 |
+| Low | 127 |
 | Info | 4 |
-| Total | 279 |
+| Total | 280 |
 
 Every advisory also has a class, so that the totals do not read as if every bug were a
 break of confidentiality:
@@ -67,9 +68,9 @@ break of confidentiality:
 | Critical | 7 | 1 | 0 | 0 | 8 |
 | High | 27 | 6 | 0 | 0 | 33 |
 | Medium | 56 | 37 | 14 | 1 | 108 |
-| Low | 71 | 37 | 17 | 1 | 126 |
+| Low | 72 | 37 | 17 | 1 | 127 |
 | Info | 2 | 0 | 2 | 0 | 4 |
-| Total | 163 | 81 | 33 | 2 | 279 |
+| Total | 164 | 81 | 33 | 2 | 280 |
 
 Where the fixes shipped:
 
@@ -86,8 +87,8 @@ Where the fixes shipped:
 | 0.15.0 (with relay 0.15.0; HOL-SEC-256 and 257 went with features 0.14.4 removed) | 37 | 0 | 0 | 13 | 23 | 1 |
 | 0.15.1 | 3 | 0 | 0 | 0 | 3 | 0 |
 | 0.15.2 | 5 | 0 | 0 | 3 | 2 | 0 |
-| 0.15.3 | 1 | 0 | 0 | 0 | 1 | 0 |
-| Total | 279 | 8 | 33 | 108 | 126 | 4 |
+| 0.15.3 | 2 | 0 | 0 | 0 | 2 | 0 |
+| Total | 280 | 8 | 33 | 108 | 127 | 4 |
 
 ### Verdict
 
@@ -179,9 +180,10 @@ computer, saving a file from a server's vault could open its dialog over the app
 them, and the stream overlay showed such nicknames to the stream's audience
 (HOL-SEC-293).
 
-0.15.3 adds one advisory, Low and class C. Staff who turned an access label cosmetic opened
-the channels behind it to every member, while the app said the label opens none
-(HOL-SEC-314).
+0.15.3 adds two advisories, both Low and class C. Staff who turned an access label cosmetic
+opened the channels behind it to every member, while the app said the label opens none
+(HOL-SEC-314). In split view, editing the categories of the server on the right sent its
+members the category names and channel ids of the server on the left (HOL-SEC-317).
 
 We believe Hollow 0.15.2 keeps the promises in `audit/claims.md` as far as
 tests can show, with the residuals listed per finding and in section 6. This belief rests
@@ -209,10 +211,12 @@ on an internal review, and the limits below are real.
 
 ### What changed since the 0.15.2 edition
 
-- **One new advisory**, HOL-SEC-314, Low and fixed in 0.15.3. The work on opt-in channels
-  found it. It sits in sections 4 and 5, and the totals above count it.
-- **Requirements.** R-CH-29 is new: a channel opens to every member only when staff were
-  told so.
+- **Two new advisories**, HOL-SEC-314 and 317, both Low and fixed in 0.15.3. The work on
+  opt-in channels found the first, and a review of the NSFW channel screens found the
+  second. They sit in sections 4 and 5, and the totals above count them.
+- **Requirements.** R-CH-29 and R-CH-31 are new: a channel opens to every member only when
+  staff were told so, and an edit of a server's channel list is built only on that
+  server's own list.
 
 ### What changed since the 0.15.1 edition
 
@@ -334,10 +338,11 @@ on an internal review, and the limits below are real.
 
 ### Published advisories
 
-These 279 findings were in a version of Hollow that people could install, or in the official relay while it ran the flawed code. Each one is an advisory, because anyone on an affected version was exposed until they updated. A flaw in the official relay counts as an advisory even when no released client used the feature it sits in, because the relay ran the flawed code. They are listed newest first, by the release that fixed them. The "Affected releases" column gives the released versions that had the flaw, as in the finding's file and its section 5 entry.
+These 280 findings were in a version of Hollow that people could install, or in the official relay while it ran the flawed code. Each one is an advisory, because anyone on an affected version was exposed until they updated. A flaw in the official relay counts as an advisory even when no released client used the feature it sits in, because the relay ran the flawed code. They are listed newest first, by the release that fixed them. The "Affected releases" column gives the released versions that had the flaw, as in the finding's file and its section 5 entry.
 
 | ID | Title | Severity | Affected releases | Fixed in |
 |-------------|--------------------------------|--------|----------------------|--------|
+| HOL-SEC-317 | In split view, editing one server's channel list sent it another server's category names | Low | desktop, 0.3.1 to 0.15.2 | 0.15.3 |
 | HOL-SEC-314 | Making an access label cosmetic opened its channels, and the app said it opened none | Low | 0.9.4 to 0.15.2 | 0.15.3 |
 | HOL-SEC-297 | On a computer, a file saved from a server's vault could open its save dialog over the app lock | Low | desktop, 0.12.0 to 0.15.1 | 0.15.2 |
 | HOL-SEC-296 | On Windows and Linux a connected peer could corrupt memory by opening data channels or streams | Medium | Windows and Linux, 0.4.0 to 0.15.1 | 0.15.2 |
@@ -863,8 +868,8 @@ counter hands out the lowest free number, so new findings fill the free numbers 
 The findings of 0.14.4 took HOL-SEC-233 to 239 and 270 to 278. Those of 0.15.0 took 279 to
 289, and 0.15.0 also ships 310 and every number reserved at 0.14.4 (209, 210, 240 to 243,
 245 to 247, 250 to 266 and 300). Those of 0.15.1 took 290 to 292, those of
-0.15.2 took 293 to 297 and that of 0.15.3 took 314, all nine flaws in released code. At this
-edition 298, 299 and 311 to 313 are reserved. A number taken by a finding
+0.15.2 took 293 to 297 and those of 0.15.3 took 314 and 317, all ten flaws in released code.
+At this edition 298, 299, 311 to 313, 315 and 316 are reserved. A number taken by a finding
 whose fix has not shipped is listed as reserved, with no detail. Its finding is added to
 this report, and its file published, with the release that fixes it.
 
@@ -896,7 +901,7 @@ this folder is written so that outside reviewers can start from it.
 
 ## 4. Findings table
 
-The table lists every number from HOL-SEC-001 to HOL-SEC-314 in order. Status is Fixed for
+The table lists every number from HOL-SEC-001 to HOL-SEC-317 in order. Status is Fixed for
 every finding reported here; a number whose fix has not shipped reads Reserved and carries
 no detail, and numbers never handed out read Not used, or Not used yet where a future
 finding may take them (section 3.10). The 26 numbers given to flaws caught before a
@@ -1216,7 +1221,9 @@ the client release.
 | HOL-SEC-309 | Samsung's `sefd` box kept the capture time and country code | Low | P | Fixed | 0.14.3 (5126de3e) |
 | HOL-SEC-310 | A HEIF image sequence's item list was freed and its Exif left behind | Info | P | Fixed | 0.15.0 (c55908c1) |
 | HOL-SEC-311 to 313 | Reserved | | | | |
-| HOL-SEC-314 | Making an access label cosmetic opened its channels, and the app said it opened none | Low | C | Fixed | 0.15.3 |
+| HOL-SEC-314 | Making an access label cosmetic opened its channels, and the app said it opened none | Low | C | Fixed | 0.15.3 (34c18fb5) |
+| HOL-SEC-315 to 316 | Reserved | | | | |
+| HOL-SEC-317 | In split view, editing one server's channel list sent it another server's category names | Low | C | Fixed | 0.15.3 |
 
 ## 5. Findings
 
@@ -4872,6 +4879,20 @@ One section per finding, condensed from its file in `reports/shipped/security/au
 
 **Test.** Harness `optin_an_access_label_made_cosmetic_opens_its_channels_to_any_member`; widget `optin_channels_test` ("Access to Cosmetic names its channels and waits for a yes" on desktop and phone, "a flip saves nothing while its channels cannot be read", "a label that became Access under the editor saves nothing yet", "a label deleted under the editor is not written back").
 
+### HOL-SEC-317: In split view, editing one server's channel list sent it another server's category names
+
+**Severity:** Low (Impact L, Exploitability L). **Class:** C. **Fixed in:** 0.15.3. **Affected:** desktop, 0.3.1 to 0.15.2. Category names crossed from 0.10.1; before that only channel ids did, through the settings of the server on the right.
+
+**Impact.** Members of one server could read another server's category names, their order and the ids of its channels, and their own server lost its categories and channel order. It took a person who manages channels in the first server and is in the second, editing in split view. Nobody else could cause it.
+
+**Description.** The app kept one loaded channel list and one loaded layout, and both belonged to the server on the left. The menus in the right pane edited that layout and signed the result as the right server's own, so every member of the right server received it. Channel names, messages, member lists and keys never crossed.
+
+**Fix.** The right pane has its own list and layout, read for the server it shows. The write refuses unless both belong to the server it writes to, and the person is told.
+
+**Residual.** The app can't bring an overwritten layout back: someone who manages channels makes the categories again and drags the channels into place. What crossed stays in members' databases until the owner's device has written two more checkpoints. Someone on an older version can still write the wrong layout.
+
+**Test.** `split_view_server_test` (renaming, creating and deleting a category on the right, "Create channel here", an unread list or layout, a channel the editor cannot see); `channel_layout_mutation_test` (a write with either half missing or another server's is refused).
+
 ## 6. Accepted risks and open items
 
 ### 6.1 Accepted risks
@@ -5315,7 +5336,9 @@ step, or a residual already stated in a finding or an accepted risk.
   nickname until they are edited or deleted (HOL-SEC-293).
 - **From 0.15.3.** A channel opened by turning its access label cosmetic before the update
   stays open until staff take the label off, and staff on an older app still make that
-  change with no question asked (HOL-SEC-314).
+  change with no question asked (HOL-SEC-314). Someone on an older app can still write one
+  server's channel list into another from split view, and a list overwritten that way is
+  put right by hand (HOL-SEC-317).
 - **Assurance.** An external audit, a formal model of at least one protocol, and property
   tests for the Dart link parsers.
 
@@ -6115,6 +6138,7 @@ the full suites.
 | Work | Examined | Found | Source |
 |---|---|---|---|
 | Opt-in channels | Who may open a channel to every member, and what the app says first | HOL-SEC-314 | R-CH-29 |
+| Split view | Whose channel list an edit in the right pane reads and writes | HOL-SEC-317 | R-CH-31 |
 
 #### Exit criteria against the record
 

@@ -15,7 +15,7 @@ Attacker:    any member of the server
 Found:       2026-12-22 (work on opt-in channels, #137)
 Affected:    0.9.4 to 0.15.2: the editor saved the change without a question. From 0.12.0
              it also said the label opens no channels
-Fix commit:  filled in when the fix is committed
+Fix commit:  34c18fb5 (0.15.3)
 Disclosure:  published with 0.15.3
 ```
 

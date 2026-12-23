@@ -119,6 +119,10 @@ class ChannelSidebar extends StatelessWidget {
 
   final ServerInfo? selectedServer;
   final Map<String, ChannelInfo> channels;
+
+  /// Every channel of the server, [channels] being what it lists: the layout is
+  /// edited by its place among all of them. Null = the same.
+  final Map<String, ChannelInfo>? allChannels;
   final String? selectedChannelId;
   final ValueChanged<String> onChannelSelected;
   final VoidCallback onCreateChannel;
@@ -154,6 +158,7 @@ class ChannelSidebar extends StatelessWidget {
     required this.formatTime,
     this.selectedServer,
     this.channels = const {},
+    this.allChannels,
     this.selectedChannelId,
     this.onChannelSelected = _noop,
     this.onCreateChannel = _noopVoid,
@@ -213,6 +218,7 @@ class ChannelSidebar extends StatelessWidget {
                             hollow: hollow,
                             serverId: selectedServer!.serverId,
                             channels: channels,
+                            allChannels: allChannels ?? channels,
                             selectedChannelId: selectedChannelId,
                             onChannelSelected: onChannelSelected,
                             onCreateChannel: onCreateChannel,
@@ -462,6 +468,7 @@ class _ServerContent extends StatefulWidget {
   final HollowTheme hollow;
   final String serverId;
   final Map<String, ChannelInfo> channels;
+  final Map<String, ChannelInfo> allChannels;
   final String? selectedChannelId;
   final ValueChanged<String> onChannelSelected;
   final VoidCallback onCreateChannel;
@@ -474,6 +481,7 @@ class _ServerContent extends StatefulWidget {
     required this.hollow,
     required this.serverId,
     required this.channels,
+    required this.allChannels,
     required this.selectedChannelId,
     required this.onChannelSelected,
     required this.onCreateChannel,
@@ -501,7 +509,8 @@ class _ServerContentState extends State<_ServerContent> {
 
   /// The rows to draw, from the EFFECTIVE layout.
   ///
-  /// Effective, never stored: [effectiveLayoutFrom] is the same normalisation
+  /// Effective over ALL channels, then without the ones not listed here
+  /// ([shownLayout]), and never stored: [effectiveLayoutFrom] is the same normalisation
   /// the context menus and the Channels editor use, so all three agree on what
   /// a category contains AND on what index it has. Rendering the stored layout
   /// strands appended channels outside the category they are drawn under, and
@@ -510,11 +519,10 @@ class _ServerContentState extends State<_ServerContent> {
   List<Widget> _buildLayoutItems() {
     final w = widget;
     final widgets = <Widget>[];
-    final layout = effectiveLayoutFrom(_getParsedLayout(), w.channels);
+    final layout = shownLayout(_getParsedLayout(), w.allChannels, w.channels);
 
     int? currentCategory;
-    for (var index = 0; index < layout.length; index++) {
-      final item = layout[index];
+    for (final (:index, :item) in layout) {
       switch (item) {
         case CategoryItem(:final name):
           currentCategory = index;

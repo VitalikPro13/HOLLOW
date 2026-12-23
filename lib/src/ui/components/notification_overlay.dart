@@ -181,9 +181,11 @@ class _NotificationCardWidgetState
       setShellTab(ref.read, null);
       ref.read(selectedPeerProvider.notifier).state = null;
       ref.read(serverSettingsOpenProvider.notifier).state = false;
-      ref.read(channelListProvider.notifier).setChannels(channels);
+      ref
+          .read(channelListProvider.notifier)
+          .setChannels(channels, serverId: card.serverId!);
       ref.read(channelLayoutProvider.notifier)
-          .setLayout(layout, serverId: card.serverId);
+          .setLayout(layout, serverId: card.serverId!);
       ref.read(selectedChannelProvider.notifier).state = card.channelId;
       ref.read(selectedServerProvider.notifier).state = card.serverId;
 

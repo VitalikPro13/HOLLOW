@@ -207,7 +207,9 @@ class _ChannelActionsSheetState extends ConsumerState<_ChannelActionsSheet> {
         .latestIdOf(widget.serverId, widget.channel.channelId);
     ref
         .read(unreadProvider.notifier)
-        .markChannelSeen(widget.serverId, widget.channel.channelId, latestId);
+        .markChannelSeenLatest(
+            widget.serverId, widget.channel.channelId, latestId)
+        .catchError((Object _) {});
   }
 
   Future<void> _delete() async {

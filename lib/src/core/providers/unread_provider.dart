@@ -330,6 +330,64 @@ class UnreadNotifier extends Notifier<UnreadState> {
     _pushReadMarker('ch:$serverId:$channelId', latestMessageId);
   }
 
+  /// Marks a channel read up to [shownId], its newest post in memory, or the
+  /// newest one stored when it was never opened here ([markDmSeenLatest]'s twin).
+  ///
+  /// A channel with neither a post in memory nor a count is left alone: a mark
+  /// travels to the person's other devices, one per channel.
+  Future<void> markChannelSeenLatest(
+      String serverId, String channelId, String? shownId) async {
+    final key = '$serverId:$channelId';
+    var latest = shownId;
+    var landed = 0, landedMentions = 0;
+    if (latest == null) {
+      final count = state.channelUnreadCounts[key] ?? 0;
+      final mentions = state.channelMentionCounts[key] ?? 0;
+      if (!state.channelUnreadCounts.containsKey(key) &&
+          !state.channelMentionCounts.containsKey(key)) {
+        return;
+      }
+      final rows = await storage_api.loadChannelMessages(
+          serverId: serverId, channelId: channelId, limit: 1);
+      latest = rows.lastOrNull?.messageId ?? state.channelLatestId[key];
+      // A post that came in during the read is past the mark and stays counted.
+      if (latest != state.channelLatestId[key]) {
+        landed = (state.channelUnreadCounts[key] ?? 0) - count;
+        landedMentions = (state.channelMentionCounts[key] ?? 0) - mentions;
+      }
+    }
+    if (latest != null) {
+      final marked = markChannelSeen(serverId, channelId, latest);
+      if (landed > 0 || landedMentions > 0) {
+        state = state.copyWith(
+          channelUnreadCounts: {
+            ...state.channelUnreadCounts,
+            if (landed > 0) key: landed,
+          },
+          channelMentionCounts: {
+            ...state.channelMentionCounts,
+            if (landedMentions > 0) key: landedMentions,
+          },
+        );
+      }
+      return marked;
+    }
+    // A count that outlived its posts: no mark to move, so only the count goes.
+    state = state.copyWith(
+      channelUnreadCounts: {...state.channelUnreadCounts}..remove(key),
+      channelMentionCounts: {...state.channelMentionCounts}..remove(key),
+    );
+  }
+
+  /// The channels of [serverId] that carry a count.
+  Set<String> countedChannels(String serverId) => {
+        for (final key in [
+          ...state.channelUnreadCounts.keys,
+          ...state.channelMentionCounts.keys,
+        ])
+          if (key.startsWith('$serverId:')) key.substring(serverId.length + 1),
+      };
+
   /// Mark a DM as seen.
   Future<void> markDmSeen(String peerId, String? latestMessageId) async {
     if (latestMessageId == null) return;
