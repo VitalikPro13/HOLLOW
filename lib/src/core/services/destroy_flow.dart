@@ -91,6 +91,7 @@ Future<void> clearTracesOfAGoneIdentity() async {
   await _emptyAppTempDirs();
   // No setting names a pick any more: launches sweep from now on.
   await PickedCopies.markStoredPicksKept().catchError((_) {});
+  await PickedCopies.clearSendMark();
   unawaited(_forgetGoneIdentitySecrets());
 }
 

@@ -375,6 +375,9 @@ pub(crate) struct NodeHealth {
     pub reachable: bool,
     /// The endpoint answers for another key than the one we trusted.
     pub key_changed: bool,
+    /// It answered our last /status with a refusal; no answer, or a proxy's word that the
+    /// node behind it is down (5xx), is none.
+    pub refused: bool,
     /// Local ms of the last change.
     pub at_ms: i64,
 }
@@ -407,6 +410,12 @@ fn note_health(target: &NodeTarget, f: impl FnOnce(&mut NodeHealth)) {
 /// What this client last saw of `target`.
 pub(crate) fn health(target: &NodeTarget) -> Option<NodeHealth> {
     health_book().lock().ok()?.get(&target.book_key()).map(|(h, _)| h.clone())
+}
+
+/// Whether `target` answered and refused us, or answers for another key: asking again changes
+/// nothing by itself. A node that did not answer at all is not that.
+pub(crate) fn turned_away(target: &NodeTarget) -> bool {
+    key_changed(target) || health(target).is_some_and(|h| h.refused)
 }
 
 fn home_book() -> &'static Mutex<HashMap<String, (bool, i64)>> {
@@ -766,6 +775,7 @@ impl HbpClient {
                 note_health(target, |h| {
                     h.answers = false;
                     h.reachable = false;
+                    h.refused = false;
                 });
                 status_failed(&e);
                 return Err(e);
@@ -780,6 +790,7 @@ impl HbpClient {
                 note_health(target, |h| {
                     h.answers = true;
                     h.reachable = true;
+                    h.refused = false;
                     h.accepting = accepting;
                 });
                 Ok(fresh)
@@ -789,13 +800,19 @@ impl HbpClient {
                 Err(HbpError::KeyChanged)
             }
             Err(StatusFault::NotOk(code)) => {
-                note_health(target, |h| h.answers = false);
+                note_health(target, |h| {
+                    h.answers = false;
+                    h.refused = code < 500;
+                });
                 let e = HbpError::Denied { status: code, code: error_code(&reply.body) };
                 status_failed(&e);
                 Err(e)
             }
             Err(_) => {
-                note_health(target, |h| h.answers = false);
+                note_health(target, |h| {
+                    h.answers = false;
+                    h.refused = true;
+                });
                 status_failed(&HbpError::BadStatus);
                 Err(HbpError::BadStatus)
             }

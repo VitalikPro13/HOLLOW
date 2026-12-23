@@ -52,7 +52,7 @@ import 'package:hollow/src/core/providers/storage_placement_provider.dart';
 import 'package:hollow/src/core/services/keep_alive_controller.dart';
 import 'package:hollow/src/core/services/picked_copies.dart';
 import 'package:hollow/src/ui/chat/file_card_status.dart'
-    show kOwnSendFailed, storageNodeSendFailureToast;
+    show kOwnSendFailed, ownSendFailedCaption, storageNodeSendFailureToast;
 import 'package:hollow/src/core/providers/dm_older_progress_provider.dart';
 import 'package:hollow/src/core/providers/sync_progress_provider.dart';
 import 'package:hollow/src/core/providers/storage_provider.dart';
@@ -90,6 +90,7 @@ import 'package:hollow/src/core/message_preview.dart';
 import 'package:hollow/src/core/models/file_attachment.dart';
 import 'package:hollow/src/core/models/pending_join_info.dart';
 import 'package:hollow/src/rust/api/storage.dart' as storage_api;
+import 'package:hollow/src/rust/api/storage_node.dart' as node_api;
 import 'package:hollow/src/rust/api/wipe.dart' as wipe_api;
 import 'package:hollow/src/ui/app.dart' show hollowNavigatorKey;
 import 'package:hollow/src/ui/components/hollow_toast.dart';
@@ -1517,8 +1518,12 @@ class EventStreamNotifier extends Notifier<bool> {
                       ? 'Your friend'
                       : displayNameFor(ref.read(profileProvider), peer)) ??
               (transfers.isNotSent(fileId) ? kOwnSendFailed : null);
+          // The app opened to this: the person has to hear which file.
+          final name = transfers.isRestored(fileId)
+              ? ref.read(fileTransferProvider)[fileId]?.fileName
+              : null;
           if (toast != null) {
-            showEventToast(toast,
+            showEventToast(name == null ? toast : ownSendFailedCaption(name),
                 kind: 'storage_node_send', type: HollowToastType.error);
           }
         }
@@ -1559,6 +1564,8 @@ class EventStreamNotifier extends Notifier<bool> {
           ref
               .read(fileTransferProvider.notifier)
               .onSendPrepared(messageId, sent, total);
+        } else {
+          unawaited(_onPassOver(messageId));
         }
         KeepAliveController.instance.onLargePassEvent(
             messageId: messageId,
@@ -2257,32 +2264,59 @@ class EventStreamNotifier extends Notifier<bool> {
     });
   }
 
-  /// The node started again inside this app. A large send the last one was
-  /// preparing died with it and nothing reports that, so each one either has
-  /// its post by now or was not sent. Nothing is claimed about a chat that
-  /// cannot be read.
+  /// A node started, in a new run or again inside this one, and nothing yet
+  /// says where the large sends before it stand. Those Rust holds a row for go
+  /// on or were not sent, as it says; any other one this run was preparing has
+  /// its post by now, which only Rust can say (a chat's newest page may not
+  /// reach it), or was not sent. Nothing is claimed about what cannot be read.
   Future<void> settleInterruptedSends() async {
     final transfers = ref.read(fileTransferProvider.notifier);
+    final preparing = transfers.preparingSends;
+    final List<node_api.LargeSendFfi> rows;
+    try {
+      rows = await node_api.storageNodeLargeSends();
+    } catch (e) {
+      debugPrint('[HOLLOW] Failed to read the unfinished large sends: $e');
+      return;
+    }
     var lost = false;
-    for (final mid in transfers.preparingSends) {
+    final held = <String>{};
+    final chats = <String>{};
+    for (final row in rows) {
+      final id = row.messageId;
+      held.add(id);
+      chats.add(row.peerId);
+      if (row.failed != null && transfers.isPreparing(id)) {
+        KeepAliveController.instance.onLargeSendFailed(id);
+        lost = true;
+      }
+      PickedCopies.restoreLargeSend(id,
+          path: row.path, peer: row.peerId, failed: row.failed != null);
+      transfers.restoreSend(row);
+    }
+    final posted = <String>{};
+    for (final mid in preparing) {
       final peer = transfers.sendPeerOf(mid);
-      if (peer == null ||
-          !await ref.read(chatProvider.notifier).loadHistory(peer)) {
+      if (held.contains(mid) || peer == null || !transfers.isPreparing(mid)) {
         continue;
       }
-      // The stored card has the file's own id, the one before it the post's.
-      final stored = (ref.read(chatProvider)[peer] ?? const []).any((m) =>
-          m.messageId == mid &&
-          m.fileAttachment != null &&
-          m.fileAttachment!.fileId != mid);
-      if (stored) {
-        transfers.forgetSend(mid);
-        await PickedCopies.largeSendOver(mid);
-      } else {
-        transfers.onFileFailed(mid, 'the node stopped');
-        KeepAliveController.instance.onLargeSendFailed(mid);
-        await PickedCopies.largeSendFailed(mid, peer);
-        lost = true;
+      try {
+        if (await node_api.storageNodeLargeSendStored(messageId: mid)) {
+          posted.add(peer);
+          continue;
+        }
+      } catch (e) {
+        debugPrint('[HOLLOW] Failed to look for the post of $mid: $e');
+        continue;
+      }
+      transfers.onFileFailed(mid, 'the node stopped');
+      KeepAliveController.instance.onLargeSendFailed(mid);
+      await PickedCopies.largeSendFailed(mid, peer);
+      lost = true;
+    }
+    for (final peer in {...chats, ...posted}) {
+      if (posted.contains(peer) || ref.read(chatProvider).containsKey(peer)) {
+        await ref.read(chatProvider.notifier).loadHistory(peer);
       }
     }
     if (lost) {
@@ -2291,10 +2325,32 @@ class EventStreamNotifier extends Notifier<bool> {
     }
   }
 
+  /// Our large send [messageId] has no pass any more. One Rust still holds and
+  /// does not work on waits for the connection. When Rust holds no row, its
+  /// chat is loaded again: the post takes the card's place, or the send was
+  /// ended (its friend removed or blocked, its card deleted) and the card goes.
+  /// A failure is told by its own event.
+  Future<void> _onPassOver(String messageId) async {
+    final transfers = ref.read(fileTransferProvider.notifier);
+    final peer = transfers.sendPeerOf(messageId);
+    if (peer == null || !transfers.isPreparing(messageId)) return;
+    try {
+      final rows = await node_api.storageNodeLargeSends();
+      for (final row in rows) {
+        if (row.messageId != messageId) continue;
+        if (row.failed == null && !row.running) transfers.onSendWaits(messageId);
+        return;
+      }
+      transfers.noteKept(messageId);
+      await ref.read(chatProvider.notifier).loadHistory(peer);
+    } catch (e) {
+      debugPrint('[HOLLOW] Failed to settle an ended large send: $e');
+    }
+  }
+
   /// A post our storage node carries is stored and on its way there: once the
   /// chat shows it, it is no longer being prepared and the picker's plain copy
-  /// behind it goes. A reload on `FileCompleted` can still miss the post, whose
-  /// row is written after that event.
+  /// behind it goes.
   Future<void> _largeSendStored(String fileId) async {
     try {
       final info = await storage_api.getFileMetadata(fileId: fileId);

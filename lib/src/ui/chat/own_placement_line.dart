@@ -50,8 +50,14 @@ class PreparingSendLine extends ConsumerWidget {
       return left.isEmpty ? null : left.reduce(min);
     }));
     if (progress == null) return const SizedBox.shrink();
+    final waiting = ref.watch(fileTransferProvider.select((transfers) =>
+        messageIds.every((id) =>
+            transfers[id]?.preparing == null || transfers[id]!.waiting)));
     return _PlacementStatusLine(
-        OwnPlacementStatus(caption: kOwnSendPreparing, progress: progress),
+        waiting
+            ? const OwnPlacementStatus(caption: kOwnSendWaiting)
+            : OwnPlacementStatus(
+                caption: kOwnSendPreparing, progress: progress),
         progressLabel: 'Prepared');
   }
 }

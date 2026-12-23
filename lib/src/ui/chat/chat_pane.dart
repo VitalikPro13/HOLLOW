@@ -672,7 +672,7 @@ class _ChatPaneState extends ConsumerState<ChatPane>
       },
       send: (item, messageId, text, albumId) async {
         if (item.viaNode && item.picked) {
-          PickedCopies.noteLargeSend(messageId, item.path);
+          await PickedCopies.noteLargeSend(messageId, item.path);
         }
         final read = await ref.read(fileTransferProvider.notifier).sendFile(
               peerId: widget.peerId,

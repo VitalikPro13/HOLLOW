@@ -331,6 +331,8 @@ mod dm_holes;
 pub(crate) use dm_holes::DmHole;
 mod dm_pane_page;
 mod keep_window;
+mod large_sends;
+pub(crate) use large_sends::{LargeSendRow, SourceStamp};
 mod placements;
 pub(crate) use placements::{NewPlacement, PlacementRow, PlacementSet};
 pub(crate) use keep_window::{peer_now, window_bound, KEEP_GRACE_MS};
@@ -1067,11 +1069,14 @@ fn note_share_path(conn: &Connection, path: &str, partial: bool) -> Result<(), S
 }
 
 /// The files our own node still needs from this device (S7, F6): for a node-only post their
-/// bytes are the only copy anywhere.
+/// bytes are the only copy anywhere, and a large send still being prepared from one of our
+/// own files reads it again after a restart.
 macro_rules! copying_ids {
     () => {
         "SELECT file_id FROM blob_placements WHERE device IS NOT NULL
-    AND kind = 'place' AND state IN ('queued', 'uploading', 'waiting')"
+    AND kind = 'place' AND state IN ('queued', 'uploading', 'waiting')
+    UNION SELECT src.file_id FROM files src JOIN large_sends l ON l.root = 'data' AND l.failed IS NULL
+    AND substr(src.disk_path, -length(l.path)) = l.path"
     };
 }
 
@@ -2013,7 +2018,7 @@ impl MessageStore {
 
     /// All schema DDL and idempotent data migrations. Runs once per process per DB
     /// path, gated in `open()`.
-    fn init_schema(conn: &Connection) -> Result<(), String> {
+    pub(crate) fn init_schema(conn: &Connection) -> Result<(), String> {
         ddl(conn, "messages table",
             "CREATE TABLE IF NOT EXISTS messages (
                 id        INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -2468,6 +2473,7 @@ impl MessageStore {
         migrate(conn, "DROP TRIGGER IF EXISTS held_ref_dies_with_row;");
         migrate(conn, "DROP TRIGGER IF EXISTS held_ref_dies_on_expiry;");
         placements::migrate_columns(conn)?;
+        large_sends::create_table(conn)?;
 
         // updated_at tracks the last edit or delete, so sync queries catch changes to old
         // messages they would otherwise miss.
@@ -6400,9 +6406,10 @@ impl MessageStore {
         Ok(count as u32)
     }
 
-    /// Delete DM messages older than `before_timestamp` for a specific peer.
-    /// Returns the number of deleted rows.
+    /// Delete DM messages older than `before_timestamp` for a specific peer, large sends
+    /// still being prepared among them. Returns the number of deleted rows.
     pub fn prune_dm_messages_before(&self, peer_id: &str, before_timestamp: i64) -> Result<u32, String> {
+        self.large_sends_end_with(peer_id, Some(before_timestamp))?;
         in_write_tx(&self.conn, |conn| {
             // A ref dies with the row that pinned it, for good: with the row gone, the no-row
             // branch of `set_file_blob` would otherwise take a replayed author header's key back.
@@ -7020,7 +7027,8 @@ impl MessageStore {
 
     /// Remove everything that belongs to one device or to nobody's disk from a copy of
     /// the database leaving this device (a backup, a link snapshot): the Olm account,
-    /// sessions and read marks, the replay guard's nonces, the MLS identity and groups, a
+    /// sessions and read marks, the replay guard's nonces, the MLS identity and groups,
+    /// large sends still being prepared (another device would send them again), a
     /// 0.11 stored recovery phrase, and the image
     /// verdicts (only this install's own decodes may vouch for bytes, AR-28), and the
     /// floors of history this device cleared (a new device syncs it whole). Deleted
@@ -7065,6 +7073,7 @@ impl MessageStore {
                  DELETE FROM mls_identity;
                  DELETE FROM mls_storage;
                  DELETE FROM channel_posts_read;
+                 DELETE FROM large_sends;
                  DELETE FROM app_settings WHERE key = 'recovery_mnemonic';
                  DELETE FROM app_settings WHERE key IN ('media_budget_mb', 'media_budget_migrated');
                  UPDATE files SET viewed_at = NULL, evicted_at = NULL WHERE viewed_at IS NOT NULL OR evicted_at IS NOT NULL;
@@ -7099,7 +7108,7 @@ impl MessageStore {
     /// What a phrase restore drops before it mints a new device beside this database
     /// (HOL-SEC-217): everything [`Self::scrub_device_secrets`] drops that is the old
     /// DEVICE's (Olm account and sessions, nonces, MLS identity and groups, its owed
-    /// settlings, restores and marks), never the history, floors or clears, which belong
+    /// settlings, restores and marks, its unfinished large sends), never the history, floors or clears, which belong
     /// to this database on this machine.
     pub fn forget_device_secrets(&self) -> Result<(), String> {
         self.conn
@@ -7113,6 +7122,7 @@ impl MessageStore {
                  DELETE FROM mls_identity;
                  DELETE FROM mls_storage;
                  DELETE FROM channel_posts_read;
+                 DELETE FROM large_sends;
                  DELETE FROM app_settings WHERE key = 'recovery_mnemonic';
                  DELETE FROM app_settings WHERE key >= 'retire_held:' AND key < 'retire_held;';
                  DELETE FROM app_settings WHERE key >= 'settle_owed:' AND key < 'settle_owed;';
@@ -9303,12 +9313,13 @@ impl MessageStore {
             .map_err(|e| format!("Failed to retire card thumb: {e}"))
     }
 
-    /// Remove a friend entry entirely.
+    /// Remove a friend entry entirely, and end every large send to them.
     pub fn remove_friend(&self, peer_id: &str) -> Result<(), String> {
         self.conn
             .execute("DELETE FROM friends WHERE peer_id = ?1", params![peer_id])
             .map_err(|e| format!("Failed to remove friend: {e}"))?;
-        fetch_kept::purge(&self.conn, KeptPool::Dm, Some(peer_id))
+        let ended = self.large_sends_end_with(peer_id, None);
+        fetch_kept::purge(&self.conn, KeptPool::Dm, Some(peer_id)).and(ended)
     }
 
     /// Re-key a friend row from a DEVICE id to its MASTER id once the mapping is known.
@@ -9564,7 +9575,7 @@ impl MessageStore {
 
     // ── Blocked peers (local block list, MASTER-keyed) ───────────
 
-    /// Block `master_peer_id` now. The stamp outranks any lifting we hold, even one a
+    /// Block `master_peer_id` now, ending every large send to them. The stamp outranks any lifting we hold, even one a
     /// sibling with a clock ahead of ours stamped, or our devices would share the
     /// lifting as the newer word and undo this block.
     pub fn block_peer(&self, master_peer_id: &str) -> Result<(), String> {
@@ -9580,7 +9591,7 @@ impl MessageStore {
                 params![master_peer_id, now],
             )
             .map_err(|e| format!("Failed to block peer: {e}"))?;
-        Ok(())
+        self.large_sends_end_with(master_peer_id, None)
     }
 
     /// Block `master_peer_id` as of `at`, as one of our own devices did; an existing
@@ -9593,7 +9604,7 @@ impl MessageStore {
                 params![master_peer_id, at],
             )
             .map_err(|e| format!("Failed to block peer: {e}"))?;
-        Ok(())
+        self.large_sends_end_with(master_peer_id, None)
     }
 
     /// Lift a block, remembering when: our other devices must not bring an older block

@@ -9,6 +9,7 @@ pub(crate) mod blob_pace;
 pub(crate) mod blob_place;
 #[cfg(all(test, unix))]
 pub(crate) mod blobd_fixture;
+pub(crate) mod large_resume;
 pub(crate) mod large_send;
 pub(crate) mod blob_stream;
 pub(crate) mod disk_space;

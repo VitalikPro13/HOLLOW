@@ -6,7 +6,9 @@ import 'package:hollow/src/core/age_gate.dart';
 import 'package:hollow/src/rust/api/network.dart' as network_api;
 import 'package:hollow/src/rust/api/storage.dart' as storage_api;
 import 'package:hollow/src/core/providers/blocked_users_provider.dart';
+import 'package:hollow/src/core/providers/chat_provider.dart';
 import 'package:hollow/src/core/providers/device_link_provider.dart';
+import 'package:hollow/src/core/providers/file_transfer_provider.dart';
 import 'package:hollow/src/core/providers/notification_provider.dart';
 import 'package:hollow/src/core/providers/identity_provider.dart';
 import 'package:hollow/src/core/providers/unread_marker_provider.dart';
@@ -332,6 +334,13 @@ class UnreadNotifier extends Notifier<UnreadState> {
 
   /// Mark a DM as seen.
   Future<void> markDmSeen(String peerId, String? latestMessageId) async {
+    // A file of ours not sent yet can be the newest row on screen. It is no
+    // post: our other devices drop its id, and the next start finds no such
+    // message to count from.
+    if (latestMessageId != null &&
+        ref.read(fileTransferProvider.notifier).hasNoPost(latestMessageId)) {
+      latestMessageId = ref.read(chatProvider.notifier).newestPostOf(peerId);
+    }
     if (latestMessageId == null) return;
     // See markChannelSeen: the entry pointer is captured before it moves.
     ref.read(unreadMarkerProvider.notifier)

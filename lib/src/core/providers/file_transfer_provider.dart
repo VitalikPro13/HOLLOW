@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -7,9 +8,11 @@ import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/hollow_data_dir.dart';
 import 'package:hollow/src/rust/api/crdt.dart' as crdt_api;
 import 'package:hollow/src/rust/api/network.dart' as network_api;
+import 'package:hollow/src/rust/api/storage_node.dart' as node_api;
 import 'package:path/path.dart' as p;
 
 import '../services/at_rest.dart';
+import '../services/picked_copies.dart';
 import '../services/video_thumbnail_service.dart';
 import 'channel_provider.dart';
 import 'settings_provider.dart' show isGenuineVoiceNote;
@@ -139,6 +142,10 @@ class FileTransferState {
   /// the message id; the stored file's own row never has it.
   final double? preparing;
 
+  /// A large send nothing works on now: it waits for the connection or, left
+  /// by an earlier run, for its turn.
+  final bool waiting;
+
   /// Our own large send through our storage node, keyed as [preparing] is.
   final bool viaNode;
 
@@ -165,6 +172,7 @@ class FileTransferState {
     this.declined = false,
     this.availability,
     this.preparing,
+    this.waiting = false,
     this.viaNode = false,
   });
 
@@ -186,6 +194,7 @@ class FileTransferState {
     FileAvailabilityState? availability,
     bool clearAvailability = false,
     double? preparing,
+    bool? waiting,
   }) {
     return FileTransferState(
       fileId: fileId,
@@ -209,6 +218,7 @@ class FileTransferState {
           ? null
           : (availability ?? this.availability),
       preparing: preparing ?? this.preparing,
+      waiting: waiting ?? this.waiting,
       viaNode: viaNode,
     );
   }
@@ -264,6 +274,12 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
     try {
       size = await File(filePath).length();
     } catch (_) {}
+    // After the last wait before this send has a state: until then deleting its
+    // card calls it off.
+    if (_calledOff.remove(messageId)) {
+      await PickedCopies.largeSendOver(messageId);
+      return true;
+    }
     if (size != null && fileTooLargeToSend(size) && !(viaNode && peerId != null)) {
       throw FriendlyException(fileTooLargeNotice(fileName));
     }
@@ -280,6 +296,7 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
       preparing: large ? 0 : null,
       viaNode: large,
     );
+    _queued.remove(messageId);
     state = updated;
 
     final ext = p.extension(filePath).toLowerCase().replaceFirst('.', '');
@@ -305,8 +322,13 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
     // Pre-extract a thumbnail for ALL video files so the FileHeader can carry the
     // SOURCE pixel dimensions and receivers size the bubble without their own
     // probe. The vault path reuses the same result to avoid a second extraction.
+    //
+    // Rust keeps a large send before anything opens its file, so a kill during the
+    // cut loses nothing; its pass asks for the preview ([onSendPrepared]).
     VideoThumbnailResult? videoThumb;
-    if (isVideo) {
+    if (large) {
+      if (isVideo) _previews[messageId] = filePath;
+    } else if (isVideo) {
       videoThumb = await VideoThumbnailService.extractVideoThumbnail(
         videoPath: filePath,
       );
@@ -572,12 +594,135 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
 
   /// Rust read more of the large file the send [messageId] prepares.
   void onSendPrepared(String messageId, BigInt sent, BigInt total) {
+    final movie = _previews.remove(messageId);
+    if (movie != null) unawaited(_cutPreview(messageId, movie));
     final current = state[messageId];
-    if (current?.preparing == null || total <= BigInt.zero) return;
+    if (current?.preparing == null) return;
+    _kept.add(messageId);
+    if (total <= BigInt.zero) return;
     state = {
       ...state,
       messageId:
-          current!.copyWith(preparing: (sent / total).clamp(0.0, 1.0)),
+          current!.copyWith(
+              preparing: (sent / total).clamp(0.0, 1.0), waiting: false),
+    };
+  }
+
+  /// The movies whose large sends have no preview yet, by message id. Each is
+  /// cut only once its pass runs: Rust counts passes, so a movie whose frame
+  /// takes the app down is not opened at every start.
+  final Map<String, String> _previews = {};
+
+  /// Those cut in this run, whose rows may still say none came; true once the
+  /// cut is through and did not take the app down.
+  final Map<String, bool> _cut = {};
+
+  /// Whether the card [fileId] may cut a frame of its movie by itself. A large
+  /// send's movie is opened first in a pass Rust counts, or one bad frame would
+  /// take the app down each time its chat opens.
+  bool mayCutForCard(String fileId) =>
+      state[fileId]?.viaNode != true || _cut[fileId] == true;
+
+  Future<void> _cutPreview(String messageId, String path) async {
+    _cut[messageId] = false;
+    final still =
+        await VideoThumbnailService.extractVideoThumbnail(videoPath: path);
+    _cut[messageId] = true;
+    try {
+      await node_api.storageNodeLargeSendPreview(
+        messageId: messageId,
+        width: still?.sourceWidth,
+        height: still?.sourceHeight,
+        poster: still?.posterBytes,
+      );
+    } catch (e) {
+      debugPrint('[HOLLOW] Failed to hand over a large send preview: $e');
+    }
+  }
+
+  /// Files with a card whose send was not asked for here yet: a later one of an
+  /// album waits for the ones before it.
+  final Set<String> _queued = {};
+
+  /// Those called off while they waited.
+  final Set<String> _calledOff = {};
+
+  /// Notes that the file [messageId] has its card and waits for its turn.
+  void queueSend(String messageId) => _queued.add(messageId);
+
+  /// Keeps the file [messageId] from going out while it waits for its turn.
+  /// False for any other: Rust may hold it or its post, so it has to be ended
+  /// or deleted there.
+  bool callOff(String messageId) {
+    if (!_queued.remove(messageId)) return false;
+    _calledOff.add(messageId);
+    return true;
+  }
+
+  /// The large sends Rust has said it holds a row for: one of them without a
+  /// row is over.
+  final Set<String> _kept = {};
+
+  Set<String> get keptSends => {
+        for (final id in _kept)
+          if (isPreparing(id)) id,
+      };
+
+  void noteKept(String messageId) => _kept.add(messageId);
+
+  /// Whether [messageId] is a card of ours whose file has no post, so far or
+  /// for good: no other device knows its id.
+  bool hasNoPost(String messageId) =>
+      _queued.contains(messageId) ||
+      isPreparing(messageId) ||
+      isNotSent(messageId);
+
+  /// The large send [messageId] is prepared, or its pass could not begin, and
+  /// goes on once the connection is back.
+  void onSendWaits(String messageId) {
+    final current = state[messageId];
+    if (current?.preparing == null) return;
+    state = {...state, messageId: current!.copyWith(waiting: true)};
+  }
+
+  /// Large sends an earlier run left: this run's person never pressed send, so
+  /// a failure of one has to name its file.
+  final Set<String> _restored = {};
+
+  bool isRestored(String messageId) => _restored.contains(messageId);
+
+  /// Shows the large send [row] as Rust holds it: on its way or not sent. A
+  /// send this run follows already keeps what it shows of its progress.
+  void restoreSend(node_api.LargeSendFfi row) {
+    final id = row.messageId;
+    final current = state[id];
+    final failed = row.failed;
+    final movie = row.path;
+    if (failed == null &&
+        row.previewDue &&
+        movie != null &&
+        !_cut.containsKey(id)) {
+      _previews[id] = movie;
+    }
+    // An earlier pass cut it and Rust has the answer.
+    if (!row.previewDue) _cut[id] = true;
+    if (failed == null) _kept.add(id);
+    if (failed == null ? isPreparing(id) : isNotSent(id)) return;
+    if (current == null) _restored.add(id);
+    _sendPeers[id] = row.peerId;
+    state = {
+      ...state,
+      id: FileTransferState(
+        fileId: id,
+        fileName: row.fileName,
+        sizeBytes: 0,
+        totalChunks: 0,
+        isSending: true,
+        preparing: failed == null ? 0 : null,
+        waiting: !row.running,
+        error: failed,
+        viaNode: true,
+      ),
     };
   }
 
@@ -596,6 +741,9 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
   /// has a card of its own, or it is sent again or deleted.
   void forgetSend(String messageId) {
     if (state[messageId]?.viaNode != true) return;
+    _restored.remove(messageId);
+    _previews.remove(messageId);
+    _kept.remove(messageId);
     state = Map<String, FileTransferState>.from(state)..remove(messageId);
   }
 

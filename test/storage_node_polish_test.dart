@@ -20,10 +20,12 @@ import 'package:hollow/src/core/providers/file_transfer_provider.dart';
 import 'package:hollow/src/core/providers/friends_provider.dart';
 import 'package:hollow/src/core/providers/node_provider.dart';
 import 'package:hollow/src/core/providers/storage_node_provider.dart';
+import 'package:hollow/src/core/providers/unread_provider.dart';
 import 'package:hollow/src/core/services/attachment_export.dart';
 import 'package:hollow/src/core/services/audio_probe_service.dart';
 import 'package:hollow/src/core/services/audio_transcode_service.dart';
 import 'package:hollow/src/core/services/keep_alive_controller.dart';
+import 'package:hollow/src/core/services/video_thumbnail_service.dart';
 import 'package:hollow/src/rust/api/network.dart' show NetworkEvent;
 import 'package:hollow/src/rust/api/storage.dart' as storage_api;
 import 'package:hollow/src/rust/api/storage_node.dart' as node_api;
@@ -32,7 +34,9 @@ import 'package:hollow/src/theme/hollow_theme_data.dart';
 import 'package:hollow/src/ui/chat/album_bubble.dart';
 import 'package:hollow/src/ui/chat/attachment_actions.dart';
 import 'package:hollow/src/ui/chat/file_attachment_widget.dart';
+import 'package:hollow/src/ui/chat/file_card_status.dart';
 import 'package:hollow/src/ui/chat/own_placement_line.dart';
+import 'package:hollow/src/ui/chat/staged_attachments.dart';
 import 'package:hollow/src/ui/components/attachment_image.dart';
 import 'package:hollow/src/ui/components/hollow_spinner.dart';
 import 'package:hollow/src/ui/media/fullscreen_media_chrome.dart'
@@ -43,7 +47,8 @@ import 'package:visibility_detector/visibility_detector.dart';
 import 'helpers/test_app.dart';
 import 'helpers/test_data.dart';
 
-const _preparing = 'Preparing to send. Keep Hollow open.';
+const _preparing = 'Preparing to send';
+const _waiting = 'Waiting to send';
 const _placedLine = 'On your storage node';
 const _mb = 1024 * 1024;
 
@@ -62,6 +67,56 @@ class _Api implements RustLibApi {
   final deleted = <String>[];
   Object? sendFails;
   int minted = 0;
+
+  /// Rust's rows of large sends without a post, and the ones it was told to
+  /// end. Null: they cannot be read.
+  List<node_api.LargeSendFfi>? sends = [];
+  final ended = <String>[];
+
+  /// The previews the app handed over for its large sends.
+  final previews = <({String mid, int? width, int? height, int poster})>[];
+
+  @override
+  Future<void> crateApiStorageNodeStorageNodeLargeSendPreview(
+      {required String messageId,
+      int? width,
+      int? height,
+      Uint8List? poster}) async {
+    previews.add((
+      mid: messageId,
+      width: width,
+      height: height,
+      poster: poster?.length ?? 0
+    ));
+  }
+
+  /// False while the database cannot say whether a post is stored.
+  bool postsRead = true;
+
+  @override
+  Future<bool> crateApiStorageNodeStorageNodeLargeSendStored(
+          {required String messageId}) async =>
+      postsRead
+          ? posts.containsValue(messageId) ||
+              (messages ?? const []).any((m) => m.messageId == messageId)
+          : throw 'locked';
+
+  /// Holds the node's answer to a send.
+  Completer<void>? sending;
+
+  @override
+  Future<List<node_api.LargeSendFfi>>
+      crateApiStorageNodeStorageNodeLargeSends() async =>
+          [...sends ?? (throw 'locked')];
+
+  @override
+  Future<bool> crateApiStorageNodeStorageNodeEndLargeSend(
+      {required String messageId}) async {
+    ended.add(messageId);
+    final held = sends!.any((s) => s.messageId == messageId);
+    sends!.removeWhere((s) => s.messageId == messageId);
+    return held;
+  }
 
   @override
   String crateApiNetworkMintDmMessageId({required String peerId}) =>
@@ -110,8 +165,27 @@ class _Api implements RustLibApi {
 
   @override
   Future<List<storage_api.StoredMessage>> crateApiStorageLoadMessages(
-          {required String peerId, required int limit}) async =>
-      messages ?? (throw 'locked');
+          {required String peerId, required int limit}) async {
+    await loading?.future;
+    return messages ?? (throw 'locked');
+  }
+
+  /// Holds the answer to a chat being loaded.
+  Completer<void>? loading;
+
+  /// What a scroll-up answers, and the post it asked from.
+  List<storage_api.StoredMessage> older = const [];
+  String? olderBefore;
+
+  @override
+  Future<List<storage_api.StoredMessage>> crateApiStorageLoadMessagesBefore(
+      {required String peerId,
+      required int beforeTs,
+      String? beforeMid,
+      required int limit}) async {
+    olderBefore = beforeMid;
+    return older;
+  }
 
   @override
   Future<bool> crateApiNetworkSendFile({
@@ -129,6 +203,7 @@ class _Api implements RustLibApi {
     String? album,
   }) async {
     if (sendFails case final e?) throw e;
+    await sending?.future;
     sent.add(
         (mid: messageId, path: filePath, text: messageText, album: album));
     return false;
@@ -287,9 +362,17 @@ void main() {
       ..link = _link()
       ..messages = const []
       ..posts = {}
+      ..postsRead = true
+      ..older = const []
+      ..olderBefore = null
       ..exporting = null
       ..sendFails = null
+      ..sends = []
+      ..sending = null
+      ..loading = null
       ..minted = 0;
+    api.ended.clear();
+    api.previews.clear();
     api.sent.clear();
     api.deleted.clear();
     _Looks.looks = 0;
@@ -417,7 +500,7 @@ void main() {
       await tester.pump();
       expect(find.text(_preparing), findsNothing);
       await tester.pumpWidget(const SizedBox());
-      await tester.pump(const Duration(seconds: 10));
+      await tester.pump(const Duration(minutes: 1));
     });
 
     testWidgets('an album of one video and a file has no line of its own',
@@ -689,6 +772,14 @@ void main() {
       expect(api.deleted, isEmpty, reason: 'nobody ever had it');
       await chats.deleteMessage(kFriendPeerId1, 'other');
       expect(api.deleted, ['other']);
+
+      // Whatever its card says, a stored post is deleted for the friend too.
+      await send(tester, c, 'm2', 'cuts.zip');
+      fail(c, 'm2');
+      await settle(tester);
+      api.posts = {'f2': 'm2'};
+      await chats.deleteMessage(kFriendPeerId1, 'm2');
+      expect(api.deleted, ['other', 'm2']);
       await done(tester);
     });
 
@@ -742,7 +833,9 @@ void main() {
           (tester) async {
         final c = await open(tester);
         await send(tester, c, 'm1', 'takes.zip');
-        api.messages = null;
+        api
+          ..messages = null
+          ..postsRead = false;
         await c.read(eventStreamProvider.notifier).settleInterruptedSends();
         await settle(tester);
         expect(find.text(_preparing), findsOneWidget);
@@ -758,6 +851,718 @@ void main() {
         await c.read(nodeProvider.notifier).start();
         expect(events.calls, ['settle', 'listen']);
       });
+    });
+  });
+
+  group('1c. a large send an earlier run left', () {
+    const tryAgain = 'Try again';
+
+    node_api.LargeSendFfi left(String id, String name,
+            {String text = '',
+            String? album,
+            String? failed,
+            bool running = false,
+            bool previewDue = false,
+            int at = 1000,
+            String? path}) =>
+        node_api.LargeSendFfi(
+          messageId: id,
+          peerId: kFriendPeerId1,
+          text: text,
+          fileName: name,
+          fileExt: name.split('.').last,
+          isImage: false,
+          sizeBytes: BigInt.from(50 * _mb),
+          album: album,
+          timestamp: at,
+          path: path ?? big(name, 50 * _mb),
+          failed: failed,
+          running: running,
+          previewDue: previewDue,
+        );
+
+    NetworkEvent over(String id) => NetworkEvent.largePass(
+        messageId: id,
+        name: '',
+        sent: BigInt.zero,
+        total: BigInt.zero,
+        done: true);
+
+    Widget chat() => Consumer(builder: (context, ref, _) {
+          final list = ref.watch(chatProvider)[kFriendPeerId1] ?? const [];
+          return SingleChildScrollView(
+            child: Column(children: [
+              for (final m in list) ...[
+                if (m.text.isNotEmpty) Text(m.text),
+                if (m.fileAttachment case final a?)
+                  FileAttachmentWidget(attachment: a, isMine: true),
+              ],
+            ]),
+          );
+        });
+
+    Future<ProviderContainer> open(WidgetTester tester) async {
+      final c = await pump(tester, chat(), extra: [
+        chatProvider.overrideWith(ChatNotifier.new),
+      ]);
+      await c.read(chatProvider.notifier).loadHistory(kFriendPeerId1);
+      await settle(tester);
+      return c;
+    }
+
+    Future<void> done(WidgetTester tester) async {
+      KeepAliveController.instance.resetForTest();
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump(const Duration(minutes: 1));
+    }
+
+    List<String?> cards(ProviderContainer c) => [
+          for (final m in c.read(chatProvider)[kFriendPeerId1] ?? const [])
+            m.messageId
+        ];
+
+    // Both the desktop pane and the phone route open a DM through loadHistory.
+    for (final platform in [TargetPlatform.macOS, TargetPlatform.android]) {
+      testWidgets('has its card back and goes on (${platform.name})',
+          (tester) async {
+        debugDefaultTargetPlatformOverride = platform;
+        api.sends = [left('m1', 'takes.zip', text: 'All the takes')];
+        final c = await open(tester);
+        expect(find.text('All the takes'), findsOneWidget);
+        expect(find.text('takes.zip'), findsOneWidget);
+        expect(find.text(_waiting), findsOneWidget);
+        expect(find.text(tryAgain), findsNothing);
+        c.read(eventStreamProvider.notifier).debugDispatch(pass('m1', 40));
+        await settle(tester);
+        expect(find.text(_preparing), findsOneWidget);
+        expect(find.text(_waiting), findsNothing);
+        await c.read(chatProvider.notifier).loadHistory(kFriendPeerId1);
+        await settle(tester);
+        expect(cards(c), ['m1'], reason: 'one card however often it loads');
+        expect(c.read(fileTransferProvider)['m1']!.preparing, 0.4,
+            reason: 'a reload never moves the progress back');
+        debugDefaultTargetPlatformOverride = null;
+        await done(tester);
+      });
+
+      testWidgets('or says why not, with Try again (${platform.name})',
+          (tester) async {
+        debugDefaultTargetPlatformOverride = platform;
+        final row = left('m1', 'takes.zip',
+            text: 'All the takes', album: 'al', failed: 'storage_node:too_old');
+        api.sends = [row];
+        final c = await open(tester);
+        expect(
+            find.text(
+                "This file waited for more than a day, so it wasn't sent."),
+            findsOneWidget);
+        await tester.tap(find.text(tryAgain));
+        await settle(tester);
+        expect(api.sent, [
+          (mid: 'again-1', path: row.path, text: 'All the takes', album: 'al')
+        ]);
+        expect(api.ended, ['m1'], reason: 'the old row ends with the new send');
+        expect(cards(c), ['again-1']);
+        debugDefaultTargetPlatformOverride = null;
+        await done(tester);
+      });
+    }
+
+    testWidgets('each reason has words of its own', (tester) async {
+      for (final (code, words) in [
+        ('source_changed',
+            "This file changed before Hollow could send it, so it wasn't sent."),
+        ('source_gone',
+            "Hollow can't find this file any more, so it wasn't sent."),
+        ('interrupted',
+            "Hollow kept closing before this file was ready, so it wasn't sent."),
+      ]) {
+        expect(storageNodeSendFailureToast('storage_node:$code', () => 'Ada'),
+            words);
+      }
+      api.sends = [
+        left('m1', 'takes.zip',
+            failed: 'storage_node:source_gone', path: '${tmp.path}/none.zip')
+      ];
+      await open(tester);
+      expect(find.text(tryAgain), findsNothing, reason: 'nothing to send');
+      await done(tester);
+    });
+
+    testWidgets('an album\'s file comes back in its place in the album',
+        (tester) async {
+      api
+        ..messages = [
+          _stored('p1', 'f1', at: 1000, album: 'al'),
+          _stored('p3', 'f3', at: 3000, album: 'al'),
+          _stored('p4', 'f4', at: 4000),
+        ]
+        ..sends = [left('m2', 'ridge.zip', album: 'al', at: 2000)];
+      final c = await open(tester);
+      expect(cards(c), ['p1', 'm2', 'p3', 'p4']);
+      expect(c.read(chatProvider)[kFriendPeerId1]![1].albumId, 'al');
+      await done(tester);
+    });
+
+    testWidgets('never beside its own post, nor in another chat',
+        (tester) async {
+      api
+        ..messages = [_stored('m1', 'f1')]
+        ..sends = [left('m1', 'takes.zip')];
+      final c = await open(tester);
+      expect(cards(c), ['m1']);
+      expect(c.read(fileTransferProvider)['m1'], isNull);
+      api.messages = const [];
+      await c.read(chatProvider.notifier).loadHistory(kFriendPeerId2);
+      expect(c.read(chatProvider)[kFriendPeerId2], isEmpty);
+      await done(tester);
+    });
+
+    testWidgets('a reload while it is sent again never shows two',
+        (tester) async {
+      api.sends = [
+        left('m1', 'takes.zip', failed: 'storage_node:too_old'),
+      ];
+      final c = await open(tester);
+      api.sending = Completer();
+      await tester.tap(find.text(tryAgain));
+      await settle(tester);
+      await c.read(chatProvider.notifier).loadHistory(kFriendPeerId1);
+      await settle(tester);
+      expect(cards(c), ['again-1']);
+      expect(api.ended, isEmpty,
+          reason: 'killed now, the next start still has the old one');
+      api.sending!.complete();
+      await settle(tester);
+      expect(api.ended, ['m1']);
+      await done(tester);
+    });
+
+    testWidgets('sending it again fails: the old row stays for the next start',
+        (tester) async {
+      api
+        ..sends = [left('m1', 'takes.zip', failed: 'storage_node:too_old')]
+        ..sendFails = 'Node is not running';
+      await open(tester);
+      await tester.tap(find.text(tryAgain));
+      await settle(tester);
+      expect(api.ended, isEmpty);
+      expect(find.text("This file wasn't sent."), findsOneWidget);
+      await done(tester);
+    });
+
+    testWidgets('deleting it while it is prepared ends it and tells nobody',
+        (tester) async {
+      api.sends = [left('m1', 'takes.zip', running: true)];
+      final c = await open(tester);
+      final chats = c.read(chatProvider.notifier);
+      await chats.deleteMessage(kFriendPeerId1, 'm1');
+      expect(api.ended, ['m1']);
+      expect(cards(c), isEmpty);
+      expect(api.deleted, isEmpty);
+      expect(c.read(fileTransferProvider)['m1'], isNull);
+
+      // Its post was stored a moment before: that is deleted as any other.
+      api.sends = [left('m2', 'takes.zip', running: true)];
+      await chats.loadHistory(kFriendPeerId1);
+      api.sends = [];
+      await chats.deleteMessage(kFriendPeerId1, 'm2');
+      expect(api.deleted, ['m2']);
+      await done(tester);
+    });
+
+    testWidgets('one deleted before Rust has it never goes out',
+        (tester) async {
+      final c = await open(tester);
+      final chats = c.read(chatProvider.notifier);
+      final transfers = c.read(fileTransferProvider.notifier);
+      final items = [
+        for (final name in ['a.zip', 'b.zip', 'c.zip'])
+          StagedAttachment.fromPath(big(name, 50 * _mb)).throughNode(),
+      ];
+      final ids = ['a', 'b', 'c'];
+      // The node still takes the album's first file; the others wait for it.
+      api.sending = Completer();
+      unawaited(sendStagedAttachments(
+        items: items,
+        caption: '',
+        mintId: () => ids[api.minted++],
+        addOptimistic: (item, id, text, albumId) => chats.addFileMessage(
+            kFriendPeerId1, id, item.name, item.sizeBytes, item.ext, false,
+            item.path,
+            text: text, albumId: albumId),
+        send: (item, id, text, albumId) => transfers.sendFile(
+            peerId: kFriendPeerId1,
+            filePath: item.path,
+            messageId: id,
+            album: albumId,
+            viaNode: true),
+      ));
+      await settle(tester);
+      expect(cards(c), ids);
+      await chats.deleteMessage(kFriendPeerId1, 'b');
+      api.sending!.complete();
+      await settle(tester, turns: 20);
+      expect([for (final s in api.sent) s.mid], ['a', 'c']);
+      expect(cards(c), ['a', 'c']);
+      expect(api.deleted, isEmpty, reason: 'nobody ever had it');
+      await done(tester);
+    });
+
+    testWidgets('one deleted while its length is read never goes out',
+        (tester) async {
+      final c = await open(tester);
+      final chats = c.read(chatProvider.notifier);
+      final path = big('takes.zip', 50 * _mb);
+      chats.addFileMessage(kFriendPeerId1, 'm1', 'takes.zip', 50 * _mb, 'zip',
+          false, path);
+      unawaited(c.read(fileTransferProvider.notifier).sendFile(
+          peerId: kFriendPeerId1,
+          filePath: path,
+          messageId: 'm1',
+          viaNode: true));
+      await chats.deleteMessage(kFriendPeerId1, 'm1');
+      await settle(tester, turns: 12);
+      expect(api.sent, isEmpty);
+      expect(cards(c), isEmpty);
+      expect(c.read(fileTransferProvider)['m1'], isNull);
+      expect(api.deleted, isEmpty, reason: 'nobody ever had it');
+      await done(tester);
+    });
+
+    testWidgets('one deleted as Rust takes it is deleted there, after the send',
+        (tester) async {
+      final c = await open(tester);
+      final chats = c.read(chatProvider.notifier);
+      final path = big('takes.zip', 50 * _mb);
+      chats.addFileMessage(kFriendPeerId1, 'm1', 'takes.zip', 50 * _mb, 'zip',
+          false, path);
+      expect(c.read(fileTransferProvider.notifier).hasNoPost('m1'), isTrue,
+          reason: 'not a read marker while it waits for its turn either');
+      api.sending = Completer();
+      unawaited(c.read(fileTransferProvider.notifier).sendFile(
+          peerId: kFriendPeerId1,
+          filePath: path,
+          messageId: 'm1',
+          viaNode: true));
+      await settle(tester);
+      // Its row does not stand yet, so ending it finds nothing.
+      await chats.deleteMessage(kFriendPeerId1, 'm1');
+      expect(api.ended, ['m1']);
+      expect(api.deleted, ['m1']);
+      expect(c.read(fileTransferProvider)['m1'], isNull);
+      api.sending!.complete();
+      await settle(tester);
+      await done(tester);
+    });
+
+    group('a movie', () {
+      const channel = MethodChannel(VideoThumbnailService.nativeChannelName);
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      final cuts = <String>[];
+      Object? answer;
+
+      setUp(() {
+        cuts.clear();
+        answer = {
+          'image': Uint8List(9),
+          'width': 1920,
+          'height': 1080,
+          'durationMs': 1000,
+        };
+        VideoThumbnailService.debugNativeFrames = true;
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          if (call.method != 'frame') return null;
+          cuts.add((call.arguments as Map)['path'] as String);
+          return answer;
+        });
+      });
+      tearDown(() {
+        messenger.setMockMethodCallHandler(channel, null);
+        VideoThumbnailService.debugNativeFrames = null;
+      });
+
+      testWidgets('is with Rust before its preview is cut, once its pass runs',
+          (tester) async {
+        final c = await pump(tester, const SizedBox());
+        final path = big('clip.mp4', 50 * _mb);
+        unawaited(c.read(fileTransferProvider.notifier).sendFile(
+            peerId: kFriendPeerId1,
+            filePath: path,
+            messageId: 'm1',
+            viaNode: true));
+        await settle(tester);
+        expect([for (final s in api.sent) s.mid], ['m1']);
+        expect(cuts, isEmpty,
+            reason: 'a cut that takes the app down must not lose the send');
+        final events = c.read(eventStreamProvider.notifier);
+        events
+          ..debugDispatch(pass('m1', 0))
+          ..debugDispatch(pass('m1', 40));
+        await settle(tester);
+        expect(cuts, [path], reason: 'one cut a send');
+        expect(api.previews,
+            [(mid: 'm1', width: 1920, height: 1080, poster: 9)]);
+        await done(tester);
+      });
+
+      testWidgets('left by an earlier run gets it when its pass runs again',
+          (tester) async {
+        final row = left('m1', 'clip.mp4', previewDue: true);
+        api.sends = [
+          row,
+          left('m2', 'cut.mp4'),
+          left('m3', 'no.mp4', previewDue: true, failed: 'storage_node:x'),
+        ];
+        final c = await pump(tester, const SizedBox());
+        final events = c.read(eventStreamProvider.notifier);
+        await events.settleInterruptedSends();
+        await settle(tester);
+        expect(cuts, isEmpty,
+            reason: 'opened at every start, one bad movie would never let the '
+                'app start');
+        for (final id in ['m1', 'm2', 'm3']) {
+          events.debugDispatch(pass(id, 0));
+        }
+        await settle(tester);
+        expect(cuts, [row.path]);
+        expect([for (final p in api.previews) p.mid], ['m1']);
+        // The row is read again before Rust has the preview.
+        await c.read(chatProvider.notifier).loadHistory(kFriendPeerId1);
+        await events.settleInterruptedSends();
+        events.debugDispatch(pass('m1', 50));
+        await settle(tester);
+        expect(cuts, [row.path]);
+        await done(tester);
+      });
+
+      testWidgets('its chat opened after a restart cuts nothing by itself',
+          (tester) async {
+        final row = left('m1', 'clip.mp4', previewDue: true);
+        api.sends = [row];
+        final c = await open(tester);
+        await settle(tester, turns: 12);
+        expect(cuts, isEmpty, reason: 'no counted pass runs');
+        final events = c.read(eventStreamProvider.notifier)
+          ..debugDispatch(pass('m1', 0));
+        await settle(tester, turns: 12);
+        expect(api.previews, hasLength(1), reason: 'its pass had it cut');
+        events.debugDispatch(pass('m1', 50));
+        await settle(tester, turns: 12);
+        expect(cuts, [row.path, row.path],
+            reason: 'a cut that went well once may be made for the card');
+        await done(tester);
+      });
+
+      testWidgets('that was not sent is not opened by its card', (tester) async {
+        api.sends = [
+          left('m1', 'clip.mp4',
+              previewDue: true, failed: 'storage_node:interrupted')
+        ];
+        final c = await open(tester);
+        await settle(tester, turns: 12);
+        expect(cuts, isEmpty, reason: 'it may be what took the app down');
+        // Rust has the preview of this one: a pass of an earlier run cut it.
+        final cut = left('m2', 'cut.mp4');
+        api.sends!.add(cut);
+        await c.read(chatProvider.notifier).loadHistory(kFriendPeerId1);
+        await settle(tester, turns: 12);
+        expect(cuts, [cut.path]);
+        await done(tester);
+      });
+
+      testWidgets('with no frame to cut says so, and Rust stops waiting',
+          (tester) async {
+        answer = null;
+        final c = await pump(tester, const SizedBox());
+        unawaited(c.read(fileTransferProvider.notifier).sendFile(
+            peerId: kFriendPeerId1,
+            filePath: big('clip.mp4', 50 * _mb),
+            messageId: 'm1',
+            viaNode: true));
+        await settle(tester);
+        c.read(eventStreamProvider.notifier).debugDispatch(pass('m1', 0));
+        await settle(tester, turns: 12);
+        expect(api.previews, [(mid: 'm1', width: null, height: null, poster: 0)]);
+        await done(tester);
+      });
+    });
+
+    testWidgets('one the relay is not there for says it waits',
+        (tester) async {
+      api.sends = [left('m1', 'takes.zip', running: true)];
+      final c = await open(tester);
+      final events = c.read(eventStreamProvider.notifier)
+        ..debugDispatch(pass('m1', 100))
+        ..debugDispatch(over('m1'));
+      await settle(tester);
+      expect(find.text(_preparing), findsOneWidget,
+          reason: 'its post is being written');
+      api.sends = [left('m1', 'takes.zip')];
+      events.debugDispatch(over('m1'));
+      await settle(tester);
+      expect(find.text(_waiting), findsOneWidget);
+      expect(find.text(_preparing), findsNothing);
+      events.debugDispatch(pass('m1', 5));
+      await settle(tester);
+      expect(find.text(_preparing), findsOneWidget);
+      await done(tester);
+    });
+
+    testWidgets('one ended elsewhere takes its card along', (tester) async {
+      final row = left('m1', 'takes.zip', running: true);
+      api.sends = [row];
+      final c = await open(tester);
+      final events = c.read(eventStreamProvider.notifier);
+      events.debugDispatch(over('m1'));
+      await settle(tester);
+      expect(cards(c), ['m1'], reason: 'its pass is over, its post is not yet');
+      api.sends = [];
+      events.debugDispatch(over('m1'));
+      await settle(tester);
+      expect(cards(c), isEmpty);
+      expect(c.read(fileTransferProvider)['m1'], isNull);
+      await done(tester);
+    });
+
+    group('at a start', () {
+      testWidgets('one Rust still holds goes on, one it gave up says so',
+          (tester) async {
+        final c = await open(tester);
+        api.sends = [
+          left('m1', 'takes.zip', running: true),
+          left('m2', 'cuts.zip', failed: 'storage_node:too_old'),
+        ];
+        await c.read(eventStreamProvider.notifier).settleInterruptedSends();
+        await settle(tester);
+        final transfers = c.read(fileTransferProvider.notifier);
+        expect(transfers.isPreparing('m1') && transfers.isNotSent('m2'), isTrue);
+        expect(cards(c), containsAll(['m1', 'm2']),
+            reason: 'a chat open already shows them');
+        expect(transfers.sendPeerOf('m1'), kFriendPeerId1);
+        expect(transfers.isRestored('m1'), isTrue);
+        await done(tester);
+      });
+
+      testWidgets('nothing is claimed while the rows cannot be read',
+          (tester) async {
+        api.sends = [left('m1', 'takes.zip', running: true)];
+        final c = await open(tester);
+        api.sends = null;
+        await c.read(eventStreamProvider.notifier).settleInterruptedSends();
+        await settle(tester);
+        expect(find.text(_waiting).evaluate().length +
+            find.text(_preparing).evaluate().length, 1);
+        await done(tester);
+      });
+    });
+
+    group('its post lies above the newest 200', () {
+      Future<ProviderContainer> stored(WidgetTester tester) async {
+        api
+          ..messages = [
+            for (var i = 0; i < 200; i++) _stored('p$i', 'fp$i', at: 5000 + i)
+          ]
+          ..posts = {'f1': 'm1'}
+          ..sends = [left('m1', 'takes.zip', running: true, at: 1000)];
+        final c = await open(tester);
+        expect(cards(c).first, 'm1', reason: 'premise: its card is there');
+        api
+          ..sends = []
+          ..older = [_stored('m1', 'f1', at: 1000)];
+        c.read(eventStreamProvider.notifier).debugDispatch(
+            NetworkEvent.filePlacement(
+                fileId: 'f1',
+                state: 'queued',
+                sent: BigInt.zero,
+                total: BigInt.one,
+                nodeOnly: true));
+        await settle(tester, turns: 12);
+        expect(c.read(fileTransferProvider)['m1'], isNull,
+            reason: 'premise: the send is over');
+        return c;
+      }
+
+      testWidgets('deleting it deletes the post', (tester) async {
+        final c = await stored(tester);
+        await c.read(chatProvider.notifier).deleteMessage(kFriendPeerId1, 'm1');
+        expect(api.deleted, ['m1'], reason: 'the friend has this post');
+        await done(tester);
+      });
+
+      testWidgets('scrolling up skips nothing', (tester) async {
+        final c = await stored(tester);
+        await c.read(chatProvider.notifier).loadOlder(kFriendPeerId1);
+        expect(api.olderBefore, 'p0');
+        await done(tester);
+      });
+
+      testWidgets('its post stands in its place among the rows scrolled up to',
+          (tester) async {
+        api
+          ..messages = [
+            for (var i = 0; i < 200; i++) _stored('p$i', 'fp$i', at: 5000 + i)
+          ]
+          ..sends = [left('m1', 'takes.zip', running: true, at: 1000)];
+        final c = await open(tester);
+        api.older = [
+          _stored('o1', 'fo1', at: 900),
+          _stored('o2', 'fo2', at: 1100),
+        ];
+        await c.read(chatProvider.notifier).loadOlder(kFriendPeerId1);
+        expect(cards(c).take(4), ['o1', 'm1', 'o2', 'p0'], reason: 'premise');
+        api
+          ..sends = []
+          ..posts = {'f1': 'm1'}
+          ..older = [
+            _stored('o1', 'fo1', at: 900),
+            _stored('m1', 'f1', at: 1000),
+          ];
+        c.read(eventStreamProvider.notifier).debugDispatch(over('m1'));
+        await settle(tester, turns: 12);
+        expect(cards(c).take(4), ['o1', 'm1', 'o2', 'p0'],
+            reason: 'no scroll-up would read it again');
+        expect(api.olderBefore, 'o2');
+        final post = c.read(chatProvider)[kFriendPeerId1]![1];
+        expect(post.fileAttachment?.fileId, 'f1');
+        expect(c.read(fileTransferProvider)['m1'], isNull);
+        await done(tester);
+      });
+
+      testWidgets('nothing is claimed while the database cannot say',
+          (tester) async {
+        api.sends = [left('m1', 'takes.zip', running: true)];
+        final c = await open(tester);
+        api
+          ..sends = []
+          ..postsRead = false;
+        final events = c.read(eventStreamProvider.notifier)
+          ..debugDispatch(over('m1'));
+        await settle(tester, turns: 12);
+        await events.settleInterruptedSends();
+        await settle(tester);
+        expect(cards(c), ['m1']);
+        expect(c.read(fileTransferProvider.notifier).isPreparing('m1'), isTrue);
+        await done(tester);
+      });
+
+      testWidgets('a node started again calls no stored post unsent',
+          (tester) async {
+        api
+          ..messages = [
+            for (var i = 0; i < 200; i++) _stored('p$i', 'fp$i', at: 5000 + i)
+          ]
+          ..posts = {'f1': 'm1'}
+          ..sends = [left('m1', 'takes.zip', running: true, at: 1000)];
+        final c = await open(tester);
+        api.sends = [];
+        await c.read(eventStreamProvider.notifier).settleInterruptedSends();
+        await settle(tester);
+        expect(c.read(fileTransferProvider.notifier).isNotSent('m1'), isFalse,
+            reason: 'Try again would send it twice');
+        await done(tester);
+      });
+    });
+
+    testWidgets('a waiting one whose friend was removed or blocked loses its card',
+        (tester) async {
+      api.sends = [left('m1', 'takes.zip')];
+      final c = await open(tester);
+      expect(find.text(_waiting), findsOneWidget);
+      // Rust deleted the row; no pass runs, so no event says so.
+      api.sends = [];
+      await c.read(chatProvider.notifier).loadHistory(kFriendPeerId1);
+      await settle(tester);
+      expect(find.text(_waiting), findsNothing);
+      await done(tester);
+    });
+
+    testWidgets('one of this run ended while it waits loses its card too',
+        (tester) async {
+      final c = await open(tester);
+      final path = big('takes.zip', 50 * _mb);
+      c.read(chatProvider.notifier).addFileMessage(
+          kFriendPeerId1, 'm1', 'takes.zip', 50 * _mb, 'zip', false, path);
+      unawaited(c.read(fileTransferProvider.notifier).sendFile(
+          peerId: kFriendPeerId1,
+          filePath: path,
+          messageId: 'm1',
+          viaNode: true));
+      await settle(tester);
+      // Offline from the press on: no pass ever reported anything.
+      api.sends = [left('m1', 'takes.zip')];
+      final events = c.read(eventStreamProvider.notifier)
+        ..debugDispatch(over('m1'));
+      await settle(tester);
+      expect(find.text(_waiting), findsOneWidget);
+      api.sends = [];
+      events.debugDispatch(over('m1'));
+      await settle(tester);
+      expect(cards(c), isEmpty);
+      await done(tester);
+    });
+
+    testWidgets('one Rust takes while its chat is loaded keeps its card',
+        (tester) async {
+      final c = await open(tester);
+      final path = big('takes.zip', 50 * _mb);
+      c.read(chatProvider.notifier).addFileMessage(
+          kFriendPeerId1, 'm1', 'takes.zip', 50 * _mb, 'zip', false, path);
+      unawaited(c.read(fileTransferProvider.notifier).sendFile(
+          peerId: kFriendPeerId1,
+          filePath: path,
+          messageId: 'm1',
+          viaNode: true));
+      await settle(tester);
+      api.loading = Completer();
+      final load = c.read(chatProvider.notifier).loadHistory(kFriendPeerId1);
+      await settle(tester);
+      // The rows were read a moment before its own was written.
+      api.sends = [left('m1', 'takes.zip', running: true)];
+      c.read(eventStreamProvider.notifier).debugDispatch(pass('m1', 1));
+      api.loading!.complete();
+      await load;
+      await settle(tester);
+      expect(cards(c), ['m1']);
+      expect(c.read(fileTransferProvider.notifier).isPreparing('m1'), isTrue);
+      await done(tester);
+    });
+
+    testWidgets('a failed card is never the read marker', (tester) async {
+      api
+        ..messages = [_stored('p1', 'f1', at: 5000)]
+        ..sends = [left('m1', 'takes.zip', failed: 'storage_node:too_old', at: 9000)];
+      final c = await open(tester);
+      String? seen() => c.read(unreadProvider).dmLastSeen[kFriendPeerId1];
+      expect(seen(), 'p1', reason: 'the newest post is our own');
+      // The pane marks the newest row it shows.
+      await c.read(unreadProvider.notifier).markDmSeen(kFriendPeerId1, 'm1');
+      expect(seen(), 'p1');
+      // Loading the chat behind the scenes reads nothing for the person.
+      api.messages = [
+        _stored('p1', 'f1', at: 5000),
+        _stored('p2', 'f2', at: 6000, isMine: false),
+      ];
+      await c.read(chatProvider.notifier).loadHistory(kFriendPeerId1);
+      expect(seen(), 'p1');
+      await c.read(unreadProvider.notifier).markDmSeen(kFriendPeerId1, 'm1');
+      expect(seen(), 'p2', reason: 'the chat on screen is read to its last post');
+      await done(tester);
+    });
+
+    testWidgets('scrolling up reads on from the oldest post, not from its card',
+        (tester) async {
+      api
+        ..messages = [_stored('p1', 'f1', at: 5000)]
+        ..sends = [left('m1', 'takes.zip', at: 1000)];
+      final c = await open(tester);
+      expect(cards(c), ['m1', 'p1']);
+      api.older = [_stored('p0', 'f0', at: 3000)];
+      await c.read(chatProvider.notifier).loadOlder(kFriendPeerId1);
+      expect(api.olderBefore, 'p1');
+      expect(cards(c), ['m1', 'p0', 'p1'], reason: 'nothing is skipped');
+      await done(tester);
     });
   });
 
@@ -1279,13 +2084,15 @@ class _NoFriends extends FriendsNotifier {
   Map<String, FriendInfo> build() => const {};
 }
 
-storage_api.StoredMessage _stored(String mid, String fid) =>
+storage_api.StoredMessage _stored(String mid, String fid,
+        {int? at, String? album, bool isMine = true}) =>
     storage_api.StoredMessage(
       id: 1,
       peerId: kFriendPeerId1,
       text: '[file:$fid]',
-      isMine: true,
-      timestamp: DateTime.now().millisecondsSinceEpoch,
+      isMine: isMine,
+      timestamp: at ?? DateTime.now().millisecondsSinceEpoch,
       messageId: mid,
       fileId: fid,
+      albumId: album,
     );

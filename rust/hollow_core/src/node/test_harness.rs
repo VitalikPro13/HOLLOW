@@ -90733,7 +90733,7 @@ struct S7Reset(Vec<String>);
 impl Drop for S7Reset {
     fn drop(&mut self) {
         for d in &self.0 {
-            super::blob_send::note_relay_floor(d, None);
+            super::blob_send::forget_relay_floor(d);
             super::blob_place::set_transport(d, None);
             super::blob_place::set_health_client(d, None);
         }
@@ -91614,12 +91614,13 @@ async fn s7_big_a_multi_gb_file_round_trips_under_the_owners_limit() {
     s7_big_round_trip([192, 193, 194, 195], "bin", Some(4 << 30)).await;
 }
 
-/// U19 (F5): the floor lost while the large pass runs: the last judge refuses, nothing is
-/// signed or sent, and the copy the pass wrote is removed.
+/// U19 (F5): a relay that no longer keeps older builds out, told while the large pass runs:
+/// the last judge refuses, nothing is signed or sent, and the copy the pass wrote is removed.
+/// (A relay session merely lost waits: `e16s9_a_relay_lost_as_the_pass_ends_only_holds_the_send_back`.)
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[allow(clippy::await_holding_lock)]
-async fn s7_a_floor_lost_during_the_large_pass_signs_nothing() {
+async fn s7_a_floor_gone_during_the_large_pass_signs_nothing() {
     let _g = test_guard();
     let tmp = crate::test_tmp::tempdir().expect("tmp");
     unsafe { std::env::set_var("HOLLOW_DATA_DIR", tmp.path()); }
@@ -95807,4 +95808,783 @@ async fn optin_a_burst_of_flips_settles_on_the_last_one() {
     assert!(optin_worn(&[&v, &o, &m], &sid, &v, &label, false, 60).await);
     expect_no_mls_leaf(&o, &sub, &v.device_id, 60).await;
     drop((o, v, m, global_tmp));
+}
+
+// e16-s9: a large send whose app dies while it is prepared
+
+/// A 36 MiB album file with a caption, asked for on `from`; its file id.
+#[cfg(unix)]
+async fn k9_send(from: &TestNode, dir: &std::path::Path, to: &str, mid: &str, body: &[u8]) -> String {
+    let src = k9_src(dir, mid);
+    tokio::fs::write(&src, body).await.expect("write file");
+    from.cmd_tx
+        .send(NodeCommand::SendFile(Box::new(super::types::SendFilePayload {
+            peer_id: Some(to.to_string()), server_id: None, channel_id: None, file_path: src.to_str().unwrap().to_string(),
+            message_id: mid.to_string(), message_text: "the caption".to_string(), vthumb: None, override_width: None,
+            override_height: None, voice: false, poster: None, album: Some(K9_ALBUM.into()), read: None,
+        })))
+        .await
+        .unwrap();
+    s5_fid(&from.master_id, mid, &format!("{mid}.bin"), body)
+}
+
+#[cfg(unix)]
+const K9_ALBUM: &str = "11111111-2222-4333-8444-555555555555";
+
+#[cfg(unix)]
+fn k9_src(dir: &std::path::Path, mid: &str) -> std::path::PathBuf {
+    dir.join(format!("{mid}.bin"))
+}
+
+/// The pass dies at its fifth chunk as with its process: the row stays, nothing is told.
+#[cfg(unix)]
+async fn k9_killed(p: &S7Pair, dir: &std::path::Path, to: &str, mid: &'static str, body: &[u8]) -> String {
+    // A login of the mock relay names no floor.
+    super::blob_send::note_relay_floor(&p.o.device_id, Some(super::blob_send::V4_FLOOR));
+    super::large_send::set_chunk_hook(Some(Box::new(move |i| {
+        if i == 4 {
+            super::large_send::cancel(mid);
+        }
+    })));
+    let fid = k9_send(&p.o, dir, to, mid, body).await;
+    let died = wait_until(60, async || k9_row(&p.o, mid).is_some() && !super::large_send::is_running(mid)).await;
+    super::large_send::set_chunk_hook(None);
+    assert!(died, "premise: the pass began and died");
+    assert_eq!(k9_row(&p.o, mid).map(|r| r.failed), Some(None), "premise: {mid} was not refused");
+    s7_nothing_sent(p, &p.o, mid, &fid);
+    fid
+}
+
+#[cfg(unix)]
+fn k9_row(at: &TestNode, mid: &str) -> Option<crate::storage::messages::LargeSendRow> {
+    at.store().large_sends().unwrap().into_iter().find(|r| r.mid == mid)
+}
+
+/// O starts again; `stage` changes its database while it is closed.
+#[cfg(unix)]
+async fn k9_restart(relay: &MockRelay, mut p: S7Pair, tags: [u8; 4], stage: impl FnOnce(&crate::storage::MessageStore)) -> S7Pair {
+    p.o = restart_node_with(relay, p.o, tags[0], tags[1], |db, pass| {
+        stage(&crate::storage::MessageStore::open(db, pass).expect("the closed database"));
+    })
+    .await;
+    // Its first steps forget the floor: a test that names one before them would lose it.
+    let begun = wait_until(20, async || super::large_resume::answers_to(&p.o.device_id, &p.o.cmd_tx)).await;
+    assert!(begun, "premise: the restarted node's loop runs");
+    p
+}
+
+/// O is connected to a relay that names its floor, and looks at what it left.
+#[cfg(unix)]
+fn k9_online(o: &TestNode) {
+    super::blob_send::note_relay_floor(&o.device_id, Some(super::blob_send::V4_FLOOR));
+    super::large_resume::tick(&o.device_id, &o.master_id, &o.db_path, &o.passphrase);
+}
+
+/// (text, file id, order stamp, album) of every row under `mid`.
+#[cfg(unix)]
+fn k9_posts(at: &TestNode, mid: &str) -> Vec<(String, String, i64, String)> {
+    let store = at.store();
+    let mut st = store
+        .conn_for_test()
+        .prepare("SELECT text, COALESCE(file_id, ''), COALESCE(order_us, 0), COALESCE(album_id, '') FROM messages WHERE message_id = ?1")
+        .unwrap();
+    st.query_map([mid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap().flatten().collect()
+}
+
+/// Killed mid-pass and started again: the send waits while offline, then goes on under its
+/// own id, stamp, caption and album; the friend has ONE post, and a later start sends nothing.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn e16s9_a_send_killed_mid_pass_goes_on_after_the_restart_once() {
+    let _g = test_guard();
+    let tmp = crate::test_tmp::tempdir().expect("tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", tmp.path()); }
+    let relay = MockRelay::new();
+    // A restarted node hears no floor before the test says it is connected.
+    relay.untell_floor();
+    let tags = [181, 182, 183, 184];
+    let p = s7_pair(&relay, tags, Some(true), true).await;
+    let mid = "e16s9-kill";
+    let b_master = p.b_master.clone();
+    let body = s6_body(36 * S6_MIB + 5, 41);
+    let fid = k9_killed(&p, tmp.path(), &b_master, mid, &body).await;
+    let row = k9_row(&p.o, mid).unwrap();
+    assert_eq!((row.tries, row.failed.clone()), (1, None));
+
+    // A crash between the file's rows and the post leaves the first; the next pass has the
+    // same file id and must not trip over them.
+    let (o_master, device, order_us) = (p.o_master.clone(), p.o.device_id.clone(), row.order_us);
+    let (f2, b2) = (fid.clone(), b_master.clone());
+    let mut p = k9_restart(&relay, p, tags, move |s| {
+        s.insert_file_metadata(&f2, "x", "bin", "", 1, 0, false, None, None, Some(mid), "dm", &b2, &o_master, true, 1, None, None, None).unwrap();
+        let job = crate::storage::messages::NewPlacement {
+            fid: &f2, json: "{}", node_id: "n", idx: b"i", device: &device, lane: "large", size: 1, node_only: true, now_ms: super::types::now_ms(),
+        };
+        assert!(s.set_own_file_blob_job(&job).unwrap());
+    })
+    .await;
+    // Not connected yet: it waits, and no try is spent.
+    super::large_resume::tick(&p.o.device_id, &p.o.master_id, &p.o.db_path, &p.o.passphrase);
+    let began = wait_event(&mut p.o, std::time::Duration::from_secs(1), |ev| matches!(ev, NetworkEvent::LargePass { .. })).await;
+    assert!(!began, "a pass began offline");
+    let waits = k9_row(&p.o, mid).expect("still pending");
+    assert_eq!((waits.tries, waits.failed), (1, None), "offline it waits");
+
+    let (tries, at) = (Arc::new(std::sync::atomic::AtomicI64::new(0)), (p.o.db_path.clone(), p.o.passphrase.clone()));
+    let t2 = tries.clone();
+    super::large_send::set_chunk_hook(Some(Box::new(move |i| {
+        if i == super::large_send::AFTER_PLAN {
+            let s = crate::storage::MessageStore::open(&at.0, &at.1).unwrap();
+            t2.store(s.large_sends().unwrap()[0].tries, std::sync::atomic::Ordering::SeqCst);
+        }
+    })));
+    k9_online(&p.o);
+    let arrived = wait_until(120, async || p.b.store().dm_message_exists(mid)).await;
+    super::large_send::set_chunk_hook(None);
+    assert!(arrived, "the friend never got the post");
+    assert_eq!(tries.load(std::sync::atomic::Ordering::SeqCst), 2, "a pass counts before it reads, so a crash in it counts");
+    assert_eq!(k9_posts(&p.b, mid), [("the caption".to_string(), fid.clone(), order_us, K9_ALBUM.to_string())]);
+    assert_eq!(k9_posts(&p.o, mid), k9_posts(&p.b, mid), "the same post here");
+    assert!(k9_row(&p.o, mid).is_none(), "the row went with the post");
+    assert!(
+        wait_until(120, async || s7_state(&p.o, &fid).as_deref() == Some(super::blob_place::PLACED)).await,
+        "the file reached our node: {:?}",
+        s7_state(&p.o, &fid),
+    );
+    drain_events(&mut p.b);
+    s6_tap(&p.b, &fid, &p.o_master).await;
+    let (states, done) = s6_watch(&mut p.b, &fid, 120, None).await;
+    assert!(s6_bytes(&done.unwrap_or_else(|| panic!("never served: {states:?}"))) == body, "and it is the file");
+
+    let mut p = k9_restart(&relay, p, tags, |_| {}).await;
+    k9_online(&p.o);
+    let again = wait_event(&mut p.o, std::time::Duration::from_secs(4), |ev| matches!(ev, NetworkEvent::LargePass { .. })).await;
+    assert!(!again, "a sent file was prepared again");
+    assert_eq!((k9_posts(&p.b, mid).len(), p.node.blob_count()), (1, 1));
+}
+
+/// The node restarts inside the app while a pass runs: the pass goes on, alone, and its
+/// post leaves through the new loop.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn e16s9_a_pass_outlives_a_node_restarted_in_the_app() {
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    let _g = test_guard();
+    let tmp = crate::test_tmp::tempdir().expect("tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", tmp.path()); }
+    let relay = MockRelay::new();
+    relay.untell_floor();
+    let tags = [177, 178, 179, 180];
+    let p = s7_pair(&relay, tags, Some(true), true).await;
+    let mid = "e16s9-inapp";
+    let (passes, held, go) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let (n, h, g) = (passes.clone(), held.clone(), go.clone());
+    super::large_send::set_chunk_hook(Some(Box::new(move |i| {
+        if i == super::large_send::AFTER_PLAN {
+            n.fetch_add(1, Ordering::SeqCst);
+        } else if i == 4 {
+            h.store(true, Ordering::SeqCst);
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while !g.load(Ordering::SeqCst) && std::time::Instant::now() < until {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+    })));
+    let b_master = p.b_master.clone();
+    k9_send(&p.o, tmp.path(), &b_master, mid, &s6_body(36 * S6_MIB, 42)).await;
+    assert!(wait_until(60, async || held.load(Ordering::SeqCst)).await, "premise: the pass is under way");
+    let mut p = k9_restart(&relay, p, tags, |_| {}).await;
+    k9_online(&p.o);
+    // The first one is held, so only a second would report anything.
+    let second = wait_event(&mut p.o, std::time::Duration::from_millis(1_500), |ev| matches!(ev, NetworkEvent::LargePass { .. })).await;
+    assert!(!second, "a second pass began");
+    assert_eq!(k9_row(&p.o, mid).map(|r| r.tries), Some(1), "no second pass was counted");
+    // The new session's login names the floor (none in this mock).
+    super::blob_send::note_relay_floor(&p.o.device_id, Some(super::blob_send::V4_FLOOR));
+    go.store(true, Ordering::SeqCst);
+    let progress = wait_event(&mut p.o, std::time::Duration::from_secs(60), |ev| {
+        matches!(ev, NetworkEvent::LargePass { message_id, done: true, .. } if message_id == mid)
+    })
+    .await;
+    let arrived = wait_until(60, async || p.b.store().dm_message_exists(mid)).await;
+    super::large_send::set_chunk_hook(None);
+    assert!(progress, "the new loop hears the pass end");
+    assert!(arrived, "the pass's post never left");
+    assert_eq!(passes.load(Ordering::SeqCst), 1, "one pass");
+    assert!(k9_row(&p.o, mid).is_none());
+}
+
+/// What changed while the app was closed decides: a changed, gone or stale send, or one that
+/// died too often, is told as not sent; an unfriended one is dropped in silence.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn e16s9_a_restart_that_may_not_send_says_so() {
+    use super::large_resume::{ERR_INTERRUPTED, ERR_SOURCE_GONE, ERR_TOO_OLD};
+    let _g = test_guard();
+    let tmp = crate::test_tmp::tempdir().expect("tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", tmp.path()); }
+    let relay = MockRelay::new();
+    relay.untell_floor();
+    let tags = [173, 174, 175, 176];
+    let mut p = s7_pair(&relay, tags, Some(true), true).await;
+    let (b_master, dir) = (p.b_master.clone(), tmp.path().to_path_buf());
+    let body = s6_body(36 * S6_MIB, 43);
+    type Closed = Box<dyn FnOnce(&crate::storage::MessageStore)>;
+    let sql = |q: &'static str| -> Closed { Box::new(move |s| s.conn_for_test().execute_batch(q).unwrap()) };
+    let (changed, gone) = (k9_src(&dir, "e16s9-changed"), k9_src(&dir, "e16s9-gone"));
+    let cases: [(&'static str, Closed, Option<&str>); 5] = [
+        ("e16s9-changed", Box::new(move |_| std::fs::write(changed, vec![7; 36 << 20]).unwrap()), Some(super::large_send::ERR_SOURCE_CHANGED)),
+        ("e16s9-gone", Box::new(move |_| std::fs::remove_file(gone).unwrap()), Some(ERR_SOURCE_GONE)),
+        ("e16s9-old", sql("UPDATE large_sends SET order_us = order_us - 86400000000"), Some(ERR_TOO_OLD)),
+        ("e16s9-tries", sql("UPDATE large_sends SET tries = 3"), Some(ERR_INTERRUPTED)),
+        ("e16s9-friend", sql("DELETE FROM friends"), None),
+    ];
+    for (mid, closed, why) in cases {
+        // Its login is through, so nothing clears the floor under the next pass.
+        expect_dm_pair_ready(&relay, &p.o, &p.b, 30).await;
+        let fid = k9_killed(&p, &dir, &b_master, mid, &body).await;
+        p = k9_restart(&relay, p, tags, closed).await;
+        k9_online(&p.o);
+        let mut heard = Vec::new();
+        let told = wait_event(&mut p.o, std::time::Duration::from_secs(20), |ev| match ev {
+            NetworkEvent::FileFailed { file_id, error } if Some(error.as_str()) != why || file_id != mid => {
+                heard.push((file_id.clone(), error.clone()));
+                false
+            }
+            NetworkEvent::FileFailed { file_id, error } => file_id == mid && Some(error.as_str()) == why,
+            NetworkEvent::LargePass { message_id, done, .. } => message_id == mid && *done && why.is_none(),
+            _ => false,
+        })
+        .await;
+        assert!(told, "{mid}: nothing was said ({heard:?}, row {:?})", k9_row(&p.o, mid).map(|r| (r.failed, r.tries)));
+        let row = k9_row(&p.o, mid);
+        assert_eq!(row.as_ref().map(|r| r.failed.as_deref()), why.map(Some), "{mid}: its card stays as long as it failed");
+        assert_eq!(row.map(|r| r.text), why.map(|_| "the caption".to_string()));
+        s7_nothing_sent(&p, &p.o, mid, &fid);
+        assert!(!p.b.store().dm_message_exists(mid), "{mid} reached the friend");
+    }
+}
+
+/// A send ended while its pass runs, or as the pass is over, is never posted; and a delete
+/// of it tells nobody.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn e16s9_a_send_ended_during_its_pass_is_never_posted() {
+    let _g = test_guard();
+    let tmp = crate::test_tmp::tempdir().expect("tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", tmp.path()); }
+    let relay = MockRelay::new();
+    let mut p = s7_pair(&relay, [169, 170, 171, 172], Some(true), true).await;
+    let b_master = p.b_master.clone();
+    let body = s6_body(36 * S6_MIB, 44);
+    // Mid-pass through the app's delete; then on the last chunk with the row alone gone, so
+    // only the re-entry's own look at the row can stop it.
+    for (mid, chunk) in [("e16s9-del", 4), ("e16s9-late", 35)] {
+        let (reached, at) = (Arc::new(std::sync::atomic::AtomicBool::new(false)), (p.o.db_path.clone(), p.o.passphrase.clone()));
+        let (r2, cmd, peer) = (reached.clone(), p.o.cmd_tx.clone(), b_master.clone());
+        super::large_send::set_chunk_hook(Some(Box::new(move |i| {
+            if i == chunk {
+                if chunk == 4 {
+                    cmd.try_send(NodeCommand::DeleteDmMessage { peer_id: peer.clone(), message_id: mid.into() }).unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                } else {
+                    let s = crate::storage::MessageStore::open(&at.0, &at.1).unwrap();
+                    s.conn_for_test().execute("DELETE FROM large_sends", []).unwrap();
+                }
+                r2.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        })));
+        drain_events(&mut p.o);
+        super::blob_send::note_relay_floor(&p.o.device_id, Some(super::blob_send::V4_FLOOR));
+        relay.set_recording(&p.o.device_id, true);
+        let before = olm_frames_for(&relay, &p.o.device_id, &p.b).len();
+        let fid = k9_send(&p.o, tmp.path(), &b_master, mid, &body).await;
+        assert!(wait_until(60, async || reached.load(std::sync::atomic::Ordering::SeqCst)).await, "premise: {mid} got there");
+        assert!(wait_until(30, async || !super::large_send::is_running(mid)).await, "{mid}: its pass never ended");
+        super::large_send::set_chunk_hook(None);
+        s7_nothing_sent(&p, &p.o, mid, &fid);
+        assert!(k9_row(&p.o, mid).is_none());
+        let failed = wait_event(&mut p.o, std::time::Duration::from_secs(2), |ev| matches!(ev, NetworkEvent::FileFailed { .. })).await;
+        assert!(!failed, "{mid}: a send the person ended is no failure");
+        assert_eq!(olm_frames_for(&relay, &p.o.device_id, &p.b).len(), before, "{mid}: the friend was told of a post nobody has");
+    }
+}
+
+/// A 36 MiB file asked for on `from` as the app asks; whether the call said the file is read.
+#[cfg(unix)]
+async fn k9_ask(from: &TestNode, src: &std::path::Path, to: &str, mid: &str) -> bool {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    from.cmd_tx
+        .send(NodeCommand::SendFile(Box::new(super::types::SendFilePayload {
+            peer_id: Some(to.to_string()), server_id: None, channel_id: None, file_path: src.to_str().unwrap().to_string(),
+            message_id: mid.to_string(), message_text: "the caption".to_string(), vthumb: None, override_width: None,
+            override_height: None, voice: false, poster: None, album: None, read: Some(tx),
+        })))
+        .await
+        .unwrap();
+    rx.await.is_ok()
+}
+
+/// How many times a pass planned the file it reads (one a pass).
+#[cfg(unix)]
+fn k9_count_passes() -> Arc<std::sync::atomic::AtomicU32> {
+    let n = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let n2 = n.clone();
+    super::large_send::set_chunk_hook(Some(Box::new(move |i| {
+        if i == super::large_send::AFTER_PLAN {
+            n2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    })));
+    n
+}
+
+#[cfg(unix)]
+fn k9_temps() -> usize {
+    std::fs::read_dir(super::file_transfer::files_dir())
+        .map(|d| d.flatten().filter(|e| e.file_name().to_string_lossy().starts_with(super::large_send::TEMP_PREFIX)).count())
+        .unwrap_or(0)
+}
+
+/// A movie's row stands before its preview is cut, so a kill during the cut loses nothing; the
+/// next pass asks for the preview again and the friend's card has it. One that never comes
+/// holds the post back only so long.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn e16s9_a_movie_is_kept_before_its_preview_is_cut() {
+    use super::media_strip::fixtures::{mp4_with_location, mp4_with_location_padded};
+    let _g = test_guard();
+    let tmp = crate::test_tmp::tempdir().expect("tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", tmp.path()); }
+    let relay = MockRelay::new();
+    relay.untell_floor();
+    let tags = [165, 166, 167, 168];
+    let mut p = s7_pair(&relay, tags, Some(true), true).await;
+    let size = 36 * S6_MIB + 5;
+    let mut body = mp4_with_location_padded((size - mp4_with_location().len() as u64) as u32);
+    body.resize(size as usize, 0);
+    let (mid, src, b_master) = ("e16s9-movie", tmp.path().join("clip.mp4"), p.b_master.clone());
+    std::fs::write(&src, &body).unwrap();
+    let asks = |mid: &'static str| move |ev: &NetworkEvent| matches!(ev, NetworkEvent::LargePass { message_id, sent: 0, done: false, .. } if message_id == mid);
+
+    super::large_resume::set_preview_wait_for_test(std::time::Duration::from_secs(60));
+    drain_events(&mut p.o);
+    assert!(!k9_ask(&p.o, &src, &b_master, mid).await, "the file is not read yet");
+    let row = k9_row(&p.o, mid).expect("once the call is back the row stands");
+    assert!(row.preview_due && row.thumb.is_none(), "and its preview is still to come");
+    assert!(wait_event(&mut p.o, std::time::Duration::from_secs(20), asks(mid)).await, "the pass asks for it");
+    let over = |ev: &NetworkEvent| matches!(ev, NetworkEvent::LargePass { message_id, done: true, .. } if message_id == mid);
+    assert!(!wait_event(&mut p.o, std::time::Duration::from_millis(2_500), over).await, "the pass went on while the cut runs");
+    assert!(!p.o.store().dm_message_exists(mid) && super::large_send::is_running(mid), "the post waits for its preview");
+    super::large_send::cancel(mid);
+    assert!(wait_until(10, async || !super::large_send::is_running(mid)).await, "premise: the app is gone during the cut");
+
+    let mut p = k9_restart(&relay, p, tags, |_| {}).await;
+    k9_online(&p.o);
+    // The start's own look at the rows may still run, and then the next one is 30 s away.
+    assert!(wait_event(&mut p.o, std::time::Duration::from_secs(60), asks(mid)).await, "the next pass asks again");
+    let thumb = {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbImage::from_pixel(320, 180, image::Rgb([200, 30, 30])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        super::file_handler::encode_video_poster(png.get_ref()).expect("a still").0
+    };
+    assert!(p.o.store().large_send_preview(mid, (Some(1920), Some(1080)), Some(&thumb)).unwrap());
+    super::large_resume::wake();
+    let card = async || {
+        let fid = k9_posts(&p.b, mid).pop()?.1;
+        p.b.file_meta(&fid)
+    };
+    assert!(wait_until(60, async || card().await.is_some()).await, "the friend never got the movie");
+    let got = card().await.unwrap();
+    assert_eq!((got.width, got.height, got.thumb_b64.as_deref()), (Some(1920), Some(1080), Some(thumb.as_str())), "with its size and still");
+
+    // The app never answers: the post goes without one.
+    super::large_resume::set_preview_wait_for_test(std::time::Duration::from_millis(1_500));
+    let late = "e16s9-movie-late";
+    let begun = std::time::Instant::now();
+    assert!(!k9_ask(&p.o, &src, &b_master, late).await);
+    assert!(wait_until(60, async || p.b.store().dm_message_exists(late)).await, "a preview that never came kept the movie back");
+    assert!(begun.elapsed() >= std::time::Duration::from_millis(1_500), "premise: it was waited for");
+}
+
+/// The relay session is lost while the file is sealed: the finished pass waits, says so, and
+/// goes out when the relay is back, read once and with no try spent; a node restarted inside
+/// the app meanwhile changes nothing.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn e16s9_a_relay_lost_as_the_pass_ends_only_holds_the_send_back() {
+    use std::sync::atomic::Ordering;
+    let _g = test_guard();
+    let tmp = crate::test_tmp::tempdir().expect("tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", tmp.path()); }
+    let relay = MockRelay::new();
+    relay.set_client_floor(Some(super::blob_send::V4_FLOOR));
+    let tags = [161, 162, 163, 164];
+    let mut p = s7_pair(&relay, tags, Some(true), true).await;
+    let (b_master, body) = (p.b_master.clone(), s6_body(36 * S6_MIB, 45));
+    for (mid, restart) in [("e16s9-away", false), ("e16s9-away2", true)] {
+        let passes = k9_count_passes();
+        drain_events(&mut p.o);
+        s7_offline(&relay, &p.o).await;
+        assert!(wait_until(10, async || !super::blob_send::relay_answered(&p.o.device_id)).await, "premise: the session is gone");
+        // Known for as long as the pass needs to begin; lost again before its end.
+        super::blob_send::note_relay_floor(&p.o.device_id, Some(super::blob_send::V4_FLOOR));
+        let (dev, n) = (p.o.device_id.clone(), passes.clone());
+        super::large_send::set_chunk_hook(Some(Box::new(move |i| {
+            if i == super::large_send::AFTER_PLAN {
+                n.fetch_add(1, Ordering::SeqCst);
+            } else if i == 3 {
+                super::blob_send::forget_relay_floor(&dev);
+            }
+        })));
+        let fid = k9_send(&p.o, tmp.path(), &b_master, mid, &body).await;
+        let waits = wait_until(60, async || super::large_send::is_running(mid) && !super::large_send::is_working(mid) && k9_row(&p.o, mid).is_some_and(|r| r.tries == 0)).await;
+        assert!(waits, "{mid}: the finished pass does not wait: {:?}", k9_row(&p.o, mid).map(|r| (r.tries, r.failed)));
+        super::large_resume::tick(&p.o.device_id, &p.o.master_id, &p.o.db_path, &p.o.passphrase);
+        let failed = wait_event(&mut p.o, std::time::Duration::from_secs(2), |ev| matches!(ev, NetworkEvent::FileFailed { .. })).await;
+        assert!(!failed, "{mid}: a lost session was told as a failure");
+        assert!(!p.o.store().dm_message_exists(mid) && p.o.store().get_file_metadata(&fid).unwrap().is_none(), "{mid}: nothing is signed meanwhile");
+        assert_eq!(k9_temps(), 1, "{mid}: its sealed copy is kept");
+        if restart {
+            let dev = p.o.device_id.clone();
+            // The old loop is gone and never said so: what the relay last told it still stands.
+            p = k9_restart(&relay, p, tags, move |_| {
+                super::blob_send::note_relay_floor(&dev, Some(super::blob_send::V4_FLOOR));
+                super::large_resume::wake();
+                std::thread::sleep(std::time::Duration::from_millis(1_500));
+            })
+            .await;
+        } else {
+            relay.set_online(&p.o.device_id, true);
+        }
+        assert!(wait_until(60, async || p.b.store().dm_message_exists(mid)).await, "{mid}: never went out: {:?}", k9_row(&p.o, mid).map(|r| (r.tries, r.failed)));
+        super::large_send::set_chunk_hook(None);
+        assert_eq!(passes.load(Ordering::SeqCst), 1, "{mid}: the file is sealed once");
+        assert_eq!((k9_posts(&p.b, mid).len(), k9_row(&p.o, mid).is_none(), k9_temps()), (1, true, 0));
+        expect_dm_pair_ready(&relay, &p.o, &p.b, 30).await;
+    }
+}
+
+/// What ends a send that waits: its card deleted, a day gone by, and a relay that is back and
+/// refuses. Its copy goes each time and the friend hears nothing.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn e16s9_a_waiting_send_still_ends() {
+    let _g = test_guard();
+    let tmp = crate::test_tmp::tempdir().expect("tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", tmp.path()); }
+    let relay = MockRelay::new();
+    relay.untell_floor();
+    let mut p = s7_pair(&relay, [157, 158, 159, 160], Some(true), true).await;
+    let (b_master, body) = (p.b_master.clone(), s6_body(36 * S6_MIB, 46));
+    let cases = [
+        ("e16s9-w-del", None),
+        ("e16s9-w-old", Some(super::large_resume::ERR_TOO_OLD)),
+        ("e16s9-w-refused", Some(super::large_send::ERR_ROUTE_CHANGED)),
+    ];
+    for (mid, why) in cases {
+        super::blob_send::note_relay_floor(&p.o.device_id, Some(super::blob_send::V4_FLOOR));
+        let dev = p.o.device_id.clone();
+        super::large_send::set_chunk_hook(Some(Box::new(move |i| {
+            if i == 3 {
+                super::blob_send::forget_relay_floor(&dev);
+            }
+        })));
+        let fid = k9_send(&p.o, tmp.path(), &b_master, mid, &body).await;
+        assert!(wait_until(60, async || super::large_send::is_running(mid) && !super::large_send::is_working(mid)).await, "premise: {mid} waits");
+        assert!(wait_until(5, async || k9_row(&p.o, mid).is_some_and(|r| r.tries == 0)).await, "premise: {mid} is settled");
+        super::large_send::set_chunk_hook(None);
+        drain_events(&mut p.o);
+        match why {
+            None => assert!(p.o.store().large_send_end(mid).unwrap()),
+            Some(super::large_resume::ERR_TOO_OLD) => {
+                p.o.store().conn_for_test().execute("UPDATE large_sends SET order_us = order_us - 86400000000", []).unwrap();
+            }
+            // Back on a relay that lets older builds in.
+            Some(_) => super::blob_send::note_relay_floor(&p.o.device_id, None),
+        }
+        // Ending it is heard at once, with no tick.
+        if why.is_some() {
+            super::large_resume::tick(&p.o.device_id, &p.o.master_id, &p.o.db_path, &p.o.passphrase);
+        }
+        let mut told = None;
+        let over = wait_event(&mut p.o, std::time::Duration::from_secs(20), |ev| match ev {
+            NetworkEvent::FileFailed { file_id, error } if file_id == mid => {
+                told = Some(error.clone());
+                true
+            }
+            NetworkEvent::LargePass { message_id, done, .. } => message_id == mid && *done && why.is_none(),
+            _ => false,
+        })
+        .await;
+        assert!(over, "{mid}: nothing was said");
+        assert_eq!(told.as_deref(), why, "{mid}");
+        assert!(wait_until(10, async || !super::large_send::is_running(mid)).await, "{mid}: it still waits");
+        assert_eq!(k9_row(&p.o, mid).map(|r| r.failed), why.map(|w| Some(w.to_string())), "{mid}: its row says the same");
+        s7_nothing_sent(&p, &p.o, mid, &fid);
+        assert!(!p.b.store().dm_message_exists(mid));
+    }
+}
+
+/// The session is gone before the pass read a byte: the send waits with nothing read and no
+/// try spent, and goes on by itself.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn e16s9_a_relay_lost_before_the_pass_begins_holds_the_send_back() {
+    let _g = test_guard();
+    let tmp = crate::test_tmp::tempdir().expect("tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", tmp.path()); }
+    let relay = MockRelay::new();
+    relay.untell_floor();
+    let mut p = s7_pair(&relay, [153, 154, 155, 156], Some(true), false).await;
+    let (mid, b_master, passes) = ("e16s9-early", p.b_master.clone(), k9_count_passes());
+    drain_events(&mut p.o);
+    k9_send(&p.o, tmp.path(), &b_master, mid, &s6_body(36 * S6_MIB, 47)).await;
+    let over = wait_event(&mut p.o, std::time::Duration::from_secs(30), |ev| {
+        matches!(ev, NetworkEvent::LargePass { message_id, done: true, .. } if message_id == mid)
+    })
+    .await;
+    let row = k9_row(&p.o, mid);
+    assert!(over && !super::large_send::is_running(mid), "the pass ends");
+    assert_eq!(row.map(|r| (r.tries, r.failed)), Some((0, None)), "and its send waits");
+    assert_eq!(passes.load(std::sync::atomic::Ordering::SeqCst), 0, "nothing was read");
+    k9_online(&p.o);
+    assert!(wait_until(60, async || p.b.store().dm_message_exists(mid)).await, "it never went out");
+    super::large_send::set_chunk_hook(None);
+    assert_eq!(passes.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// The app dies after the post is committed and before a byte of it left: the next start
+/// prepares nothing, the friend gets ONE post and the file reaches our node.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn e16s9_killed_between_the_post_and_the_wire() {
+    let _g = test_guard();
+    let tmp = crate::test_tmp::tempdir().expect("tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", tmp.path()); }
+    let relay = MockRelay::new();
+    relay.untell_floor();
+    let tags = [181, 182, 183, 184];
+    let p = s7_pair(&relay, tags, Some(true), true).await;
+    let (mid, b_master, body) = ("e16s9-r-cut", p.b_master.clone(), s6_body(36 * S6_MIB + 5, 51));
+    s7_offline(&relay, &p.o).await;
+    assert!(wait_until(10, async || !super::blob_send::relay_answered(&p.o.device_id)).await, "premise: offline");
+    // The relay is gone but not yet noticed: the last judge still passes.
+    super::blob_send::note_relay_floor(&p.o.device_id, Some(super::blob_send::V4_FLOOR));
+    let fid = k9_send(&p.o, tmp.path(), &b_master, mid, &body).await;
+    assert!(wait_until(60, async || p.o.store().dm_message_exists(mid)).await, "premise: the post is committed");
+    assert!(!p.b.store().dm_message_exists(mid), "premise: nothing left");
+    let mut p = k9_restart(&relay, p, tags, |_| {}).await;
+    k9_online(&p.o);
+    let again = wait_event(&mut p.o, std::time::Duration::from_secs(4), |ev| matches!(ev, NetworkEvent::LargePass { .. })).await;
+    assert!(!again, "a stored post was prepared again");
+    assert!(wait_until(90, async || p.b.store().dm_message_exists(mid)).await, "the friend never got the post");
+    assert_eq!(k9_posts(&p.b, mid), k9_posts(&p.o, mid));
+    assert!(
+        wait_until(120, async || s7_state(&p.o, &fid).as_deref() == Some(super::blob_place::PLACED)).await,
+        "the file never reached our node: {:?}", s7_state(&p.o, &fid),
+    );
+    drain_events(&mut p.b);
+    s6_tap(&p.b, &fid, &p.o_master).await;
+    let (states, done) = s6_watch(&mut p.b, &fid, 120, None).await;
+    assert!(s6_bytes(&done.unwrap_or_else(|| panic!("never served: {states:?}"))) == body);
+    assert_eq!((k9_posts(&p.b, mid).len(), p.node.blob_count()), (1, 1));
+}
+
+/// A send that waits with no pass running, and its friend is removed: the card must hear it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn e16s9_a_removed_friends_waiting_send_is_told() {
+    let _g = test_guard();
+    let tmp = crate::test_tmp::tempdir().expect("tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", tmp.path()); }
+    let relay = MockRelay::new();
+    relay.untell_floor();
+    let mut p = s7_pair(&relay, [177, 178, 179, 180], Some(true), false).await;
+    let (mid, b_master) = ("e16s9-r-gone", p.b_master.clone());
+    k9_send(&p.o, tmp.path(), &b_master, mid, &s6_body(36 * S6_MIB, 52)).await;
+    assert!(wait_until(30, async || k9_row(&p.o, mid).is_some_and(|r| r.tries == 0) && !super::large_send::is_running(mid)).await, "premise: it waits, no pass runs");
+    drain_events(&mut p.o);
+    p.o.cmd_tx.send(NodeCommand::RemoveFriend { peer_id: b_master }).await.unwrap();
+    assert!(wait_until(10, async || k9_row(&p.o, mid).is_none()).await, "its row goes");
+    let told = wait_event(&mut p.o, std::time::Duration::from_secs(35), |ev| {
+        matches!(ev, NetworkEvent::LargePass { message_id, done: true, .. } if message_id == mid)
+    })
+    .await;
+    assert!(told, "nothing tells the app, so its card says Waiting to send until the next launch");
+}
+
+/// Our node falls silent while the file is sealed and its last status is over ten minutes
+/// old: the sealed file waits, unposted, and goes out once when the node answers.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn e16s9_a_silent_node_holds_the_send_back() {
+    let _g = test_guard();
+    let tmp = crate::test_tmp::tempdir().expect("tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", tmp.path()); }
+    let relay = MockRelay::new();
+    relay.set_client_floor(Some(super::blob_send::V4_FLOOR));
+    let mut p = s7_pair(&relay, [173, 174, 175, 176], Some(true), true).await;
+    let target = super::hbp_client::NodeTarget { addr: super::node_offer::own_node(&p.o.store(), &p.o_master).unwrap(), own: true };
+    let (mid, b_master, passes) = ("e16s9-r-silent", p.b_master.clone(), k9_count_passes());
+    let (t2, n2) = (target.clone(), passes.clone());
+    super::large_send::set_chunk_hook(Some(Box::new(move |i| {
+        if i == super::large_send::AFTER_PLAN {
+            n2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        } else if i == 3 {
+            let body = super::hbp_client::fresh_status_body(&t2, i64::MAX).unwrap();
+            super::hbp_client::note_status_for_test(&t2, body, super::types::now_ms() - 11 * 60_000);
+            super::large_send::set_status_client(Some(super::hbp_client::HbpClient::new()));
+        }
+    })));
+    super::blob_place::set_health_client(&p.o.device_id, None);
+    let fid = k9_send(&p.o, tmp.path(), &b_master, mid, &s6_body(36 * S6_MIB, 53)).await;
+    let held = wait_until(60, async || super::large_send::is_running(mid) && !super::large_send::is_working(mid)).await;
+    assert!(held, "the sealed file does not wait: {:?}, posted {}", k9_row(&p.o, mid).map(|r| (r.tries, r.failed)), p.o.store().dm_message_exists(mid));
+    super::large_resume::tick(&p.o.device_id, &p.o.master_id, &p.o.db_path, &p.o.passphrase);
+    let failed = wait_event(&mut p.o, std::time::Duration::from_millis(1_500), |ev| matches!(ev, NetworkEvent::FileFailed { .. })).await;
+    assert!(!failed, "a silent node was told as a refusal");
+    assert!(!p.o.store().dm_message_exists(mid) && k9_temps() == 1);
+    super::large_send::set_status_client(Some(p.node.client()));
+    super::blob_place::set_health_client(&p.o.device_id, Some(p.node.client()));
+    super::large_resume::tick(&p.o.device_id, &p.o.master_id, &p.o.db_path, &p.o.passphrase);
+    assert!(wait_until(60, async || p.b.store().dm_message_exists(mid)).await, "it never went out");
+    super::large_send::set_chunk_hook(None);
+    assert_eq!((passes.load(std::sync::atomic::Ordering::SeqCst), k9_posts(&p.b, mid).len(), k9_temps()), (1, 1, 0));
+    assert!(wait_until(120, async || s7_state(&p.o, &fid).as_deref() == Some(super::blob_place::PLACED)).await);
+}
+
+/// The offer withdrawn, or the friend blocked, while the sealed file waits: it never goes out.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn e16s9_the_friend_lost_during_the_wait() {
+    use super::node_offer::OwnBody;
+    let _g = test_guard();
+    let tmp = crate::test_tmp::tempdir().expect("tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", tmp.path()); }
+    let relay = MockRelay::new();
+    relay.untell_floor();
+    let mut p = s7_pair(&relay, [153, 154, 155, 156], Some(true), true).await;
+    let (b_master, body) = (p.b_master.clone(), s6_body(36 * S6_MIB, 54));
+    for (mid, why) in [("e16s9-r-offer", Some(super::large_send::ERR_ROUTE_CHANGED_FRIEND)), ("e16s9-r-block", None)] {
+        super::blob_send::note_relay_floor(&p.o.device_id, Some(super::blob_send::V4_FLOOR));
+        let dev = p.o.device_id.clone();
+        super::large_send::set_chunk_hook(Some(Box::new(move |i| {
+            if i == 3 {
+                super::blob_send::forget_relay_floor(&dev);
+            }
+        })));
+        if why.is_none() {
+            s6_own_set(&p.o, OwnBody::Grants { mode: "picked".into(), picks: vec![b_master.clone()], left_out: None }).await;
+        }
+        let fid = k9_send(&p.o, tmp.path(), &b_master, mid, &body).await;
+        assert!(wait_until(60, async || super::large_send::is_running(mid) && !super::large_send::is_working(mid)).await, "premise: {mid} waits");
+        super::large_send::set_chunk_hook(None);
+        drain_events(&mut p.o);
+        if why.is_some() {
+            s6_own_set(&p.o, OwnBody::Grants { mode: "picked".into(), picks: vec![], left_out: None }).await;
+        } else {
+            p.o.store().block_peer(&b_master).unwrap();
+        }
+        super::blob_send::note_relay_floor(&p.o.device_id, Some(super::blob_send::V4_FLOOR));
+        super::large_resume::tick(&p.o.device_id, &p.o.master_id, &p.o.db_path, &p.o.passphrase);
+        assert!(wait_until(20, async || !super::large_send::is_running(mid)).await, "{mid}: it still waits");
+        assert_eq!(k9_row(&p.o, mid).map(|r| r.failed), why.map(|w| Some(w.to_string())), "{mid}");
+        s7_nothing_sent(&p, &p.o, mid, &fid);
+        assert!(!p.b.store().dm_message_exists(mid));
+    }
+}
+
+/// A device its owner removed starts again with a large send left over.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn e16s9_a_removed_device_takes_nothing_up() {
+    let _g = test_guard();
+    let tmp = crate::test_tmp::tempdir().expect("tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", tmp.path()); }
+    let relay = MockRelay::new();
+    relay.untell_floor();
+    let mut p = s7_pair_with(&relay, [145, 146, 147, 148], Some(true), true, Some((149, true)), |_| {}).await;
+    let mut o2 = p.o2.take().expect("O2");
+    let (mid, b_master) = ("e16s9-r-removed", p.b_master.clone());
+    k9_send(&o2, tmp.path(), &b_master, mid, &s6_body(36 * S6_MIB, 55)).await;
+    assert!(wait_until(30, async || k9_row(&o2, mid).is_some_and(|r| r.tries == 0) && !super::large_send::is_running(mid)).await, "premise: it waits");
+    p.o.cmd_tx
+        .send(NodeCommand::RevokeDevice { device_peer_id: o2.device_id.clone(), mode: super::roster_book::RemoveMode::Retire, with_dependents: false })
+        .await
+        .unwrap();
+    assert!(wait_until(60, async || super::roster_book::own_removal(&o2.store()).is_some()).await, "premise: it knows it was removed");
+    k9_online(&o2);
+    let began = wait_event(&mut o2, std::time::Duration::from_secs(20), |ev| matches!(ev, NetworkEvent::LargePass { done: false, .. })).await;
+    let posted = wait_until(20, async || o2.store().dm_message_exists(mid)).await;
+    let reached = posted && wait_until(10, async || p.b.store().dm_message_exists(mid)).await;
+    assert!(!began && !posted, "began {began}, posted {posted}, reached the friend {reached}, row {:?}", k9_row(&o2, mid).map(|r| r.failed));
+    assert_eq!(k9_row(&o2, mid).map(|r| (r.tries, r.failed)), Some((0, None)), "it only waits: a removal can be taken back");
+}
+
+/// The database cannot be read as the pass comes back, then the clock is behind: the sealed
+/// send waits out both and goes out once, sealed once. The same for a device its owner
+/// removes while the pass runs, until that is taken back.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn e16s9_an_unread_database_and_a_clock_behind_only_hold_the_send_back() {
+    let _g = test_guard();
+    let tmp = crate::test_tmp::tempdir().expect("tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", tmp.path()); }
+    let relay = MockRelay::new();
+    relay.set_client_floor(Some(super::blob_send::V4_FLOOR));
+    let mut p = s7_pair(&relay, [149, 150, 151, 152], Some(true), true).await;
+    let (mid, b_master, passes) = ("e16s9-r-db", p.b_master.clone(), k9_count_passes());
+    let sql = |db: &str, pass: &str, sql: &str| crate::storage::MessageStore::lease(db, pass).unwrap().conn_for_test().execute_batch(sql).unwrap();
+    let (n, db, pass) = (passes.clone(), p.o.db_path.clone(), p.o.passphrase.clone());
+    super::large_send::set_chunk_hook(Some(Box::new(move |i| {
+        if i == super::large_send::AFTER_PLAN {
+            n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        } else if i == 3 {
+            sql(&db, &pass, "ALTER TABLE large_sends RENAME TO large_sends_away");
+        }
+    })));
+    k9_send(&p.o, tmp.path(), &b_master, mid, &s6_body(36 * S6_MIB, 56)).await;
+    let held = async || super::large_send::is_running(mid) && !super::large_send::is_working(mid) && k9_temps() == 1;
+    let waits = wait_until(60, held).await;
+    sql(&p.o.db_path, &p.o.passphrase, "ALTER TABLE large_sends_away RENAME TO large_sends; UPDATE large_sends SET order_us = order_us + 86400000000");
+    assert!(waits, "an unread row was taken for an ended send");
+    drain_events(&mut p.o);
+    let tick = |o: &TestNode| super::large_resume::tick(&o.device_id, &o.master_id, &o.db_path, &o.passphrase);
+    tick(&p.o);
+    let failed = wait_event(&mut p.o, std::time::Duration::from_secs(2), |ev| matches!(ev, NetworkEvent::FileFailed { .. })).await;
+    assert!(!failed && held().await && !p.o.store().dm_message_exists(mid), "a clock that is behind ended the send or let it out");
+    assert_eq!(k9_row(&p.o, mid).map(|r| r.failed), Some(None));
+    sql(&p.o.db_path, &p.o.passphrase, "UPDATE large_sends SET order_us = order_us - 86400000000");
+    tick(&p.o);
+    assert!(wait_until(60, async || p.b.store().dm_message_exists(mid)).await, "it never went out");
+    super::large_send::set_chunk_hook(None);
+    assert_eq!((passes.load(std::sync::atomic::Ordering::SeqCst), k9_posts(&p.b, mid).len(), k9_temps()), (1, 1, 0));
+
+    let (mid, db, pass) = ("e16s9-r-gone", p.o.db_path.clone(), p.o.passphrase.clone());
+    super::large_send::set_chunk_hook(Some(Box::new(move |i| {
+        if i == 3 {
+            super::roster_book::note_own_removal_for_test(&crate::storage::MessageStore::lease(&db, &pass).unwrap(), Some("another device"));
+        }
+    })));
+    k9_send(&p.o, tmp.path(), &b_master, mid, &s6_body(36 * S6_MIB, 57)).await;
+    let waits = wait_until(60, async || p.o.store().dm_message_exists(mid) || (super::large_send::is_running(mid) && !super::large_send::is_working(mid))).await;
+    super::large_send::set_chunk_hook(None);
+    assert!(waits && !p.o.store().dm_message_exists(mid), "a removed device posted");
+    super::roster_book::note_own_removal_for_test(&p.o.store(), None);
+    tick(&p.o);
+    assert!(wait_until(60, async || p.b.store().dm_message_exists(mid)).await, "taken back, it never went out");
 }

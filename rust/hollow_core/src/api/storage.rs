@@ -1918,10 +1918,12 @@ pub fn clear_unreferenced_asset_blobs() -> Result<u64, String> {
 
 /// The bytes of files this database's own sends still owe our storage node.
 fn copying_paths(ms: &crate::storage::MessageStore) -> std::collections::HashSet<std::path::PathBuf> {
+    let sending = ms.large_sends().unwrap_or_default().into_iter().filter(|s| s.failed.is_none());
     ms.placements_needing_bytes_any()
         .into_iter()
         .filter_map(|fid| ms.get_file_metadata(&fid).ok().flatten())
         .filter_map(|f| f.disk_path.map(std::path::PathBuf::from))
+        .chain(sending.filter_map(|s| crate::node::large_resume::source_path(&s)))
         .collect()
 }
 

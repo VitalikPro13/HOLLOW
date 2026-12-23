@@ -341,7 +341,10 @@ String fileBarActionLabel(FileBarAction action,
 // reach here: the device that sent a post is the one that uploads it.
 
 /// Our large send before its post exists: Hollow still reads and seals the file.
-const String kOwnSendPreparing = 'Preparing to send. Keep Hollow open.';
+const String kOwnSendPreparing = 'Preparing to send';
+
+/// The same after a restart, until the connection is back or its turn comes.
+const String kOwnSendWaiting = 'Waiting to send';
 /// A large send that ended without a post, for a reason with no words of its own.
 const String kOwnSendFailed = "This file wasn't sent.";
 
@@ -510,7 +513,13 @@ String? storageNodeSendFailureToast(String error, String Function() friendName) 
             "so it wasn't sent.",
       'storage_node:no_space' => 'Not enough free space to send this file.',
       'storage_node:source_changed' =>
-        "This file changed while Hollow was reading it, so it wasn't sent.",
+        "This file changed before Hollow could send it, so it wasn't sent.",
+      'storage_node:source_gone' =>
+        "Hollow can't find this file any more, so it wasn't sent.",
+      'storage_node:too_old' =>
+        "This file waited for more than a day, so it wasn't sent.",
+      'storage_node:interrupted' =>
+        "Hollow kept closing before this file was ready, so it wasn't sent.",
       'storage_node:too_big_to_clean' =>
         "This file wasn't sent. ${tooBigToCleanReason()}",
       _ => null,

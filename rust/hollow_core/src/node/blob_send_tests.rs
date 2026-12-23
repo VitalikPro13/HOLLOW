@@ -6,8 +6,41 @@ fn s5_sends_allowed_is_false_before_the_relay_answers() {
     assert!(!sends_allowed(d), "no session yet: v2/v3");
     note_relay_floor(d, Some(V4_FLOOR));
     assert!(sends_allowed(d));
-    note_relay_floor(d, None);
+    forget_relay_floor(d);
     assert!(!sends_allowed(d), "the session ended: unknown again");
+}
+
+/// No relay session, or our node not answering at all, is no refusal: a large send waits. What
+/// a relay or our node that did answer says stands.
+#[test]
+fn e16s9_only_a_silence_is_waited_for() {
+    use crate::node::node_offer::{tests as off, Ingested, OwnBody};
+    let _g = off::guard();
+    let w = off::world(off::Ident::new(10, 1), &[]);
+    let (me, d, t) = (w.me.master(), "12D3KooWe16s9Silence", off::now());
+    let waits = |own: OwnWhy| unanswered(&w.store, &me, d, &Err(own));
+    assert!(waits(OwnWhy::NoFloor) && !relay_answered(d), "no session");
+    note_relay_floor(d, None);
+    assert!(!waits(OwnWhy::NoFloor) && relay_answered(d), "a relay that tells no floor said so");
+    note_relay_floor(d, Some(14));
+    assert!(!waits(OwnWhy::NoFloor), "nor one that lets 0.14 in");
+    forget_relay_floor(d);
+    assert!(waits(OwnWhy::NoFloor), "the session ended");
+
+    assert!(!waits(OwnWhy::NodeDown), "no node of ours is not a silent one");
+    let a = off::addr(1);
+    let own = crate::node::node_offer::sign_own(&w.me.d[0], &me, OwnBody::Node { endpoint: a.endpoint.clone(), key: a.key.clone(), removed: false }, t);
+    assert!(matches!(crate::node::node_offer::ingest_own(&w.store, &me, &w.me.dev(0), &own, t), Ingested::Stored { .. }));
+    assert!(waits(OwnWhy::NodeDown), "it does not answer");
+    let target = crate::node::hbp_client::NodeTarget { addr: a, own: true };
+    crate::node::hbp_client::mark_key_changed_for_test(&target);
+    let changed = waits(OwnWhy::NodeDown);
+    crate::node::hbp_client::forget_key_changed(&target);
+    assert!(!changed, "another node answers there");
+    for own in [OwnWhy::NoNode, OwnWhy::NodeFull, OwnWhy::OverLimit(1), OwnWhy::TooBig, OwnWhy::NoSpace, OwnWhy::TooBigToClean] {
+        assert!(!waits(own.clone()), "{own:?} is a refusal");
+    }
+    assert!(!unanswered(&w.store, &me, d, &Ok(Lane::Large)));
 }
 
 #[test]
@@ -73,11 +106,11 @@ fn s5_only_the_main_nodes_session_writes_the_relay_floor() {
             .unwrap()
             .replace("\r\n", "\n")
     };
-    assert!(!read("fetch.rs").contains("note_relay_floor"), "the push fetch writes no relay floor");
+    assert!(!read("fetch.rs").contains("_relay_floor"), "the push fetch writes no relay floor");
     let ws = read("ws_client.rs");
     let login = &ws[ws.find("async fn connect_and_auth(").expect("the shared login")..];
     let login = &login[..login.find("\n}\n").expect("its end")];
-    assert!(!login.contains("note_relay_floor"), "the login the push fetch shares writes no relay floor");
+    assert!(!login.contains("_relay_floor"), "the login the push fetch shares writes no relay floor");
 }
 
 // -- S7: the route (D7) --

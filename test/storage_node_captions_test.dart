@@ -281,7 +281,7 @@ void main() {
       expect(t('storage_node:no_space'),
           'Not enough free space to send this file.');
       expect(t('storage_node:source_changed'),
-          "This file changed while Hollow was reading it, so it wasn't sent.");
+          "This file changed before Hollow could send it, so it wasn't sent.");
       // M1: the in-memory bound has its own honest line, never "could not remove".
       expect(t('storage_node:too_big_to_clean'),
           "This file wasn't sent. Hollow can't remove location and camera details from photos over 256 MB.");
