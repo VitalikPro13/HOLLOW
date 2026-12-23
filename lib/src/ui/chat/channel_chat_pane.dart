@@ -2754,7 +2754,9 @@ class _VaultHealthIndicator extends ConsumerWidget {
     final activeUploads = status?.activeUploads.values
         .where((u) => u.phase != 'complete' && u.phase != 'failed')
         .length ?? 0;
-    final activeDownloads = status?.activeDownloads.length ?? 0;
+    final activeDownloads = status?.activeDownloads.values
+        .where((d) => d.phase != 'failed')
+        .length ?? 0;
     final totalActive = activeUploads + activeDownloads;
     if (totalActive == 0) return const SizedBox.shrink();
 

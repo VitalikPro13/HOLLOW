@@ -27938,7 +27938,11 @@ fn harness_fixed_sleep_budget_does_not_grow() {
     // only on disk, which a poll would starve (5.5 s).
     // 2026-12-22 (c-nsfw): one absence proof over the 2 s ticks, that the relay learns
     // nothing new from a mark, sleeps twice (5.0 s).
-    const BUDGET_MS: u64 = 1_488_900;
+    // 2026-12-23 (vault-keep): one absence proof that a member removed while the author's
+    // node splits a file gets none of it, and a spawn stagger of two devices (3.5 s).
+    // 2026-12-23 (vault-keep fix round): one absence proof that a member past its share of
+    // our sends gets no more, and one wait for an answer no event marks (2.0 s).
+    const BUDGET_MS: u64 = 1_494_400;
 
     let src = include_str!("test_harness.rs");
     // Built from pieces so this scan does not count its own source text.
@@ -88024,24 +88028,15 @@ async fn v181_a_voice_note_on_a_server_of_six_is_kept_by_its_sender_and_pulled_b
     assert!(failed.is_err(), "precondition: the upload fails");
     assert!(o.file_meta(&lost).is_some_and(|f| f.disk_path.is_some()), "a failed upload took the only copy");
 
-    // Once the vault has it the sender keeps no whole copy, so a person asked for it can
-    // only say it is gone. The app rebuilds it from its shards instead of asking (#206,
-    // Dart `startManualAttachmentDownload`).
+    // Nor does one that lands: the sender keeps every file it sends whole, for the shards
+    // its holders cannot give and for a member who asks for all of it.
     let fid = fns_post_doc(&o, &mut m, &sid, &general, global_tmp.path(), "report-206.pdf", &doc_bytes).await;
-    let own = o.file_meta(&fid).and_then(|f| f.disk_path).expect("the sender holds the file until the vault does");
+    let own = o.file_meta(&fid).and_then(|f| f.disk_path).expect("the sender holds its file");
     fns_vault_upload(&mut o, &sid, &general, "report-206.pdf", &doc_bytes, true).await.expect("the upload");
-    assert!(!std::path::Path::new(&own).exists(), "the sender keeps a whole copy of a vaulted file");
-    assert!(o.file_meta(&fid).is_some_and(|f| f.disk_path.is_none()), "the sender's card names a copy that is gone");
+    assert!(std::path::Path::new(&own).exists(), "the vault took the sender's own copy");
+    assert_eq!(o.file_meta(&fid).and_then(|f| f.disk_path), Some(own), "the sender's card lost its copy");
     fns_ask(&m, &fid, &o_master).await;
-    let mut gone = false;
-    wait_event(&mut m, std::time::Duration::from_secs(20), |ev| {
-        gone |= matches!(ev, NetworkEvent::FileAvailability { file_id, state, peer_id }
-            if *file_id == fid && state == "gone" && *peer_id == o_master);
-        gone
-    })
-    .await;
-    assert!(gone, "the sender of a vaulted file answered an ask with something else");
-    assert!(m.file_meta(&fid).is_some_and(|f| f.disk_path.is_none()), "nobody served the vaulted file whole");
+    assert!(wait_until(15, async || m.file_meta(&fid).is_some_and(|f| f.disk_path.is_some())).await, "the sender did not serve its vaulted file");
 
     // With nobody giving room, no upload can land: the sender's copy stays the file, and
     // the card keeps naming no vault content, or its Download would ask only the vault.
@@ -92968,4 +92963,482 @@ async fn slow_album_goes_out_whole_and_counts_as_one_post() {
     .await;
     assert!(held_back, "a post right after an album skipped the wait");
     drop((o, v, m, global_tmp));
+}
+
+// vault-keep
+/// `from`'s post `mid` of `bytes` in #general as a vaulted file split 3 + 2 whose shards
+/// nobody holds: its content id, once every one of `nodes` knows the file's record.
+async fn vk_lost_file(from: &TestNode, nodes: &mut [&mut TestNode], sid: &str, dir: &std::path::Path, mid: &str, bytes: &[u8]) -> String {
+    let general = general_channel_of(sid);
+    let name = format!("{mid}.pdf");
+    let src = dir.join(&name);
+    std::fs::write(&src, bytes).unwrap();
+    assert_eq!(fns_send(from, Err((sid, &general)), &src, mid).await, Ok(true), "{mid} goes out");
+    let sealed = crate::vault::pipeline::aes_encrypt(bytes).expect("encrypt");
+    let cid = crate::vault::content_store::content_id(&sealed.ciphertext);
+    let eight: Vec<String> = (0..8).map(|i| format!("member-{i}")).collect();
+    let pledges = eight.iter().map(|m| (m.clone(), 1u64 << 29)).collect();
+    let plan = crate::vault::pipeline::prepare_upload(
+        &sealed.ciphertext, &cid, &sealed.key, &sealed.nonce, &name, "application/pdf", &general,
+        bytes.len() as u64, &from.master_id, &eight, &pledges, mid,
+    )
+    .expect("split");
+    assert_eq!((plan.manifest.k, plan.manifest.m), (3, 2));
+    let fid = from.store().get_files_for_message(mid).unwrap().remove(0).file_id;
+    for node in nodes.iter() {
+        assert!(wait_until(20, async || node.file_meta(&fid).is_some()).await, "{} holds the card", node.device_id);
+    }
+    let from: &TestNode = from;
+    for node in std::iter::once(from).chain(nodes.iter().map(|n| &**n)) {
+        vault_store_of(node).save_manifest(sid, &general, &plan.manifest).unwrap();
+        node.store().set_file_content_id(mid, &cid).unwrap();
+    }
+    for node in nodes.iter_mut() {
+        drain_events(node);
+    }
+    cid
+}
+
+/// How many stream frames the relay carried from `from` to `to` since its tap began.
+fn vk_streamed(relay: &MockRelay, from: &TestNode, to: &TestNode) -> usize {
+    relay
+        .wiretap()
+        .frames
+        .iter()
+        .filter(|f| f.from == from.device_id && f.to.as_deref() == Some(to.device_id.as_str()) && f.kind() == "binary")
+        .count()
+}
+
+/// Six members of one server, the first its owner, each with the server's group and every
+/// member's pledge: (nodes, server id).
+async fn vk_six(relay: &MockRelay, tags: [u8; 6]) -> (Vec<TestNode>, String) {
+    let masters: Vec<String> = tags.iter().map(|t| tag_kp(*t).peer_id()).collect();
+    let mut nodes = Vec::new();
+    for (i, t) in tags.iter().enumerate() {
+        let friends: Vec<&str> = masters.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, m)| m.as_str()).collect();
+        nodes.push(spawn_node_with_friends(relay, *t, *t, &friends).await);
+    }
+    for i in 0..nodes.len() {
+        for j in (i + 1)..nodes.len() {
+            expect_dm_pair_ready(relay, &nodes[i], &nodes[j], 20).await;
+        }
+    }
+    let sid = create_server_and_wait(&mut nodes[0], "Six").await;
+    for n in &nodes[1..] {
+        n.cmd_tx
+            .send(NodeCommand::JoinServer { server_id: sid.clone(), twitch_proof_json: None, nsfw_confirmed: false, owner_pin: None, join_key: invite_key(&sid) })
+            .await
+            .unwrap();
+        let who = n.master_id.clone();
+        assert!(wait_until(30, async || n.live_server_state(&sid).await.is_some_and(|s| s.is_member(&who))).await, "SETUP {who} joined");
+    }
+    for n in &nodes {
+        assert!(
+            wait_until(30, async || n.live_server_state(&sid).await.is_some_and(|s| {
+                s.members.len() >= 6 && masters.iter().all(|p| s.get_storage_pledge(p) > 0)
+            })).await,
+            "SETUP {} sees six members and their pledges", n.device_id
+        );
+    }
+    {
+        let refs: Vec<&TestNode> = nodes.iter().collect();
+        expect_mls_group(&refs, &sid, 40).await;
+    }
+    (nodes, sid)
+}
+
+/// A video on a server of six whose holders are away: it opens while its author is here,
+/// and only then; the author plays its own copy; what was pulled for it goes afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn vk_a_video_opens_from_its_author_when_its_holders_are_away() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (mut nodes, sid) = vk_six(&relay, [211, 212, 213, 214, 215, 216]).await;
+
+    // As the app posts a video: its bytes to the vault, then the poster that names them.
+    let general = general_channel_of(&sid);
+    let bytes: Vec<u8> = (0..90_000u32).map(|i| (i % 251) as u8).collect();
+    let mid = "vk-clip";
+    let (mut upload, answer) = fns_sealed_upload(&sid, &general, mid, &bytes);
+    (upload.mime_type, upload.file_name) = ("video/mp4".into(), "vk-clip.mp4".into());
+    let cid = upload.content_id.clone();
+    nodes[0].cmd_tx.send(NodeCommand::VaultUploadFile(Box::new(upload))).await.unwrap();
+    assert_eq!(answer.await.expect("the upload ends"), Ok(()));
+    let poster = global_tmp.path().join("poster.png");
+    std::fs::write(&poster, album_test_png()).unwrap();
+    let (read, _) = tokio::sync::oneshot::channel();
+    nodes[0].cmd_tx.send(NodeCommand::SendFile(Box::new(super::types::SendFilePayload {
+        peer_id: None,
+        server_id: Some(sid.clone()),
+        channel_id: Some(general.clone()),
+        file_path: poster.to_str().unwrap().to_string(),
+        message_id: mid.into(),
+        message_text: String::new(),
+        vthumb: Some(super::VideoThumbRef { cid: cid.clone(), ext: "mp4".into(), name: "vk-clip.mp4".into(), size: bytes.len() as u64, dur_ms: 1000 }),
+        override_width: Some(64),
+        override_height: Some(64),
+        voice: false,
+        poster: None,
+        album: None,
+        read: Some(read),
+    }))).await.unwrap();
+    let poster_on = async |n: &TestNode| wait_until(30, async || !n.store().posters_of_content(&cid).unwrap_or_default().is_empty()).await;
+    for i in [0, 5] {
+        assert!(poster_on(&nodes[i]).await, "SETUP {} holds the poster", nodes[i].device_id);
+    }
+    let placements = vault_store_of(&nodes[0]).load_placements(&cid).unwrap();
+    assert!(placements.len() >= 5, "SETUP a split upload ({} placements)", placements.len());
+    for p in &placements {
+        let holder = nodes.iter().find(|n| n.master_id == p.target_peer).expect("a holder node");
+        assert!(
+            wait_until(20, async || vault_store_of(holder).has_shard(&p.shard_key).unwrap_or(false)).await,
+            "SETUP {} holds shard {}", holder.device_id, p.shard_index
+        );
+    }
+    assert!(wait_until(20, async || vault_store_of(&nodes[5]).load_manifest(&cid).unwrap().is_some()).await, "SETUP the reader knows the file");
+
+    // The author's own video plays from the copy it keeps, as uploaded.
+    let own = vault_download(&mut nodes[0], &sid, &cid).await.expect("the author's own video");
+    assert_eq!(std::path::Path::new(&own).parent(), Some(super::file_transfer::files_dir().as_path()), "the author rebuilt its own video: {own}");
+    assert_eq!(super::at_rest::read_all(std::path::Path::new(&own)).unwrap(), bytes);
+
+    // One holder stays: with the reader's own shard still one short of the three.
+    let mut m = nodes.pop().unwrap();
+    let stays = (1..5).find(|i| placements.iter().any(|p| p.target_peer == nodes[*i].master_id)).expect("a holder");
+    for (i, n) in nodes.iter().enumerate().filter(|(i, _)| *i != stays) {
+        go_offline(&relay, n, &sid).await;
+        assert!(wait_until(15, async || !m.sees_peer(&n.device_id).await).await, "SETUP the reader sees node {i} leave");
+    }
+    let alone = vault_download(&mut m, &sid, &cid).await.expect_err("too few here hold it");
+    assert!(alone.ends_with(super::vault_ops::AUTHOR_OFFLINE), "the reason: {alone}");
+    // What the one holder has still comes: with a file nobody sends whole, holders online one
+    // after another are the only way it ever opens.
+    let theirs = placements.iter().find(|p| p.target_peer == nodes[stays].master_id).expect("its shard");
+    assert!(
+        wait_until(10, async || vault_store_of(&m).has_shard(&theirs.shard_key).unwrap_or(false)).await,
+        "the holder who is here gave nothing towards the file"
+    );
+
+    relay.set_online(&nodes[0].device_id, true);
+    assert!(wait_until(20, async || m.sees_peer(&nodes[0].device_id).await).await, "SETUP the author is back");
+    let path = vault_download(&mut m, &sid, &cid).await.expect("the author is here and has it whole");
+    assert_eq!(super::at_rest::read_all(std::path::Path::new(&path)).unwrap(), bytes);
+    let mine = |si: u16| placements.iter().any(|p| p.shard_index == si && p.target_peer == m.master_id);
+    assert!(
+        wait_until(10, async || vault_store_of(&m).pulled_shards(&sid).unwrap().iter().all(|s| mine(s.shard_index))).await,
+        "shards pulled to open the video stay on the reader's pledge"
+    );
+    drop((m, nodes, relay, global_tmp));
+}
+
+/// Nothing but the uploaded bytes ever leaves under an upload's key: with the author's copy
+/// changed on disk not one shard goes out, and the reader is told the author has none. The
+/// right copy opens the file, past a pledge that takes no shard more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn vk_a_changed_copy_never_leaves_the_author() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, mut m, mut x, sid) = three_member_server(&relay, 217, 218, 219).await;
+    expect_mls_group(&[&o, &m, &x], &sid, 30).await;
+    m.cmd_tx.send(NodeCommand::SetStoragePledge { server_id: sid.clone(), pledge_bytes: 1 }).await.unwrap();
+    assert!(wait_until(10, async || m.live_server_state(&sid).await.is_some_and(|s| s.get_storage_pledge(&m.master_id) == 1)).await);
+    let bytes: Vec<u8> = (0..30_000u32).map(|i| (i % 241) as u8).collect();
+    let cid = vk_lost_file(&o, &mut [&mut m, &mut x], &sid, global_tmp.path(), "vk-changed", &bytes).await;
+    let kept = o.store().get_files_for_message("vk-changed").unwrap().remove(0).disk_path.expect("the author keeps it");
+    let kept = std::path::Path::new(&kept);
+    let mut other = bytes.clone();
+    other[17] ^= 1;
+    super::at_rest::write_all(kept, &other).unwrap();
+
+    relay.start_wiretap();
+    let why = vault_download(&mut m, &sid, &cid).await.expect_err("the author's copy is another file now");
+    assert!(why.ends_with(super::vault_ops::AUTHOR_HAS_NONE), "the reason: {why}");
+    assert_eq!(vk_streamed(&relay, &o, &m), 0, "bytes that were never uploaded left under the upload's key");
+
+    super::at_rest::write_all(kept, &bytes).unwrap();
+    let path = vault_download(&mut m, &sid, &cid).await.expect("the right copy opens the file");
+    assert_eq!(super::at_rest::read_all(std::path::Path::new(&path)).unwrap(), bytes);
+    assert!(vk_streamed(&relay, &o, &m) > 0);
+    drop((o, m, x, relay, global_tmp));
+}
+
+/// A member removed while the author's node splits the file gets none of it: who may read
+/// the post is asked again as the bytes leave.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn vk_a_member_removed_during_the_split_gets_nothing() {
+    use super::vault_ops::split_hold;
+    use std::sync::atomic::Ordering;
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, mut m, mut x, sid) = three_member_server(&relay, 220, 221, 222).await;
+    expect_mls_group(&[&o, &m, &x], &sid, 30).await;
+    let bytes = vec![6u8; 30_000];
+    let cid = vk_lost_file(&o, &mut [&mut m, &mut x], &sid, global_tmp.path(), "vk-removed", &bytes).await;
+    split_hold::ON.store(true, Ordering::SeqCst);
+    relay.start_wiretap();
+    m.cmd_tx.send(NodeCommand::VaultDownloadFile { server_id: sid.clone(), content_id: cid.clone() }).await.unwrap();
+    let split = wait_until(15, async || split_hold::HELD.load(Ordering::SeqCst) > 0).await;
+    o.cmd_tx.send(NodeCommand::KickMember { server_id: sid.clone(), peer_id: m.master_id.clone() }).await.unwrap();
+    let removed = wait_until(10, async || o.live_server_state(&sid).await.is_some_and(|s| !s.is_member(&m.master_id))).await;
+    split_hold::ON.store(false, Ordering::SeqCst);
+    assert!(split && removed, "SETUP the author splits the file ({split}) while the member goes ({removed})");
+    // ABSENCE: the split ends and its asks are judged within two sweeps of 500 ms.
+    sleep_ms(2_000).await;
+    assert_eq!(vk_streamed(&relay, &o, &m), 0, "a member removed during the split got the file");
+    drop((o, m, x, relay, global_tmp));
+}
+
+/// The file of a post its author deleted leaves for nobody, and the author does not even
+/// say that it has the file or not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn vk_a_deleted_posts_file_is_served_to_nobody() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, mut m, mut x, sid) = three_member_server(&relay, 227, 228, 229).await;
+    expect_mls_group(&[&o, &m, &x], &sid, 30).await;
+    let general = general_channel_of(&sid);
+    let cid = vk_lost_file(&o, &mut [&mut m, &mut x], &sid, global_tmp.path(), "vk-deleted", &vec![3u8; 30_000]).await;
+    assert!(wait_until(10, async || o.store().channel_message_exists("vk-deleted")).await, "SETUP the author holds the post");
+    o.cmd_tx
+        .send(NodeCommand::DeleteChannelMessage { server_id: sid.clone(), channel_id: general, message_id: "vk-deleted".into() })
+        .await
+        .unwrap();
+    let deleted = || o.store().deleted_message_ids(&["vk-deleted".to_string()]).is_ok_and(|gone| gone.len() == 1);
+    assert!(wait_until(10, async || deleted()).await, "SETUP the post is deleted");
+    relay.start_wiretap();
+    let why = vault_download(&mut m, &sid, &cid).await.expect_err("the post is deleted");
+    assert!(why.ends_with(super::vault_ops::AUTHOR_SILENT), "the author answered for a deleted post: {why}");
+    assert_eq!(vk_streamed(&relay, &o, &m), 0);
+    drop((o, m, x, relay, global_tmp));
+}
+
+/// The author's device that lacks the file says so, and the next one is asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn vk_the_authors_other_device_has_the_file() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let id = |tag: u8| tag_kp(tag).peer_id();
+    // The second device sorts first, so it is asked first.
+    let (first, second) = if id(224) < id(225) { (225, 224) } else { (224, 225) };
+    super::resolver::seed_self(&id(223), &[id(first), id(second)]);
+    let mut o = spawn_node_on(&relay, 223, first).await;
+    // Spawn stagger against the symmetric KeyBundle glare (counted in BUDGET_MS).
+    sleep_ms(1500).await;
+    let o2 = spawn_node_on(&relay, 223, second).await;
+    let mut m = spawn_node_on(&relay, 226, 226).await;
+    expect_siblings_ready(&relay, &o, &o2, 15).await;
+    let sid = create_server_and_wait(&mut o, "Two devices").await;
+    t1_join_and_wait(&mut m, &sid).await;
+    assert!(wait_until(40, async || o2.live_server_state(&sid).await.is_some_and(|s| s.is_member(&m.master_id))).await, "SETUP the second device has the server");
+    for (a, b) in [(&o, &m), (&m, &o), (&o2, &m), (&m, &o2)] {
+        expect_mls_leaf(a, &sid, &b.device_id, 30).await;
+    }
+    assert!(wait_until(20, async || m.sees_peer(&o2.device_id).await && m.sees_peer(&o.device_id).await).await, "SETUP the reader sees both devices");
+    let bytes = vec![4u8; 30_000];
+    let cid = vk_lost_file(&o, &mut [&mut m], &sid, global_tmp.path(), "vk-two", &bytes).await;
+    let path = vault_download(&mut m, &sid, &cid).await.expect("the device that posted it is here");
+    assert_eq!(super::at_rest::read_all(std::path::Path::new(&path)).unwrap(), bytes);
+    drop((o, o2, m, relay, global_tmp));
+}
+
+/// A file whose author is gone and whose holders are never here together still opens: each
+/// press takes what the holders online then have, and the next one adds to it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn vk_holders_online_one_after_another_open_a_file() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (mut nodes, sid) = vk_six(&relay, [231, 232, 233, 234, 235, 236]).await;
+    let bytes: Vec<u8> = (0..90_000u32).map(|i| (i % 251) as u8).collect();
+    let (upload, answer) = fns_sealed_upload(&sid, &general_channel_of(&sid), "vk-turns", &bytes);
+    let cid = upload.content_id.clone();
+    nodes[0].cmd_tx.send(NodeCommand::VaultUploadFile(Box::new(upload))).await.unwrap();
+    assert_eq!(answer.await.expect("the upload ends"), Ok(()));
+    let placements = vault_store_of(&nodes[0]).load_placements(&cid).unwrap();
+    for p in &placements {
+        let holder = nodes.iter().find(|n| n.master_id == p.target_peer).expect("a holder node");
+        assert!(
+            wait_until(20, async || vault_store_of(holder).has_shard(&p.shard_key).unwrap_or(false)).await,
+            "SETUP {} holds shard {}", holder.device_id, p.shard_index
+        );
+    }
+    assert!(wait_until(20, async || vault_store_of(&nodes[5]).load_manifest(&cid).unwrap().is_some()).await, "SETUP the reader knows the file");
+    let mut m = nodes.pop().unwrap();
+    for n in &nodes {
+        go_offline(&relay, n, &sid).await;
+        assert!(wait_until(15, async || !m.sees_peer(&n.device_id).await).await, "SETUP the reader sees {} leave", n.device_id);
+    }
+    let held = |m: &TestNode| vault_store_of(m).list_content_shards(&sid, &cid).unwrap().len();
+    let mut after_each = vec![held(&m)];
+    let mut last = Err("nobody pressed".to_string());
+    for n in &nodes[1..] {
+        if !placements.iter().any(|p| p.target_peer == n.master_id) { continue; }
+        relay.set_online(&n.device_id, true);
+        assert!(wait_until(20, async || m.sees_peer(&n.device_id).await).await, "SETUP {} is here", n.device_id);
+        let before = held(&m);
+        last = vault_download(&mut m, &sid, &cid).await;
+        if last.is_ok() { break; }
+        wait_until(6, async || held(&m) > before).await;
+        after_each.push(held(&m));
+        go_offline(&relay, n, &sid).await;
+        assert!(wait_until(15, async || !m.sees_peer(&n.device_id).await).await);
+    }
+    if last.is_err() { last = vault_download(&mut m, &sid, &cid).await; }
+    let path = last.unwrap_or_else(|e| panic!("every shard was within reach in turn and the file never opens: {e}; shards held after each press: {after_each:?}"));
+    assert_eq!(super::at_rest::read_all(std::path::Path::new(&path)).unwrap(), bytes);
+    drop((m, nodes, relay, global_tmp));
+}
+
+/// The shards on their way out of `files/` for data channels.
+fn vk_staged() -> usize {
+    transfer_temps(".stream_shard_").len()
+}
+
+/// Has `from` ask `to` for shards 0 to 4 of each of `cids`.
+async fn vk_ask_all(from: &TestNode, to: &TestNode, sid: &str, cids: &[String]) {
+    for cid in cids {
+        for si in 0..5u16 {
+            olm_envelope_as(from, to, super::types::MessageEnvelope::ShardRequest {
+                sid: sid.to_string(), cid: cid.clone(), si, sk: crate::vault::content_store::shard_key(cid, si), target: None,
+            }).await;
+        }
+    }
+}
+
+/// A member whose data channel takes nothing asks for every shard of every file the author
+/// keeps: the author's disk holds one share of them, never all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn vk_a_stalled_data_channel_never_fills_the_authors_disk() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, mut m, mut x, sid) = three_member_server(&relay, 237, 238, 239).await;
+    expect_mls_group(&[&o, &m, &x], &sid, 30).await;
+    let mut cids = Vec::new();
+    for i in 0..6u32 {
+        let bytes: Vec<u8> = (0..30_000u32).map(|b| ((b + i) % 241) as u8).collect();
+        cids.push(vk_lost_file(&o, &mut [&mut m, &mut x], &sid, global_tmp.path(), &format!("vk-stall-{i}"), &bytes).await);
+    }
+    // Dart never reports these sends ended: the member's channel takes no byte.
+    o.cmd_tx.send(NodeCommand::WebRtcPeerConnected { peer_id: m.device_id.clone() }).await.unwrap();
+    let splits = || super::vault_ops::split_hold::MADE.load(std::sync::atomic::Ordering::SeqCst);
+    let split_before = splits();
+    let mut seen = Vec::new();
+    for cid in &cids {
+        let before = vk_staged();
+        vk_ask_all(&m, &o, &sid, std::slice::from_ref(cid)).await;
+        wait_until(if before < 15 { 15 } else { 3 }, async || vk_staged() >= before + 5).await;
+        seen.push(vk_staged());
+    }
+    assert!(seen[0] == 5 && seen[5] == 16, "shard copies on the author's disk after each file's asks: {seen:?}");
+    assert_eq!(splits() - split_before, 4, "files were split again for a member whose share was full");
+    drop((o, m, x, relay, global_tmp));
+}
+
+/// The shards a member of the server holds for others are under the same share, one for both
+/// lanes, and what is staged never pushes real files out of the storage limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn vk_held_shards_leave_under_one_share_over_both_lanes() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, m, x, sid) = three_member_server(&relay, 243, 244, 245).await;
+    expect_mls_group(&[&o, &m, &x], &sid, 30).await;
+    let mut cids = Vec::new();
+    for i in 0..6u8 {
+        let cid = crate::vault::content_store::content_id(&[i; 8]);
+        for si in 0..5u16 {
+            vault_store_of(&o)
+                .store_shard(&sid, &cid, si, 3, 2, 90_000, crate::vault::content_store::StorageTier::Standard, &vec![i; 30_000])
+                .unwrap();
+        }
+        cids.push(cid);
+    }
+    let own = super::file_transfer::files_dir().join("an-older-file.bin");
+    std::fs::write(&own, vec![7u8; 100_000]).unwrap();
+    // Ten over a data channel that takes nothing, the rest once it is gone, over the relay.
+    o.cmd_tx.send(NodeCommand::WebRtcPeerConnected { peer_id: m.device_id.clone() }).await.unwrap();
+    vk_ask_all(&m, &o, &sid, &cids[..2]).await;
+    assert!(wait_until(15, async || vk_staged() == 10).await, "SETUP {} staged", vk_staged());
+    o.cmd_tx.send(NodeCommand::WebRtcPeerDisconnected { peer_id: m.device_id.clone() }).await.unwrap();
+    super::ws_stream_transfer::pause_relay_streams(&o.device_id, true);
+    vk_ask_all(&m, &o, &sid, &cids[2..]).await;
+    let running = || super::ws_stream_transfer::relay_streams_running(&o.device_id);
+    let filled = wait_until(15, async || running() >= 6).await;
+    // ABSENCE: the last asks are answered or refused as they come.
+    sleep_ms(1_000).await;
+    let held = vk_staged() + running();
+    super::ws_stream_transfer::pause_relay_streams(&o.device_id, false);
+    assert!(filled && held == 16, "one member holds {held} of our sends over its two lanes");
+
+    let (gone, _) = crate::vault::pipeline::evict_dir_if_needed(&super::file_transfer::files_dir(), 200_000, &Default::default()).unwrap();
+    assert!(gone.is_empty() && own.exists(), "a member's asks pushed our own files out: {gone:?}");
+    drop((o, m, x, relay, global_tmp));
+}
+
+/// Stop while the author still splits the file, then play again: the shards already on
+/// their way count for the second press, which opens the file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn vk_stop_then_play_again_opens_while_the_author_streams() {
+    use super::vault_ops::split_hold;
+    use std::sync::atomic::Ordering;
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, mut m, mut x, sid) = three_member_server(&relay, 240, 241, 242).await;
+    expect_mls_group(&[&o, &m, &x], &sid, 30).await;
+    let bytes: Vec<u8> = (0..30_000u32).map(|i| (i % 241) as u8).collect();
+    let cid = vk_lost_file(&o, &mut [&mut m, &mut x], &sid, global_tmp.path(), "vk-stop", &bytes).await;
+    let fid = m.store().get_files_for_message("vk-stop").unwrap().remove(0).file_id;
+    split_hold::ON.store(true, Ordering::SeqCst);
+    // A slow uplink: what the author streams takes longer than the person waits.
+    super::ws_stream_transfer::pause_relay_streams(&o.device_id, true);
+    m.cmd_tx.send(NodeCommand::VaultDownloadFile { server_id: sid.clone(), content_id: cid.clone() }).await.unwrap();
+    let split = wait_until(15, async || split_hold::HELD.load(Ordering::SeqCst) > 0).await;
+    m.cmd_tx.send(NodeCommand::CancelFileRequest { file_id: fid }).await.unwrap();
+    drain_events(&mut m);
+    split_hold::ON.store(false, Ordering::SeqCst);
+    let running = || super::ws_stream_transfer::relay_streams_running(&o.device_id);
+    let streams = wait_until(10, async || running() == 3).await;
+    let opened = relay.stream_opens(&o.device_id, &m.device_id).len();
+    m.cmd_tx.send(NodeCommand::VaultDownloadFile { server_id: sid.clone(), content_id: cid.clone() }).await.unwrap();
+    // The author answers the second press while its first streams still stand.
+    sleep_ms(1_000).await;
+    super::ws_stream_transfer::pause_relay_streams(&o.device_id, false);
+    assert!(split && streams, "SETUP the author splits ({split}) and streams ({streams})");
+    let mut end = None;
+    wait_event(&mut m, std::time::Duration::from_secs(40), |ev| {
+        match ev {
+            NetworkEvent::VaultDownloadComplete { content_id, .. } if *content_id == cid => end = Some(Ok(())),
+            NetworkEvent::VaultDownloadFailed { content_id, error, .. } if *content_id == cid => end = Some(Err(error.clone())),
+            _ => {}
+        }
+        end.is_some()
+    }).await;
+    assert_eq!(end, Some(Ok(())), "the author is here with the file and the second press failed");
+    assert_eq!(relay.stream_opens(&o.device_id, &m.device_id).len(), opened + 3, "a shard already on its way was sent twice");
+    drop((o, m, x, relay, global_tmp));
 }

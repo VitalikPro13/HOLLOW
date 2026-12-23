@@ -343,7 +343,6 @@ class _AudioMessageBubbleState extends ConsumerState<AudioMessageBubble> {
       WidgetsBinding.instance.addPostFrameCallback((_) => _maybeProbe());
     }
     final isDownloading = !isComplete && (transfer?.isDownloading ?? false);
-    final vaultPhase = transfer?.vaultPhase;
     final progress = (transfer != null && transfer.progress > 0)
         ? transfer.progress
         : widget.attachment.progress;
@@ -370,7 +369,7 @@ class _AudioMessageBubbleState extends ConsumerState<AudioMessageBubble> {
                 padding: const EdgeInsets.all(HollowSpacing.md),
                 child: _state == _PlaybackState.playing
                     ? _buildPlaying(hollow)
-                    : _buildIdle(hollow, isComplete, isDownloading, vaultPhase, bytesReceived),
+                    : _buildIdle(hollow, isComplete, isDownloading, bytesReceived),
               ),
               if (isDownloading || (!isComplete && progress > 0))
                 SizedBox(
@@ -388,11 +387,11 @@ class _AudioMessageBubbleState extends ConsumerState<AudioMessageBubble> {
     );
   }
 
-  Widget _buildIdle(HollowTheme hollow, bool isComplete, bool isDownloading, String? vaultPhase, int bytesReceived) {
+  Widget _buildIdle(HollowTheme hollow, bool isComplete, bool isDownloading, int bytesReceived) {
     final canPlay = _canPlay() && isComplete;
     // Undownloaded and idle: a live download button rather than a dead dimmed
     // play control (issue #41).
-    final idle = !canPlay && !isComplete && !isDownloading && vaultPhase == null;
+    final idle = !canPlay && !isComplete && !isDownloading;
     final control = widget.status.control;
     final showDownload = idle &&
         widget.onDownload != null &&
@@ -472,9 +471,7 @@ class _AudioMessageBubbleState extends ConsumerState<AudioMessageBubble> {
                   Flexible(
                     child: Text(
                       caption ??
-                          (vaultPhase != null
-                              ? '$vaultPhase  ${widget.attachment.formattedSize}'
-                              : isDownloading && bytesReceived > 0
+                          (isDownloading && bytesReceived > 0
                                   ? '${_formatBytes(bytesReceived)} / ${widget.attachment.formattedSize}'
                                   : isDownloading
                                       ? 'Downloading... ${widget.attachment.formattedSize}'

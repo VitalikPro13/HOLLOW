@@ -119,9 +119,9 @@ pub struct WsTransferState {
 /// Relay streams one device runs for askers outside our identity, all together and per
 /// asking identity (the receiver's own bound).
 const MAX_RELAY_STREAMS: usize = 64;
-const MAX_RELAY_STREAMS_PER_ASKER: usize = MAX_RECV_STREAMS_PER_SENDER;
+pub(crate) const MAX_RELAY_STREAMS_PER_ASKER: usize = MAX_RECV_STREAMS_PER_SENDER;
 /// Bytes those streams may hold staged on disk; one stream alone may hold more.
-const RELAY_STAGED_BYTES: u64 = 8 * super::file_transfer::DEFAULT_MAX_FILE_SIZE;
+pub(crate) const RELAY_STAGED_BYTES: u64 = 8 * super::file_transfer::DEFAULT_MAX_FILE_SIZE;
 /// Chunk bytes one device's relay streams may have handed its socket and not yet
 /// written: a stream goes at the socket's pace instead of queueing the file ahead of it.
 pub(crate) const RELAY_STREAM_QUEUE_BYTES: usize = 4 * 1024 * 1024;
@@ -277,6 +277,13 @@ pub(crate) fn relay_stream_admits(us: &str, target: &str, id: &str, rank: RelayR
         Ok(_) => RelayAdmit::Start,
         Err(why) => why,
     }
+}
+
+/// The relay streams `us` runs for the identity `asker`, and the bytes they hold staged.
+pub(crate) fn relay_share_of(us: &str, asker: &str) -> (usize, u64) {
+    let senders = relay_senders();
+    let theirs = senders.get(us).into_iter().flat_map(|s| &s.streams).filter(|s| s.rank != RelayRank::Own && s.asker == asker);
+    theirs.fold((0, 0), |(n, bytes), s| (n + 1, bytes + s.bytes))
 }
 
 /// End every relay stream of `us` to `device`: it came back on a fresh session, so its
@@ -1386,6 +1393,18 @@ mod tests {
     }
 
     /// Whether the stream `start` holds was ended by another taking its place.
+    /// An identity's share is what its members' asks hold: no other asker's, and never what we
+    /// send it ourselves.
+    #[test]
+    fn a_relay_share_is_one_askers_answers() {
+        let us = "relay-share";
+        let mut held = Vec::new();
+        for (asker, rank, n) in [("bob", RelayRank::Member, 0), ("bob", RelayRank::Member, 1), ("bob", RelayRank::Own, 2), ("carol", RelayRank::Member, 0)] {
+            held.push(start_relay_stream(us, asker, &stream_of(us, asker, n), rank, 10).unwrap());
+        }
+        assert_eq!((relay_share_of(us, "bob"), relay_share_of(us, "carol"), relay_share_of(us, "dan")), ((2, 20), (1, 10), (0, 0)));
+    }
+
     fn was_ended(start: &mut RelayStart) -> bool {
         !matches!(start.ended.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty))
     }

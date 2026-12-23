@@ -117,7 +117,6 @@ class FileAttachmentWidget extends ConsumerWidget {
     final diskPath =
         gone ? null : attachment.diskPath ?? transfer?.diskPath;
     final isDownloading = !isComplete && (transfer?.isDownloading ?? false);
-    final vaultPhase = transfer?.vaultPhase;
     final progress = (transfer != null && transfer.progress > 0)
         ? transfer.progress
         : attachment.progress;
@@ -190,13 +189,13 @@ class FileAttachmentWidget extends ConsumerWidget {
     }
 
     if (attachment.isImage) {
-      return _buildImagePreview(context, hollow, isComplete, diskPath, isDownloading, progress, bytesReceived, vaultPhase, status, onDownload, notSent ? null : transfer?.error);
+      return _buildImagePreview(context, hollow, isComplete, diskPath, isDownloading, progress, bytesReceived, status, onDownload, notSent ? null : transfer?.error);
     }
     final onSave = isComplete && diskPath != null
         ? () => unawaited(saveAttachment(context, ref, attachment,
             sourcePath: diskPath))
         : null;
-    return _buildFileCard(hollow, isComplete, isDownloading, progress, bytesReceived, vaultPhase, status, onDownload, onSave);
+    return _buildFileCard(hollow, isComplete, isDownloading, progress, bytesReceived, status, onDownload, onSave);
   }
 
   /// True for a vault video, or for a direct P2P video by extension.
@@ -293,7 +292,7 @@ class FileAttachmentWidget extends ConsumerWidget {
   }
 
   Widget _buildImagePreview(
-      BuildContext context, HollowTheme hollow, bool isComplete, String? diskPath, bool isDownloading, double progress, int bytesReceived, String? vaultPhase, FileCardStatus status, VoidCallback onDownload, String? sendError) {
+      BuildContext context, HollowTheme hollow, bool isComplete, String? diskPath, bool isDownloading, double progress, int bytesReceived, FileCardStatus status, VoidCallback onDownload, String? sendError) {
     const maxWidth = _previewMaxWidth;
     const maxHeight = _previewMaxHeight;
     final box = _displayBoxSize();
@@ -365,11 +364,11 @@ class FileAttachmentWidget extends ConsumerWidget {
       );
     }
 
-    return _buildPlaceholder(hollow, displayWidth, displayHeight, isDownloading, progress, bytesReceived, vaultPhase, status, onDownload: onDownload);
+    return _buildPlaceholder(hollow, displayWidth, displayHeight, isDownloading, progress, bytesReceived, status, onDownload: onDownload);
   }
 
   Widget _buildPlaceholder(
-      HollowTheme hollow, double width, double height, bool isDownloading, double progress, int bytesReceived, String? vaultPhase, FileCardStatus status, {VoidCallback? onDownload}) {
+      HollowTheme hollow, double width, double height, bool isDownloading, double progress, int bytesReceived, FileCardStatus status, {VoidCallback? onDownload}) {
     // A header thumbnail (issue #41) renders BLURRED under the content behind a
     // scrim, so the download button and progress labels keep their contrast.
     final thumbBytes = _thumbBytes();
@@ -491,10 +490,9 @@ class FileAttachmentWidget extends ConsumerWidget {
             ),
             const SizedBox(height: HollowSpacing.sm),
             Text(
-              vaultPhase ??
-                  (progress > 0
-                      ? '${_formatSize(bytesReceived)} / ${attachment.formattedSize}'
-                      : 'Downloading...'),
+              progress > 0
+                  ? '${_formatSize(bytesReceived)} / ${attachment.formattedSize}'
+                  : 'Downloading...',
               style: HollowTypography.micro.copyWith(color: hollow.textSecondary),
             ),
           ] else if (progress > 0 && progress < 1) ...[
@@ -532,8 +530,8 @@ class FileAttachmentWidget extends ConsumerWidget {
     return '${(b / (1024 * 1024 * 1024)).toStringAsFixed(1)} GB';
   }
 
-  Widget _buildFileCard(HollowTheme hollow, bool isComplete, bool isDownloading, double progress, int bytesReceived, String? vaultPhase, FileCardStatus status, VoidCallback onDownload, VoidCallback? onSave) {
-    final idle = !isComplete && !isDownloading && vaultPhase == null;
+  Widget _buildFileCard(HollowTheme hollow, bool isComplete, bool isDownloading, double progress, int bytesReceived, FileCardStatus status, VoidCallback onDownload, VoidCallback? onSave) {
+    final idle = !isComplete && !isDownloading;
     final showDownload = idle && status.control == FileCardControl.download;
     // Same footprint, a spinner and no tap target, so a second press cannot
     // queue a second ask.
@@ -597,8 +595,6 @@ class FileAttachmentWidget extends ConsumerWidget {
                         Text(
                           showCaption
                               ? status.caption!
-                              : vaultPhase != null
-                              ? '$vaultPhase  ${attachment.formattedSize}'
                               : isDownloading && progress > 0
                                   ? '${_formatSize(bytesReceived)} / ${attachment.formattedSize}'
                                   : isDownloading
@@ -725,10 +721,9 @@ Future<void> saveOrDownloadAttachment(
 /// Starts a manual download, from the card or from a message's own actions.
 ///
 /// A FileRequest to the file's holder (the DM peer, or a channel file's
-/// sender), except for a file the server's vault holds. Nobody keeps a whole
-/// copy of that one, its sender included, so asking a person only ever answers
-/// "no longer has this file": it is rebuilt from its shards and saved at once.
-/// A vaulted picture has both: a holder fills the bubble, [fromVault] saves it.
+/// sender), except for a file the server's vault holds: that one is rebuilt from
+/// its shards and saved at once, and where too few members hold them the node
+/// asks its sender for the rest. A vaulted picture has both: a holder fills the bubble, [fromVault] saves it.
 Future<void> startManualAttachmentDownload(
     BuildContext context, WidgetRef ref, FileAttachment attachment,
     {bool fromVault = false}) async {
@@ -783,6 +778,7 @@ Future<void> startManualAttachmentDownload(
         final path = await fetchVaultFile(context, ref,
             serverId: serverId,
             contentId: contentId,
+            author: info?.senderId,
             fileId: attachment.fileId,
             pulling: pulling,
             pullingSince: since?[contentId]);

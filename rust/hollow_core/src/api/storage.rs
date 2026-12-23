@@ -2121,15 +2121,9 @@ const SNAPSHOT_MIN_UNPACKED: u64 = 64 << 20;
 const SNAPSHOT_UNPACK_RATIO: u64 = 32;
 const SNAPSHOT_ENTRY_COST: u64 = 4096;
 
-/// A transfer's reassembly or send temp (`.ws_recv_*.tmp`, `.stream_send_*.tmp`, ...),
-/// never content.
-fn transfer_temp(leaf: &str) -> bool {
-    leaf.starts_with('.') && leaf.ends_with(".tmp")
-}
-
 /// A file of `vault/` or `files/` a snapshot carries.
 fn snapshot_leaf(leaf: &str) -> bool {
-    !transfer_temp(leaf) && crate::node::file_name::is_inert_file_name(leaf)
+    !crate::node::file_transfer::is_transfer_temp(leaf) && crate::node::file_name::is_inert_file_name(leaf)
 }
 
 /// Where a snapshot entry lands under the data folder; `None` for a transfer temp an
@@ -2148,7 +2142,7 @@ fn snapshot_landing<R: std::io::Read>(entry: &zip::read::ZipFile<'_, R>) -> Resu
         .collect();
     match parts.as_deref() {
         Some(["identity.key"] | ["messages.db"]) => Ok(Some(path.clone())),
-        Some(["vault" | "files", leaf]) if transfer_temp(leaf) => Ok(None),
+        Some(["vault" | "files", leaf]) if crate::node::file_transfer::is_transfer_temp(leaf) => Ok(None),
         Some([dir @ ("vault" | "files"), leaf]) if snapshot_leaf(leaf) => Ok(Some([dir, leaf].iter().collect())),
         _ => Err(foreign()),
     }

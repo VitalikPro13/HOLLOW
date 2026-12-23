@@ -142,8 +142,17 @@ class VaultStatusNotifier extends Notifier<Map<String, VaultServerStatus>> {
     );
   }
 
+  /// Downloads nobody waits for: progress the node sent before it heard of the
+  /// stop would bring them back for good, since no end follows it.
+  final _stopped = <(String, String)>{};
+
+  /// Somebody waits for [contentId] from now on.
+  void onDownloadAsked(String serverId, String contentId) =>
+      _stopped.remove((serverId, contentId));
+
   void onDownloadProgress(
       String serverId, String contentId, String phase, double progress) {
+    if (_stopped.contains((serverId, contentId))) return;
     final server = _getServer(serverId);
     final current = server.activeDownloads[contentId] ??
         VaultFileStatus(contentId: contentId);
@@ -154,6 +163,12 @@ class VaultStatusNotifier extends Notifier<Map<String, VaultServerStatus>> {
         activeDownloads: {...server.activeDownloads, contentId: updated},
       ),
     );
+  }
+
+  /// Nobody waits for [contentId] any more: neither running nor failed.
+  void onDownloadStopped(String serverId, String contentId) {
+    _stopped.add((serverId, contentId));
+    onDownloadComplete(serverId, contentId);
   }
 
   void onDownloadComplete(String serverId, String contentId) {

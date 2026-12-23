@@ -56,7 +56,20 @@ fn placements_for(
     content_id: &str,
 ) -> Vec<crate::vault::content_store::PlacementRecord> {
     let mut placements = cs.load_placements(content_id).unwrap_or_default();
-    if placements.is_empty() && let Some(state) = server_states.get(server_id) {
+    if placements.is_empty() {
+        placements = todays_placements(server_states, server_id, content_id);
+    }
+    placements
+}
+
+/// Where a reader looks for `content_id`'s shards: worked out over today's members.
+fn todays_placements(
+    server_states: &HashMap<String, ServerState>,
+    server_id: &str,
+    content_id: &str,
+) -> Vec<crate::vault::content_store::PlacementRecord> {
+    let mut placements = Vec::new();
+    if let Some(state) = server_states.get(server_id) {
         let members: Vec<String> = state.members_list().iter().map(|m| m.peer_id.clone()).collect();
         let pledges = state.pledges_by_member();
         let mode = crate::vault::adaptive::compute_adaptive_params(members.len());
@@ -113,6 +126,12 @@ fn local_shards(
     db_path: &str,
     db_passphrase: &str,
 ) -> Result<LocalShards, String> {
+    // What we sent and still hold whole needs no shard.
+    if let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase)
+        && let Some(path) = own_whole_file(&store, content_id, local)
+    {
+        return Ok(LocalShards::Done(path.to_string_lossy().to_string()));
+    }
     let cs = crate::vault::content_store::ContentStore::open(db_path, db_passphrase, vault_dir)?;
     let (manifest, heard) = manifest_for_download(&cs, content_id)?;
     let ext = crate::vault::pipeline::ext_from_filename(&manifest.file_name);
@@ -216,7 +235,7 @@ pub(crate) async fn handle_vault_download_file(
         }
         Ok(LocalShards::Need(pull)) => {
             ask_holders(
-                pending_vault_downloads, vault_shard_asks, olm, crypto_store, event_tx, ws_cmd_tx, ws_room_peers,
+                server_states, pending_vault_downloads, vault_shard_asks, olm, crypto_store, event_tx, ws_cmd_tx, ws_room_peers,
                 us, server_id, content_id, pull, db_path, db_passphrase,
             ).await;
         }
@@ -251,8 +270,9 @@ pub(crate) async fn walk_on_pending_download(
     match shards_still_missing(server_states, &vault_dir, &server_id, &content_id, db_path, db_passphrase) {
         Ok(pull) if pull.have >= pull.need => {}
         Ok(pull) => {
+            pass_over_unlanded(vault_shard_asks, &content_id, &pull);
             ask_holders(
-                pending_vault_downloads, vault_shard_asks, olm, crypto_store, event_tx, ws_cmd_tx, ws_room_peers,
+                server_states, pending_vault_downloads, vault_shard_asks, olm, crypto_store, event_tx, ws_cmd_tx, ws_room_peers,
                 us, server_id, content_id, pull, db_path, db_passphrase,
             ).await;
         }
@@ -262,9 +282,70 @@ pub(crate) async fn walk_on_pending_download(
     }
 }
 
-/// Ask one holder for each shard a rebuild still lacks, one ask per shard at a time.
+/// Whom to ask for what `missing` lacks (index, shard key, device), and how many shards are
+/// then on their way: the members a shard is placed on first, and only for what those
+/// cannot give the file's `author`, one of its devices at a time.
+fn plan_asks(
+    asks: &ShardAsks,
+    cid: &str,
+    have: usize,
+    need: usize,
+    missing: &[(u16, Vec<(String, String)>)],
+    author: &[String],
+    device_of: impl Fn(&str) -> Option<String>,
+) -> (Vec<(u16, String, String)>, usize) {
+    // Its holder was asked a moment ago, or its bytes are on their way.
+    let (on_way, idle): (Vec<_>, Vec<_>) = missing.iter().partition(|(si, _)| ask_in_flight(asks, cid, *si));
+    let mut requested = on_way.len();
+    let mut to_ask: Vec<(u16, String, String)> = Vec::new();
+    let mut unplaced = Vec::new();
+    for (si, holders) in idle {
+        // Placements are MASTER-keyed: ask one concrete online DEVICE of the
+        // first holder that never answered this content with a wrong shard.
+        let holder = holders.iter()
+            .filter(|(peer, _)| !holder_refuted(asks, cid, peer))
+            .find_map(|(peer, sk)| device_of(peer).map(|dev| (sk, dev)));
+        match holder {
+            Some((sk, dev)) if have + requested < need => {
+                to_ask.push((*si, sk.clone(), dev));
+                requested += 1;
+            }
+            Some(_) => {}
+            None => unplaced.push(*si),
+        }
+    }
+    if let Some(dev) = author.iter().find(|dev| author_may_answer(asks, cid, dev)) {
+        let mut coming = pieces_coming_from(asks, cid, dev) + to_ask.iter().filter(|(_, _, to)| to == dev).count();
+        for si in unplaced {
+            if have + requested >= need { break; }
+            // One past the window waits for one of these to land.
+            if coming < AUTHOR_PIECES_AT_ONCE {
+                to_ask.push((si, crate::vault::content_store::shard_key(cid, si), dev.clone()));
+                coming += 1;
+            }
+            requested += 1;
+        }
+    }
+    (to_ask, requested)
+}
+
+/// Whether a download of `cid` that holds `have` shards and has `requested` coming can reach
+/// the `need` of a rebuild, noted as running when it can. One that cannot never counts as
+/// running, so what its asks bring stops at the pledge (`downloading`).
+fn note_download(asks: &mut ShardAsks, sid: &str, cid: &str, have: usize, need: usize, requested: usize) -> bool {
+    let runs = requested > 0 && have + requested >= need;
+    if runs {
+        let book = pull_book(asks, cid);
+        (book.have, book.need, book.running) = (have, need, sid.to_string());
+    }
+    runs
+}
+
+/// Ask one holder for each shard a rebuild still lacks, one ask per shard at a time
+/// (`plan_asks`), and end the download when they cannot add up to one.
 #[allow(clippy::too_many_arguments)]
 async fn ask_holders(
+    server_states: &HashMap<String, ServerState>,
     pending_vault_downloads: &mut HashMap<String, (String, usize, usize)>,
     vault_shard_asks: &mut ShardAsks,
     olm: &mut OlmManager,
@@ -280,54 +361,110 @@ async fn ask_holders(
     db_passphrase: &str,
 ) {
     let ShardsToPull { have, need, missing, manifest } = pull;
-    let mut requested = 0usize;
-    for (si, holders) in &missing {
-        if have + requested >= need { break; }
-        // Its holder was asked a moment ago, or its bytes are on their way.
-        if ask_in_flight(vault_shard_asks, &content_id, *si) {
-            requested += 1;
-            continue;
-        }
-        // Placements are MASTER-keyed: ask one concrete online DEVICE of the
-        // first holder that never answered this content with a wrong shard.
-        let holder = holders.iter()
-            .filter(|(peer, _)| !holder_refuted(vault_shard_asks, &content_id, peer))
-            .find_map(|(peer, sk)| preferred_online_device(ws_room_peers, peer).map(|dev| (peer, sk, dev)));
-        let Some((target_peer, shard_key, dev)) = holder else { continue };
+    let author = author_devices(server_states, ws_room_peers, &server_id, &manifest.creator_peer_id, us);
+    let (to_ask, requested) = plan_asks(vault_shard_asks, &content_id, have, need, &missing, &author, |peer| {
+        preferred_online_device(ws_room_peers, peer)
+    });
+
+    // Short of a rebuild this download ends, but the members here still hand over what they
+    // hold: holders online one after another open a file at a later press. Such shards wait
+    // under the pledge and `release_pulled`.
+    let runs = note_download(vault_shard_asks, &server_id, &content_id, have, need, requested);
+    let asked = to_ask.len();
+    for (si, shard_key, dev) in to_ask {
         let envelope = MessageEnvelope::ShardRequest {
             sid: server_id.clone(),
             cid: content_id.clone(),
-            si: *si,
-            sk: shard_key.clone(),
+            si,
+            sk: shard_key,
             target: None,
         };
         let json = serde_json::to_string(&envelope).unwrap_or_default();
-        stamp_shard_ask(vault_shard_asks, &content_id, *si, &dev, us, Some(&manifest));
-        pull_book(vault_shard_asks, &content_id).asked.insert(*si);
+        stamp_shard_ask(vault_shard_asks, &content_id, si, &dev, us, Some(&manifest));
+        if author.contains(&dev) {
+            wait_longer_for(vault_shard_asks, &content_id, si);
+        }
         send_encrypted_message(
             &mut *olm, crypto_store,
             &dev, &json, event_tx,
             ws_cmd_tx, ws_room_peers,
         ).await;
-        hollow_log!("[HOLLOW-VAULT] Requested shard si={si} from {target_peer} (device {dev})");
-        requested += 1;
+        hollow_log!("[HOLLOW-VAULT] Requested shard si={si} from {dev}");
     }
-
-    if requested > 0 && have + requested >= need {
-        pending_vault_downloads.insert(content_id.clone(), (server_id.clone(), need, requested));
-        hollow_log!("[HOLLOW-VAULT] Requested {requested} shards for {content_id} (have {have}, need {need})");
-        let _ = event_tx.send(NetworkEvent::VaultDownloadProgress {
-            server_id, content_id,
-            phase: "Fetching shards from peers...".into(),
-            progress: 0.1,
-        }).await;
-    } else {
+    if !runs {
         let online_holders = have + requested;
         drop_unheld_candidate(vault_shard_asks, &content_id, online_holders, db_path, db_passphrase);
+        let why = author_out_of_reach(vault_shard_asks, &content_id, &author);
+        pending_vault_downloads.remove(&content_id);
         let _ = event_tx.send(NetworkEvent::VaultDownloadFailed {
             server_id, content_id,
-            error: format!("{online_holders}/{need} shard holders online, need at least {need}. Try again later."),
+            error: format!("{online_holders}/{need} shard holders online, {why}"),
         }).await;
+        return;
+    }
+    pending_vault_downloads.insert(content_id.clone(), (server_id.clone(), need, requested));
+    hollow_log!("[HOLLOW-VAULT] Asked for {asked} shards of {content_id} (have {have}, need {need})");
+    let _ = event_tx.send(NetworkEvent::VaultDownloadProgress {
+        server_id, content_id,
+        phase: FETCHING.into(),
+        progress: have as f32 / need as f32,
+    }).await;
+}
+
+/// The phase of a download whose shards are on their way.
+pub(crate) const FETCHING: &str = "fetching";
+
+/// Shards one download pulls from a file's author at once, so that a phone on a slow
+/// uplink lands each in time and one asker never fills its relay places.
+const AUTHOR_PIECES_AT_ONCE: usize = 4;
+
+/// Why a file's author gave a download nothing. The app tells them apart by these words
+/// (`vaultFailureLine`).
+pub(crate) const AUTHOR_OFFLINE: &str = "author offline";
+pub(crate) const AUTHOR_HAS_NONE: &str = "author has no copy";
+pub(crate) const AUTHOR_SILENT: &str = "author did not answer";
+
+/// The devices a download may ask for the shards nobody else gives: `author`'s, online now,
+/// never this one. An author who left the server or whom we blocked is not asked.
+fn author_devices(
+    server_states: &HashMap<String, ServerState>,
+    ws_room_peers: &HashMap<String, std::collections::HashSet<String>>,
+    server_id: &str,
+    author: &str,
+    us: &str,
+) -> Vec<String> {
+    let author = super::resolver::resolve(author);
+    if !server_states.get(server_id).is_some_and(|s| s.is_member(&author)) || super::blocklist::is_blocked(&author) {
+        return Vec::new();
+    }
+    let mut devices = super::crypto_handler::online_devices_for(ws_room_peers, &author);
+    devices.retain(|dev| dev != us && !super::resolver::is_bare_master(dev));
+    devices.sort();
+    devices.dedup();
+    devices
+}
+
+/// Whether the author's `device` may still be asked for `cid`: once it lacked a shard,
+/// stayed silent or sent a wrong one, never again until the person asks anew.
+fn author_may_answer(asks: &ShardAsks, cid: &str, device: &str) -> bool {
+    asks.pulls.get(cid).is_none_or(|book| {
+        !book.passed.contains_key(device) && !book.refuted.contains(&super::resolver::resolve(device))
+    })
+}
+
+/// Shards of `cid` asked of `device` or streaming from it.
+fn pieces_coming_from(asks: &ShardAsks, cid: &str, device: &str) -> usize {
+    let of_cid = |key: &str| key.rsplit_once(':').is_some_and(|(c, _)| c == cid);
+    asks.asks.iter().filter(|(key, ask)| of_cid(key) && ask.device == device).count()
+        + asks.streaming.iter().filter(|(key, s)| of_cid(key) && s.device == device).count()
+}
+
+fn author_out_of_reach(asks: &ShardAsks, cid: &str, author: &[String]) -> &'static str {
+    let lacked = |dev: &String| asks.pulls.get(cid).is_some_and(|book| book.passed.get(dev) == Some(&Passed::Lacks));
+    match author {
+        [] => AUTHOR_OFFLINE,
+        all if all.iter().all(lacked) => AUTHOR_HAS_NONE,
+        _ => AUTHOR_SILENT,
     }
 }
 
@@ -428,8 +565,11 @@ async fn upload_failed(
     let _ = event_tx.send(NetworkEvent::VaultUploadFailed { server_id, content_id, error }).await;
 }
 
-/// Drops our shards and records of an upload that sent nothing.
-fn forget_upload(cs: &crate::vault::content_store::ContentStore, server_id: &str, content_id: &str) {
+/// Drops our shards and records of an upload that sent nothing, and the video kept for it.
+fn forget_upload(cs: &crate::vault::content_store::ContentStore, server_id: &str, content_id: &str, file_name: &str) {
+    if let Some(path) = kept_video_name(content_id, file_name).and_then(|name| crate::storage::messages::kept_video_path(&name)) {
+        let _ = super::at_rest::remove(&path);
+    }
     let _ = cs.delete_content(server_id, content_id);
     let _ = cs.delete_placements(server_id, content_id);
     let _ = cs.delete_manifest(content_id);
@@ -540,6 +680,7 @@ pub(crate) async fn handle_vault_upload_file(
             // Store local shards
             let tier = crate::vault::content_store::StorageTier::from_str(&plan.manifest.storage_tier);
             let kept = (|| {
+                keep_whole_video(&message_id, &content_id, &file_name, &ciphertext, &key, &nonce, &db_path, &db_passphrase)?;
                 for placement in plan.placements.iter().filter(|p| p.target_peer == local_peer) {
                     if let Some((_, shard_data)) = plan.shards.iter().find(|(idx, _)| *idx == placement.shard_index) {
                         cs.store_shard(
@@ -553,7 +694,7 @@ pub(crate) async fn handle_vault_upload_file(
                 cs.save_manifest(&server_id, &channel_id, &plan.manifest)
             })();
             if let Err(e) = kept {
-                forget_upload(&cs, &server_id, &content_id);
+                forget_upload(&cs, &server_id, &content_id, &file_name);
                 // The words the app knows a full disk by (`kRefusedSave`).
                 return Err(format!("Failed to save the file: {e}"));
             }
@@ -616,7 +757,7 @@ pub(crate) async fn handle_vault_upload_prepared(
     if ended.as_ref().is_some_and(|ended| ended.is_closed()) {
         let vault_dir = crate::identity::data_dir().unwrap_or_default().join("vault");
         if let Ok(cs) = crate::vault::content_store::ContentStore::open(db_path, db_passphrase, &vault_dir) {
-            forget_upload(&cs, &server_id, &content_id);
+            forget_upload(&cs, &server_id, &content_id, &plan.manifest.file_name);
         }
         return upload_failed(event_tx, ended, server_id, content_id, "The upload took too long".into()).await;
     }
@@ -626,7 +767,7 @@ pub(crate) async fn handle_vault_upload_prepared(
         hollow_log!("[HOLLOW-VAULT] Upload of {content_id} stopped: the channel became restricted, or the server is gone");
         let vault_dir = crate::identity::data_dir().unwrap_or_default().join("vault");
         if let Ok(cs) = crate::vault::content_store::ContentStore::open(db_path, db_passphrase, &vault_dir) {
-            forget_upload(&cs, &server_id, &content_id);
+            forget_upload(&cs, &server_id, &content_id, &plan.manifest.file_name);
         }
         let error = restricted_upload_error(&message_id, &plan.manifest.mime_type, db_path, db_passphrase).into();
         return upload_failed(event_tx, ended, server_id, content_id, error).await;
@@ -639,11 +780,11 @@ pub(crate) async fn handle_vault_upload_prepared(
     if (fallback_info.is_some() || !lands_whole(&plan, reachable))
         && let Some(state) = server_states.get(&server_id)
         && let Ok(ms) = crate::storage::MessageStore::lease(db_path, db_passphrase)
-        && !super::file_handler::copies_until_vaulted(&ms, state, &channel_id, &message_id, local_peer_str).is_empty()
+        && !super::file_handler::whole_copies(&ms, state, &channel_id, &message_id, local_peer_str).is_empty()
     {
         let vault_dir = crate::identity::data_dir().unwrap_or_default().join("vault");
         if let Ok(cs) = crate::vault::content_store::ContentStore::open(db_path, db_passphrase, &vault_dir) {
-            forget_upload(&cs, &server_id, &content_id);
+            forget_upload(&cs, &server_id, &content_id, &plan.manifest.file_name);
         }
         drop(ms);
         return upload_failed(event_tx, ended, server_id, content_id, "Too few members are here to hold this file".into()).await;
@@ -748,10 +889,9 @@ pub(crate) async fn handle_vault_upload_prepared(
             // Link vault content_id to the file record via message_id.
             if !message_id.is_empty()
                 && let Ok(ms) = crate::storage::MessageStore::lease(db_path, db_passphrase)
-                && ms.set_file_content_id(&message_id, &content_id).is_ok()
-                && let Some(state) = server_states.get(&server_id)
+                && let Err(e) = ms.set_file_content_id(&message_id, &content_id)
             {
-                super::file_handler::release_vaulted_copy(&ms, state, &channel_id, &message_id, local_peer_str);
+                hollow_log!("[HOLLOW-VAULT] Could not link the card of {content_id}: {e}");
             }
 
             hollow_log!("[HOLLOW-VAULT] Upload complete: cid={content_id}");
@@ -1233,6 +1373,9 @@ pub(crate) fn shard_write_refused(
     incoming_bytes: u64,
     // An answer we asked for, to wait beside a held copy an unproven pin contradicts.
     staged: bool,
+    // A shard a download of ours waits for: it opens a file here and is not held for others,
+    // so no pledge weighs it (`release_pulled` drops it after).
+    for_us: bool,
 ) -> Option<&'static str> {
     if !crate::vault::content_store::is_content_id(cid) {
         return Some("not a content id");
@@ -1244,7 +1387,7 @@ pub(crate) fn shard_write_refused(
         return Some("that shard is already held");
     }
     let used = cs.total_storage_used(sid).unwrap_or(0);
-    if pledge_refused(state.get_storage_pledge(local_peer), used, incoming_bytes) {
+    if !for_us && pledge_refused(state.get_storage_pledge(local_peer), used, incoming_bytes) {
         return Some("our storage pledge for the server is full");
     }
     None
@@ -1261,11 +1404,36 @@ pub(crate) fn our_pledge(server_states: &HashMap<String, ServerState>, sid: &str
     server_states.get(sid).map_or(0, |state| state.get_storage_pledge(local_peer))
 }
 
-/// Our shard pulls: the device asked for each shard we have not heard back on ("cid:si"
-/// -> device, sent at), and per content id what its downloads learned.
+/// A device asked for a shard, or streaming it to us, since `at`, and how long before it
+/// counts as silent.
+struct Waited {
+    device: String,
+    at: std::time::Instant,
+    patience: std::time::Duration,
+    /// Of a stream: its wire id, the most bytes it may carry, and how many came.
+    stream: String,
+    len: u64,
+    came: u64,
+}
+
+impl Waited {
+    fn over(&self) -> bool {
+        self.at.elapsed() >= self.patience
+    }
+}
+
+/// Why a device is not asked again before the person asks anew.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Passed {
+    Lacks,
+    Silent,
+}
+
+/// Our shard pulls: the device asked for each shard we have not heard back on ("cid:si"),
+/// and per content id what its downloads learned.
 #[derive(Default)]
 pub(crate) struct ShardAsks {
-    asks: HashMap<String, (String, std::time::Instant)>,
+    asks: HashMap<String, Waited>,
     pulls: HashMap<String, PullBook>,
     /// Content ids whose asked holder said it lacks its shard: their downloads ask the
     /// next holder at the next sweep (`quiet_pulls`).
@@ -1273,7 +1441,12 @@ pub(crate) struct ShardAsks {
     /// Shards whose holder answered and whose bytes are on their way ("cid:si" -> the
     /// holder device and when the answer came): in flight, never asked of anyone else
     /// meanwhile, until the stream lands or is refused (`settle_streams`) or the wait ends.
-    streaming: HashMap<String, (String, std::time::Instant)>,
+    streaming: HashMap<String, Waited>,
+    /// Streams that ended since the last sweep ("cid:si" -> device): their downloads look
+    /// for what is still missing.
+    ended: HashMap<String, String>,
+    /// The other side: shards of our own files made again for members who ask.
+    pub(crate) remade: RemadeShards,
     /// Cards whose missing manifest a press asked members for (`ask_card_manifests`).
     card_asks: HashMap<String, CardAsk>,
     /// Presses waiting for an ask's answer to hand their card a manifest (file id ->
@@ -1288,15 +1461,21 @@ struct CardAsk {
 }
 
 /// One content id's pulls: the holders that answered with a wrong shard, the holders
-/// passed over (silent, or without the shard) since the person last asked, and the
-/// fresh pulls its rebuilds made on their own since then.
+/// passed over (silent, or without the shard; by device, as another device of an author may
+/// have the file) since the person last asked, and the fresh pulls its rebuilds made on
+/// their own since then.
 struct PullBook {
     refuted: std::collections::HashSet<String>,
-    passed: std::collections::HashSet<String>,
+    passed: HashMap<String, Passed>,
     /// Shard indices our pulls asked for: the only copies a failed rebuild by a handed
     /// manifest (which pins nothing) may delete.
     asked: std::collections::HashSet<u16>,
     repulls: u8,
+    /// Of the running download, for its progress: shards held, and needed.
+    have: usize,
+    need: usize,
+    /// The server of the download that runs, "" once it ended and was looked at.
+    running: String,
     at: std::time::Instant,
 }
 
@@ -1306,10 +1485,18 @@ struct PullBook {
 pub(crate) const SHARD_SILENT_AFTER: std::time::Duration =
     std::time::Duration::from_secs(if cfg!(test) { 1 } else { 8 });
 
-/// How long an answered shard pull counts as in flight while its bytes stream: past it a
+/// How long an answered shard pull counts as in flight with no new bytes coming: past it a
 /// stream that died is asked again. Shortened under `cfg(test)`.
 pub(crate) const SHARD_STREAM_WAIT: std::time::Duration =
     std::time::Duration::from_secs(if cfg!(test) { 20 } else { 120 });
+
+/// How long the author's device has to answer: it makes the shard again from the whole file
+/// first, and may be doing so for others. Shortened under `cfg(test)`.
+const AUTHOR_SILENT_AFTER: std::time::Duration =
+    std::time::Duration::from_secs(if cfg!(test) { 4 } else { 30 });
+
+/// How long an ask or a stream of a device that left every room still counts.
+const GONE_AFTER: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 2 } else { 15 });
 
 /// Outstanding shard pulls (and content ids with a pull book) kept at once; the oldest
 /// goes first.
@@ -1362,11 +1549,30 @@ pub(crate) fn stamp_shard_ask(
         }
     }
     let asks = &mut asks.asks;
-    asks.retain(|_, (_, at)| at.elapsed() < SHARD_ASK_TTL);
-    asks.insert(format!("{cid}:{si}"), (device.to_string(), std::time::Instant::now()));
+    asks.retain(|_, ask| ask.at.elapsed() < SHARD_ASK_TTL);
+    asks.insert(format!("{cid}:{si}"), Waited {
+        device: device.to_string(),
+        at: std::time::Instant::now(),
+        patience: SHARD_SILENT_AFTER,
+        stream: String::new(),
+        len: 0,
+        came: 0,
+    });
     while asks.len() > MAX_SHARD_ASKS {
-        let Some(oldest) = asks.iter().min_by_key(|(_, (_, at))| *at).map(|(key, _)| key.clone()) else { break };
+        let Some(oldest) = asks.iter().min_by_key(|(_, ask)| ask.at).map(|(key, _)| key.clone()) else { break };
         asks.remove(&oldest);
+    }
+}
+
+/// Whether a download of ours waits for shards of `cid`.
+pub(crate) fn downloading(asks: &ShardAsks, cid: &str) -> bool {
+    asks.pulls.get(cid).is_some_and(|book| !book.running.is_empty())
+}
+
+/// Shard `si` of `cid` was asked of the file's author.
+fn wait_longer_for(asks: &mut ShardAsks, cid: &str, si: u16) {
+    if let Some(ask) = asks.asks.get_mut(&format!("{cid}:{si}")) {
+        ask.patience = AUTHOR_SILENT_AFTER;
     }
 }
 
@@ -1375,8 +1581,8 @@ pub(crate) fn stamp_shard_ask(
 pub(crate) fn take_shard_ask(asks: &mut ShardAsks, cid: &str, si: u16, device: &str) -> bool {
     let key = format!("{cid}:{si}");
     match asks.asks.get(&key) {
-        Some((asked, at)) if asked == device => {
-            let fresh = at.elapsed() < SHARD_ASK_TTL;
+        Some(ask) if ask.device == device => {
+            let fresh = ask.at.elapsed() < SHARD_ASK_TTL;
             asks.asks.remove(&key);
             fresh
         }
@@ -1396,6 +1602,9 @@ fn pull_book<'a>(asks: &'a mut ShardAsks, cid: &str) -> &'a mut PullBook {
         passed: Default::default(),
         asked: Default::default(),
         repulls: 0,
+        have: 0,
+        need: 0,
+        running: String::new(),
         at: std::time::Instant::now(),
     });
     book.at = std::time::Instant::now();
@@ -1406,8 +1615,8 @@ fn pull_book<'a>(asks: &'a mut ShardAsks, cid: &str) -> &'a mut PullBook {
 /// answered with bytes that are not the shard.
 pub(crate) fn refute_holder(asks: &mut ShardAsks, cid: &str, holder: &str) {
     let who = super::resolver::resolve(holder);
-    asks.streaming.retain(|key, (device, _)| {
-        !(key.rsplit_once(':').is_some_and(|(c, _)| c == cid) && super::resolver::resolve(device) == who)
+    asks.streaming.retain(|key, s| {
+        !(key.rsplit_once(':').is_some_and(|(c, _)| c == cid) && super::resolver::resolve(&s.device) == who)
     });
     pull_book(asks, cid).refuted.insert(who);
 }
@@ -1416,13 +1625,15 @@ pub(crate) fn refute_holder(asks: &mut ShardAsks, cid: &str, holder: &str) {
 /// was passed over since the person last asked.
 pub(crate) fn holder_refuted(asks: &ShardAsks, cid: &str, holder: &str) -> bool {
     let who = super::resolver::resolve(holder);
-    asks.pulls.get(cid).is_some_and(|book| book.refuted.contains(&who) || book.passed.contains(&who))
+    asks.pulls.get(cid).is_some_and(|book| {
+        book.refuted.contains(&who) || book.passed.keys().any(|dev| super::resolver::resolve(dev) == who)
+    })
 }
 
 /// Holder `device`, asked for a shard of `cid`, answered that it lacks it: its download
 /// asks the next holder.
 pub(crate) fn holder_lacks_shard(asks: &mut ShardAsks, cid: &str, device: &str) {
-    pull_book(asks, cid).passed.insert(super::resolver::resolve(device));
+    pull_book(asks, cid).passed.insert(device.to_string(), Passed::Lacks);
     if asks.lacking.len() < MAX_SHARD_ASKS {
         asks.lacking.insert(cid.to_string());
     }
@@ -1432,28 +1643,119 @@ pub(crate) fn holder_lacks_shard(asks: &mut ShardAsks, cid: &str, device: &str) 
 /// was answered and its bytes are still on their way.
 fn ask_in_flight(asks: &ShardAsks, cid: &str, si: u16) -> bool {
     let key = format!("{cid}:{si}");
-    asks.asks.get(&key).is_some_and(|(_, at)| at.elapsed() < SHARD_SILENT_AFTER)
-        || asks.streaming.get(&key).is_some_and(|(_, at)| at.elapsed() < SHARD_STREAM_WAIT)
+    asks.asks.get(&key).is_some_and(|ask| !ask.over()) || asks.streaming.get(&key).is_some_and(|s| !s.over())
 }
 
-/// Holder `device`, asked for shard `si` of `cid`, answered and streams its bytes: one
-/// holder per shard at a time, so nobody else is asked for it meanwhile.
-pub(crate) fn note_shard_streaming(asks: &mut ShardAsks, cid: &str, si: u16, device: &str) {
+/// Holder `device`, asked for shard `si` of `cid`, answered and streams its bytes to our
+/// device `us`: one holder per shard at a time, so nobody else is asked for it meanwhile.
+pub(crate) fn note_shard_streaming(asks: &mut ShardAsks, cid: &str, si: u16, device: &str, us: &str) {
+    let stream = shard_stream_id(cid, si, device, us);
+    let len = shard_stream_ceiling(&stream, device);
     let streaming = &mut asks.streaming;
-    streaming.insert(format!("{cid}:{si}"), (device.to_string(), std::time::Instant::now()));
+    streaming.insert(format!("{cid}:{si}"), Waited {
+        device: device.to_string(),
+        at: std::time::Instant::now(),
+        patience: SHARD_STREAM_WAIT,
+        stream,
+        len,
+        came: 0,
+    });
     while streaming.len() > MAX_SHARD_ASKS {
-        let Some(oldest) = streaming.iter().min_by_key(|(_, (_, at))| *at).map(|(key, _)| key.clone()) else { break };
+        let Some(oldest) = streaming.iter().min_by_key(|(_, s)| s.at).map(|(key, _)| key.clone()) else { break };
         streaming.remove(&oldest);
     }
 }
 
 /// Forget the streaming marks whose stream is no longer awaited: every completion of a
 /// shard stream (stored, refused or dropped, on either lane) removes its registration
-/// first, so the download that waited on it asks again at once.
+/// first. Their downloads look again at the next sweep: a shard that never landed would
+/// else be waited for with nobody asked.
 pub(crate) fn settle_streams(asks: &mut ShardAsks, pending_shard_streams: &HashMap<String, PendingShardStream>) {
-    asks.streaming.retain(|key, (device, _)| {
-        pending_shard_streams.get(key).is_some_and(|p| p.asked && p.sender == *device)
+    let ended = &mut asks.ended;
+    asks.streaming.retain(|key, s| {
+        let runs = pending_shard_streams.get(key).is_some_and(|p| p.asked && p.sender == s.device);
+        if !runs && ended.len() < MAX_SHARD_ASKS {
+            ended.insert(key.clone(), s.device.clone());
+        }
+        runs
     });
+}
+
+/// `came` bytes of stream `id` are here: a slow stream that still moves is never given up.
+pub(crate) fn note_stream_bytes(asks: &mut ShardAsks, id: &str, came: u64) {
+    if let Some(s) = asks.streaming.values_mut().find(|s| s.stream == id && came > s.came) {
+        s.came = came;
+        s.at = std::time::Instant::now();
+    }
+}
+
+/// How far each pending download is, as (server, content, share of its shards), from the
+/// shards held and the bytes of those on their way.
+pub(crate) fn downloads_under_way(
+    asks: &ShardAsks,
+    pending_vault_downloads: &HashMap<String, (String, usize, usize)>,
+) -> Vec<(String, String, f32)> {
+    pending_vault_downloads
+        .iter()
+        .filter_map(|(cid, (sid, _, _))| {
+            let book = asks.pulls.get(cid).filter(|book| book.need > 0)?;
+            let coming: f32 = asks
+                .streaming
+                .iter()
+                .filter(|(key, s)| s.came > 0 && s.len > 0 && key.rsplit_once(':').is_some_and(|(c, _)| c == cid))
+                .map(|(_, s)| (s.came as f32 / s.len as f32).min(1.0))
+                .sum();
+            (coming > 0.0).then(|| (sid.clone(), cid.clone(), ((book.have as f32 + coming) / book.need as f32).min(1.0)))
+        })
+        .collect()
+}
+
+/// Whoever we wait for that is in no room of ours any more counts as silent soon.
+pub(crate) fn stop_waiting_for_the_gone(
+    asks: &mut ShardAsks,
+    ws_room_peers: &HashMap<String, std::collections::HashSet<String>>,
+) {
+    for waited in asks.asks.values_mut().chain(asks.streaming.values_mut()) {
+        if waited.patience > GONE_AFTER && !ws_room_peers.values().any(|peers| peers.contains(&waited.device)) {
+            waited.patience = GONE_AFTER;
+        }
+    }
+}
+
+/// The person stopped waiting for card `file_id`: its download asks nobody any more. What
+/// already streams lands unused (`release_pulled`).
+pub(crate) fn stop_download(
+    asks: &mut ShardAsks,
+    pending_vault_downloads: &mut HashMap<String, (String, usize, usize)>,
+    file_id: &str,
+    db_path: &str,
+    db_passphrase: &str,
+) {
+    if let Some((reply, _)) = asks.presses.remove(file_id) {
+        answer_press(Some(reply), super::VaultCardPress::NotVaulted);
+    }
+    let named = crate::storage::MessageStore::lease(db_path, db_passphrase)
+        .ok()
+        .and_then(|store| store.get_file_metadata(file_id).ok().flatten().and_then(|card| card_content_id(&store, &card)));
+    let heard = heard_pulls().iter().find(|(_, (pull, _))| pull.fid == file_id).map(|(cid, _)| cid.clone());
+    for cid in named.into_iter().chain(heard) {
+        if pending_vault_downloads.remove(&cid).is_some() {
+            hollow_log!("[HOLLOW-VAULT] Download of {cid} stopped by the person");
+        }
+        asks.asks.retain(|key, _| key.rsplit_once(':').is_none_or(|(c, _)| c != cid));
+        asks.lacking.remove(&cid);
+    }
+}
+
+/// A holder whose stream ended with its shard still missing from `pull` is passed over:
+/// asked again it would stream the same bytes into the same refusal.
+fn pass_over_unlanded(asks: &mut ShardAsks, cid: &str, pull: &ShardsToPull) {
+    for (si, _) in &pull.missing {
+        if let Some(device) = asks.ended.remove(&format!("{cid}:{si}")) {
+            pull_book(asks, cid).passed.insert(device, Passed::Silent);
+        }
+    }
+    asks.ended.retain(|key, _| key.rsplit_once(':').is_none_or(|(c, _)| c != cid));
 }
 
 /// The pending downloads to walk on, as (server, content): each holder that stayed
@@ -1467,35 +1769,37 @@ pub(crate) fn quiet_pulls(
     let silent: Vec<(String, String, String)> = asks
         .asks
         .iter()
-        .filter(|(_, (_, at))| at.elapsed() >= SHARD_SILENT_AFTER)
-        .filter_map(|(key, (device, _))| {
+        .filter(|(_, ask)| ask.over())
+        .filter_map(|(key, ask)| {
             let (cid, _) = key.rsplit_once(':')?;
-            pending_vault_downloads.contains_key(cid).then(|| (key.clone(), cid.to_string(), device.clone()))
+            pending_vault_downloads.contains_key(cid).then(|| (key.clone(), cid.to_string(), ask.device.clone()))
         })
         .collect();
     let stalled: Vec<(String, String, String)> = asks
         .streaming
         .iter()
-        .filter(|(_, (_, at))| at.elapsed() >= SHARD_STREAM_WAIT)
-        .filter_map(|(key, (device, _))| {
+        .filter(|(_, s)| s.over())
+        .filter_map(|(key, s)| {
             let (cid, _) = key.rsplit_once(':')?;
-            Some((key.clone(), cid.to_string(), device.clone()))
+            Some((key.clone(), cid.to_string(), s.device.clone()))
         })
         .collect();
     let mut due: Vec<String> = std::mem::take(&mut asks.lacking).into_iter().collect();
+    asks.ended.retain(|key, _| key.rsplit_once(':').is_some_and(|(cid, _)| pending_vault_downloads.contains_key(cid)));
+    due.extend(asks.ended.keys().filter_map(|key| key.rsplit_once(':').map(|(cid, _)| cid.to_string())));
     for (key, cid, device) in stalled {
         asks.streaming.remove(&key);
         if !pending_vault_downloads.contains_key(&cid) {
             continue;
         }
         hollow_log!("[HOLLOW-VAULT] {device}'s stream of a shard of {cid} never landed: asking the next holder");
-        pull_book(asks, &cid).passed.insert(super::resolver::resolve(&device));
+        pull_book(asks, &cid).passed.insert(device, Passed::Silent);
         due.push(cid);
     }
     for (key, cid, device) in silent {
         asks.asks.remove(&key);
         hollow_log!("[HOLLOW-VAULT] {device} never answered for a shard of {cid}: asking the next holder");
-        pull_book(asks, &cid).passed.insert(super::resolver::resolve(&device));
+        pull_book(asks, &cid).passed.insert(device, Passed::Silent);
         due.push(cid);
     }
     due.sort();
@@ -1578,8 +1882,8 @@ pub(crate) fn shard_bytes_refused(
 
 /// Whether a pull of ours for any shard of `cid` waits for its answer.
 pub(crate) fn pull_waiting(asks: &ShardAsks, cid: &str) -> bool {
-    asks.asks.iter().any(|(key, (_, at))| {
-        key.strip_prefix(cid).is_some_and(|rest| rest.starts_with(':')) && at.elapsed() < SHARD_ASK_TTL
+    asks.asks.iter().any(|(key, ask)| {
+        key.strip_prefix(cid).is_some_and(|rest| rest.starts_with(':')) && ask.at.elapsed() < SHARD_ASK_TTL
     })
 }
 
@@ -1853,6 +2157,647 @@ pub(crate) fn shard_serve_refused(
             Some("cannot read the channel the file was posted in")
         }
         _ => None,
+    }
+}
+
+// ── Shards of our own files, made again ──────────────────────────────
+
+/// Shard `si` of `cid`, as the device `asker` asked for it in `sid`.
+pub(crate) struct ShardWanted {
+    pub asker: String,
+    pub sid: String,
+    pub cid: String,
+    pub si: u16,
+}
+
+type Split = Result<Vec<Vec<u8>>, &'static str>;
+
+/// Shards we do not hold of files we sent and still keep whole, split again for the members
+/// who ask. One file at a time, off the event loop, and only the last one stays in memory.
+#[derive(Default)]
+pub(crate) struct RemadeShards {
+    waiting: std::collections::VecDeque<(ShardWanted, std::time::Instant)>,
+    making: Option<(String, tokio::sync::oneshot::Receiver<Split>)>,
+    ready: Option<(String, Vec<Vec<u8>>, std::time::Instant)>,
+    /// The identity the last split was for: someone else's file goes next.
+    last_for: String,
+}
+
+/// How long a file split again stays in memory after its last use, and an ask waits.
+const REMADE_KEPT: std::time::Duration = std::time::Duration::from_secs(30);
+const WANTED_KEPT: std::time::Duration = std::time::Duration::from_secs(60);
+/// Asks waiting at once: of one identity, and in all.
+const WANTED_PER_ASKER: usize = 8;
+const WANTED_MAX: usize = 128;
+
+impl RemadeShards {
+    /// Queue `wanted`; past the bound the identity with the most asks gives up its newest.
+    fn want(&mut self, wanted: ShardWanted) {
+        let who = |w: &ShardWanted| super::resolver::resolve(&w.asker);
+        if self.waiting.iter().any(|(w, _)| w.asker == wanted.asker && w.cid == wanted.cid && w.si == wanted.si) {
+            return;
+        }
+        let mut shares: HashMap<String, usize> = HashMap::new();
+        for (w, _) in &self.waiting {
+            *shares.entry(who(w)).or_default() += 1;
+        }
+        let ours = shares.get(&who(&wanted)).copied().unwrap_or(0);
+        if ours >= WANTED_PER_ASKER {
+            return;
+        }
+        if self.waiting.len() >= WANTED_MAX {
+            let Some((heaviest, most)) = shares.into_iter().max_by_key(|(_, n)| *n) else { return };
+            if most <= ours + 1 {
+                return;
+            }
+            if let Some(at) = self.waiting.iter().rposition(|(w, _)| who(w) == heaviest) {
+                self.waiting.remove(at);
+            }
+        }
+        self.waiting.push_back((wanted, std::time::Instant::now()));
+    }
+
+    /// The asks waiting for `cid`, taken out.
+    fn take_wanted(&mut self, cid: &str) -> Vec<ShardWanted> {
+        let (of_cid, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.waiting).into_iter().partition(|(w, _)| w.cid == cid);
+        self.waiting = rest.into();
+        of_cid.into_iter().map(|(w, _)| w).collect()
+    }
+
+    /// The ask whose file is split next: the oldest of another identity than the last one's.
+    fn next(&mut self) -> Option<ShardWanted> {
+        let who = |w: &ShardWanted| super::resolver::resolve(&w.asker);
+        let at = self.waiting.iter().position(|(w, _)| who(w) != self.last_for).unwrap_or(0);
+        let (wanted, _) = self.waiting.remove(at)?;
+        self.last_for = who(&wanted);
+        Some(wanted)
+    }
+}
+
+/// Our own copy of a file, for one asker.
+#[derive(Debug, PartialEq)]
+enum OwnCopy {
+    /// Not a file we sent to the vault.
+    NotOurs,
+    Refused(&'static str),
+    Gone,
+    Here(std::path::PathBuf),
+}
+
+/// Where the whole file our own `card` stands for lies, when it is still here.
+fn whole_file_of(store: &crate::storage::MessageStore, card: &crate::storage::StoredFile, cid: &str) -> Option<std::path::PathBuf> {
+    match &card.video_thumb {
+        Some(video) => (video.cid == cid).then(|| store.kept_video(&card.file_id)).flatten(),
+        // Read again: only this read heals a path of a former container.
+        None => store.get_file_metadata(&card.file_id).ok().flatten()?.disk_path.map(std::path::PathBuf::from),
+    }
+    .filter(|path| path.is_file())
+}
+
+/// Our own channel cards that name the vault content `cid`.
+fn own_cards(store: &crate::storage::MessageStore, cid: &str, us: &str) -> Vec<crate::storage::StoredFile> {
+    let mut cards = store.files_with_content_id(cid).unwrap_or_default();
+    cards.extend(store.posters_of_content(cid).unwrap_or_default());
+    cards.retain(|card| card.context_type == "channel" && super::resolver::same_identity(&card.sender_id, us));
+    cards
+}
+
+/// The whole file behind vault content `cid` when we sent it and still have it.
+pub(crate) fn own_whole_file(store: &crate::storage::MessageStore, cid: &str, us: &str) -> Option<std::path::PathBuf> {
+    own_cards(store, cid, us).iter().find_map(|card| whole_file_of(store, card, cid))
+}
+
+/// Whether `asker` may have shards made from our own copy of `cid`: the rules of a
+/// `FileRequest`, asked of the posts we made of it in `sid`. One post the asker may read is
+/// enough, and another it may not read never opens it.
+fn own_copy_for(
+    server_states: &HashMap<String, ServerState>,
+    cs: &crate::vault::content_store::ContentStore,
+    store: &crate::storage::MessageStore,
+    asker: &str,
+    us: &str,
+    sid: &str,
+    cid: &str,
+) -> OwnCopy {
+    let made_by_us = cs.manifest_home(cid).ok().flatten().is_some_and(|(_, _, creator)| super::resolver::same_identity(&creator, us));
+    let cards = if made_by_us { own_cards(store, cid, us) } else { Vec::new() };
+    if cards.is_empty() {
+        return OwnCopy::NotOurs;
+    }
+    if super::blocklist::is_blocked(asker) {
+        return OwnCopy::Refused("blocked");
+    }
+    if super::resolver::is_revoked(asker) {
+        return OwnCopy::Refused("a removed device");
+    }
+    if super::relay_denial::denied(sid) {
+        return OwnCopy::Refused("the relay does not carry its server");
+    }
+    let asker = super::resolver::resolve(asker);
+    let Some(state) = server_states.get(sid).filter(|s| s.is_member(&asker)) else {
+        return OwnCopy::Refused("not a member of the server");
+    };
+    let posts: Vec<_> = cards
+        .into_iter()
+        .filter(|card| {
+            card.context_id.split_once(':').is_some_and(|(home, channel_id)| {
+                home == sid && super::crypto_handler::channel_readable_by(state, &asker, channel_id)
+            })
+        })
+        .filter(|card| card.expired_at.is_none() && card.hidden_at.is_none())
+        .filter(|card| {
+            card.message_id.clone().is_some_and(|mid| store.deleted_message_ids(&[mid]).is_ok_and(|gone| gone.is_empty()))
+        })
+        .collect();
+    if posts.is_empty() {
+        return OwnCopy::Refused("no post of it this member may read");
+    }
+    posts.iter().find_map(|card| whole_file_of(store, card, cid)).map_or(OwnCopy::Gone, OwnCopy::Here)
+}
+
+/// The shards of `manifest`'s content, from the whole file at `path`.
+fn split_again(path: &std::path::Path, manifest: &crate::vault::pipeline::VaultManifest) -> Split {
+    if manifest.shape_refused().is_some() {
+        return Err("its record is damaged");
+    }
+    if super::at_rest::plaintext_len(path).ok() != Some(manifest.original_size) {
+        return Err("our copy is not the file we uploaded");
+    }
+    let plaintext = super::at_rest::read_all(path).map_err(|_| "our copy cannot be read")?;
+    let ciphertext = crate::vault::pipeline::encrypt_again(manifest, &plaintext)?;
+    if manifest.k == 0 && manifest.m == 0 {
+        return Ok(vec![ciphertext]);
+    }
+    crate::vault::erasure::encode(&ciphertext, manifest.k as usize, manifest.m as usize, &manifest.content_id)
+        .map_err(|_| "it cannot be split")
+}
+
+/// TEST-ONLY: holds every split back, so a test can change who may read its file meanwhile.
+#[cfg(test)]
+pub(crate) mod split_hold {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    pub(crate) static ON: AtomicBool = AtomicBool::new(false);
+    pub(crate) static HELD: AtomicUsize = AtomicUsize::new(0);
+    /// Splits made so far, for a test that asks when one is not worth it.
+    pub(crate) static MADE: AtomicUsize = AtomicUsize::new(0);
+
+    pub(super) fn wait() {
+        MADE.fetch_add(1, Ordering::SeqCst);
+        HELD.fetch_add(1, Ordering::SeqCst);
+        while ON.load(Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        HELD.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// A member asks for a shard: one we hold leaves as it is, one of a file we sent is made
+/// again from our whole copy (`serve_remade`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn handle_shard_request(
+    server_states: &HashMap<String, ServerState>,
+    asks: &mut ShardAsks,
+    olm: &mut OlmManager,
+    crypto_store: &CryptoStore,
+    event_tx: &mpsc::Sender<NetworkEvent>,
+    ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
+    ws_room_peers: &HashMap<String, std::collections::HashSet<String>>,
+    webrtc_peers: &std::collections::HashSet<String>,
+    pending_webrtc_sends: &mut super::file_handler::WebrtcSends,
+    local_peer: &str,
+    us: &str,
+    wanted: ShardWanted,
+    sk: &str,
+    db_path: &str,
+    db_passphrase: &str,
+) {
+    let ShardWanted { asker, sid, cid, si } = &wanted;
+    let vault_dir = crate::identity::data_dir().unwrap_or_default().join("vault");
+    let (held, own) = {
+        let Ok(cs) = crate::vault::content_store::ContentStore::open(db_path, db_passphrase, &vault_dir) else { return };
+        let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) else { return };
+        let own = own_copy_for(server_states, &cs, &store, asker, local_peer, sid, cid);
+        let allowed = matches!(own, OwnCopy::Here(_) | OwnCopy::Gone);
+        if let Some(reason) = shard_serve_refused(server_states, &cs, asker, sid, cid).filter(|_| !allowed) {
+            hollow_log!("[HOLLOW-SECURITY] REJECTED ShardRequest for {cid} from {asker}: {reason}");
+            return;
+        }
+        // The key names the file we read, so it must be this shard's own.
+        let named = sk == crate::vault::content_store::shard_key(cid, *si);
+        (named.then(|| cs.read_shard_unchecked(sid, sk).ok()).flatten(), own)
+    };
+    if held.is_none() {
+        match own {
+            OwnCopy::Here(_) => {
+                // Judged before the split too: a file is not cut for an answer that cannot leave.
+                match shard_admits(us, &wanted, None, webrtc_peers, pending_webrtc_sends) {
+                    ShardAdmit::Later => return,
+                    ShardAdmit::Coming => {
+                        return tell_shard(olm, crypto_store, event_tx, ws_cmd_tx, ws_room_peers, &wanted, true).await;
+                    }
+                    ShardAdmit::Start => {}
+                }
+                asks.remade.want(wanted);
+                return serve_remade(
+                    server_states, asks, olm, crypto_store, event_tx, ws_cmd_tx, ws_room_peers,
+                    webrtc_peers, pending_webrtc_sends, local_peer, us, db_path, db_passphrase,
+                ).await;
+            }
+            OwnCopy::Refused(reason) => {
+                hollow_log!("[HOLLOW-SECURITY] REJECTED ShardRequest for our file {cid} from {asker}: {reason}");
+                return;
+            }
+            OwnCopy::Gone | OwnCopy::NotOurs => {}
+        }
+    }
+    answer_shard(
+        olm, crypto_store, event_tx, ws_cmd_tx, ws_room_peers, webrtc_peers, pending_webrtc_sends,
+        us, &wanted, held.as_deref(),
+    ).await;
+}
+
+/// What an ask for a shard we can give gets.
+#[derive(Debug, PartialEq)]
+enum ShardAdmit {
+    Start,
+    /// It already streams to that device, whose last download was stopped: the answer goes
+    /// again, the bytes do not.
+    Coming,
+    /// The relay lane is full, or the asker's share is: silence, and a later ask.
+    Later,
+}
+
+/// Judges an ask for `len` bytes of a shard (unknown before a split). One share per identity
+/// covers both lanes, since a data channel that takes nothing leaves every shard handed to it
+/// on our disk. Our own devices are outside it.
+fn shard_admits(
+    us: &str,
+    wanted: &ShardWanted,
+    len: Option<u64>,
+    webrtc_peers: &std::collections::HashSet<String>,
+    pending_webrtc_sends: &super::file_handler::WebrtcSends,
+) -> ShardAdmit {
+    use super::ws_stream_transfer::{relay_share_of, relay_stream_admits, RelayAdmit, RelayRank, MAX_RELAY_STREAMS_PER_ASKER, RELAY_STAGED_BYTES};
+    let ShardWanted { asker, cid, si, .. } = wanted;
+    let len = len.unwrap_or(0);
+    let stream_id = shard_stream_id(cid, *si, us, asker);
+    match relay_stream_admits(us, asker, &stream_id, RelayRank::Member, len) {
+        RelayAdmit::Running => return ShardAdmit::Coming,
+        RelayAdmit::Busy if super::file_handler::rides_relay(webrtc_peers, pending_webrtc_sends, asker, &stream_id) => {
+            return ShardAdmit::Later;
+        }
+        RelayAdmit::Busy | RelayAdmit::Start => {}
+    }
+    if super::resolver::same_identity(us, asker) {
+        return ShardAdmit::Start;
+    }
+    let who = super::resolver::resolve(asker);
+    let (mut sends, mut staged) = relay_share_of(us, &who);
+    for send in pending_webrtc_sends.values().filter(|s| s.answers_shard_ask() && super::resolver::resolve(&s.target) == who) {
+        sends += 1;
+        staged = staged.saturating_add(send.total_size);
+    }
+    if sends >= MAX_RELAY_STREAMS_PER_ASKER || (sends > 0 && staged.saturating_add(len) > RELAY_STAGED_BYTES) {
+        return ShardAdmit::Later;
+    }
+    ShardAdmit::Start
+}
+
+/// Tell `wanted`'s asker whether the shard comes.
+async fn tell_shard(
+    olm: &mut OlmManager,
+    crypto_store: &CryptoStore,
+    event_tx: &mpsc::Sender<NetworkEvent>,
+    ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
+    ws_room_peers: &HashMap<String, std::collections::HashSet<String>>,
+    wanted: &ShardWanted,
+    found: bool,
+) {
+    let resp = MessageEnvelope::ShardResponse {
+        sid: wanted.sid.clone(), cid: wanted.cid.clone(), si: wanted.si,
+        data: String::new(), chunks: 0, found,
+        target: None,
+    };
+    let json = serde_json::to_string(&resp).unwrap_or_default();
+    send_encrypted_message(olm, crypto_store, &wanted.asker, &json, event_tx, ws_cmd_tx, ws_room_peers).await;
+}
+
+/// Answer `wanted` with `shard`, or that we have none.
+#[allow(clippy::too_many_arguments)]
+async fn answer_shard(
+    olm: &mut OlmManager,
+    crypto_store: &CryptoStore,
+    event_tx: &mpsc::Sender<NetworkEvent>,
+    ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
+    ws_room_peers: &HashMap<String, std::collections::HashSet<String>>,
+    webrtc_peers: &std::collections::HashSet<String>,
+    pending_webrtc_sends: &mut super::file_handler::WebrtcSends,
+    us: &str,
+    wanted: &ShardWanted,
+    shard: Option<&[u8]>,
+) {
+    let ShardWanted { asker, cid, si, .. } = wanted;
+    let admit = shard.map(|bytes| shard_admits(us, wanted, Some(bytes.len() as u64), webrtc_peers, pending_webrtc_sends));
+    if admit == Some(ShardAdmit::Later) {
+        hollow_log!("[HOLLOW-VAULT] ShardRequest for {cid} si={si} from {asker} left for a later ask");
+        return;
+    }
+    tell_shard(olm, crypto_store, event_tx, ws_cmd_tx, ws_room_peers, wanted, shard.is_some()).await;
+    if let Some(bytes) = shard.filter(|_| admit == Some(ShardAdmit::Start)) {
+        stream_shard(
+            ws_cmd_tx, ws_room_peers, webrtc_peers, pending_webrtc_sends, event_tx,
+            us, asker, cid, *si, bytes, super::ws_stream_transfer::RelayRank::Member,
+        ).await;
+        hollow_log!("[HOLLOW-VAULT] Streaming shard response si={si} ({} bytes) to {asker}", bytes.len());
+    }
+}
+
+/// Serve the members waiting for shards of our own files: from the file split last, else
+/// split the next one. Every ask is judged again as its bytes leave, since a member may have
+/// been removed, or the channel or the post closed to them, while the split ran.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn serve_remade(
+    server_states: &HashMap<String, ServerState>,
+    asks: &mut ShardAsks,
+    olm: &mut OlmManager,
+    crypto_store: &CryptoStore,
+    event_tx: &mpsc::Sender<NetworkEvent>,
+    ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
+    ws_room_peers: &HashMap<String, std::collections::HashSet<String>>,
+    webrtc_peers: &std::collections::HashSet<String>,
+    pending_webrtc_sends: &mut super::file_handler::WebrtcSends,
+    local_peer: &str,
+    us: &str,
+    db_path: &str,
+    db_passphrase: &str,
+) {
+    use tokio::sync::oneshot::error::TryRecvError;
+    let remade = &mut asks.remade;
+    remade.waiting.retain(|(_, at)| at.elapsed() < WANTED_KEPT);
+    let mut failed = None;
+    if let Some((cid, done)) = &mut remade.making {
+        let split = match done.try_recv() {
+            Ok(split) => Some(split),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Closed) => Some(Err("the split stopped")),
+        };
+        match split {
+            Some(Ok(shards)) => remade.ready = Some((cid.clone(), shards, std::time::Instant::now())),
+            Some(Err(why)) => {
+                hollow_log!("[HOLLOW-VAULT] Our copy of {cid} gives no shards: {why}");
+                failed = Some(cid.clone());
+            }
+            None => {}
+        }
+        if remade.ready.is_some() || failed.is_some() {
+            remade.making = None;
+        }
+    }
+    if remade.waiting.is_empty() && remade.ready.is_none() {
+        return;
+    }
+
+    let vault_dir = crate::identity::data_dir().unwrap_or_default().join("vault");
+    let judged = |wanted: &ShardWanted| -> Option<(OwnCopy, crate::vault::pipeline::VaultManifest)> {
+        let cs = crate::vault::content_store::ContentStore::open(db_path, db_passphrase, &vault_dir).ok()?;
+        let store = crate::storage::MessageStore::lease(db_path, db_passphrase).ok()?;
+        let own = own_copy_for(server_states, &cs, &store, &wanted.asker, local_peer, &wanted.sid, &wanted.cid);
+        if let OwnCopy::Refused(reason) = &own {
+            hollow_log!("[HOLLOW-SECURITY] REJECTED {} for our file {}: {reason}", wanted.asker, wanted.cid);
+        }
+        Some((own, cs.load_manifest(&wanted.cid).ok().flatten()?))
+    };
+
+    let ready = remade.ready.take();
+    let served = ready.as_ref().map(|(cid, _, _)| cid.clone());
+    let mut last_use = ready.as_ref().map(|(_, _, at)| *at);
+    for cid in served.iter().chain(&failed) {
+        for wanted in remade.take_wanted(cid) {
+            if !matches!(judged(&wanted), Some((OwnCopy::Here(_) | OwnCopy::Gone, _))) {
+                continue;
+            }
+            let shard = ready.as_ref().filter(|(c, _, _)| *c == wanted.cid).and_then(|(_, shards, _)| shards.get(wanted.si as usize));
+            answer_shard(
+                olm, crypto_store, event_tx, ws_cmd_tx, ws_room_peers, webrtc_peers, pending_webrtc_sends,
+                us, &wanted, shard.map(Vec::as_slice),
+            ).await;
+            last_use = Some(std::time::Instant::now());
+        }
+    }
+
+    // What waits now is other files: the one in memory makes room for the next.
+    while remade.making.is_none() && let Some(wanted) = remade.next() {
+        let Some((OwnCopy::Here(path), manifest)) = judged(&wanted) else { continue };
+        let (tell, done) = tokio::sync::oneshot::channel();
+        remade.making = Some((wanted.cid.clone(), done));
+        remade.waiting.push_front((wanted, std::time::Instant::now()));
+        tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            split_hold::wait();
+            let _ = tell.send(split_again(&path, &manifest));
+        });
+        return;
+    }
+    // A phone in the background keeps no file in memory.
+    let away = cfg!(any(target_os = "ios", target_os = "android")) && super::ws_client::backgrounded();
+    if let (Some((cid, shards, _)), Some(at)) = (ready, last_use)
+        && !away
+        && at.elapsed() < REMADE_KEPT
+        && remade.making.is_none()
+    {
+        remade.ready = Some((cid, shards, at));
+    }
+}
+
+// ── The whole videos we keep, and the shards our downloads leave ─────
+
+/// The name in files/ of the whole video behind `cid`, uploaded as `file_name`.
+fn kept_video_name(cid: &str, file_name: &str) -> Option<String> {
+    let path = super::file_transfer::final_file_path(cid, &crate::vault::pipeline::ext_from_filename(file_name));
+    path.file_name().map(|name| name.to_string_lossy().to_string())
+}
+
+/// Keep the plaintext of an upload with no card yet, a video whose poster is posted after
+/// it, whole in files/: exactly the bytes that were encrypted, so its shards can be made
+/// again. Any other file already lies there under its own card.
+#[allow(clippy::too_many_arguments)]
+fn keep_whole_video(
+    message_id: &str,
+    content_id: &str,
+    file_name: &str,
+    ciphertext: &[u8],
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    db_path: &str,
+    db_passphrase: &str,
+) -> Result<(), String> {
+    let posted = crate::storage::MessageStore::lease(db_path, db_passphrase)?.get_files_for_message(message_id)?;
+    let path = kept_video_name(content_id, file_name).and_then(|name| crate::storage::messages::kept_video_path(&name));
+    let Some(path) = path.filter(|_| !message_id.is_empty() && posted.is_empty()) else { return Ok(()) };
+    let plaintext = crate::vault::pipeline::aes_decrypt(ciphertext, key, nonce)?;
+    super::at_rest::write_all(&path, &plaintext)
+}
+
+/// Note on our poster card `file_id`, just stored, that the video `cid` behind it is here.
+pub(crate) fn note_kept_video(store: &crate::storage::MessageStore, file_id: &str, cid: &str, db_path: &str, db_passphrase: &str) {
+    let vault_dir = crate::identity::data_dir().unwrap_or_default().join("vault");
+    let manifest = crate::vault::content_store::ContentStore::open(db_path, db_passphrase, &vault_dir)
+        .ok()
+        .and_then(|cs| cs.load_manifest(cid).ok().flatten());
+    if let Some(name) = manifest.and_then(|m| kept_video_name(cid, &m.file_name))
+        && crate::storage::messages::kept_video_path(&name).is_some_and(|p| p.is_file())
+        && let Err(e) = store.note_kept_video(file_id, &name)
+    {
+        hollow_log!("[HOLLOW-VAULT] The video behind card {file_id} is kept but not noted: {e}");
+    }
+}
+
+/// How long an uploaded video may wait for its post.
+const POST_FOLLOWS_SECS: i64 = 3600;
+
+/// Remove the videos kept for a post that never went out (the app closed, or the poster was
+/// refused, between the upload and the post), and note one whose card missed it.
+pub(crate) fn sweep_unposted_videos(
+    cs: &crate::vault::content_store::ContentStore,
+    server_states: &HashMap<String, ServerState>,
+    us: &str,
+    now_secs: i64,
+    db_path: &str,
+    db_passphrase: &str,
+) {
+    let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) else { return };
+    let Ok(noted) = store.kept_video_names() else { return };
+    for sid in server_states.keys() {
+        for manifest in cs.list_manifests(sid).unwrap_or_default() {
+            if !super::resolver::same_identity(&manifest.creator_peer_id, us) || now_secs - manifest.created_at < POST_FOLLOWS_SECS {
+                continue;
+            }
+            let Some(name) = kept_video_name(&manifest.content_id, &manifest.file_name).filter(|name| !noted.contains(name)) else { continue };
+            let Some(path) = crate::storage::messages::kept_video_path(&name).filter(|p| p.is_file()) else { continue };
+            let Ok(posters) = store.posters_of_content(&manifest.content_id) else { continue };
+            match posters.iter().find(|card| super::resolver::same_identity(&card.sender_id, us)) {
+                Some(card) => {
+                    let _ = store.note_kept_video(&card.file_id, &name);
+                }
+                None => {
+                    hollow_log!("[HOLLOW-VAULT] Removing the video {} whose post never went out", manifest.content_id);
+                    let _ = super::at_rest::remove(&path);
+                }
+            }
+        }
+    }
+}
+
+/// `total_data_size` of a shard another member handed us to hold, whose split we were not
+/// told: a shard our own download pulled has 0 there.
+pub(crate) const HELD_FOR_OTHERS: u64 = 1;
+
+/// How long the shards of a file that has not opened wait, from the last one that came, for
+/// the holders of the rest.
+const PULLED_KEPT_SECS: i64 = 30 * 86_400;
+
+/// The most bytes such shards keep in one server. They count against our pledge, so past half
+/// of it they would shut out the shards other members hand us.
+const PULLED_KEPT_BYTES: u64 = 256 << 20;
+
+/// The shards our downloads pulled in `sid` that only open a file for us, by content id: never
+/// one a placement names us for. `None` without the members, who say which are ours to hold.
+/// `only` = that file alone.
+fn pulled_for_us(
+    cs: &crate::vault::content_store::ContentStore,
+    server_states: &HashMap<String, ServerState>,
+    us: &str,
+    sid: &str,
+    only: Option<&str>,
+) -> Option<HashMap<String, Vec<crate::vault::content_store::ShardRecord>>> {
+    server_states.get(sid)?;
+    let mut files: HashMap<String, Vec<_>> = HashMap::new();
+    for shard in cs.pulled_shards(sid).unwrap_or_default().into_iter().filter(|s| only.is_none_or(|cid| s.content_id == cid)) {
+        files.entry(shard.content_id.clone()).or_default().push(shard);
+    }
+    for (cid, shards) in &mut files {
+        let mut placed = cs.load_placements(cid).unwrap_or_default();
+        placed.extend(todays_placements(server_states, sid, cid));
+        placed.retain(|p| super::resolver::same_identity(&p.target_peer, us));
+        shards.retain(|shard| !placed.iter().any(|p| p.shard_index == shard.shard_index));
+    }
+    files.retain(|_, shards| !shards.is_empty());
+    Some(files)
+}
+
+/// Whether the file behind `cid` lies rebuilt in the cache.
+fn opened_here(cs: &crate::vault::content_store::ContentStore, cid: &str) -> bool {
+    cs.load_manifest(cid).ok().flatten().is_some_and(|m| {
+        crate::vault::pipeline::check_cache(cid, &crate::vault::pipeline::ext_from_filename(&m.file_name)).is_some()
+    })
+}
+
+/// Delete the shards our downloads pulled in `sid` that have done their work or waited too
+/// long: of a file that has opened, of one that gained nothing for [`PULLED_KEPT_SECS`], and
+/// past the room such shards have, the files longest without a new one first (the newest
+/// always stays). Never of a download still running.
+pub(crate) fn release_pulled(
+    cs: &crate::vault::content_store::ContentStore,
+    server_states: &HashMap<String, ServerState>,
+    us: &str,
+    sid: &str,
+    pending_vault_downloads: &HashMap<String, (String, usize, usize)>,
+    now: i64,
+) {
+    let Some(files) = pulled_for_us(cs, server_states, us, sid, None) else { return };
+    let room = match our_pledge(server_states, sid, us) {
+        0 => PULLED_KEPT_BYTES,
+        pledge => PULLED_KEPT_BYTES.min(pledge / 2),
+    };
+    let mut files: Vec<_> = files
+        .into_iter()
+        .filter(|(cid, _)| !pending_vault_downloads.contains_key(cid))
+        .map(|(cid, shards)| (shards.iter().map(|s| s.stored_at).max().unwrap_or(0), cid, shards))
+        .collect();
+    files.sort_by_key(|(newest, ..)| std::cmp::Reverse(*newest));
+    let mut kept = 0u64;
+    for (newest, cid, shards) in files {
+        let bytes = shards.iter().fold(0u64, |sum, s| sum.saturating_add(s.shard_size));
+        let fits = kept == 0 || kept.saturating_add(bytes) <= room;
+        if fits && now - newest < PULLED_KEPT_SECS && !opened_here(cs, &cid) {
+            kept = kept.saturating_add(bytes);
+        } else {
+            drop_pulled(cs, sid, &cid, &shards);
+        }
+    }
+}
+
+fn drop_pulled(cs: &crate::vault::content_store::ContentStore, sid: &str, cid: &str, shards: &[crate::vault::content_store::ShardRecord]) {
+    let dropped = shards.iter().filter(|s| cs.delete_shard(sid, &s.shard_key).is_ok()).count();
+    hollow_log!("[HOLLOW-VAULT] Dropped {dropped} shards of {cid} pulled only to open it");
+}
+
+/// The shards of each download that just opened its file, dropped.
+pub(crate) fn release_opened(
+    asks: &mut ShardAsks,
+    pending_vault_downloads: &HashMap<String, (String, usize, usize)>,
+    server_states: &HashMap<String, ServerState>,
+    us: &str,
+    db_path: &str,
+    db_passphrase: &str,
+) {
+    let ended: Vec<(String, String)> = asks
+        .pulls
+        .iter_mut()
+        .filter(|(cid, book)| !book.running.is_empty() && !pending_vault_downloads.contains_key(*cid))
+        .map(|(cid, book)| (cid.clone(), std::mem::take(&mut book.running)))
+        .collect();
+    if ended.is_empty() {
+        return;
+    }
+    let vault_dir = crate::identity::data_dir().unwrap_or_default().join("vault");
+    let Ok(cs) = crate::vault::content_store::ContentStore::open(db_path, db_passphrase, &vault_dir) else { return };
+    for (cid, sid) in ended {
+        if opened_here(&cs, &cid)
+            && let Some(shards) = pulled_for_us(&cs, server_states, us, &sid, Some(&cid)).and_then(|mut files| files.remove(&cid))
+        {
+            drop_pulled(&cs, &sid, &cid, &shards);
+        }
     }
 }
 
@@ -2773,6 +3718,9 @@ pub(crate) fn poster_pressed(
 }
 
 #[cfg(test)]
+mod keep_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::crdt::operations::CrdtPayload;
@@ -2780,7 +3728,7 @@ mod tests {
     use crate::vault::content_store::{ContentStore, StorageTier};
 
     /// Server "srv" owned by tag 1 (the local node), with `members` added.
-    fn server_with(members: &[&str], local_pledge: u64) -> (HashMap<String, ServerState>, String) {
+    pub(super) fn server_with(members: &[&str], local_pledge: u64) -> (HashMap<String, ServerState>, String) {
         let (mut state, owner) = owned_state("srv", "S", 1);
         let mut ops = vec![CrdtPayload::StoragePledgeChanged { peer_id: owner.clone(), pledge_bytes: local_pledge }];
         ops.extend(members.iter().map(|id| CrdtPayload::MemberAdded {
@@ -2796,7 +3744,7 @@ mod tests {
         (HashMap::from([("srv".to_string(), state)]), owner)
     }
 
-    fn temp_db() -> (crate::test_tmp::TestDir, String, String) {
+    pub(super) fn temp_db() -> (crate::test_tmp::TestDir, String, String) {
         let tmp = crate::test_tmp::tempdir().unwrap();
         let db = tmp.path().join("vault.db").to_string_lossy().into_owned();
         (tmp, db, "ab".repeat(32))
@@ -2814,7 +3762,7 @@ mod tests {
         let (states, local) = server_with(&[&bob], 64);
         let cid = "c1".repeat(32);
         let refused = |who: &str, sid: &str, si: u16, bytes: u64| {
-            shard_write_refused(&states, &cs, who, sid, &cid, si, &local, bytes, false)
+            shard_write_refused(&states, &cs, who, sid, &cid, si, &local, bytes, false, false)
         };
         assert_eq!(refused(&stranger, "srv", 0, 8), Some("not a member of the server"));
         assert_eq!(refused(&bob, "other-srv", 0, 8), Some("not a member of the server"));
@@ -2826,7 +3774,7 @@ mod tests {
         // A-R4: the id names files on our disk.
         for bad in ["C:\\a\\b\\c", "../../x", &"C1".repeat(32)] {
             assert_eq!(
-                shard_write_refused(&states, &cs, &bob, "srv", bad, 1, &local, 8, false),
+                shard_write_refused(&states, &cs, &bob, "srv", bad, 1, &local, 8, false, false),
                 Some("not a content id"),
                 "A-R4: a shard under {bad:?} was taken",
             );
@@ -2856,7 +3804,8 @@ mod tests {
         assert!(take_shard_ask(&mut asks, &cid, 0, "bob"), "the device we asked was refused");
         assert!(!take_shard_ask(&mut asks, &cid, 0, "bob"), "A-V6: a second answer to one ask was taken");
         if let Some(old) = std::time::Instant::now().checked_sub(SHARD_ASK_TTL) {
-            asks.asks.insert(format!("{cid}:2"), ("bob".into(), old));
+            stamp_shard_ask(&mut asks, &cid, 2, "bob", "us", None);
+            asks.asks.get_mut(&format!("{cid}:2")).unwrap().at = old;
             assert!(!take_shard_ask(&mut asks, &cid, 2, "bob"), "an expired ask was answered");
         }
         for si in 0..(MAX_SHARD_ASKS as u16 + 8) {
@@ -2867,7 +3816,7 @@ mod tests {
 
     // ── HOL-SEC-117: a bad shard never blocks a download for good ──
 
-    fn manifest_for(cid: &str, k: u16, m: u16, shard_hashes: Vec<String>) -> crate::vault::pipeline::VaultManifest {
+    pub(super) fn manifest_for(cid: &str, k: u16, m: u16, shard_hashes: Vec<String>) -> crate::vault::pipeline::VaultManifest {
         crate::vault::pipeline::VaultManifest {
             content_id: cid.to_string(),
             encryption_key: "00".repeat(32),
@@ -3052,7 +4001,8 @@ mod tests {
         assert!(take_shard_ask(&mut asks, &cid, 3, "bob"));
         assert!(!pull_waiting(&asks, &cid), "an answered pull still waits");
         if let Some(old) = std::time::Instant::now().checked_sub(SHARD_ASK_TTL) {
-            asks.asks.insert(format!("{cid}:0"), ("bob".into(), old));
+            stamp_shard_ask(&mut asks, &cid, 0, "bob", "us", None);
+            asks.asks.get_mut(&format!("{cid}:0")).unwrap().at = old;
             assert!(!pull_waiting(&asks, &cid), "an expired pull still waits");
         }
     }
@@ -3325,7 +4275,9 @@ mod tests {
         let (tmp, db, pass) = temp_db();
         unsafe { std::env::set_var("HOLLOW_DATA_DIR", tmp.path()); }
         let (states, local) = server_with(&[], 64);
-        let cid = "c".repeat(64);
+        crate::node::at_rest::init(&db, &pass).unwrap();
+        let sealed = crate::vault::pipeline::aes_encrypt(&[1, 2, 3]).unwrap();
+        let cid = crate::vault::content_store::content_id(&sealed.ciphertext);
         let cs = ContentStore::open(&db, &pass, &tmp.path().join("vault")).unwrap();
         let store = crate::storage::MessageStore::open(&db, &pass).unwrap();
         store
@@ -3338,12 +4290,14 @@ mod tests {
         handle_vault_upload_file(
             &states, &tx, &HashMap::new(), &cmd_tx, &local,
             "srv".into(), "srv-general".into(), "a.mp4".into(), "video/mp4".into(), "m1".into(),
-            vec![1, 2, 3], vec![0; 32], vec![0; 12], 3, cid.clone(), Some(ended), &db, &pass,
+            sealed.ciphertext, sealed.key.to_vec(), sealed.nonce.to_vec(), 3, cid.clone(), Some(ended), &db, &pass,
         ).await;
         let why = answer.await.expect("the waiting call is answered").expect_err("an upload with no manifest");
         assert!(why.contains("disk full"), "SETUP the manifest is what failed: {why}");
         assert!(!cs.has_shard(&crate::vault::content_store::shard_key(&cid, 0)).unwrap(), "its shard stays");
         assert!(cs.load_placements(&cid).unwrap().is_empty(), "its placements stay");
+        let kept = std::fs::read_dir(tmp.path().join("files")).map(|d| d.count()).unwrap_or(0);
+        assert_eq!(kept, 0, "the video kept for it stays");
     }
 
     /// Nine members make 5 + 3 shards: with four holders here the rest is out of reach.
@@ -3364,38 +4318,6 @@ mod tests {
         assert!(!lands_whole(&plan(9, 0), |_| true), "a file placed on nobody landed");
         assert!(lands_whole(&plan(3, 64), |p| p == "m1"), "one whole copy is the file");
         assert!(!lands_whole(&plan(3, 0), |_| true), "whole copies placed on nobody landed");
-    }
-
-    /// Once the vault has a message's file, only a copy kept for that long goes: never a
-    /// picture, a voice note, another member's file, or anything where members hold files whole.
-    #[test]
-    fn a_vaulted_files_whole_copy_goes_and_no_other() {
-        let _g = super::super::resolver::test_lock();
-        let (tmp, db, pass) = temp_db();
-        unsafe { std::env::set_var("HOLLOW_DATA_DIR", tmp.path()); }
-        let others: Vec<String> = (2..=6).map(|t| keys(t).1).collect();
-        let six: Vec<&str> = others.iter().map(String::as_str).collect();
-        let (six, us) = server_with(&six, 64);
-        let (five, _) = server_with(&[&others[0], &others[1], &others[2], &others[3]], 64);
-        let store = crate::storage::MessageStore::open(&db, &pass).unwrap();
-        crate::node::at_rest::init(&db, &pass).unwrap();
-        let on_disk = |fid: &str| store.get_file_metadata(fid).unwrap().unwrap().disk_path;
-        let after = |states: &HashMap<String, ServerState>, fid: &str, name: &str, ext: &str, img: bool, from: &str| {
-            store.insert_file_metadata(
-                fid, name, ext, "", 9, 0, img, None, None, Some(fid), "channel", "srv:srv-general", from, true, 1, None, None, None,
-            ).unwrap();
-            let path = crate::node::file_transfer::final_file_path(fid, ext);
-            crate::node::at_rest::write_all(&path, b"contents!").unwrap();
-            store.mark_file_complete(fid, &path.to_string_lossy()).unwrap();
-            crate::node::file_handler::release_vaulted_copy(&store, &states["srv"], "srv-general", fid, &us);
-            assert_eq!(on_disk(fid).is_some(), path.exists(), "{name}: the card and the disk disagree");
-            path.exists()
-        };
-        assert!(!after(&six, "doc", "a.pdf", "pdf", false, &us), "a vaulted file stays here whole");
-        assert!(after(&six, "photo", "a.png", "png", true, &us), "a picture went");
-        assert!(after(&six, "voice", "voice_1_2.ogg", "ogg", false, &us), "a voice note went");
-        assert!(after(&six, "theirs", "b.pdf", "pdf", false, &others[0]), "another member's file went");
-        assert!(after(&five, "small", "c.pdf", "pdf", false, &us), "a file of a small server went");
     }
 
     /// The sender is told a file is out of reach only when it is: a copy kept whole here
@@ -3439,7 +4361,7 @@ mod tests {
             ("Ok(MessageEnvelope::ShardStore { inner }) => {", "vault_ops::shard_write_refused("),
             ("Ok(MessageEnvelope::ShardResponse {", "vault_ops::shard_write_refused("),
             ("Ok(MessageEnvelope::ShardMigrate {", "vault_ops::shard_write_refused("),
-            ("Ok(MessageEnvelope::ShardRequest {", "vault_ops::shard_serve_refused("),
+            ("Ok(MessageEnvelope::ShardRequest {", "vault_ops::handle_shard_request("),
             ("Ok(MessageEnvelope::ShardStoreAck {", "placement_target("),
             ("Ok(MessageEnvelope::ShardDelete {", "vault_ops::handle_shard_delete("),
             ("Ok(MessageEnvelope::VaultManifestBroadcast {", "vault_ops::ingest_vault_manifest("),
@@ -3455,16 +4377,31 @@ mod tests {
         assert!(mls.contains("vault_ops::handle_shard_delete(") && mls.contains("vault_ops::ingest_vault_manifest("));
         assert!(!mls.contains("store_shard(") && !mls.contains("pending_shard_streams"), "an MLS arm writes shards again");
 
-        assert!(
-            arm("Ok(MessageEnvelope::ShardRequest {").contains("vault_ops::stream_shard("),
-            "V5-2: the ShardRequest arm names its stream or temp from the member's id",
-        );
+        assert!(swarm.contains("file_handler::drop_outlived_sends(&mut pending_webrtc_sends)"), "a send nobody reports ended stands for ever");
         let response = arm("Ok(MessageEnvelope::ShardResponse {");
         let asked = response.find("vault_ops::take_shard_ask(").expect("A-V6: the ShardResponse arm takes no ask");
         assert!(asked < response.find("if !found").expect("the found branch"), "A-V6: an unasked miss is heard before the ask check");
         let ops = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/node/vault_ops.rs"))
             .expect("read vault_ops.rs");
-        let ops = &ops[..ops.find("#[cfg(test)]").expect("the tests")];
+        let ops = &ops[..ops.find("#[cfg(test)]\nmod ").expect("the tests")];
+        let body = |from: &str| {
+            let body = &ops[ops.find(from).unwrap_or_else(|| panic!("missing {from}"))..];
+            body[..body.find("\n}").expect("its end")].to_string()
+        };
+        let request = body("async fn handle_shard_request(");
+        let judged = request.find("shard_serve_refused(").expect("a shard leaves ungated");
+        assert!(judged < request.find("read_shard_unchecked(").expect("the held shard") && request.contains("own_copy_for("));
+        let answer = body("async fn answer_shard(");
+        assert!(answer.contains("stream_shard("), "V5-2: a shard rides a stream named from the member's id");
+        // "It comes" without the bytes would have the asker wait two minutes for them.
+        let silent = answer.find("if admit == Some(ShardAdmit::Later) {").expect("a full share is answered");
+        assert!(silent < answer.find("tell_shard(").expect("its answer"));
+        // A stream on the relay already carries it, whichever lane a second one would take.
+        assert!(answer.contains("shard.filter(|_| admit == Some(ShardAdmit::Start))"), "a shard on its way is sent again");
+        // Our own files: judged again after the split, right before the bytes leave.
+        let remade = body("async fn serve_remade(");
+        let again = remade.find("if !matches!(judged(&wanted)").expect("remade shards leave unjudged");
+        assert!(again < remade.find("answer_shard(").expect("their answer"));
 
         let plan_arm = &swarm[swarm.find("HavenMessage::RecoveryTransferPlan { plan_json } =>").expect("the plan arm")..];
         let plan_arm = &plan_arm[..plan_arm.find("_ => {}").expect("the plan arm's end")];
@@ -3542,7 +4479,7 @@ mod tests {
         };
         let swarm = read("src/node/swarm.rs");
         let ops = read("src/node/vault_ops.rs");
-        let ops = &ops[..ops.find("#[cfg(test)]").expect("the tests")];
+        let ops = &ops[..ops.find("#[cfg(test)]\nmod ").expect("the tests")];
         let handler = read("src/node/file_handler.rs");
         let handler = &handler[..handler.find("#[cfg(test)]").expect("the tests")];
         assert_eq!(
@@ -3677,7 +4614,7 @@ mod tests {
     // ── x2-vault: manifests handed over by channel sync ──
 
     /// A card `fid` of post `mid` by `author` in srv-general, a poster of `video` when given.
-    fn card_in(store: &crate::storage::MessageStore, fid: &str, mid: &str, author: &str, img: bool, video: Option<&crate::node::VideoThumbRef>) {
+    pub(super) fn card_in(store: &crate::storage::MessageStore, fid: &str, mid: &str, author: &str, img: bool, video: Option<&crate::node::VideoThumbRef>) {
         store.insert_file_metadata(
             fid, "a.pdf", "pdf", "application/pdf", 40, 0, img, None, None, Some(mid),
             "channel", "srv:srv-general", author, false, 1, video, None, None,
@@ -3693,7 +4630,7 @@ mod tests {
     }
 
     /// A committed card of post `mid` by `author` for `bytes`, in srv-general.
-    fn real_card(store: &crate::storage::MessageStore, author: &str, mid: &str, bytes: &[u8]) -> String {
+    pub(super) fn real_card(store: &crate::storage::MessageStore, author: &str, mid: &str, bytes: &[u8]) -> String {
         let sha = super::super::file_commit::sha256_hex(bytes);
         let fid = super::super::file_commit::file_id_for(&super::super::file_commit::FileCommit {
             author, mid, size: bytes.len() as u64, sha256: &sha, name: "a.pdf", ext: "pdf", vthumb: None,
@@ -4297,8 +5234,8 @@ mod tests {
         assert!(quiet_pulls(&mut asks, &pending).is_empty(), "a fresh ask was passed over");
 
         let long_ago = std::time::Instant::now() - SHARD_SILENT_AFTER - std::time::Duration::from_millis(10);
-        for (_, at) in asks.asks.values_mut() {
-            *at = long_ago;
+        for ask in asks.asks.values_mut() {
+            ask.at = long_ago;
         }
         assert!(!ask_in_flight(&asks, &cid, 0));
         assert_eq!(quiet_pulls(&mut asks, &pending), vec![("srv".to_string(), cid.clone())]);
@@ -4311,11 +5248,11 @@ mod tests {
         // holder is never passed over meanwhile; N2: a stream that never lands is silence.
         stamp_shard_ask(&mut asks, &cid, 1, "erin-dev", "us", None);
         assert!(take_shard_ask(&mut asks, &cid, 1, "erin-dev"));
-        note_shard_streaming(&mut asks, &cid, 1, "erin-dev");
+        note_shard_streaming(&mut asks, &cid, 1, "erin-dev", "us");
         assert!(ask_in_flight(&asks, &cid, 1), "a shard on its way was asked again");
         assert!(quiet_pulls(&mut asks, &pending).is_empty());
         assert!(!holder_refuted(&asks, &cid, "erin-dev"), "a streaming holder was passed over");
-        asks.streaming.insert(format!("{cid}:1"), ("erin-dev".into(), std::time::Instant::now() - SHARD_STREAM_WAIT));
+        asks.streaming.get_mut(&format!("{cid}:1")).unwrap().at = std::time::Instant::now() - SHARD_STREAM_WAIT;
         assert!(!ask_in_flight(&asks, &cid, 1), "a stream that died held its shard for good");
         assert_eq!(quiet_pulls(&mut asks, &pending), vec![("srv".to_string(), cid.clone())], "a stream that never landed is waited on");
         assert!(holder_refuted(&asks, &cid, "erin-dev"), "a holder whose stream never landed is asked first again");
@@ -4339,12 +5276,12 @@ mod tests {
             total_size: 0, tier: "standard".into(), sender: sender.into(), stream_id: String::new(), pledge: 0, asked: true,
             recovery: false,
         };
-        note_shard_streaming(&mut asks, &cid, 0, "eve-dev");
+        note_shard_streaming(&mut asks, &cid, 0, "eve-dev", "us");
         settle_streams(&mut asks, &HashMap::from([(format!("{cid}:0"), pending("eve-dev"))]));
         assert!(ask_in_flight(&asks, &cid, 0), "a stream still awaited was settled");
         settle_streams(&mut asks, &HashMap::from([(format!("{cid}:0"), pending("frank-dev"))]));
         assert!(!ask_in_flight(&asks, &cid, 0), "another holder's registration kept a settled stream on its way");
-        note_shard_streaming(&mut asks, &cid, 0, "eve-dev");
+        note_shard_streaming(&mut asks, &cid, 0, "eve-dev", "us");
         settle_streams(&mut asks, &HashMap::new());
         assert!(!ask_in_flight(&asks, &cid, 0), "a landed stream still counts as on its way");
         let swarm = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/node/swarm.rs")).unwrap();
@@ -4680,7 +5617,7 @@ mod tests {
         let cid = "c".repeat(64);
         stamp_shard_ask(&mut asks, &cid, 0, "eve-dev", "us", None);
         assert!(take_shard_ask(&mut asks, &cid, 0, "eve-dev"));
-        note_shard_streaming(&mut asks, &cid, 0, "eve-dev");
+        note_shard_streaming(&mut asks, &cid, 0, "eve-dev", "us");
         // The stream lands, its bytes are refused, and the download pulls afresh.
         refute_holder(&mut asks, &cid, "eve-dev");
         assert!(!ask_in_flight(&asks, &cid, 0), "a refused stream still counts as on its way: the fresh pull asks nobody for its shard");
@@ -4690,7 +5627,7 @@ mod tests {
 
     /// `author`'s file of post `mid` as the vault keeps it: the card, its manifest split
     /// 3+2 with its true pins, and every shard.
-    fn erasure_file(store: &crate::storage::MessageStore, author: &str, mid: &str, bytes: &[u8]) -> (crate::vault::pipeline::VaultManifest, Vec<Vec<u8>>) {
+    pub(super) fn erasure_file(store: &crate::storage::MessageStore, author: &str, mid: &str, bytes: &[u8]) -> (crate::vault::pipeline::VaultManifest, Vec<Vec<u8>>) {
         real_card(store, author, mid, bytes);
         let (whole, packed) = sealed(bytes, author, mid);
         let cid = whole.content_id.clone();
@@ -4808,7 +5745,7 @@ mod tests {
         for si in 0..4u16 {
             assert!(held_is(&cid, si, b"planted"), "an unproven pin deleted a held copy");
             assert!(slot_contested(&cs, &cid, si));
-            let gate = |staged| shard_write_refused(&states, &cs, &carol, "srv", &cid, si, &local, 8, staged);
+            let gate = |staged| shard_write_refused(&states, &cs, &carol, "srv", &cid, si, &local, 8, staged, false);
             assert_eq!(gate(false), Some("that shard is already held"), "an unasked copy got past a held one");
             assert_eq!(gate(true), None, "HOL-SEC-117: the answer we asked for was refused as already held");
         }

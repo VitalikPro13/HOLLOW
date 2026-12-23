@@ -760,6 +760,10 @@ const CLEAR_BATCH_SELECT: &str = "INSERT OR IGNORE INTO temp.clear_batch (id, mi
 const CLEAR_BATCH_DELETE: &str = "INSERT OR IGNORE INTO channel_cleared_files (file_id, file_ext)
     SELECT file_id, file_ext FROM files
          WHERE context_type = 'channel' AND message_id IN (SELECT mid FROM temp.clear_batch);
+    INSERT OR IGNORE INTO channel_cleared_files (file_id, file_ext)
+    SELECT substr(kept_video, 1, 64), substr(kept_video, 66) FROM files
+         WHERE kept_video IS NOT NULL AND context_type = 'channel'
+           AND message_id IN (SELECT mid FROM temp.clear_batch);
     DELETE FROM file_chunks WHERE file_id IN (SELECT file_id FROM files
          WHERE context_type = 'channel' AND message_id IN (SELECT mid FROM temp.clear_batch));
     DELETE FROM files
@@ -785,6 +789,12 @@ const CLEARED_NEAR_SELECT: &str = "SELECT DISTINCT m.id, m.message_id, f.server_
 /// How far a member's clock may trail ours: a row this far behind a floor or more is
 /// cleared history whatever its id; nearer, only an id this device cleared is.
 const CLEAR_SKEW_MS: i64 = crate::crdt::hlc::MAX_DRIFT_MS as i64;
+
+/// Where the kept video `name` (`{content id}.{ext}`) lies, `None` for any other shape.
+pub(crate) fn kept_video_path(name: &str) -> Option<std::path::PathBuf> {
+    let (cid, ext) = name.split_once('.')?;
+    crate::vault::content_store::is_content_id(cid).then(|| crate::node::file_transfer::final_file_path(cid, ext))
+}
 
 /// What a cleared row's id is remembered by: never the id itself.
 fn cleared_id_hash(mid: &str) -> i64 {
@@ -2308,6 +2318,10 @@ impl MessageStore {
 
         // video_thumb_json: a JSON VideoThumbRef when this file is a video's thumbnail.
         migrate(conn, "ALTER TABLE files ADD COLUMN video_thumb_json TEXT;");
+
+        // On our own video's poster card: the name in files/ of the whole video, which its
+        // members ask us for when the vault cannot give it. Never in FILE_COLS.
+        migrate(conn, "ALTER TABLE files ADD COLUMN kept_video TEXT;");
 
         // When the retention timer expired the file: NULL = live, non-null = data deleted
         // from disk with the row kept as a placeholder.
@@ -11719,6 +11733,9 @@ impl MessageStore {
             .map_err(|e| format!("Failed to query completed files: {e}"))?;
 
         let files_dir = crate::identity::data_dir().ok().map(|d| d.join("files"));
+        if let Some(dir) = &files_dir {
+            self.forget_missing_kept_videos(dir)?;
+        }
         let mut stale_ids = Vec::new();
         let mut healed: Vec<(String, String)> = Vec::new();
         for row in rows {
@@ -11898,10 +11915,12 @@ impl MessageStore {
             .conn
             .prepare(
                 "SELECT context_type, context_id,
-                        COALESCE(SUM(size_bytes), 0) AS bytes,
+                        SUM(CASE WHEN completed_at IS NOT NULL AND disk_path IS NOT NULL THEN size_bytes ELSE 0 END
+                            + CASE WHEN kept_video IS NOT NULL
+                                   THEN COALESCE(json_extract(video_thumb_json, '$.size'), 0) ELSE 0 END) AS bytes,
                         COUNT(*) AS cnt
                  FROM files
-                 WHERE completed_at IS NOT NULL AND disk_path IS NOT NULL
+                 WHERE (completed_at IS NOT NULL AND disk_path IS NOT NULL) OR kept_video IS NOT NULL
                  GROUP BY context_type, context_id",
             )
             .map_err(|e| format!("Failed to prepare storage_breakdown: {e}"))?;
@@ -11943,7 +11962,16 @@ impl MessageStore {
                 row.get::<_, String>(0)
             })
             .map_err(|e| format!("Failed to query disk_paths_for_context: {e}"))?;
-        Ok(rows.flatten().collect())
+        let mut paths: Vec<String> = rows.flatten().collect();
+        let mut stmt = self
+            .conn
+            .prepare("SELECT kept_video FROM files WHERE context_type = ?1 AND context_id = ?2 AND kept_video IS NOT NULL")
+            .map_err(|e| format!("Failed to prepare kept videos query: {e}"))?;
+        let kept = stmt
+            .query_map(rusqlite::params![context_type, context_id], |row| row.get::<_, String>(0))
+            .map_err(|e| format!("Failed to query kept videos: {e}"))?;
+        paths.extend(kept.flatten().filter_map(|name| kept_video_path(&name)).map(|p| p.to_string_lossy().to_string()));
+        Ok(paths)
     }
 
     /// Get every on-disk path of completed files (all conversations/servers).
@@ -11977,6 +12005,12 @@ impl MessageStore {
                 rusqlite::params![context_type, context_id],
             )
             .map_err(|e| format!("Failed to null disk paths for context: {e}"))?;
+        self.conn
+            .execute(
+                "UPDATE files SET kept_video = NULL WHERE context_type = ?1 AND context_id = ?2 AND kept_video IS NOT NULL",
+                rusqlite::params![context_type, context_id],
+            )
+            .map_err(|e| format!("Failed to forget kept videos: {e}"))?;
         Ok(n as u32)
     }
 
@@ -11991,6 +12025,9 @@ impl MessageStore {
                 [],
             )
             .map_err(|e| format!("Failed to null all disk paths: {e}"))?;
+        self.conn
+            .execute("UPDATE files SET kept_video = NULL WHERE kept_video IS NOT NULL", [])
+            .map_err(|e| format!("Failed to forget kept videos: {e}"))?;
         Ok(n as u32)
     }
 
@@ -12022,11 +12059,49 @@ impl MessageStore {
         Ok(ids)
     }
 
-    /// `file_id` has no whole copy on this device any more.
-    pub fn forget_file_copy(&self, file_id: &str) -> Result<(), String> {
+    /// Note that our own poster card `file_id` has its whole video in files/ under `name`.
+    pub fn note_kept_video(&self, file_id: &str, name: &str) -> Result<(), String> {
         self.conn
-            .execute("UPDATE files SET disk_path = NULL, completed_at = NULL WHERE file_id = ?1", params![file_id])
-            .map_err(|e| format!("Failed to forget a file's copy: {e}"))?;
+            .execute("UPDATE files SET kept_video = ?2 WHERE file_id = ?1", params![file_id, name])
+            .map_err(|e| format!("Failed to note a kept video: {e}"))?;
+        Ok(())
+    }
+
+    /// Where poster card `file_id`'s whole video lies, when we keep it and it is still there.
+    pub fn kept_video(&self, file_id: &str) -> Option<std::path::PathBuf> {
+        let name: Option<String> = self
+            .conn
+            .query_row("SELECT kept_video FROM files WHERE file_id = ?1", params![file_id], |r| r.get(0))
+            .ok()?;
+        kept_video_path(&name?).filter(|p| p.is_file())
+    }
+
+    /// The names in files/ of every video a poster card of ours keeps.
+    pub fn kept_video_names(&self) -> Result<std::collections::HashSet<String>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT kept_video FROM files WHERE kept_video IS NOT NULL")
+            .map_err(|e| format!("Failed to prepare kept videos query: {e}"))?;
+        let rows = stmt.query_map([], |r| r.get(0)).map_err(|e| format!("Failed to query kept videos: {e}"))?;
+        rows.collect::<Result<_, _>>().map_err(|e| format!("Failed to read a kept video: {e}"))
+    }
+
+    /// Forget the kept videos the storage limit took from `files_dir`.
+    fn forget_missing_kept_videos(&self, files_dir: &std::path::Path) -> Result<(), String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT file_id, kept_video FROM files WHERE kept_video IS NOT NULL")
+            .map_err(|e| format!("Failed to prepare kept videos query: {e}"))?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| format!("Failed to query kept videos: {e}"))?;
+        for (file_id, name) in rows.flatten() {
+            if !kept_video_path(&name).is_some_and(|p| p.file_name().is_some_and(|leaf| files_dir.join(leaf).exists())) {
+                self.conn
+                    .execute("UPDATE files SET kept_video = NULL WHERE file_id = ?1", params![file_id])
+                    .map_err(|e| format!("Failed to forget a kept video: {e}"))?;
+            }
+        }
         Ok(())
     }
 

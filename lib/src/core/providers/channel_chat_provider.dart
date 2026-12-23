@@ -1670,8 +1670,8 @@ List<ChannelChatMessage> _stableSortByTimestamp(List<ChannelChatMessage> list) {
 /// Whether the channel viewport sweep pulls a file of [sizeBytes] under a
 /// server auto-download limit of [limitMb] (0 = off). Voice notes are exempt.
 ///
-/// Never a [vaulted] file: no member holds it whole, so the ask could only turn
-/// its Download button into "no longer has this file" before anyone pressed it.
+/// Never a [vaulted] file: it comes from its shards, on a press, and only its
+/// sender holds it whole.
 bool sweepTakes({
   required int limitMb,
   required int sizeBytes,

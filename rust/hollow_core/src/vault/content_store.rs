@@ -1137,6 +1137,34 @@ impl ContentStore {
         Ok(rows.filter_map(|r| r.ok()).collect())
     }
 
+    /// The name in files/ of the whole video our poster card `file_id` keeps, forgotten here:
+    /// its card expires. `None` also in a store the message schema never ran on.
+    pub fn take_kept_video(&self, file_id: &str) -> Option<String> {
+        let name: Option<String> =
+            self.conn.query_row("SELECT kept_video FROM files WHERE file_id = ?1", params![file_id], |r| r.get(0)).ok()?;
+        self.conn.execute("UPDATE files SET kept_video = NULL WHERE file_id = ?1", params![file_id]).ok()?;
+        name
+    }
+
+    /// The shards of `server_id` a download of ours pulled: an uploader's or a migrated one
+    /// carries its split or its size.
+    pub fn pulled_shards(&self, server_id: &str) -> Result<Vec<ShardRecord>, String> {
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "SELECT shard_key, server_id, content_id, shard_index, k, m,
+                        shard_size, total_data_size, stored_at, last_verified,
+                        storage_tier, data_hash
+                 FROM vault_shards
+                 WHERE server_id = ?1 AND k = 0 AND m = 0 AND total_data_size = 0",
+            )
+            .map_err(|e| format!("Failed to prepare pulled shards query: {e}"))?;
+        let rows = stmt
+            .query_map(params![server_id], |row| Ok(row_to_record(row)))
+            .map_err(|e| format!("Failed to query pulled shards: {e}"))?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| format!("Failed to read a pulled shard: {e}"))
+    }
+
     /// Mark a file as expired by setting expired_at timestamp.
     pub fn mark_file_expired(&self, file_id: &str, expired_at: i64) -> Result<bool, String> {
         let updated = self

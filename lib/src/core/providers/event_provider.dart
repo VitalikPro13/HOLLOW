@@ -1521,8 +1521,6 @@ class EventStreamNotifier extends Notifier<bool> {
             :final contentId, :final phase, :final progress):
         ref.read(vaultStatusProvider.notifier).onDownloadProgress(
               serverId, contentId, phase, progress);
-        ref.read(fileTransferProvider.notifier).onVaultDownloadProgress(
-              contentId, phase, progress);
       case NetworkEvent_VaultDownloadComplete(:final serverId,
             :final contentId, :final diskPath):
         ref.read(vaultStatusProvider.notifier).onDownloadComplete(

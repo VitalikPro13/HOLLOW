@@ -729,7 +729,13 @@ A card that names a file it does not commit to cannot block that file for anyone
 Every file is synced to every member. Simple, reliable. Storage overhead: N× (where N = member count).
 
 **Larger servers (6+ members): Reed-Solomon Erasure Coding**
-Files are split into `k` data shards + `m` parity shards. Any `k` of `k+m` shards can reconstruct the original ciphertext. Except for a video, a file's message goes out before its upload, so the sender keeps the whole file until its shards are queued to leave. If the upload fails, or the application closes before that, members can still ask the sender for it. The sender also keeps the file when fewer than `k+m` members are online, because the copies then made for those members could not be found by someone who was away. Such a file opens only while its sender is online.
+Files are split into `k` data shards + `m` parity shards. Any `k` of `k+m` shards can reconstruct the original ciphertext. The sender also keeps the whole file on its own device, videos included. That copy is an ordinary stored file. It is encrypted at rest and counts toward the storage limit, and clearing files or history removes it.
+
+A shard meant for a member who is offline during the upload never reaches that member, so on a server where half the members are away the shards that did arrive may be fewer than `k`. A download then asks the sender for the shards nobody else could give. The sender makes them again from its copy: the same key and nonce over the same bytes give the same ciphertext, and splitting it again gives the same shards. Before any of them leaves, the sender checks that the new ciphertext hashes to the content ID (§9.3). If its copy has changed, nothing is sent, because that key and nonce must never encrypt a second plaintext.
+
+The sender answers only a member who can read a channel the file was posted in and whom it has not blocked, and only while the post still exists. It checks this when the request arrives and again when the shards leave. One member can have at most 16 shards on their way from one device, whether they travel through the relay or over a data channel, and at most 272 MB of them. The person downloading is told when the sender is offline or no longer has the file. If the sender uses several devices, each one online is asked in turn, once per tap.
+
+A file whose shards or manifest never left still opens the way a file in a small server does, by asking the sender for all of it. The same is true of a file, other than a video, posted while fewer than `k+m` members are online. Its message then names no Vault content, because the copies made for the members online could not be found by someone who was away. Versions before 0.15.3 kept no copy, so files posted by them open only from their shards.
 
 | Members | k | m | Total shards | Tolerance | Overhead |
 |---------|---|---|-------------|-----------|----------|
@@ -756,7 +762,7 @@ This provides deduplication, integrity verification, and location-independent ad
 
 A manifest also lists the hash of each shard, so a holder can tell a planted shard from the real one. Those hashes, like the rest of the manifest, are only the word of whoever sent it. A member therefore never deletes a stored shard because a manifest disagrees with it. It sets that copy aside and asks a holder for the shard instead. Once a rebuilt file proves the manifest, the member replaces each stored copy that is not part of that file with the right shard.
 
-A download asks one member at a time for each shard it lacks. A member that says nothing for eight seconds, answers that it does not have the shard, or whose shard has not arrived two minutes after its answer, is skipped, and the next holder is asked. A late answer from the skipped member is refused. A shard whose bytes are on their way is asked of nobody else until they arrive or are refused, so two copies of one shard never race; a refused shard is asked of the next holder at once. Members skipped this way are asked again the next time the person taps Download.
+A download asks one member at a time for each shard it lacks. A member that says nothing for eight seconds, answers that it does not have the shard, or whose shard has stopped arriving for two minutes, is skipped, and the next holder is asked. The file's sender is asked last (§9.2) and has thirty seconds to answer, since it may have to split the file first. A late answer from the skipped member is refused. A shard whose bytes are on their way is asked of nobody else until they arrive or are refused, so two copies of one shard never race; a refused shard is asked of the next holder at once. Members skipped this way are asked again the next time the person taps Download.
 
 ### 9.4 Deterministic Shard Placement (XOR Distance)
 
@@ -799,15 +805,15 @@ Message retention is forward-only. It removes only messages dated after the poli
 
 ### 9.7 Self-Healing and Rebalancing
 
-When a member departs:
-1. Surviving members detect under-replicated content by comparing confirmed placements against online peers.
-2. The vault coordinator (2nd-lowest online peer ID) computes a repair plan: which missing shards to regenerate and where to place them. The vault coordinator is intentionally separated from the MLS coordinator (§5.3) to distribute work across peers.
-3. Peers with sufficient shards reconstruct the missing ones via Reed-Solomon decoding and redistribute them.
+Missing shards are not regenerated today. The code for it exists: a coordinator, the second online member by standing so that the work does not fall on the MLS coordinator (§5.3), compares confirmed placements with the members online and plans which shards to rebuild. The plan never starts, because a holder does not confirm a shard that arrives as a stream, and every upload streams its shards.
 
-When a new member joins:
-1. Placements are recomputed with the new member included.
-2. A migration plan moves shards from over-capacity peers to the new member.
-3. Migration happens gradually in the background.
+When membership changes, the coordinator does move shards, but only those of files it uploaded itself, and only the ones it holds. A new placement is computed over the current members, and each shard that now belongs to someone else is sent to that member if they are online.
+
+A download works out the holders from today's member list, so after a server has grown it can ask members who were never given the file. What keeps such a file available is its sender's copy (§9.2) while the sender is online. A file whose sender is away, or has removed it, opens once the reader has `k` of its shards. If the holders online cannot supply that many, the download fails but still takes what they have. The next attempt starts from there, so holders who are never online together can still be enough.
+
+Shards that a download fetched only to open a file are deleted once the file is rebuilt, unless a placement assigns them to this member. If the file has not opened, they are deleted 30 days after the last of them arrived. In each server such shards may take up to 256 MB, or half of the member's storage pledge if that is less. Above that limit, the files that have gone longest without a new shard lose theirs first, and only the most recent file is exempt.
+
+Fetched shards count toward the pledge for as long as they are stored. A full pledge does not stop a download that can gather all `k` shards. It does stop one that could only collect some of them for later.
 
 ### 9.8 Recovery Pool Protocol
 

@@ -3239,6 +3239,7 @@ async fn run_event_loop(
                             &mut requested_file_receipts,
                             &file_id,
                         );
+                        vault_ops::stop_download(&mut vault_shard_asks, &mut pending_vault_downloads, &file_id, &db_path, &db_passphrase);
                     }
 
                     // -- WebRTC commands --
@@ -3300,6 +3301,7 @@ async fn run_event_loop(
                         );
                     }
                     NodeCommand::WebRtcTransferProgress { transfer_id, sender_peer_id, bytes_received, total_bytes } => {
+                        vault_ops::note_stream_bytes(&mut vault_shard_asks, &transfer_id, bytes_received);
                         let file_id = file_handler::stream_file_label(
                             &transfer_id, &sender_peer_id, &device_peer_id,
                             &pending_file_streams, &pending_file_asks,
@@ -7203,6 +7205,7 @@ async fn run_event_loop(
                 // A vault holder that stays silent or lacks its shard costs one short wait.
                 if !pending_vault_downloads.is_empty() {
                     vault_ops::settle_streams(&mut vault_shard_asks, &pending_shard_streams);
+                    vault_ops::stop_waiting_for_the_gone(&mut vault_shard_asks, &ws_room_peers);
                     for (server_id, content_id) in vault_ops::quiet_pulls(&mut vault_shard_asks, &pending_vault_downloads) {
                         Box::pin(vault_ops::walk_on_pending_download(
                             &server_states, &mut pending_vault_downloads, &mut vault_shard_asks,
@@ -7214,6 +7217,13 @@ async fn run_event_loop(
                         )).await;
                     }
                 }
+                file_handler::drop_outlived_sends(&mut pending_webrtc_sends);
+                // Members who asked us for shards of our own files, made again off the loop.
+                Box::pin(vault_ops::serve_remade(
+                    &server_states, &mut vault_shard_asks, &mut olm, &crypto_store,
+                    &event_tx, &ws_cmd_tx, &ws_room_peers, &webrtc_peers, &mut pending_webrtc_sends,
+                    &local_peer_str, &device_peer_id, &db_path, &db_passphrase,
+                )).await;
                 // Snapshot progress under lock, then emit events outside lock.
                 let snapshot: Vec<(String, Option<String>, u64, u64)> = {
                     let Ok(map) = super::ws_stream_transfer::stream_progress().lock() else { continue };
@@ -7221,6 +7231,15 @@ async fn run_event_loop(
                         (id.clone(), p.file_id.clone(), p.bytes_received.load(std::sync::atomic::Ordering::Relaxed), p.total_bytes)
                     }).collect()
                 };
+                for (stream_id, _, received, _) in &snapshot {
+                    vault_ops::note_stream_bytes(&mut vault_shard_asks, stream_id, *received);
+                }
+                for (server_id, content_id, progress) in vault_ops::downloads_under_way(&vault_shard_asks, &pending_vault_downloads) {
+                    let _ = event_tx.send(NetworkEvent::VaultDownloadProgress {
+                        server_id, content_id, phase: vault_ops::FETCHING.into(), progress,
+                    }).await;
+                }
+                vault_ops::release_opened(&mut vault_shard_asks, &pending_vault_downloads, &server_states, &local_peer_str, &db_path, &db_passphrase);
                 for (stream_id, file_id, received, total) in snapshot {
                     if received == 0 { continue; }
                     // Link snapshot ids carry a "link_" prefix so they emit real-byte
@@ -7300,10 +7319,19 @@ async fn run_event_loop(
                                     if let Some(path) = disk_path {
                                         let _ = crate::node::at_rest::remove(std::path::Path::new(path));
                                     }
+                                    if let Some(video) = cs.take_kept_video(file_id).and_then(|name| crate::storage::messages::kept_video_path(&name)) {
+                                        let _ = crate::node::at_rest::remove(&video);
+                                    }
                                     let _ = cs.mark_file_expired(file_id, now_ts);
                                 }
                             }
                         }
+                    }
+
+                    // Videos whose post never went out, and shards our downloads left behind.
+                    vault_ops::sweep_unposted_videos(&cs, &server_states, &local_peer_str, now_ts, &db_path, &db_passphrase);
+                    for server_id in server_states.keys() {
+                        vault_ops::release_pulled(&cs, &server_states, &local_peer_str, server_id, &pending_vault_downloads, now_ts);
                     }
 
                     // 2b'. Handed manifests go with their card, server and retention.
@@ -12223,7 +12251,7 @@ async fn handle_incoming_request_inner(
                     };
                     let incoming = (shard_bytes.len() as u64).max(1);
                     let refusal = vault_ops::shard_write_refused(
-                        server_states, &content_store, peer_str, &sid, &cid, si, local_peer_str, incoming, false,
+                        server_states, &content_store, peer_str, &sid, &cid, si, local_peer_str, incoming, false, false,
                     );
                     let result = match refusal {
                         Some("that shard is already held") => Ok(()),
@@ -12314,51 +12342,13 @@ async fn handle_incoming_request_inner(
 
                 Ok(MessageEnvelope::ShardRequest { sid, cid, si, sk, .. }) => {
                     hollow_log!("[HOLLOW-VAULT] ShardRequest: cid={cid} si={si} from {peer_str}");
-                    let vault_dir = crate::identity::data_dir().unwrap_or_default().join("vault");
-                    let Ok(cs) = crate::vault::content_store::ContentStore::open(db_path, db_passphrase, &vault_dir) else { return };
-                    if let Some(reason) = vault_ops::shard_serve_refused(server_states, &cs, peer_str, &sid, &cid) {
-                        hollow_log!("[HOLLOW-SECURITY] REJECTED ShardRequest for {cid} from {peer_str}: {reason}");
-                        return;
-                    }
-                    // The key names the file we read, so it must be this shard's own.
-                    let shard = if sk == crate::vault::content_store::shard_key(&cid, si) {
-                        cs.read_shard_unchecked(&sid, &sk).ok()
-                    } else {
-                        None
-                    };
-                    // One relay stream per asker and shard, as for files: a repeat while
-                    // it runs would queue the shard again.
-                    if let Some(bytes) = &shard {
-                        let stream_id = vault_ops::shard_stream_id(&cid, si, device_peer_id, peer_str);
-                        let admit = super::ws_stream_transfer::relay_stream_admits(
-                            device_peer_id, peer_str, &stream_id, super::ws_stream_transfer::RelayRank::Member, bytes.len() as u64,
-                        );
-                        if file_handler::rides_relay(webrtc_peers, pending_webrtc_sends, peer_str, &stream_id)
-                            && admit != super::ws_stream_transfer::RelayAdmit::Start
-                        {
-                            hollow_log!("[HOLLOW-VAULT] ShardRequest for {cid} si={si} from {peer_str} left for a later ask ({admit:?})");
-                            return;
-                        }
-                    }
-                    let resp = MessageEnvelope::ShardResponse {
-                        sid: sid.clone(), cid: cid.clone(), si,
-                        data: String::new(), chunks: 0, found: shard.is_some(),
-                        target: None,
-                    };
-                    let json = serde_json::to_string(&resp).unwrap_or_default();
-                    send_encrypted_message(
-                        olm, crypto_store, &peer_str, &json, event_tx,
-                        ws_cmd_tx, ws_room_peers,
-                    ).await;
-                    if let Some(shard_data) = shard {
-                        vault_ops::stream_shard(
-                            ws_cmd_tx, ws_room_peers,
-                            webrtc_peers, pending_webrtc_sends, event_tx,
-                            device_peer_id, peer_str, &cid, si, &shard_data,
-                            super::ws_stream_transfer::RelayRank::Member,
-                        ).await;
-                        hollow_log!("[HOLLOW-VAULT] Streaming shard response si={si} ({} bytes) to {peer_str}", shard_data.len());
-                    }
+                    Box::pin(vault_ops::handle_shard_request(
+                        server_states, vault_shard_asks, olm, crypto_store, event_tx, ws_cmd_tx, ws_room_peers,
+                        webrtc_peers, pending_webrtc_sends, local_peer_str, device_peer_id,
+                        vault_ops::ShardWanted { asker: peer_str.to_string(), sid, cid, si }, &sk,
+                        db_path, db_passphrase,
+                    ))
+                    .await;
                 }
 
                 Ok(MessageEnvelope::ShardResponse { sid, cid, si, data, chunks, found, .. }) => {
@@ -12385,7 +12375,7 @@ async fn handle_incoming_request_inner(
                     // answer we asked for then waits beside it for a rebuild to decide.
                     let staged = vault_ops::slot_contested(&cs, &cid, si);
                     if let Some(reason) = vault_ops::shard_write_refused(
-                        server_states, &cs, peer_str, &sid, &cid, si, local_peer_str, incoming, staged,
+                        server_states, &cs, peer_str, &sid, &cid, si, local_peer_str, incoming, staged, vault_ops::downloading(vault_shard_asks, &cid),
                     ) {
                         hollow_log!("[HOLLOW-VAULT] Shard response {si} of {cid} from {peer_str} not taken: {reason}");
                         return;
@@ -12404,7 +12394,7 @@ async fn handle_incoming_request_inner(
                             asked: true,
                             recovery: false,
                         });
-                        vault_ops::note_shard_streaming(vault_shard_asks, &cid, si, peer_str);
+                        vault_ops::note_shard_streaming(vault_shard_asks, &cid, si, peer_str, device_peer_id);
                         hollow_log!("[HOLLOW-VAULT] Registered pending shard stream for response: {key}");
                     } else if let Some(reason) = vault_ops::shard_bytes_refused(&cs, &cid, si, &shard_bytes, false) {
                         hollow_log!("[HOLLOW-SECURITY] REJECTED shard answer {si} of {cid} from {peer_str}: {reason}");
@@ -12436,7 +12426,7 @@ async fn handle_incoming_request_inner(
                     let Ok(cs) = crate::vault::content_store::ContentStore::open(db_path, db_passphrase, &vault_dir) else { return };
                     let Ok(shard_bytes) = base64::engine::general_purpose::STANDARD.decode(&data) else { return };
                     match vault_ops::shard_write_refused(
-                        server_states, &cs, peer_str, &sid, &cid, si, local_peer_str, shard_bytes.len() as u64, false,
+                        server_states, &cs, peer_str, &sid, &cid, si, local_peer_str, shard_bytes.len() as u64, false, false,
                     )
                     .or_else(|| vault_ops::shard_bytes_refused(
                         &cs, &cid, si, &shard_bytes, vault_ops::pull_waiting(vault_shard_asks, &cid),
@@ -12445,7 +12435,7 @@ async fn handle_incoming_request_inner(
                         Some(reason) => hollow_log!("[HOLLOW-VAULT] Migrated shard {si} of {cid} from {peer_str} not taken: {reason}"),
                         None => {
                             let tier = crate::vault::content_store::StorageTier::Standard;
-                            let _ = cs.store_shard(&sid, &cid, si, 0, 0, 0, tier, &shard_bytes);
+                            let _ = cs.store_shard(&sid, &cid, si, 0, 0, vault_ops::HELD_FOR_OTHERS, tier, &shard_bytes);
                             hollow_log!("[HOLLOW-VAULT] Migrated shard stored: cid={cid} si={si}");
                         }
                     }

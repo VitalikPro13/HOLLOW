@@ -27,6 +27,7 @@ import 'package:hollow/src/rust/frb_generated.dart';
 import 'package:hollow/src/theme/hollow_theme_data.dart';
 import 'package:hollow/src/ui/chat/attachment_actions.dart';
 import 'package:hollow/src/ui/chat/file_attachment_widget.dart';
+import 'package:hollow/src/ui/chat/vault_fetch.dart' show kVaultFetchFailed;
 import 'package:hollow/src/ui/components/hollow_pressable.dart';
 import 'package:hollow/src/ui/components/hollow_toast.dart';
 import 'package:hollow/src/ui/media/fullscreen_media_chrome.dart';
@@ -362,7 +363,7 @@ void main() {
     final c = await pump(tester);
     await tester.tap(find.bySemanticsLabel('Download report.pdf'));
     await settle(tester);
-    expect(api.asked, isEmpty, reason: 'no member holds a vaulted file whole');
+    expect(api.asked, isEmpty, reason: 'the node asks its sender, Dart does not');
     expect(api.vault, ['srv/cid']);
     expect(api.exported,
         [('/hollow/vault_cache/cid.pdf', '/home/me/Documents/report.pdf')]);
@@ -426,7 +427,7 @@ void main() {
     transfers.onVaultDownloadComplete('cid', '/hollow/vault_cache/cid.pdf');
     await settle(tester);
     expect(api.vault, isEmpty, reason: 'the node already pulls it');
-    expect(api.asked, isEmpty, reason: 'no member holds a vaulted file whole');
+    expect(api.asked, isEmpty, reason: 'the node asks its sender, Dart does not');
     expect(api.exported,
         [('/hollow/vault_cache/cid.pdf', '/home/me/Documents/report.pdf')]);
     expect(api.pressed, ['f1'], reason: 'one press');
@@ -454,6 +455,26 @@ void main() {
     expect(api.exported, isEmpty);
     expect(api.asked, isEmpty);
     expect(find.bySemanticsLabel('Download report.pdf'), findsOneWidget);
+    await drain(tester);
+    handle.dispose();
+  });
+
+  testWidgets('a vaulted file its sender alone could give says who that is',
+      (tester) async {
+    final handle = tester.ensureSemantics();
+    api
+      ..contextType = 'channel'
+      ..contentId = 'cid';
+    final c = await pump(tester);
+    await tester.tap(find.bySemanticsLabel('Download report.pdf'));
+    await settle(tester);
+    c.read(vaultStatusProvider.notifier).onDownloadFailed(
+        'srv', 'cid', '1/3 shard holders online, author offline');
+    await tester.pump(const Duration(seconds: 1));
+    await settle(tester);
+    expect(find.textContaining('is offline, and too few'), findsOneWidget);
+    expect(find.bySemanticsLabel('Download report.pdf'), findsOneWidget);
+    await drain(tester);
     await drain(tester);
     handle.dispose();
   });

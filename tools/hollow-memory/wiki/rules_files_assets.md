@@ -108,26 +108,33 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
   deletes a temp it sent ONLY on `true` (the three composers' voice recording, the vault
   video's poster): a queued send that lost that race failed silently (#181).
 - Vault-only is decided ONCE (`finish_send_file`, passed to `send_channel_file`); the
-  sender keeps whole every file the vault will not hold (`keeps_copy =
-  !use_vault_only || voice note`), and any other one until its shards are QUEUED (not stored: no holder confirms one): the post goes out
-  before the upload, which can fail or be cut short by a quit, and members then pull the copy from
-  the sender. `release_vaulted_copy` deletes it then; an upload too few members are here for (the
-  `fallback_info` whole copies nobody who was away can find, or `lands_whole`) fails instead, so the
-  copy stays and the file opens while its sender is online. A row that cannot be written refuses the
+  sender keeps EVERY file it sends whole, vaulted or not (0.15.3): a plain file under its card
+  as anywhere, a vaulted VIDEO as `files/{content id}.{ext}`, noted on its poster's row
+  (`files.kept_video`, set only by our own send). Whatever takes a card's bytes takes the video
+  too (clear, prune, retention, the cap, the counts): a new path that lists or erases
+  `disk_path` handles `kept_video` as well. The video is kept as the exact bytes that were encrypted, never the picked
+  file (its metadata is stripped first). An upload too few members are here for (the
+  `fallback_info` whole copies nobody who was away can find, or `lands_whole`) fails, so a plain
+  card stays unlinked and is asked of its sender whole. A row that cannot be written refuses the
   send as a copy that cannot be written does. A restricted channel's file and a genuine voice note
   (`is_voice_note_exempt` = Dart `isGenuineVoiceNote`, never vaulted by Dart either: nothing
   plays one from the vault) are pulled from the sender. Two decisions in two places once
   left a restricted file on a 6+ server held by nobody.
 - Sender stream temps (`.stream_send_*.tmp`) are deleted after WS-relay sends unless
-  `pending_webrtc_sends` owns them; a boot-time sweep mops orphans.
+  `pending_webrtc_sends` owns them; a boot-time sweep mops orphans. A send Dart never reports
+  ended loses its temp after 10 min (a shard a member asked for) or 1 h (`drop_outlived_sends`).
+  The storage limit neither counts nor removes a transfer temp (`file_transfer::is_transfer_temp`):
+  what others ask of us must never push our own files out.
   `feedback_stream_send_temp_cleanup`.
 - Storage Manager: caps ENFORCED via `enforce_storage_caps` on `FileCompleted`.
   `project_storage_manager`.
 - `get_missing_file_ids()` checks DISK, not just the DB: files can exist without
   `completed_at`.
-- A file only the vault holds (a content id, not a picture) is never ASKED of a person: from
-  six members on its sender keeps no whole copy once it is uploaded, so every ask ends as "gone". Manual
-  downloads go through `startManualAttachmentDownload`, which picks vault or holder; the
+- A vaulted file (a content id, not a picture) is never asked of a person with a FileRequest: a press
+  pulls its shards, and those no holder gives come from its AUTHOR, who makes them again from the
+  kept copy (wiki `rust_vault`, "Shards from the author"). The node decides that, Dart only waits
+  (`ui/chat/vault_fetch.dart`, the ONE wait: until the node says how it ended, never a fixed
+  minute). Manual downloads go through `startManualAttachmentDownload`, which picks vault or holder; the
   viewport sweep skips such files (`sweepTakes(vaulted:)`). A landed plain file offers Save on
   its own card: it is ciphertext under its file id, so nobody can find it on disk (#206).
   Wiki `ui_message_bubbles`. The content id reaches a member only with the vault manifest,
@@ -157,7 +164,8 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
 - A vault download asks ONE holder per shard at a time (a shard whose bytes stream counts as
   asked until the stream lands or is refused: `settle_streams` after EVERY shard completion on
   both lanes, before any repull); a holder silent for `SHARD_SILENT_AFTER` (8 s), answering
-  `found: false`, or whose stream never lands within `SHARD_STREAM_WAIT` (120 s) is passed
+  `found: false`, whose stream brings no new byte for `SHARD_STREAM_WAIT` (120 s) or ends
+  without its shard, or who left every room (`GONE_AFTER`, 15 s) is passed
   over for the next one at the next 500 ms sweep (`vault_ops::quiet_pulls`), its late answer
   refused by the ask book. The sweep only asks again: never a rebuild on the event loop.
   The person's next press asks everyone again. Never fan out a shard ask: two answers for one
