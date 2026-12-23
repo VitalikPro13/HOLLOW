@@ -60,6 +60,9 @@ class FileAttachmentWidget extends ConsumerWidget {
   /// sizing to their own aspect. Null everywhere else.
   final Size? tileSize;
 
+  /// The message's own server, for a file its vault holds.
+  final String? serverId;
+
   const FileAttachmentWidget({
     super.key,
     required this.attachment,
@@ -68,6 +71,7 @@ class FileAttachmentWidget extends ConsumerWidget {
     this.timestampMs,
     this.isMine = false,
     this.tileSize,
+    this.serverId,
   });
 
   MediaItem _mediaItem() => MediaItem(
@@ -162,6 +166,7 @@ class FileAttachmentWidget extends ConsumerWidget {
         timestampMs: timestampMs,
         isMine: isMine,
         tileSize: tileSize,
+        serverId: serverId,
       );
     }
 

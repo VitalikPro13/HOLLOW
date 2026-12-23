@@ -4,6 +4,7 @@ import 'package:hollow/src/ui/components/server_name_text.dart';
 import 'package:hollow/src/ui/server_settings/nsfw_channel.dart';
 import 'package:hollow/src/core/age_gate.dart';
 import 'package:hollow/src/core/fold_text.dart';
+import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/label_channels.dart';
 import 'package:hollow/src/core/models/channel_info.dart';
 import 'package:hollow/src/core/models/channel_layout.dart';
@@ -24,6 +25,7 @@ import 'package:hollow/src/ui/components/hollow_empty_state.dart';
 import 'package:hollow/src/ui/components/hollow_icon_button.dart';
 import 'package:hollow/src/ui/components/hollow_menu.dart';
 import 'package:hollow/src/ui/components/hollow_pressable.dart';
+import 'package:hollow/src/ui/components/hollow_spinner.dart';
 import 'package:hollow/src/ui/components/hollow_toast.dart';
 import 'package:hollow/src/ui/components/overlay_anchor.dart';
 import 'package:hollow/src/ui/dialogs/create_channel_dialog.dart';
@@ -121,7 +123,7 @@ class _ChannelsPageState extends ConsumerState<ChannelsPage> {
   /// Moves a listed row. It lands right under the listed row above it, so it never
   /// ends up among, or in the category of, channels the page leaves out.
   void _move(List<({int index, LayoutItem item})> rows, int from, int to) =>
-      _stage((l) {
+      _stageOrSay((l) {
         final item = l.removeAt(rows[from].index);
         if (to == 0) {
           l.insert(0, item);
@@ -136,7 +138,16 @@ class _ChannelsPageState extends ConsumerState<ChannelsPage> {
   void _stage(void Function(List<LayoutItem> layout) edit) {
     final layout = List<LayoutItem>.from(_shown());
     edit(layout);
-    _draft.stage(layout);
+    _draft.stage(layout, ref.read(channelLayoutProvider.notifier));
+  }
+
+  /// [_stage] where no dialog is open to show a refusal.
+  void _stageOrSay(void Function(List<LayoutItem> layout) edit) {
+    try {
+      _stage(edit);
+    } on FriendlyException catch (e) {
+      HollowToast.show(context, e.message, type: HollowToastType.error);
+    }
   }
 
   void _newCategory() {
@@ -163,7 +174,8 @@ class _ChannelsPageState extends ConsumerState<ChannelsPage> {
       inputFormatters: FoldText.nameFormatters(FoldText.nameChars),
       validator: (name) =>
           FoldText.nameFits(name) ? null : foldTooLong('That name'),
-      onSubmit: (name) => _stage((l) => l[index] = CategoryItem(name)),
+      onSubmit: (name) => _stage((l) =>
+          l[categoryIndexOf(l, index, current)] = CategoryItem(name)),
     );
   }
 
@@ -176,7 +188,9 @@ class _ChannelsPageState extends ConsumerState<ChannelsPage> {
       confirmLabel: 'Delete category',
       destructive: true,
     );
-    if (ok) _stage((l) => l.removeAt(index));
+    if (ok && mounted) {
+      _stageOrSay((l) => l.removeAt(categoryIndexOf(l, index, name)));
+    }
   }
 
   Future<void> _bulkAccess(int index, String name) async {
@@ -230,7 +244,7 @@ class _ChannelsPageState extends ConsumerState<ChannelsPage> {
         ),
         HollowButton.ghost(
           compact: true,
-          onPressed: () => _stage((l) => l.add(const SeparatorItem())),
+          onPressed: () => _stageOrSay((l) => l.add(const SeparatorItem())),
           child: const Text('Divider'),
         ),
       ],
@@ -250,7 +264,10 @@ class _ChannelsPageState extends ConsumerState<ChannelsPage> {
           children: [
             toolbar,
             const SizedBox(height: HollowSpacing.md),
-            if (layout.isEmpty)
+            // Not read is not empty.
+            if (ref.read(channelListProvider.notifier).serverId != _sid)
+              const Center(child: HollowSpinner.medium(delayed: true))
+            else if (layout.isEmpty)
               const HollowEmptyState(
                 dense: true,
                 title: 'No channels yet',
@@ -278,7 +295,7 @@ class _ChannelsPageState extends ConsumerState<ChannelsPage> {
                     return _DividerRow(
                       key: ValueKey('sep-$index'),
                       index: row,
-                      onRemove: () => _stage((l) => l.removeAt(index)),
+                      onRemove: () => _stageOrSay((l) => l.removeAt(index)),
                     );
                   }
                   if (item is CategoryItem) {

@@ -351,6 +351,9 @@ class _MessageProofDialogContentState
               replyToMid: null,
               reactions: const {},
               fileAttachment: proof.fileAttachment,
+              fileServerId: proof.msgType == 'dm'
+                  ? null
+                  : proof.context.split(':').first,
               linkPreview: null,
               showHeader: true,
             ),

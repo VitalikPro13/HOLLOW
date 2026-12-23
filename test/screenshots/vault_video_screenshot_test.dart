@@ -143,6 +143,7 @@ void main() {
                 Padding(
                   padding: const EdgeInsets.all(8),
                   child: VideoMessageBubble(
+                    serverId: 'srv',
                     attachment: video('$state-$shape', w, h),
                     senderId: kFriendPeerId1,
                   ),
@@ -220,6 +221,7 @@ void main() {
             home: Scaffold(
               body: Center(
                 child: VideoMessageBubble(
+                    serverId: 'srv',
                     attachment: video('hover', 1280, 720),
                     senderId: kFriendPeerId1),
               ),

@@ -33,6 +33,15 @@ import 'helpers/test_data.dart';
 const _open = kServerId1;
 const _other = kServerId2;
 
+/// Counts with no post in memory, in the store or named as the latest.
+class _Outlived extends UnreadNotifier {
+  @override
+  UnreadState build() => const UnreadState(
+        channelUnreadCounts: {'$_other:club': 2, '$_other:quiet': 3},
+        channelMentionCounts: {'$_other:club': 1},
+      );
+}
+
 class _Store implements RustLibApi {
   final channels = <String, List<String>>{};
   final newest = <String, String>{};
@@ -372,6 +381,21 @@ void main() {
     store.channels[_other] = [];
     await press(tester, 'server', 'Mark as read');
     expect(c.read(unreadProvider).serverUnreadCount(_other), 0);
+  });
+
+  test('a count that outlived its posts goes, with no mark to move', () async {
+    final c = ProviderContainer(overrides: hollowTestOverrides(extra: [
+      unreadProvider.overrideWith(_Outlived.new),
+    ]));
+    addTearDown(c.dispose);
+    final u = c.read(unreadProvider.notifier);
+    expect(c.read(unreadProvider).serverUnreadCount(_other), 5, reason: 'control');
+    await u.markChannelSeenLatest(_other, 'club', null);
+    expect(c.read(unreadProvider).channelUnreadCounts, {'$_other:quiet': 3});
+    expect(c.read(unreadProvider).channelMentionCounts, isEmpty);
+    expect(store.seen, isEmpty, reason: 'there is no post to mark');
+    // The server's own row clears the rest the same way.
+    expect(u.countedChannels(_other), {'quiet'});
   });
 
   ProviderContainer container() {

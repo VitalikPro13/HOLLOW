@@ -116,7 +116,10 @@ const _gap = 2.0;
 class AlbumBubble extends StatelessWidget {
   final List<AlbumItem> items;
 
-  const AlbumBubble({super.key, required this.items});
+  /// The album's own server ([FileAttachmentWidget.serverId]).
+  final String? serverId;
+
+  const AlbumBubble({super.key, required this.items, this.serverId});
 
   static bool _isMedia(FileAttachment a) {
     if (isStickerPackFile(a.fileName)) return false;
@@ -165,6 +168,7 @@ class AlbumBubble extends StatelessWidget {
         timestampMs: item.timestampMs,
         isMine: item.isMine,
         tileSize: tile,
+        serverId: serverId,
       );
 
   Widget _mosaic(List<AlbumItem> media, double width) {

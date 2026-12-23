@@ -126,7 +126,7 @@ Your Stats is Settings > Devices `SyncCheckCard`; the status card and relay bars
 4. **Drag area:** in Dock mode the rest of the middle is a `DragToMoveArea` (double click maximises too).
 5. Trailing: in Dock mode a gap the width of the floating window controls (`windowControlsWidthProvider` is in window pixels, so divided by the effective `UiScale`); otherwise `HollowSpacing.sm`.
 
-**Friend selection:** a chip tap calls `openDmConversation(ref, peerId)` (`core/providers/dm_navigation.dart`). In split view with `focusedPane == 1` it calls `navigateRightToPeer(peerId)`; otherwise it closes every centre tab via `setShellTab(ref.read, null)`, sets `selectedPeerProvider`, and clears `selectedServerProvider`, `channelListProvider`, `selectedChannelProvider`, `serverSettingsOpenProvider`. Either way it then calls `unreadProvider.notifier.markDmSeen(peerId, null)`.
+**Friend selection:** a chip tap calls `openDmConversation(ref, peerId)` (`core/providers/dm_navigation.dart`). In split view with `focusedPane == 1`, or called from inside the right pane (`inRightPaneProvider`: selection written from there would land in that pane's scope), it calls `navigateRightToPeer(peerId)`; otherwise it closes every centre tab via `setShellTab(ref.read, null)`, sets `selectedPeerProvider`, and clears `selectedServerProvider`, `channelListProvider`, `selectedChannelProvider`, `serverSettingsOpenProvider`. Either way it then calls `unreadProvider.notifier.markDmSeen(peerId, null)`.
 
 ---
 
