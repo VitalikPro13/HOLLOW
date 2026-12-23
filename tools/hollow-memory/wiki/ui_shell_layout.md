@@ -256,13 +256,13 @@ Row
 
 **Divider position:** Stored as a 0.0-1.0 ratio, clamped to 0.3-0.7. Converted to flex values by multiplying by 1000 and rounding. Dragging uses delta-based computation (`details.delta.dx / totalWidth`) to avoid snap-to-center behavior.
 
-**Right pane sidebar:** `_RightPaneSidebar` fetches channels independently from FFI (not from `channelListProvider`) because the global provider is overridden in the ProviderScope. It caches the loaded server ID and re-fetches when it changes. Width is 200px (narrower than the left sidebar's 240px).
+**Right pane sidebar:** `_RightPaneSidebar` sits in its own `ForeignServerSettingsScope`, inside the scope above: `channelListProvider` and `channelLayoutProvider` there are copies loaded for the right server, kept live, so its menus never edit the left server (`ui_channel_sidebar`, "Whose layout an edit writes"). The scope covers the sidebar ONLY: the scope above holds BOTH panes, and an override there would hand the left chat the right server's list. The right chat asks `channelInfoProvider((serverId, channelId))` for slow mode, media only and who may post. Width is 200px (narrower than the left sidebar's 240px).
 
 **Right pane chat content:** `_RightPaneChatContent` reads from the overridden providers. For channel chats, it delegates to `_RightChannelChat` which loads the channel name from FFI and caches it.
 
 **Pane closing:** `closePane(0)` (left) stores the right pane context as `pendingMigration`, then clears the split. The shell's dock layout migrates that context to global providers on the next frame. `closePane(1)` (right) simply clears the split, leaving the left pane (global providers) as-is.
 
-**Server settings in split view:** Opens as a dialog popup (800x600) via `_showServerSettingsDialog()` instead of replacing a pane inline. This uses `showGeneralDialog` with scale 0.95->1.0 + fade transition, barrier dismissible.
+**Server settings in split view:** the settings place covers both panes (`_serverSettingsPlace`); for the right pane's server it sits in a `ForeignServerSettingsScope`.
 
 ## Panel Toggling
 

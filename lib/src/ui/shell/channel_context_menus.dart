@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/fold_text.dart';
+import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/label_channels.dart';
 import 'package:hollow/src/core/models/channel_info.dart';
 import 'package:hollow/src/core/models/channel_layout.dart';
@@ -33,12 +34,12 @@ import 'package:lucide_icons_flutter/lucide_icons.dart';
 ///
 /// [ChannelLayoutNotifier.mutate] owns normalisation, the optimistic publish
 /// and the pending-write guard that stops a server event from reloading the
-/// pre-write layout on top of it. Nothing here reimplements any of that.
+/// pre-write layout on top of it. Nothing here reimplements any of that. It
+/// throws a [FriendlyException] when [serverId]'s channels are not the loaded
+/// ones, so call it where a dialog shows the failure.
 void _mutateLayout(WidgetRef ref, String serverId,
     List<LayoutItem> Function(List<LayoutItem>) mutator) {
-  ref
-      .read(channelLayoutProvider.notifier)
-      .mutate(serverId, ref.read(channelListProvider), mutator);
+  ref.read(channelLayoutProvider.notifier).mutate(serverId, mutator);
 }
 
 /// Index of the item AFTER the last one in the category at [categoryIndex],
@@ -183,14 +184,15 @@ List<HollowMenuEntry> _channelTileEntries(
   ];
 }
 
-/// Marks every message in [channelId] seen, up to the newest one this device has
-/// shown (`latestIdOf`, the same read channel selection uses).
+/// Marks every message in [channelId] seen, up to its newest one (`latestIdOf`,
+/// the same read channel selection uses, else the stored one).
 void _markChannelRead(WidgetRef ref, String serverId, String channelId) {
   final latestId =
       ref.read(channelChatProvider.notifier).latestIdOf(serverId, channelId);
   ref
       .read(unreadProvider.notifier)
-      .markChannelSeen(serverId, channelId, latestId);
+      .markChannelSeenLatest(serverId, channelId, latestId)
+      .catchError((Object _) {});
 }
 
 /// The short form beside a menu row: the tier, or what kind of label gate it is.
@@ -405,8 +407,9 @@ void renameChannelFlow(BuildContext context, WidgetRef ref, String serverId,
 
 /// The right-click menu for a category header.
 ///
-/// [categoryIndex] indexes the PARSED layout: categories are identified by
-/// position, never by name, because two may legally share one.
+/// [categoryIndex] indexes the EFFECTIVE layout over every channel, listed here or
+/// not ([shownLayout]): categories are identified by position, never by name,
+/// because two may legally share one.
 void showCategoryMenu({
   required BuildContext context,
   required WidgetRef ref,
@@ -467,24 +470,36 @@ void showCategoryMenu({
 /// unsorted at the bottom the way the sidebar's "+" does.
 void _createChannelInCategory(BuildContext context, WidgetRef ref,
     String serverId, int categoryIndex) {
+  final host = Overlay.maybeOf(context, rootOverlay: true);
   showCreateChannelDialog(
     context,
     serverId,
     onCreated: (channelId) {
-      _mutateLayout(ref, serverId, (layout) {
-        if (categoryIndex >= layout.length ||
-            layout[categoryIndex] is! CategoryItem) {
-          return layout; // Category moved or vanished; leave it where it fell.
+      try {
+        _mutateLayout(ref, serverId, (layout) {
+          if (categoryIndex >= layout.length ||
+              layout[categoryIndex] is! CategoryItem) {
+            return layout; // Category moved or vanished; leave it where it fell.
+          }
+          // The new channel is already appended to the normalised layout as an
+          // unplaced one, so MOVE it rather than adding a second reference to the
+          // same id.
+          layout.removeWhere(
+              (item) => item is ChannelItem && item.channelId == channelId);
+          layout.insert(_categoryEnd(layout, categoryIndex),
+              ChannelItem(channelId));
+          return layout;
+        });
+      } catch (_) {
+        // The channel exists; only its place is missing. Refused, or the split
+        // closed under the dialog and took [ref] along.
+        if (host != null && host.mounted) {
+          HollowToast.show(host.context,
+              'The channel was created outside that category. Drag it there in '
+              'Server settings.',
+              type: HollowToastType.error, overlayState: host);
         }
-        // The new channel is already appended to the normalised layout as an
-        // unplaced one, so MOVE it rather than adding a second reference to the
-        // same id.
-        layout.removeWhere(
-            (item) => item is ChannelItem && item.channelId == channelId);
-        layout.insert(_categoryEnd(layout, categoryIndex),
-            ChannelItem(channelId));
-        return layout;
-      });
+      }
     },
   );
 }
@@ -543,22 +558,21 @@ Future<void> _bulkCategoryAccess(BuildContext context, WidgetRef ref,
 
 Future<void> _confirmDeleteCategory(BuildContext context, WidgetRef ref,
     String serverId, int categoryIndex, String categoryName) async {
-  final confirmed = await showHollowConfirm(
+  await showHollowConfirm(
     context: context,
     title: 'Delete $categoryName?',
     message: 'The category header is removed. Its channels are kept and '
         'become uncategorised.',
     confirmLabel: 'Delete',
     destructive: true,
+    onConfirm: () async => _mutateLayout(ref, serverId, (layout) {
+      if (categoryIndex < layout.length &&
+          layout[categoryIndex] is CategoryItem) {
+        layout.removeAt(categoryIndex);
+      }
+      return layout;
+    }),
   );
-  if (!confirmed) return;
-  _mutateLayout(ref, serverId, (layout) {
-    if (categoryIndex < layout.length &&
-        layout[categoryIndex] is CategoryItem) {
-      layout.removeAt(categoryIndex);
-    }
-    return layout;
-  });
 }
 
 /// The right-click menu for empty space in the channel list.

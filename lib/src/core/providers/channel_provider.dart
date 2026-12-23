@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/models/channel_info.dart';
 import 'package:hollow/src/core/models/channel_layout.dart';
 import 'package:hollow/src/core/providers/device_link_provider.dart';
@@ -9,12 +10,32 @@ import 'package:hollow/src/core/providers/server_provider.dart';
 import 'package:hollow/src/rust/api/crdt.dart' as crdt_api;
 
 class ChannelListNotifier extends Notifier<Map<String, ChannelInfo>> {
+  String? _serverId;
+  String? _wantedId;
+
+  /// The server whose channels these are, null until some are loaded. Not the
+  /// selected one: a load can be on its way, or have failed.
+  String? get serverId => _serverId;
+
+  /// Reads the list again if it is [serverId]'s whose read failed.
+  void retry(String serverId) {
+    if (_wantedId == serverId && _serverId != serverId) loadForServer(serverId);
+  }
+
   @override
-  Map<String, ChannelInfo> build() => {};
+  Map<String, ChannelInfo> build() {
+    _serverId = _wantedId = null;
+    return {};
+  }
 
   Future<void> loadForServer(String serverId) async {
+    _wantedId = serverId;
     try {
-      state = await fetchChannels(serverId);
+      final channels = await fetchChannels(serverId);
+      // Another server was opened during the read, and its list stays.
+      if (_wantedId != serverId) return;
+      _serverId = serverId;
+      state = channels;
     } catch (e) {
       debugPrint('[HOLLOW] Failed to load channels: $e');
     }
@@ -47,7 +68,9 @@ class ChannelListNotifier extends Notifier<Map<String, ChannelInfo>> {
     return map;
   }
 
-  void setChannels(Map<String, ChannelInfo> channels) {
+  void setChannels(Map<String, ChannelInfo> channels,
+      {required String serverId}) {
+    _serverId = _wantedId = serverId;
     state = channels;
   }
 
@@ -59,10 +82,12 @@ class ChannelListNotifier extends Notifier<Map<String, ChannelInfo>> {
     state = updated;
   }
 
+  // The next three ask whose list this IS, never the selection, which moves
+  // before the list does: another server's channel would ride the next write.
+
   void onChannelAdded(String serverId, String channelId, String name,
       {String channelType = 'text'}) {
-    final selectedServer = ref.read(selectedServerProvider);
-    if (selectedServer != serverId) return;
+    if (_serverId != serverId) return;
 
     final updated = Map.of(state);
     updated[channelId] = ChannelInfo(
@@ -75,8 +100,7 @@ class ChannelListNotifier extends Notifier<Map<String, ChannelInfo>> {
   }
 
   void onChannelRemoved(String serverId, String channelId) {
-    final selectedServer = ref.read(selectedServerProvider);
-    if (selectedServer != serverId) return;
+    if (_serverId != serverId) return;
 
     state = Map.of(state)..remove(channelId);
   }
@@ -84,8 +108,7 @@ class ChannelListNotifier extends Notifier<Map<String, ChannelInfo>> {
   /// Called when a ChannelRenamed event arrives. copyWith keeps every other
   /// property; rebuilding the record used to silently reset visibility/posting.
   void onChannelRenamed(String serverId, String channelId, String newName) {
-    final selectedServer = ref.read(selectedServerProvider);
-    if (selectedServer != serverId) return;
+    if (_serverId != serverId) return;
 
     final existing = state[channelId];
     if (existing == null) return;
@@ -96,6 +119,7 @@ class ChannelListNotifier extends Notifier<Map<String, ChannelInfo>> {
   }
 
   void clear() {
+    _serverId = _wantedId = null;
     state = {};
   }
 }
@@ -121,28 +145,30 @@ final visibleChannelsProvider = Provider<Map<String, ChannelInfo>>((ref) {
   return Map.fromEntries(channels.entries.where((e) => e.value.meCanSee));
 });
 
+/// One channel of any server: from the loaded list, else (a split's right pane,
+/// a call elsewhere) from its own server's. Never watches the selection, which a
+/// split pane overrides. Null until read.
+final channelInfoProvider =
+    Provider.family<ChannelInfo?, ({String serverId, String channelId})>(
+        (ref, args) =>
+            ref.watch(channelListProvider)[args.channelId] ??
+            ref
+                .watch(serverChannelsProvider(args.serverId))
+                .valueOrNull?[args.channelId]);
+
 /// Whether the user can post here. `meCanPost` folds in the posting
 /// tier/labels/grants and SEND_MESSAGES; mute is a separate composer check.
 final canPostInChannelProvider =
     Provider.family<bool, ({String serverId, String channelId})>((ref, args) {
-  final channels = ref.watch(channelListProvider);
-  return channels[args.channelId]?.meCanPost ?? true;
+  final channel = ref.watch(channelInfoProvider(args));
+  return channel?.meCanPost ?? true;
 });
 
 /// Whether this channel's text chat shows: false for a voice room whose chat is
-/// off, by its own setting or the server's (#107). Rust decides. A channel the
-/// loaded list does not hold (a call on another server) is read from its own
-/// server's list. Never watches the selection, which a split pane overrides.
+/// off, by its own setting or the server's (#107). Rust decides.
 final channelChatOpenProvider =
-    Provider.family<bool, ({String serverId, String channelId})>((ref, args) {
-  final listed = ref.watch(channelListProvider)[args.channelId];
-  if (listed != null) return listed.chatOpen;
-  return ref
-          .watch(serverChannelsProvider(args.serverId))
-          .valueOrNull?[args.channelId]
-          ?.chatOpen ??
-      true;
-});
+    Provider.family<bool, ({String serverId, String channelId})>((ref, args) =>
+        ref.watch(channelInfoProvider(args))?.chatOpen ?? true);
 
 /// Active mutes for a server. Invalidated on ServerUpdated via the event
 /// provider's ramp, because the CrdtStore write is fire-and-forget.
@@ -227,8 +253,10 @@ final myChannelGrantProvider = FutureProvider.autoDispose
             g.expiresAtMs - DateTime.now().millisecondsSinceEpoch;
         if (remaining <= 0) return null;
         final t = Timer(Duration(milliseconds: remaining + 500), () {
-          // Reload so meCanSee re-evaluates (the grant just lapsed).
-          ref.read(channelListProvider.notifier).loadForServer(args.serverId);
+          // Reload so meCanSee re-evaluates (the grant just lapsed). Only over
+          // the same server's list: the open one may be another's.
+          final list = ref.read(channelListProvider.notifier);
+          if (list.serverId == args.serverId) list.loadForServer(args.serverId);
           ref.invalidate(serverChannelsProvider(args.serverId));
           ref.invalidateSelf();
         });
@@ -248,14 +276,24 @@ final selectedChannelProvider = StateProvider<String?>((ref) => null);
 final lastChannelPerServerProvider =
     StateProvider<Map<String, String>>((ref) => {});
 
+/// What a person reads when a channel list edit has nothing sound to edit.
+const kChannelsNotLoaded =
+    "This server's channels haven't loaded yet. Try again.";
+
 /// Channel layout JSON for the currently selected server.
 class ChannelLayoutNotifier extends Notifier<String> {
   @override
   String build() {
     _disposed = false;
+    _serverId = _wantedId = null;
     ref.onDispose(() => _disposed = true);
     return '[]';
   }
+
+  /// The server whose layout [state] is, null until one is read: '[]' after a
+  /// failed read is not a layout to edit.
+  String? _serverId;
+  String? _wantedId;
 
   /// Server whose layout has an in-flight local write, and its generation. See [mutate].
   String? _pendingServerId;
@@ -266,16 +304,24 @@ class ChannelLayoutNotifier extends Notifier<String> {
   static const _pendingWindow = Duration(milliseconds: 1500);
 
   Future<void> loadForServer(String serverId) async {
+    _wantedId = serverId;
     // A local write for THIS server is still settling: `update_channel_layout`
     // only queues a CRDT op, so a reload here would stomp it with the older DB.
     if (_pendingServerId == serverId) return;
+    // The await gives a local write a chance to start, or another server to open.
+    bool stale() =>
+        _disposed || _pendingServerId == serverId || _wantedId != serverId;
     try {
       final json = await fetchLayout(serverId);
-      // The await gave a local write a chance to start; don't land a stale read.
-      if (_disposed || _pendingServerId == serverId) return;
+      if (stale()) return;
+      _pendingServerId = null;
+      _serverId = serverId;
       state = json;
     } catch (_) {
-      if (_disposed || _pendingServerId == serverId) return;
+      // A failed RE-read leaves the layout we hold.
+      if (stale() || _serverId == serverId) return;
+      _pendingServerId = null;
+      _serverId = null;
       state = '[]';
     }
   }
@@ -286,15 +332,21 @@ class ChannelLayoutNotifier extends Notifier<String> {
 
   /// Set the layout for [serverId] directly, from a navigate flow that just read
   /// it: a read for the server whose local write is still queued is stale by
-  /// construction and would undo the edit. [serverId] is optional only so a
-  /// caller with no server context compiles.
-  void setLayout(String json, {String? serverId}) {
-    if (serverId != null && _pendingServerId == serverId) return;
+  /// construction and would undo the edit.
+  void setLayout(String json, {required String serverId}) {
+    _wantedId = serverId;
+    if (_pendingServerId == serverId) return;
     _pendingServerId = null;
+    _serverId = serverId;
     state = json;
   }
 
-  /// THE way to change a channel layout: three things must not drift apart.
+  /// THE way to change a channel layout. A write goes to every member, so it is
+  /// refused (a [FriendlyException], for the person to read) unless the channel
+  /// list and the layout it would edit are both [serverId]'s: the loaded ones can
+  /// be another server's, or not read yet.
+  ///
+  /// Three more things must not drift apart.
   ///
   /// 1. **Normalisation.** [mutator] receives an EFFECTIVE layout: the stored
   ///    layout plus every channel not yet in it, in sidebar order. Without it a
@@ -302,14 +354,22 @@ class ChannelLayoutNotifier extends Notifier<String> {
   /// 2. **Optimistic state.** The new JSON is published BEFORE the FFI call,
   ///    because the write only queues an op and a read-back returns the old value.
   /// 3. **A pending guard.** [loadForServer] is suppressed until the op lands.
-  ///
-  /// [channels] is the channel map for [serverId] (`channelListProvider`).
   void mutate(
     String serverId,
-    Map<String, ChannelInfo> channels,
     List<LayoutItem> Function(List<LayoutItem> layout) mutator,
   ) {
-    final effective = effectiveLayout(state, channels);
+    final listed = ref.read(channelListProvider.notifier).serverId;
+    if (_serverId != serverId || listed != serverId) {
+      debugPrint('[HOLLOW-LAYOUT] refused a write for $serverId: '
+          'the list is $listed, the layout $_serverId');
+      // What the message asks for must be able to work.
+      ref.read(channelListProvider.notifier).retry(serverId);
+      if (_wantedId == serverId && _serverId != serverId) {
+        loadForServer(serverId);
+      }
+      throw const FriendlyException(kChannelsNotLoaded);
+    }
+    final effective = effectiveLayout(state, ref.read(channelListProvider));
     final json = layoutToJson(mutator(effective));
 
     final gen = ++_writeGen;
@@ -335,6 +395,7 @@ class ChannelLayoutNotifier extends Notifier<String> {
 
   void clear() {
     _pendingServerId = null;
+    _serverId = _wantedId = null;
     state = '[]';
   }
 }
@@ -359,6 +420,17 @@ List<LayoutItem> effectiveLayoutFrom(
 
   return [...layout, ...unplaced.map((ch) => ChannelItem(ch.channelId))];
 }
+
+/// The rows of a channel list, each with its place in the FULL effective layout:
+/// an edit addresses that one, so a list that leaves channels out never moves or
+/// renames the wrong item.
+List<({int index, LayoutItem item})> shownLayout(List<LayoutItem> base,
+        Map<String, ChannelInfo> channels, Map<String, ChannelInfo> shown) =>
+    [
+      for (final (index, item) in effectiveLayoutFrom(base, channels).indexed)
+        if (item is! ChannelItem || shown.containsKey(item.channelId))
+          (index: index, item: item),
+    ];
 
 List<LayoutItem> effectiveLayout(
         String layoutJson, Map<String, ChannelInfo> channels) =>

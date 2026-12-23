@@ -212,8 +212,9 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
     // A restricted channel stays out of the vault: its manifest carries the
     // file's key to every member of the server. Rust refuses one too.
     final restricted =
+        serverId != null &&
         channelId != null &&
-        (ref.read(channelListProvider)[channelId]?.usesSubgroup ?? false);
+        (ref.read(channelInfoProvider((serverId: serverId, channelId: channelId)))?.usesSubgroup ?? false);
     // A genuine voice note is never vaulted either: its sender keeps it whole
     // and members pull it from there (Rust `is_voice_note_exempt`, the same
     // test), and nothing plays a voice note from the vault (#181).

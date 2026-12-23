@@ -22,7 +22,7 @@ Future<void> openServerChannel(
   setShellTab(read, null);
   read(selectedPeerProvider.notifier).state = null;
   read(serverSettingsOpenProvider.notifier).state = false;
-  read(channelListProvider.notifier).setChannels(channels);
+  read(channelListProvider.notifier).setChannels(channels, serverId: serverId);
   read(channelLayoutProvider.notifier).setLayout(layout, serverId: serverId);
   read(selectedChannelProvider.notifier).state = channelId;
   read(selectedServerProvider.notifier).state = serverId;

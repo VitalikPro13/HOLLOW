@@ -1899,6 +1899,7 @@ class _HollowShellState extends ConsumerState<HollowShell>
       formatTime: _formatTime,
       selectedServer: selectedServer,
       channels: channels,
+      allChannels: ref.watch(channelListProvider),
       selectedChannelId: selectedChannelId,
       onChannelSelected: (channelId) {
         ref.read(selectedChannelProvider.notifier).state = channelId;
@@ -2431,9 +2432,11 @@ class _HollowShellState extends ConsumerState<HollowShell>
           final layout = await ChannelLayoutNotifier.fetchLayout(
               migration.serverId!);
           ref.read(selectedPeerProvider.notifier).state = null;
-          ref.read(channelListProvider.notifier).setChannels(channels);
+          ref
+              .read(channelListProvider.notifier)
+              .setChannels(channels, serverId: migration.serverId!);
           ref.read(channelLayoutProvider.notifier)
-              .setLayout(layout, serverId: migration.serverId);
+              .setLayout(layout, serverId: migration.serverId!);
           ref.read(selectedServerProvider.notifier).state =
               migration.serverId;
           ref.read(selectedChannelProvider.notifier).state =
@@ -2687,6 +2690,10 @@ class _SplitChatAreaState extends ConsumerState<_SplitChatArea> {
             .overrideWith((ref) => rightPane.channelId),
         selectedPeerProvider
             .overrideWith((ref) => rightPane.peerId),
+        // One answer for the window, over both panes: read from in here it would
+        // hang on the overridden selection, which Riverpod refuses (debug builds).
+        channelsOnScreenProvider
+            .overrideWithValue(ref.watch(channelsOnScreenProvider)),
       ],
       child: Row(
         children: [
@@ -2739,7 +2746,9 @@ class _SplitChatAreaState extends ConsumerState<_SplitChatArea> {
             },
           ),
 
-          _RightPaneSidebar(hollow: hollow),
+          if (rightPane.serverId case final serverId?)
+            ForeignServerSettingsScope(
+                serverId: serverId, child: const _RightPaneSidebar()),
 
           Flexible(
             flex: rightFlex,
@@ -2800,32 +2809,18 @@ class _SplitChatAreaState extends ConsumerState<_SplitChatArea> {
   }
 }
 
-/// Channel sidebar for the right pane in split view, loading channels from FFI
-/// independently of the global channelListProvider.
-class _RightPaneSidebar extends ConsumerStatefulWidget {
-  final HollowTheme hollow;
-  const _RightPaneSidebar({required this.hollow});
+/// Channel sidebar for the right pane in split view, over the channel list and
+/// layout its [ForeignServerSettingsScope] holds: its menus edit those.
+class _RightPaneSidebar extends ConsumerWidget {
+  const _RightPaneSidebar();
 
   @override
-  ConsumerState<_RightPaneSidebar> createState() =>
-      _RightPaneSidebarState();
-}
-
-class _RightPaneSidebarState extends ConsumerState<_RightPaneSidebar> {
-  Map<String, ChannelInfo> _channels = {};
-  String _channelLayoutJson = '[]';
-  String? _loadedServerId;
-
-  @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     final selectedServerId = ref.watch(selectedServerProvider);
 
     if (selectedServerId == null) return const SizedBox.shrink();
 
-    if (selectedServerId != _loadedServerId) {
-      _loadChannels(selectedServerId);
-    }
-
+    final all = ref.watch(channelListProvider);
     final selectedChannelId = ref.watch(selectedChannelProvider);
     final servers = ref.watch(serverListProvider);
     final selectedServer = servers[selectedServerId];
@@ -2839,7 +2834,11 @@ class _RightPaneSidebarState extends ConsumerState<_RightPaneSidebar> {
       lastMessage: (_) => null,
       formatTime: (_) => '',
       selectedServer: selectedServer,
-      channels: _channels,
+      channels: {
+        for (final e in all.entries)
+          if (e.value.meCanSee) e.key: e.value,
+      },
+      allChannels: all,
       selectedChannelId: selectedChannelId,
       onChannelSelected: (channelId) {
         ref.read(splitViewProvider.notifier).setRightChannel(channelId);
@@ -2862,39 +2861,11 @@ class _RightPaneSidebarState extends ConsumerState<_RightPaneSidebar> {
                       data: (perms) =>
                           (perms & Permission.manageChannels) != 0) ??
               false),
-      channelLayoutJson: _channelLayoutJson,
+      channelLayoutJson: ref.watch(channelLayoutProvider),
       width: 200,
       dockMode: true,
       showUserBar: false,
     );
-  }
-
-  Future<void> _loadChannels(String serverId) async {
-    _loadedServerId = serverId;
-    try {
-      // A full mapping, not a name-only rebuild, so meCanSee filters here too
-      // and the right pane hides restricted channels like the main sidebar.
-      final all = await ChannelListNotifier.fetchChannels(serverId);
-      final map = <String, ChannelInfo>{
-        for (final e in all.entries)
-          if (e.value.meCanSee) e.key: e.value,
-      };
-      final layoutJson =
-          await crdt_api.getChannelLayout(serverId: serverId);
-      if (mounted) {
-        setState(() {
-          _channels = map;
-          _channelLayoutJson = layoutJson;
-        });
-      }
-    } catch (_) {
-      if (mounted) {
-        setState(() {
-          _channels = {};
-          _channelLayoutJson = '[]';
-        });
-      }
-    }
   }
 }
 

@@ -59,8 +59,9 @@ Future<void> runCategoryBulkAccess({
     return;
   }
   // The container, not [ref]: a menu that opened this may be gone by the
-  // time the writes run.
-  final read = ProviderScope.containerOf(context, listen: false).read;
+  // time the writes run. [ref]'s container, not [context]'s: a menu's context
+  // sits outside a split pane's scope, over the other server's channels.
+  final read = ProviderScope.containerOf(ref.context, listen: false).read;
 
   final result = await showCategoryBulkAccessDialog(
     context,

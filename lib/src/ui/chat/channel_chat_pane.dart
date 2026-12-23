@@ -16,6 +16,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/message_preview.dart';
 import 'package:hollow/src/core/models/channel_chat_message.dart';
+import 'package:hollow/src/core/models/channel_info.dart';
 import 'package:hollow/src/core/moderation_format.dart';
 import 'package:hollow/src/core/models/file_attachment.dart';
 import 'package:hollow/src/core/providers/app_shortcuts_provider.dart';
@@ -882,8 +883,7 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
   /// The channel's slow-mode interval, or 0 when it is off or the local user is
   /// Moderator or above. Mirrors the Rust rule.
   int get _effectiveSlowModeSecs {
-    final slow = ref
-            .read(channelListProvider)[widget.channelId]?.slowModeSecs ?? 0;
+    final slow = _channelInfo?.slowModeSecs ?? 0;
     if (slow == 0) return 0;
     final role =
         ref.read(myRoleProvider(widget.serverId)).valueOrNull ?? 'member';
@@ -891,8 +891,11 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
     return exempt.contains(role) ? 0 : slow;
   }
 
-  bool get _channelMediaOnly =>
-      ref.read(channelListProvider)[widget.channelId]?.mediaOnly ?? false;
+  bool get _channelMediaOnly => _channelInfo?.mediaOnly ?? false;
+
+  /// This channel, in either split pane. The composer keeps it loaded.
+  ChannelInfo? get _channelInfo => ref.read(channelInfoProvider(
+      (serverId: widget.serverId, channelId: widget.channelId)));
 
   /// Banner text when the local user is muted (null = not muted / expired).
   String? _muteBannerText(crdt_api.MutedMemberFfi? mute) =>

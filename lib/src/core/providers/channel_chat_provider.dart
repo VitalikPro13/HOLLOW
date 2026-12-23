@@ -1469,7 +1469,7 @@ class ChannelChatNotifier
     final members =
         ref.read(serverMembersProvider(serverId)).valueOrNull?.length ?? 0;
     final vaults = members >= 6 &&
-        ref.read(channelListProvider)[channelId]?.usesSubgroup != true;
+        ref.read(channelInfoProvider((serverId: serverId, channelId: channelId)))?.usesSubgroup != true;
 
     for (int i = start; i <= end; i++) {
       final msg = messages[i];

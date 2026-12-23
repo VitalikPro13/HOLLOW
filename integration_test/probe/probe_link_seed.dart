@@ -213,10 +213,13 @@ Future<String> linkSeedOp(String op, WidgetTester tester,
         final id = await _serverId(name, const Duration(seconds: 5));
         final channels = await ChannelListNotifier.fetchChannels(id);
         final byName = {for (final c in channels.values) c.name: c.channelId};
+        container
+            .read(channelListProvider.notifier)
+            .setChannels(channels, serverId: id);
         final layout = container.read(channelLayoutProvider.notifier);
         layout.setLayout(await ChannelLayoutNotifier.fetchLayout(id),
             serverId: id);
-        layout.mutate(id, channels, (_) => [
+        layout.mutate(id, (_) => [
               for (final e in spec)
                 if (e.startsWith('category:'))
                   CategoryItem(e.substring('category:'.length))

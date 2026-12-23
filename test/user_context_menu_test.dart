@@ -83,7 +83,7 @@ void main() {
           name: 'general',
           channelType: ChannelType.text,
         ),
-      });
+      }, serverId: selectedServer ?? 'srv');
     }
 
     await tester.pumpWidget(

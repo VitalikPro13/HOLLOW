@@ -326,7 +326,7 @@ Future<void> _selectServer(WidgetRef ref, String serverId) async {
   setShellTab(ref.read, null);
   ref.read(selectedPeerProvider.notifier).state = null;
   ref.read(serverSettingsOpenProvider.notifier).state = false;
-  ref.read(channelListProvider.notifier).setChannels(channels);
+  ref.read(channelListProvider.notifier).setChannels(channels, serverId: serverId);
   ref.read(channelLayoutProvider.notifier).setLayout(layout, serverId: serverId);
   ref.read(selectedChannelProvider.notifier).state = channelToSelect;
   ref.read(selectedServerProvider.notifier).state = serverId;

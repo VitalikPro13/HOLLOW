@@ -13,14 +13,13 @@ import 'package:hollow/src/ui/components/server_name_text.dart';
 import 'package:hollow/src/ui/components/hollow_button.dart';
 import 'package:hollow/src/ui/components/hollow_empty_state.dart';
 import 'package:hollow/src/ui/components/hollow_spinner.dart';
-import 'package:hollow/src/ui/components/hollow_toast.dart';
 import 'package:hollow/src/ui/components/server_avatar.dart';
 import 'package:hollow/src/ui/mobile/leave_with_server.dart';
 import 'package:hollow/src/ui/mobile/mobile_page_route.dart';
 import 'package:hollow/src/ui/mobile/tabs/mobile_settings_tab.dart';
 import 'package:hollow/src/ui/server_settings/server_settings_catalog.dart';
 import 'package:hollow/src/ui/server_settings/server_settings_place.dart'
-    show ForeignServerSettingsScope, saveServerDraft;
+    show ForeignServerSettingsScope, saveChannelLayout, saveServerDraft;
 import 'package:hollow/src/ui/settings/settings_kit.dart';
 
 /// Pages whose text fields ride the draft, so their bar carries Reset and Save.
@@ -239,11 +238,7 @@ class _LayoutSaveActions extends ConsumerWidget {
         ),
         const SizedBox(width: HollowSpacing.sm),
         HollowButton.ghost(
-          onPressed: () {
-            layout.save(channels, ref.read(channelLayoutProvider.notifier));
-            HollowToast.show(context, 'Channel list saved',
-                type: HollowToastType.success);
-          },
+          onPressed: () => saveChannelLayout(context, ref, serverId),
           child: const Text('Save layout'),
         ),
       ],
