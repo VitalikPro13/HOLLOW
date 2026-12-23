@@ -2060,3 +2060,25 @@ What stays:
 - **A mark can be lost for everyone while an owner device is on 0.15.2.** Such a device decides no mark it could not read, so after its checkpoint the mark folds on top again, judged by the authority of that checkpoint. If its author was demoted, kicked or has left by then it is refused, and the channel is back in view, on locked iPhones too. A kick on a server past its cut makes a checkpoint due within the hour (`early_checkpoint_due`), so one can follow the other directly. It ends once an owner device on 0.15.3 has written the mark into a checkpoint: the register is then the owner's word. No fix reaches the old build; staff mark the channel again.
 - **A refused mark can take effect later.** A mark (or unmark) by someone who may not write one is kept as a row for good. If that person is later given Manage channels and an owner writes a checkpoint, it folds on top by the authority they have now, unless a newer mark is in the register. By then they could mark the channel openly. No replica can refuse it alone: one that kept the row would, one that first receives the op after the checkpoint could not know, and the two would show different channels. The base could tell only from the clock of the author's role, and "older than the role" also refuses the honest marks of every staff member whose role changed, exactly the marks a 0.15.2 owner device leaves undecided; the clock says nothing at all of a right given through a role's permissions. Raising the register past refused marks in the owner's checkpoint would let any member's modified app outrun a manager's next mark.
 Memory: `project_issue137_optin_channels_nsfw`, `project_ios_age_restricted_servers`.
+
+## 114. Numbers a member writes into the vault: pledges (HOL-SEC-318, 0.15.3)
+
+A signature says who set a pledge, never that the number makes sense, and every member's device computes with it.
+
+| Number | Site | Gate |
+|---|---|---|
+| `StoragePledgeChanged.pledge_bytes`, the member's own | every reader, through `ServerState::{get_storage_pledge, pledges_by_member}` | Counts for at most `MAX_STORAGE_PLEDGE` (1 PiB; the app offers up to 500 GB). The op itself is folded and kept as signed, so all members keep one state. Unit `huge_pledges_add_up_without_wrapping`; scan `vault_gates_stay_wired` (no raw read in `swarm.rs` or `vault_ops.rs`) |
+| The sum of the pledges | `placement::compute_shard_placements`, on the event loop for a download and a rebalance; `ServerState::total_pledged_bytes` | Taken as `u128`, never zero while anyone pledges; the shown total saturates. Units `a_huge_pledge_breaks_no_placement`, `a_members_pledge_breaks_no_download` |
+
+Placements for the pledges the app offers are the ones 0.15.2 computes (`honest_pledges_place_as_0_15_2_does`). Over 1 PiB they can differ from 0.15.2's, for the server of the member who set such a pledge only.
+
+## 115. Numbers in a shard's header and a manifest (HOL-SEC-319, 0.15.3)
+
+A file's creator writes its shards, the hashes that pin them and its manifest, so a shard that matches its pin can still claim anything in its header.
+
+| Number | Site | Gate |
+|---|---|---|
+| `ShardMetadata.total_data_size` | `erasure::decode`, then `decode_raw` | Counts only when every shard present is as long as a file of that size makes it (`total.div_ceil(k)`); the real lengths are what `shard_len_bound` judged against the manifest's size. Room is made for no more than the k data shards hold. Units `a_shard_claiming_another_size_than_its_own_is_refused`, `a_raw_decode_makes_room_only_for_its_shards`, `a_shard_claiming_more_than_can_exist_breaks_no_decode`, `a_shard_claiming_more_than_there_is_memory_breaks_no_decode`, `shards_claiming_an_absurd_size_fail_only_their_download` |
+| The packed header's length | `erasure::unpack_shard` | Compared with what follows it, without a sum that wraps on a 32-bit phone. Unit `a_shard_naming_a_header_longer_than_itself_is_refused` (64-bit test machines do not reach the wrap) |
+| `shard_index`, `k`, `m` of a header | `erasure::decode` | Older checks: `k` and `m` equal the manifest's, the index lies below `k + m`, one hash per shard |
+| `k`, `m`, `original_size` of a manifest | `VaultManifest::shape_refused` at every ingest and download (HOL-SEC-270); for one stored before that gate `rebalancer::{scan_under_replicated, shards_to_replace}`, `erasure::packed_shard_len` | At most 30 shards, no more parity than data shards (every split an upload makes has fewer) and the send limit. A 34 MB file split 1+29 made one download hold 1.2 GB, since a proven rebuild splits the content again to replace planted shards. A scan and a migration pass over an older manifest whose shape is refused, and a migration looks only at content we uploaded. Units `a_manifest_of_huge_counts_stops_no_scan`, `a_migration_places_only_what_we_uploaded`, `a_manifest_of_a_huge_file_bounds_its_shards` |

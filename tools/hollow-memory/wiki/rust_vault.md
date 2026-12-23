@@ -116,7 +116,7 @@ XOR-distance placement with pledge-weighted caps. For each shard index 0..n:
 3. Sort members by XOR distance ascending (closest first).
 4. Pick the closest member whose assignment count hasn't exceeded their cap.
 
-**Pledge-weighted caps:** Each member's cap = `ceil(n * pledge / total_pledge)`, minimum 1. This means members who pledge more storage capacity get assigned proportionally more shards.
+**Pledge-weighted caps:** Each member's cap = `ceil(n * pledge / total_pledge)`, minimum 1, summed as `u128`: a member sets its own pledge to any number. Read pledges ONLY through `ServerState::pledges_by_member` / `get_storage_pledge` (at most `MAX_STORAGE_PLEDGE`, 1 PiB; guard `vault_gates_stay_wired`), since an uploader and a reader who read them differently look for a shard at different members. `honest_pledges_place_as_0_15_2_does` pins the placements by digest: change the rule and older members look in the wrong place. This means members who pledge more storage capacity get assigned proportionally more shards.
 
 **Zero-pledge exclusion:** Members with pledge == 0 are filtered out entirely.
 

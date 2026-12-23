@@ -7353,9 +7353,7 @@ async fn run_event_loop(
                         hollow_log!("[HOLLOW-VAULT] Found {} under-replicated items in {server_id}", under_rep.len());
 
                         let members: Vec<String> = state.members.keys().cloned().collect();
-                        let pledges: HashMap<String, u64> = state.storage_pledges.iter()
-                            .map(|(k, v)| (k.clone(), *v.read()))
-                            .collect();
+                        let pledges = state.pledges_by_member();
 
                         let mut total_requested = 0u32;
                         for item in &under_rep {
@@ -7471,9 +7469,7 @@ async fn run_event_loop(
                             }
 
                             let members: Vec<String> = state.members.keys().cloned().collect();
-                            let pledges: HashMap<String, u64> = state.storage_pledges.iter()
-                                .map(|(k, v)| (k.clone(), *v.read()))
-                                .collect();
+                            let pledges = state.pledges_by_member();
 
                             let mut total_requested = 0u32;
 
@@ -7525,7 +7521,7 @@ async fn run_event_loop(
                                     Some(p) => p,
                                     None => continue,
                                 };
-                                let n = if manifest.k > 0 { (manifest.k + manifest.m) as usize } else { old_placements.len() };
+                                let Some(n) = crate::vault::rebalancer::shards_to_replace(manifest, old_placements) else { continue };
                                 let new_placements = crate::vault::placement::compute_shard_placements(
                                     &manifest.content_id, n, &members, &pledges,
                                 );

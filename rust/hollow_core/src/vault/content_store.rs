@@ -511,7 +511,7 @@ impl ContentStore {
                 params![server_id],
                 |row| row.get::<_, i64>(0),
             )
-            .map(|v| v as u64)
+            .map(|v| v.max(0) as u64)
             .map_err(|e| format!("Failed to query manifest sizes: {e}"))
     }
 

@@ -37,10 +37,11 @@ pub fn compute_shard_placements(
         return Vec::new();
     }
 
-    // Per-member shard cap: ceil(n * pledge / total_pledge), min 1
-    let total_pledge: u64 = eligible
+    // Per-member shard cap: ceil(n * pledge / total_pledge), min 1. Members pick their own
+    // pledges, so the sum is taken where it cannot wrap to zero.
+    let total_pledge: u128 = eligible
         .iter()
-        .map(|m| pledges.get(*m).copied().unwrap_or(0))
+        .map(|m| u128::from(pledges.get(*m).copied().unwrap_or(0)))
         .sum();
 
     let caps: HashMap<&String, usize> = eligible
@@ -48,8 +49,7 @@ pub fn compute_shard_placements(
         .map(|m| {
             let pledge = pledges.get(*m).copied().unwrap_or(0);
             let cap =
-                ((n as u128 * pledge as u128 + total_pledge as u128 - 1) / total_pledge as u128)
-                    as usize;
+                (n as u128 * u128::from(pledge)).div_ceil(total_pledge) as usize;
             (*m, cap.max(1))
         })
         .collect();
@@ -320,4 +320,52 @@ mod tests {
         assert_eq!(placements.len(), 5);
     }
 
+    // ── Pledges a member picks ───────────────────────────────
+
+    /// A member sets its own pledge to any number: whatever the pledges add up to,
+    /// every shard still gets a holder.
+    #[test]
+    fn a_huge_pledge_breaks_no_placement() {
+        let honest = 512u64 << 20;
+        let m = members(&["a", "b", "c"]);
+        for huge in [u64::MAX - 2 * honest + 1, u64::MAX - 2 * honest + 2, u64::MAX] {
+            let p = pledges_map(&[("a", honest), ("b", honest), ("c", huge)]);
+            let placed = compute_shard_placements(&"c".repeat(64), 5, &m, &p);
+            assert_eq!(placed.iter().map(|s| s.shard_index).collect::<Vec<_>>(), [0, 1, 2, 3, 4], "pledge {huge}");
+        }
+        let p = pledges_equal(&["a", "b", "c"], u64::MAX);
+        assert_eq!(compute_shard_placements(&"c".repeat(64), 30, &m, &p).len(), 30);
+    }
+
+    /// Everyone works the holders out alone, so a changed rule sends readers to the wrong
+    /// members. The digest is what 0.15.2 places for pledges the app offers, on servers
+    /// of 1 to 600 members.
+    #[test]
+    fn honest_pledges_place_as_0_15_2_does() {
+        const STOPS_MB: [u64; 11] = [0, 512, 1024, 2048, 5120, 10240, 20480, 51200, 102400, 204800, 512000];
+        let mut digest = Sha256::new();
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for count in [1usize, 2, 5, 6, 8, 9, 15, 16, 30, 31, 60, 61, 150, 151, 600] {
+            let m: Vec<String> = (0..count).map(|i| format!("member-{i}")).collect();
+            for round in 0..12 {
+                let p: HashMap<String, u64> = m
+                    .iter()
+                    .map(|id| (id.clone(), if round == 0 { 512 << 20 } else { STOPS_MB[(next() % 11) as usize] << 20 }))
+                    .collect();
+                let cid = hex::encode(Sha256::digest(next().to_le_bytes()));
+                for n in [5usize, 18, 30] {
+                    for s in compute_shard_placements(&cid, n, &m, &p) {
+                        digest.update(format!("{count}/{round}/{n}/{}/{}\n", s.shard_index, s.target_peer));
+                    }
+                }
+            }
+        }
+        assert_eq!(hex::encode(digest.finalize()), "281babf13bee68ae0a16ec8a751414f4786534489ab2861de2ac2d5a969f98b3");
+    }
 }

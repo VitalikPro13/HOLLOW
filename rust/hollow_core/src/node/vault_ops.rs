@@ -58,9 +58,7 @@ fn placements_for(
     let mut placements = cs.load_placements(content_id).unwrap_or_default();
     if placements.is_empty() && let Some(state) = server_states.get(server_id) {
         let members: Vec<String> = state.members_list().iter().map(|m| m.peer_id.clone()).collect();
-        let pledges: std::collections::HashMap<String, u64> = members.iter()
-            .map(|pid| (pid.clone(), state.get_storage_pledge(pid)))
-            .collect();
+        let pledges = state.pledges_by_member();
         let mode = crate::vault::adaptive::compute_adaptive_params(members.len());
         let computed = crate::vault::placement::place(content_id, &mode, &members, &pledges);
         placements = computed.iter().map(|sp| crate::vault::content_store::PlacementRecord {
@@ -476,10 +474,7 @@ pub(crate) async fn handle_vault_upload_file(
 
     // Build members + pledges from server state
     let all_members: Vec<String> = state.members.keys().cloned().collect();
-    let pledges: std::collections::HashMap<String, u64> = state.storage_pledges
-        .iter()
-        .map(|(k, v)| (k.clone(), *v.read()))
-        .collect();
+    let pledges = state.pledges_by_member();
 
     // Upload guard: if not enough peers are online for erasure coding,
     // fall back to replication among online peers only.
@@ -3111,6 +3106,58 @@ mod tests {
         assert_eq!((packed.len(), dropped), (1, 1), "HOL-SEC-117: a planted replicated copy survived");
     }
 
+    /// One member's pledge stops nobody from working out where a file's shards are.
+    #[test]
+    fn a_members_pledge_breaks_no_download() {
+        let _g = super::super::resolver::test_lock();
+        let (tmp, db, pass) = temp_db();
+        let cs = ContentStore::open(&db, &pass, &tmp.path().join("vault")).unwrap();
+        let others = ["m1", "m2", "m3", "m4", "m5"];
+        let (mut states, us) = server_with(&others, 512 << 20);
+        let state = states.get_mut("srv").unwrap();
+        let op = state.create_op(CrdtPayload::StoragePledgeChanged { peer_id: "m1".into(), pledge_bytes: u64::MAX - (512 << 20) + 1 });
+        state.apply_op(&op).unwrap();
+        let cid = "c".repeat(64);
+        let found = placements_for(&cs, &states, "srv", &cid);
+        assert_eq!(found.len(), 5, "a shard has no holder");
+        assert!(found.iter().all(|p| p.target_peer == us || p.target_peer == "m1"), "a holder that pledged nothing");
+    }
+
+    /// A file's creator writes its shards, their hashes and its manifest alike, so shards
+    /// whose header names an absurd size pass every gate. The download fails; the node
+    /// that tries it goes on.
+    #[test]
+    fn shards_claiming_an_absurd_size_fail_only_their_download() {
+        let _g = super::super::resolver::test_lock();
+        let (tmp, db, pass) = temp_db();
+        let vault = tmp.path().join("vault");
+        let cs = ContentStore::open(&db, &pass, &vault).unwrap();
+        let (states, local) = server_with(&[], 0);
+        let cid = "d".repeat(64);
+        let shards: Vec<Vec<u8>> = crate::vault::erasure::encode(&[7; 90], 3, 2, &cid)
+            .unwrap()
+            .iter()
+            .map(|packed| {
+                let (mut meta, bytes) = crate::vault::erasure::unpack_shard(packed).unwrap();
+                meta.total_data_size = u64::MAX;
+                crate::vault::erasure::pack_shard(&meta, &bytes)
+            })
+            .collect();
+        let pins = shards.iter().map(|s| crate::vault::content_store::content_id(s)).collect();
+        let mut manifest = manifest_for(&cid, 3, 2, pins);
+        manifest.original_size = 4000;
+        assert_eq!(manifest.shape_refused(), None, "the manifest is one a member may send");
+        cs.save_manifest("srv", "srv-general", &manifest).unwrap();
+        for (si, shard) in (0u16..).zip(&shards) {
+            assert_eq!(shard_bytes_refused(&cs, &cid, si, shard, true), None, "no gate stops shard {si}");
+            cs.store_shard("srv", &cid, si, 3, 2, 4000, StorageTier::Standard, shard).unwrap();
+        }
+        assert!(!matches!(
+            local_shards(&states, &vault, "srv", &cid, &local, &Default::default(), &db, &pass),
+            Ok(LocalShards::Done(_))
+        ));
+    }
+
     /// A rebuild that fails on copies its manifest cannot vouch for deletes them and pulls
     /// afresh; replicated content with no copy here is pulled from a holder.
     #[test]
@@ -3398,6 +3445,10 @@ mod tests {
             ("Ok(MessageEnvelope::VaultManifestBroadcast {", "vault_ops::ingest_vault_manifest("),
         ] {
             assert!(arm(from).contains(gate), "swarm.rs: the Olm arm {from} skips {gate}");
+        }
+        for (file, text) in [("swarm.rs", swarm.as_str()), ("vault_ops.rs", include_str!("vault_ops.rs"))] {
+            let raw = concat!(".storage_", "pledges");
+            assert!(!text.contains(raw), "{file} reads a pledge past `pledges_by_member` and its cap");
         }
         let mls = &swarm[swarm.find("// -- Vault envelopes via MLS --").expect("the MLS vault arms")..];
         let mls = &mls[..mls.find("// -- Voice channel signaling --").expect("end of the MLS vault arms")];
@@ -4746,8 +4797,8 @@ mod tests {
             cs.store_shard("srv", &cid, si, 3, 2, 0, StorageTier::Standard, b"planted").unwrap();
         }
         // A copy of this content under another split (another manifest's upload) stays.
-        let other_split = crate::vault::erasure::encode(&rebuilt_ciphertext(&fresh, &fresh_shards), 2, 3, &cid).unwrap();
-        cs.store_shard("srv", &cid, 4, 2, 3, 0, StorageTier::Standard, &other_split[4]).unwrap();
+        let other_split = crate::vault::erasure::encode(&rebuilt_ciphertext(&fresh, &fresh_shards), 5, 3, &cid).unwrap();
+        cs.store_shard("srv", &cid, 4, 5, 3, 0, StorageTier::Standard, &other_split[4]).unwrap();
         let planned = local_shards(&states, &vault, "srv", &cid, &local, &Default::default(), &db, &pass);
         assert!(
             matches!(&planned, Ok(LocalShards::Need(ShardsToPull { have: 0, need: 3, missing, .. })) if missing.len() == 5),
@@ -4815,5 +4866,59 @@ mod tests {
     fn rebuilt_ciphertext(manifest: &crate::vault::pipeline::VaultManifest, shards: &[Vec<u8>]) -> Vec<u8> {
         let packed: Vec<Option<Vec<u8>>> = shards.iter().cloned().map(Some).collect();
         crate::vault::pipeline::rebuild_ciphertext(manifest, &packed).unwrap()
+    }
+
+    /// Download a 34 MB file whose creator split it `k`+`m`; `planted` are other splits of
+    /// it the creator stored here before its manifest came.
+    fn download_of_a_split(k: usize, m: usize, planted: &[(u16, usize, usize)]) -> (u64, u128) {
+        let _g = super::super::resolver::test_lock();
+        let (tmp, db, pass) = temp_db();
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", tmp.path()); }
+        crate::node::at_rest::reset_for_test();
+        crate::node::at_rest::init(&db, &pass).expect("init ring");
+        let vault = tmp.path().join("vault");
+        let mallory = keys(4).1;
+        let (states, local) = server_with(&[&mallory], 0);
+        let cs = ContentStore::open(&db, &pass, &vault).unwrap();
+        let store = crate::storage::MessageStore::open(&db, &pass).unwrap();
+        let bytes: Vec<u8> = vec![6u8; crate::node::file_transfer::DEFAULT_MAX_FILE_SIZE as usize];
+        let fid = real_card(&store, &mallory, "m-mal", &bytes);
+        let (whole, packed) = sealed(&bytes, &mallory, "m-mal");
+        let cid = whole.content_id.clone();
+        store.link_file_content(&fid, &cid).unwrap();
+        let ct = packed.into_iter().next().unwrap().unwrap();
+        // Unpooled setup: only the shards a victim would hold are kept.
+        for &(si, pk, pm) in planted {
+            let shard = crate::vault::erasure::encode(&ct, pk, pm, &cid).unwrap().swap_remove(si as usize);
+            assert_eq!(shard_bytes_refused(&cs, &cid, si, &shard, false), None, "a gate stops the planted shard");
+            cs.store_shard("srv", &cid, si, pk as u16, pm as u16, bytes.len() as u64, StorageTier::Standard, &shard).unwrap();
+        }
+        let shards = crate::vault::erasure::encode(&ct, k, m, &cid).unwrap();
+        let pins: Vec<String> = shards.iter().map(|s| crate::vault::content_store::content_id(s)).collect();
+        let manifest = crate::vault::pipeline::VaultManifest {
+            k: k as u16, m: m as u16, shard_count: (k + m) as u16, shard_hashes: pins, ..whole
+        };
+        assert_eq!(manifest.shape_refused(), None, "the shape gate stops it");
+        cs.save_manifest("srv", "srv-general", &manifest).unwrap();
+        for si in 0..k as u16 {
+            assert_eq!(shard_bytes_refused(&cs, &cid, si, &shards[si as usize], true), None);
+            cs.store_shard("srv", &cid, si, k as u16, m as u16, bytes.len() as u64, StorageTier::Standard, &shards[si as usize]).unwrap();
+        }
+        drop((shards, ct, bytes));
+        let t = std::time::Instant::now();
+        let (planned, peak) = crate::test_alloc::peak_during(|| {
+            local_shards(&states, &vault, "srv", &cid, &local, &Default::default(), &db, &pass)
+        });
+        let ms = t.elapsed().as_millis();
+        assert!(matches!(planned, Ok(LocalShards::Done(_))), "no rebuild: {:?}", planned.as_ref().err());
+        ((peak >> 20) as u64, ms)
+    }
+
+    /// HOL-SEC-319: the rebuild that proves a file splits it again, so few data shards under
+    /// many others would hold many times its size.
+    #[test]
+    fn the_widest_split_a_manifest_may_name_keeps_a_download_small() {
+        let (mb, ms) = download_of_a_split(15, 15, &[(1, 14, 14), (2, 13, 13)]);
+        assert!(mb < 400, "a 34 MB download takes {mb} MB and {ms} ms");
     }
 }

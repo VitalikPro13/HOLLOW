@@ -715,6 +715,14 @@ pub struct ServerState {
 /// The op-log cap of a legacy-anchored server, which has no base to rebuild from.
 pub(super) const LEGACY_OP_LOG_CAP: usize = 1000;
 
+/// What a member's storage pledge counts for at most (1 PiB): a member sets any number
+/// for itself, and one the app offers stays far below.
+pub const MAX_STORAGE_PLEDGE: u64 = 1 << 50;
+
+fn pledge_read(reg: &AdminLwwReg<u64>) -> u64 {
+    (*reg.read()).min(MAX_STORAGE_PLEDGE)
+}
+
 impl ServerState {
     /// A serialization-only clone: everything the persisted JSON contains, with the
     /// heavy in-memory-only fields left empty, so JSON from this snapshot is identical
@@ -2508,17 +2516,21 @@ impl ServerState {
             .unwrap_or_default()
     }
 
-    /// Get a member's storage pledge in bytes. Returns 0 if not set.
+    /// Get a member's storage pledge in bytes, [`MAX_STORAGE_PLEDGE`] at most. Returns 0
+    /// if not set.
     pub fn get_storage_pledge(&self, peer_id: &str) -> u64 {
-        self.storage_pledges
-            .get(peer_id)
-            .map(|reg| *reg.read())
-            .unwrap_or(0)
+        self.storage_pledges.get(peer_id).map_or(0, pledge_read)
+    }
+
+    /// Every pledge as [`Self::get_storage_pledge`] reads it. An uploader and a reader
+    /// must place shards by the same numbers, so neither reads the registers itself.
+    pub fn pledges_by_member(&self) -> HashMap<String, u64> {
+        self.storage_pledges.iter().map(|(peer, reg)| (peer.clone(), pledge_read(reg))).collect()
     }
 
     /// Get the total storage pledged by all members (bytes).
     pub fn total_pledged_bytes(&self) -> u64 {
-        self.storage_pledges.values().map(|reg| *reg.read()).sum()
+        self.storage_pledges.values().map(pledge_read).fold(0, u64::saturating_add)
     }
 
     /// Get the minimum pledge setting (MB). Returns 512 if not configured.
@@ -4939,6 +4951,27 @@ mod tests {
 
         assert_eq!(state.get_storage_pledge("owner"), 512 * 1024 * 1024);
         assert_eq!(state.total_pledged_bytes(), 512 * 1024 * 1024);
+    }
+
+    /// A member sets its own pledge to any number: the total never wraps.
+    #[test]
+    fn huge_pledges_add_up_without_wrapping() {
+        let mut state = test_state("s1".into(), "Test".into(), "owner".into());
+        for (peer, pledge_bytes) in [("owner", u64::MAX), ("peer_b", u64::MAX)] {
+            if peer != "owner" {
+                let op = state.create_op(CrdtPayload::MemberAdded { peer_id: peer.into(), display_name: "m".into(), follow: None, ask: None });
+                state.apply_op(&op).unwrap();
+            }
+            let op = state.create_op(CrdtPayload::StoragePledgeChanged { peer_id: peer.into(), pledge_bytes });
+            state.apply_op(&op).unwrap();
+        }
+        assert_eq!(state.get_storage_pledge("owner"), MAX_STORAGE_PLEDGE);
+        assert_eq!(state.total_pledged_bytes(), 2 * MAX_STORAGE_PLEDGE);
+        assert_eq!(state.pledges_by_member(), HashMap::from(["owner", "peer_b"].map(|p| (p.to_string(), MAX_STORAGE_PLEDGE))));
+        // As many members as it takes for capped pledges to pass what a u64 holds.
+        let huge = state.storage_pledges["owner"].clone();
+        state.storage_pledges.extend((0..1 << 14).map(|i| (format!("peer-{i}"), huge.clone())));
+        assert_eq!(state.total_pledged_bytes(), u64::MAX);
     }
 
     #[test]

@@ -1780,7 +1780,8 @@ pub fn get_storage_stats(server_id: String) -> Result<StorageStatsFfi, String> {
 
     // Manifest total when the vault has data, otherwise the P2P file total, so nothing
     // is double-counted. Message text is always added on top.
-    let total_server = if server_total > 0 { server_total + msg_used } else { file_used + msg_used };
+    let files_total = if server_total > 0 { server_total } else { file_used };
+    let total_server = files_total.saturating_add(msg_used);
 
     Ok(StorageStatsFfi {
         total_pledged_bytes,

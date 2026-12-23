@@ -40,8 +40,10 @@ pub struct VaultManifest {
 impl VaultManifest {
     /// Why this manifest cannot describe a file Hollow sends, `None` when it can: a file
     /// over the send limit, or a shard geometry no upload makes (erasure names k + m
-    /// shards, k at least one, no more than the widest geometry the vault uses). A
-    /// download pulls k shards a manifest names, so its size bounds what a tap fetches.
+    /// shards, k at least one, m never above k, no more than the widest geometry the
+    /// vault uses). A download pulls k shards a manifest names, so its size bounds what a
+    /// tap fetches, and few data shards under many others would make the split of a
+    /// rebuilt file many times its size.
     pub fn shape_refused(&self) -> Option<&'static str> {
         if self.original_size > crate::node::file_transfer::DEFAULT_MAX_FILE_SIZE {
             return Some("the file is over the send limit");
@@ -55,7 +57,7 @@ impl VaultManifest {
         };
         let n = self.k as usize + self.m as usize;
         let hashes_fit = self.shard_hashes.is_empty() || self.shard_hashes.len() == n;
-        (self.k == 0 || n > widest || self.shard_count as usize != n || !hashes_fit)
+        (self.k == 0 || self.m > self.k || n > widest || self.shard_count as usize != n || !hashes_fit)
             .then_some("its shard count does not fit an erasure geometry")
     }
 
@@ -481,8 +483,17 @@ mod tests {
             (shaped(10, 0, 2, 2, 0), false),
             (shaped(10, 21, 10, 31, 0), false),
             (shaped(10, 3, 2, 5, 4), false),
+            (shaped(10, 1, 29, 30, 30), false),
+            (shaped(10, 2, 3, 5, 5), false),
+            (shaped(10, 15, 15, 30, 30), true),
         ] {
             assert_eq!(m.shape_refused().is_none(), fits, "size {} k {} m {} count {} hashes {}", m.original_size, m.k, m.m, m.shard_count, m.shard_hashes.len());
+        }
+        for members in 1..=1200 {
+            if let VaultMode::ErasureCoding { k, m } = compute_adaptive_params(members) {
+                let made = shaped(limit, k as u16, m as u16, (k + m) as u16, k + m);
+                assert_eq!(made.shape_refused(), None, "the split an upload makes for {members} members");
+            }
         }
     }
 
@@ -972,5 +983,28 @@ mod tests {
         assert!(exempt_path.exists(), "exempt file is never deleted");
         assert!(!dir.path().join("mid").exists());
         assert!(!dir.path().join("new").exists());
+    }
+
+    /// A manifest names any size: the bound of its shards is computed, never wrapped.
+    #[test]
+    fn a_manifest_of_a_huge_file_bounds_its_shards() {
+        let manifest = VaultManifest {
+            content_id: "c".repeat(64),
+            encryption_key: String::new(),
+            nonce: String::new(),
+            original_size: u64::MAX,
+            k: 1,
+            m: 1,
+            shard_count: 2,
+            file_name: "a.bin".into(),
+            mime_type: "application/octet-stream".into(),
+            storage_tier: "standard".into(),
+            created_at: 0,
+            creator_peer_id: "peer".into(),
+            channel_id: "ch".into(),
+            message_id: String::new(),
+            shard_hashes: Vec::new(),
+        };
+        assert_eq!(manifest.shard_len_bound(0), u64::MAX);
     }
 }
