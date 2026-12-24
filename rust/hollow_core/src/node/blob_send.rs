@@ -251,7 +251,8 @@ impl StatusFacts {
 pub(crate) struct NodeFacts {
     /// Its endpoint passes `endpoint_canonical(friend = true)`: the only kind ever offered (Q7).
     pub public: bool,
-    /// A status verified within [`STATUS_FRESH_MS`].
+    /// A status verified within [`STATUS_FRESH_MS`], unless the node went silent or turned
+    /// us away since.
     pub status: Option<StatusFacts>,
 }
 
@@ -467,7 +468,10 @@ pub(crate) fn route_facts(
         let target = super::hbp_client::NodeTarget { addr: n.clone(), own: true };
         NodeFacts {
             public: endpoint_public(&n),
-            status: super::hbp_client::fresh_status_body(&target, STATUS_FRESH_MS).as_ref().map(StatusFacts::from_body),
+            status: super::hbp_client::fresh_status_body(&target, STATUS_FRESH_MS)
+                .filter(|_| !super::hbp_client::silent(&target) && !super::hbp_client::turned_away(&target))
+                .as_ref()
+                .map(StatusFacts::from_body),
         }
     });
     RouteFacts {

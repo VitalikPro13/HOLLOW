@@ -2056,7 +2056,13 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
       right: 0,
       child: Center(
         child: UnreadJumpFade(
-          count: _isInAutoScrollZone ? 0 : unreadCount,
+          // A window far back holds what arrives apart from its rows.
+          count: _isInAutoScrollZone
+              ? 0
+              : _window.detached
+                  ? unreadCount
+                  : unreadBelow(unreadCount,
+                      rows: _conversationLength(), frozen: _frozenLen),
           onTap: _scrollToBottom,
         ),
       ),

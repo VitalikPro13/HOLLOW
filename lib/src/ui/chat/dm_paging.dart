@@ -21,7 +21,9 @@ class DmPager {
     required this.raw,
     required this.positions,
     required this.alive,
-  });
+  }) : _chats = notifier() {
+    _chats.paneOpened(peerId, _isAway);
+  }
 
   final String peerId;
   final ChatNotifier Function() notifier;
@@ -37,11 +39,23 @@ class DmPager {
   /// The display list of the last build; positions describe its layout.
   List<ChatMessage> shown = const [];
 
+  /// Kept because `ref` is gone by the time a pane disposes.
+  final ChatNotifier _chats;
+
+  /// Whether the newest row shown is off screen.
+  bool _isAway() {
+    final pos = positions.itemPositions.value;
+    return pos.isNotEmpty && !pos.any((p) => p.index <= 0);
+  }
+
   bool _busy = false;
   bool _scrolling = false;
   Timer? _trimTimer;
 
-  void dispose() => _trimTimer?.cancel();
+  void dispose() {
+    _trimTimer?.cancel();
+    _chats.paneClosed(peerId, _isAway);
+  }
 
   /// From the pane's positions listener, and after the rows changed under a
   /// reader sitting at the top (rows landed below the oldest one read).

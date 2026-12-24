@@ -87,7 +87,9 @@ class ChannelChatNotifier
 
   /// Receive a message from a peer in a channel; Rust deduplicates before
   /// emitting. [timestampMs] is the sender's original timestamp.
-  void receiveMessage(String serverId, String channelId, String fromPeer,
+  /// False for a late one older than every row in memory with rows between them on
+  /// disk ([ChatNotifier.receiveMessage] says why); scrolling up reads it.
+  bool receiveMessage(String serverId, String channelId, String fromPeer,
       String text, int timestampMs, String messageId, String replyToMid,
       {network_api.LinkPreviewRef? linkPreview,
       String? signature,
@@ -99,8 +101,13 @@ class ChannelChatNotifier
     // Dedup by id only: two posts with the same words in one millisecond are
     // two messages.
     final ts = DateTime.fromMillisecondsSinceEpoch(timestampMs);
-    if (messageId.isNotEmpty && existing.any((m) => m.messageId == messageId)) {
-      return;
+    if (messageId.isNotEmpty) {
+      if (existing.any((m) => m.messageId == messageId)) return true;
+      if (_isAbove(key, existing, ts)) {
+        // A page being read may have begun before this one was stored.
+        _prunedAt[key] = ++_pruneSeq;
+        return false;
+      }
     }
 
     final msg = ChannelChatMessage(
@@ -117,6 +124,21 @@ class ChannelChatNotifier
     );
     _addMessage(serverId, channelId, msg, persisted: true);
     // No DB save here — Rust already persisted before emitting the event.
+    return true;
+  }
+
+  /// Whether a post of [at] lies above the [rows] an open pane reads, with others
+  /// between them that only the database holds. A closed channel's rows are read
+  /// anew when it opens.
+  bool _isAbove(String key, List<ChannelChatMessage> rows, DateTime at) {
+    final window = _window(key);
+    return _moreAbove.contains(key) &&
+        _openPanes.containsKey(key) &&
+        !key.startsWith('conf:') &&
+        !window.detached &&
+        !window.olderDone &&
+        rows.isNotEmpty &&
+        at.isBefore(_oldestOf(rows).timestamp);
   }
 
   /// Hydrate signature, public key and (critically) timestamp on an existing
@@ -341,6 +363,13 @@ class ChannelChatNotifier
 
   final Map<String, List<_Held>> _held = {};
   final Map<String, int> _openPanes = {};
+
+  /// Channels whose last read from the database left rows above the ones in memory.
+  final Set<String> _moreAbove = {};
+
+  void _noteAbove(String key, bool more) =>
+      more ? _moreAbove.add(key) : _moreAbove.remove(key);
+
   final Map<String, List<String? Function()>> _readers = {};
 
   /// The last window generation handed out. Process-wide and only ever rising, so a
@@ -349,7 +378,8 @@ class ChannelChatNotifier
   int _seq = 0;
 
   /// The last prune heard, and the one heard last of each channel: a read begun before
-  /// a prune of its channel may hold rows the prune took, so it reads again.
+  /// a prune of its channel may hold rows the prune took, so it reads again. A late post
+  /// refused counts as one: the read may lack it.
   int _pruneSeq = 0;
   final Map<String, int> _prunedAt = {};
 
@@ -656,6 +686,7 @@ class ChannelChatNotifier
           from: stored.length < firstLoad || messages.isEmpty
               ? null
               : sent.first.timestamp);
+      _noteAbove(key, stored.length >= firstLoad);
       final updated = Map.of(state);
       updated[key] = merged;
       state = updated;
@@ -706,27 +737,8 @@ class ChannelChatNotifier
     final fileMap = <String, FileAttachment>{};
     for (final fid in fileIds) {
       try {
-        final info = await storage_api.getFileMetadata(fileId: fid);
-        if (info != null) {
-          fileMap[fid] = FileAttachment(
-            fileId: info.fileId,
-            fileName: info.fileName,
-            fileExt: info.fileExt,
-            mimeType: info.mimeType,
-            sizeBytes: info.sizeBytes.toInt(),
-            isImage: info.isImage,
-            width: info.width?.toInt(),
-            height: info.height?.toInt(),
-            totalChunks: info.chunkCount,
-            chunksReceived: info.chunksReceived,
-            isComplete: info.completedAt != null,
-            diskPath: info.diskPath,
-            videoThumb: info.videoThumb,
-            expiredAt: info.expiredAt?.toInt(),
-            evictedAt: info.evictedAt?.toInt(),
-            thumbB64: info.thumbB64,
-          );
-        }
+        final file = await _fileOf(fid);
+        if (file != null) fileMap[fid] = file;
       } catch (_) {}
     }
 
@@ -750,6 +762,48 @@ class ChannelChatNotifier
           albumId: m.albumId,
         ),
     ];
+  }
+
+  /// The card of [fileId] as it is stored; null when there is none.
+  static Future<FileAttachment?> _fileOf(String fileId) async {
+    final info = await storage_api.getFileMetadata(fileId: fileId);
+    if (info == null) return null;
+    return FileAttachment(
+      fileId: info.fileId,
+      fileName: info.fileName,
+      fileExt: info.fileExt,
+      mimeType: info.mimeType,
+      sizeBytes: info.sizeBytes.toInt(),
+      isImage: info.isImage,
+      width: info.width?.toInt(),
+      height: info.height?.toInt(),
+      totalChunks: info.chunkCount,
+      chunksReceived: info.chunksReceived,
+      isComplete: info.completedAt != null,
+      diskPath: info.diskPath,
+      videoThumb: info.videoThumb,
+      expiredAt: info.expiredAt?.toInt(),
+      evictedAt: info.evictedAt?.toInt(),
+      thumbB64: info.thumbB64,
+    );
+  }
+
+  /// Reads the card of the post [messageId] in memory again. [loadHistory] reads
+  /// only the newest rows, and a post scrolled up to is above them.
+  Future<void> refreshFile(String serverId, String channelId, String messageId,
+      String fileId) async {
+    final key = _key(serverId, channelId);
+    bool isIt(ChannelChatMessage m) => m.messageId == messageId;
+    if (!(state[key]?.any(isIt) ?? false)) return;
+    final file = await _fileOf(fileId);
+    final rows = state[key];
+    if (file == null || rows == null) return;
+    state = {
+      ...state,
+      key: [
+        for (final m in rows) isIt(m) ? m.copyWith(fileAttachment: file) : m,
+      ],
+    };
   }
 
   /// [page] without the rows [held] already has: by message id, and an id-less row by
@@ -949,6 +1003,7 @@ class ChannelChatNotifier
         _pastEnd(window, list, list.sublist(end)).copyWith(
           olderDone: window.olderDone && start == 0,
         ));
+    if (start > 0) _moreAbove.add(key);
     final updated = Map.of(state);
     updated[key] = list.sublist(start, end);
     state = updated;
@@ -1016,6 +1071,7 @@ class ChannelChatNotifier
             ], rows)
           : const <ChannelChatMessage>[];
       if (live) _held.remove(key);
+      _noteAbove(key, before.length >= pageSize);
       final updated = Map.of(state);
       updated[key] = _withUnsent(serverId, channelId, [...rows, ...held],
           from: before.length < pageSize ? null : rows.first.timestamp,
@@ -1151,7 +1207,11 @@ class ChannelChatNotifier
     final window = _ensureWindow(key);
     final mark = _pruneSeq;
     final list = state[key] ?? const <ChannelChatMessage>[];
-    final known = [for (final m in list) if (m.messageId != null) m];
+    final cards = ref.read(notSentIdsProvider);
+    final known = [
+      for (final m in list)
+        if (m.messageId != null && !cards.contains(m.messageId)) m,
+    ];
     if (known.isEmpty) {
       final stored = await storage.loadChannelMessages(
           serverId: serverId, channelId: channelId, limit: firstLoad);
@@ -1167,6 +1227,7 @@ class ChannelChatNotifier
           !deleted.contains(m.messageId));
       final merged = _stableSortByTimestamp([...rows, ...liveOnly]);
       if (merged.isEmpty) return true;
+      _noteAbove(key, stored.length >= firstLoad);
       state = {...state, key: merged};
       return true;
     }
@@ -1252,6 +1313,17 @@ class ChannelChatNotifier
       reachedEnd = false;
     }
 
+    // Rows a sync landed above the window are left to scrolling up, but a late post is
+    // judged by whether there are any.
+    final more = !reachedTop ||
+        (await storage.loadChannelMessagesBefore(
+                serverId: serverId,
+                channelId: channelId,
+                beforeTs: topTs,
+                beforeMid: top.messageId,
+                limit: 1))
+            .isNotEmpty;
+
     final read = [...above, ...below];
     final ramAtRead = {for (final m in known) m.messageId!: m};
     final readIds = {for (final s in read) if (s.messageId != null) s.messageId!};
@@ -1271,7 +1343,10 @@ class ChannelChatNotifier
         !ref.read(channelWindowProvider).containsKey(key)) {
       return true;
     }
-    final currentKnown = [for (final m in current) if (m.messageId != null) m];
+    final currentKnown = [
+      for (final m in current)
+        if (m.messageId != null && !cards.contains(m.messageId)) m,
+    ];
     if (_prunedSince(key, mark) ||
         currentKnown.isEmpty ||
         !_sameRow(_oldestOf(currentKnown), top) ||
@@ -1307,6 +1382,7 @@ class ChannelChatNotifier
     }
     // Stable sort by timestamp; same-millisecond messages keep their DB order.
     final merged = _stableSortByTimestamp([...rows, ...liveOnly]);
+    _noteAbove(key, more);
     var nextWindow = now.copyWith(olderDone: false);
     if (cut.isNotEmpty) {
       nextWindow = _pastEnd(nextWindow, current, cut);
@@ -1364,19 +1440,28 @@ class ChannelChatNotifier
     return true;
   }
 
-  /// The oldest row of [list] the DB can name (the cursor of a page up).
-  static ChannelChatMessage _oldestOf(List<ChannelChatMessage> list) =>
-      list.firstWhere((m) => m.messageId != null, orElse: () => list.first);
+  /// The oldest post of [list] by time (the cursor of a page up). Never a file of ours
+  /// without a post: the DB has no such row, and its card may stand far above the posts
+  /// in memory, with rows between that a page read from it would skip.
+  ChannelChatMessage _oldestOf(List<ChannelChatMessage> list) =>
+      _endOf(list, (m, best) => m.timestamp.isBefore(best.timestamp)) ??
+      list.first;
 
-  /// The newest row of [list] by time the DB can name (the cursor of a page down): a
-  /// live arrival from a clock behind may sit after it in arrival order.
-  static ChannelChatMessage _newestOf(List<ChannelChatMessage> list) {
+  /// The newest post of [list] by time (the cursor of a page down): a live arrival from
+  /// a clock behind may sit after it in arrival order.
+  ChannelChatMessage _newestOf(List<ChannelChatMessage> list) =>
+      _endOf(list, (m, best) => !m.timestamp.isBefore(best.timestamp)) ??
+      list.last;
+
+  ChannelChatMessage? _endOf(List<ChannelChatMessage> list,
+      bool Function(ChannelChatMessage m, ChannelChatMessage best) isPast) {
+    final cards = ref.read(notSentIdsProvider);
     ChannelChatMessage? best;
     for (final m in list) {
-      if (m.messageId == null) continue;
-      if (best == null || !m.timestamp.isBefore(best.timestamp)) best = m;
+      if (m.messageId == null || cards.contains(m.messageId)) continue;
+      if (best == null || isPast(m, best)) best = m;
     }
-    return best ?? list.last;
+    return best;
   }
 
   static bool _sameRow(ChannelChatMessage a, ChannelChatMessage b) =>
@@ -1548,6 +1633,7 @@ class ChannelChatNotifier
     final cap = _openPanes.containsKey(key) ? hardCap : firstLoad;
     var list = <ChannelChatMessage>[...current, message];
     if (list.length > cap) {
+      _moreAbove.add(key);
       list = list.sublist(list.length - cap);
     }
     final updated = Map.of(state);

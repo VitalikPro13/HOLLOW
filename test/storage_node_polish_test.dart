@@ -1468,7 +1468,10 @@ void main() {
           _stored('o1', 'fo1', at: 900),
           _stored('o2', 'fo2', at: 1100),
         ];
-        await c.read(chatProvider.notifier).loadOlder(kFriendPeerId1);
+        final chats = c.read(chatProvider.notifier);
+        await chats.loadOlder(kFriendPeerId1);
+        // A reload keeps the rows up there for a reader among them only.
+        chats.paneOpened(kFriendPeerId1, () => true);
         expect(cards(c).take(4), ['o1', 'm1', 'o2', 'p0'], reason: 'premise');
         api
           ..sends = []
@@ -1479,9 +1482,7 @@ void main() {
           ];
         c.read(eventStreamProvider.notifier).debugDispatch(over('m1'));
         await settle(tester, turns: 12);
-        expect(cards(c).take(4), ['o1', 'm1', 'o2', 'p0'],
-            reason: 'no scroll-up would read it again');
-        expect(api.olderBefore, 'o2');
+        expect(cards(c).take(4), ['o1', 'm1', 'o2', 'p0']);
         final post = c.read(chatProvider)[kFriendPeerId1]![1];
         expect(post.fileAttachment?.fileId, 'f1');
         expect(c.read(fileTransferProvider)['m1'], isNull);
@@ -1519,6 +1520,81 @@ void main() {
         await settle(tester);
         expect(c.read(fileTransferProvider.notifier).isNotSent('m1'), isFalse,
             reason: 'Try again would send it twice');
+        await done(tester);
+      });
+    });
+
+    group('an album keeps its order while it is sent', () {
+      Future<void> sends(ProviderContainer c, WidgetTester tester, String id,
+          String name) async {
+        unawaited(c.read(fileTransferProvider.notifier).sendFile(
+            peerId: kFriendPeerId1,
+            filePath: '${tmp.path}/$name',
+            messageId: id,
+            album: 'al',
+            viaNode: name.endsWith('.zip')));
+        await settle(tester);
+      }
+
+      Future<ProviderContainer> sending(WidgetTester tester) async {
+        final c = await open(tester);
+        final chats = c.read(chatProvider.notifier);
+        for (final (id, name, bytes) in [
+          ('p', 'photo.jpg', 1000),
+          ('l1', 'a.zip', 50 * _mb),
+          ('l2', 'b.zip', 60 * _mb),
+        ]) {
+          chats.addFileMessage(kFriendPeerId1, id, name, bytes,
+              name.split('.').last, id == 'p', big(name, bytes),
+              albumId: 'al');
+        }
+        await sends(c, tester, 'p', 'photo.jpg');
+        expect(cards(c), ['p', 'l1', 'l2'], reason: 'premise');
+        return c;
+      }
+
+      // The node dates a post as it takes it, after every card was drawn.
+      int later(int ms) => DateTime.now().millisecondsSinceEpoch + ms;
+
+      testWidgets('its photo stays first when the node dates it',
+          (tester) async {
+        final c = await sending(tester);
+        final at = later(400);
+        c.read(eventStreamProvider.notifier).debugDispatch(
+            NetworkEvent.messageSent(
+                toPeer: kFriendPeerId1, messageId: 'p', timestamp: at));
+        // Rows scrolled up to are put in order with the ones there.
+        api.older = [_stored('o', 'fo', at: 900)];
+        final chats = c.read(chatProvider.notifier);
+        await chats.loadOlder(kFriendPeerId1);
+        expect(cards(c), ['o', 'p', 'l1', 'l2']);
+        api.messages = [
+          _stored('o', 'fo', at: 900),
+          _stored('p', 'fp', at: at, album: 'al'),
+        ];
+        await chats.loadHistory(kFriendPeerId1);
+        expect(cards(c), ['o', 'p', 'l1', 'l2']);
+        await done(tester);
+      });
+
+      testWidgets('also when a reload comes first, and for the next file',
+          (tester) async {
+        final c = await sending(tester);
+        final chats = c.read(chatProvider.notifier);
+        final at = later(400);
+        api.messages = [_stored('p', 'fp', at: at, album: 'al')];
+        await chats.loadHistory(kFriendPeerId1);
+        expect(cards(c), ['p', 'l1', 'l2']);
+        // The first large one becomes a post, dated later still.
+        await sends(c, tester, 'l1', 'a.zip');
+        api
+          ..posts = {'f1': 'l1'}
+          ..messages = [
+            _stored('p', 'fp', at: at, album: 'al'),
+            _stored('l1', 'f1', at: at + 400, album: 'al'),
+          ];
+        await chats.loadHistory(kFriendPeerId1);
+        expect(cards(c), ['p', 'l1', 'l2']);
         await done(tester);
       });
     });
@@ -2107,6 +2183,12 @@ void main() {
       (FileAvailabilityState.nodeUnreachable, true),
       (FileAvailabilityState.nodeHome, true),
       (FileAvailabilityState.nodeChanged, true),
+      (FileAvailabilityState.ownNode, true),
+      (FileAvailabilityState.ownNodeUnreachable, true),
+      (FileAvailabilityState.ownNodeGone, true),
+      (FileAvailabilityState.ownNodeWaiting, true),
+      (FileAvailabilityState.ownNodePending, true),
+      (FileAvailabilityState.ownNodeChanged, true),
       (FileAvailabilityState.requesting, false),
       (FileAvailabilityState.waiting, false),
       (FileAvailabilityState.nodeOffer, false),
@@ -2121,6 +2203,30 @@ void main() {
         expect(c.read(storageNodeRevisionProvider) != before, moves);
       });
     }
+
+    testWidgets('an upload to our node moves our own line, its progress not',
+        (tester) async {
+      final c = await pump(tester, const SizedBox());
+      var read = 0;
+      c.listen(storageNodeRevisionProvider, (_, _) => read++);
+      void event(String state, {String? why, int sent = 0}) => c
+          .read(eventStreamProvider.notifier)
+          .debugDispatch(NetworkEvent.filePlacement(
+              fileId: 'f',
+              state: state,
+              why: why,
+              sent: BigInt.from(sent),
+              total: BigInt.from(100),
+              nodeOnly: false));
+      event('waiting', why: 'unreachable');
+      event('uploading', sent: 1);
+      expect(read, 2);
+      event('uploading', sent: 50);
+      event('uploading', sent: 90);
+      expect(read, 2, reason: 'every percent would read the store again');
+      event('placed', sent: 100);
+      expect(read, 3);
+    });
   });
 }
 

@@ -954,6 +954,13 @@ pub(crate) fn link_health(peer: &str, side: &str, node: Option<&NodeAddr>) -> Op
     health_book().lock().ok()?.get(&(peer.to_string(), side.to_string())).filter(|h| h.addr == addr).map(|h| h.ok)
 }
 
+/// [`link_health`], but a "no" found before `worked_ms` says nothing any more: the node has
+/// worked for this device since. Never a "yes" of its own, which stays the other side's word.
+pub(crate) fn link_health_since(peer: &str, side: &str, node: Option<&NodeAddr>, worked_ms: i64) -> Option<bool> {
+    let found_ms = health_book().lock().ok()?.get(&(peer.to_string(), side.to_string())).map(|h| h.found_ms)?;
+    link_health(peer, side, node).filter(|ok| *ok || found_ms >= worked_ms)
+}
+
 #[cfg(test)]
 pub(crate) fn heard_health(peer: &str, side: &str) -> Option<bool> {
     health_book().lock().ok()?.get(&(peer.to_string(), side.to_string())).map(|h| h.ok)

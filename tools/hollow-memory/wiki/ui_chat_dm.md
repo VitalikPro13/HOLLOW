@@ -89,7 +89,7 @@ Guarded by `_historyLoaded` flag (prevents double-load). Calls `chatProvider.not
 
 ## Auto-Scroll on New Messages
 
-In `build()`, a `ref.listen` on `chatProvider` compares previous and next message counts for this peerId. If `nextLen > prevLen` (new message arrived) AND `_isInAutoScrollZone` is true, calls `_scrollToBottom()`. Otherwise the unread pill handles notification.
+In `build()`, a `ref.listen` on `chatProvider` compares previous and next message counts for this peerId. If `nextLen > prevLen` (new message arrived) AND `_isInAutoScrollZone` is true, calls `_scrollToBottom()`. Otherwise the unread pill handles notification (`unreadBelow`: only the arrivals held back below the frozen rows; a late post stands above them).
 
 ## Text Input and Typing Indicators
 

@@ -700,6 +700,7 @@ Takes a map of `serverId -> List<channelId>` and a list of DM peer IDs. For each
 
 **`markDmSeen(peerId, latestMessageId)`**:
 - Same pattern: update `dmLastSeen`, clear `dmUnreadCounts`, persist.
+- `late: false` (a send, a live arrival at the bottom, the self-heal) moves the marker and leaves the count of late posts, which stand above the rows on screen (wiki `providers_chat`).
 - **A null `latestMessageId` is a NO-OP**, exactly as in `markChannelSeen`. That is why
   `openDmConversation`'s trailing `markDmSeen(peerId, null)` has never actually cleared anything, and why
   anything that only knows a PEER has to resolve a watermark first (below).
