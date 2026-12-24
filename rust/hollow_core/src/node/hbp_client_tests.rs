@@ -1301,3 +1301,245 @@ async fn s9_a_fresh_connect_reads_working_never_not_answering() {
     let h = health(&target).expect("a reading");
     assert!(h.answers && h.reachable && !h.key_changed && h.at_ms > 0, "{h:?}");
 }
+
+// e16-late: what counts as silent, and what ends it
+
+/// A scripted node serving `s` that answers as an honest one, or not at all while `mute` holds
+/// asks to swallow.
+async fn mutable(t: &TlsMat, s: &Sealed, key: u8, mute: &Arc<AtomicUsize>) -> (RawServer, NodeTarget) {
+    let key = SigningKey::from_bytes(&[key; 32]);
+    let (base, mute) = (evil(key.clone(), s, Evil::Honest), mute.clone());
+    let handler: Handler = Arc::new(move |head: &str| {
+        if mute.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+            return Raw::Stall(Vec::new());
+        }
+        if head.starts_with("PUT /b/") {
+            return Raw::Answer(http("201 Created", &[], b"{}"));
+        }
+        base(head)
+    });
+    let raw = raw_server(t, Some(handler)).await;
+    let target = evil_target(&key, raw.port);
+    (raw, target)
+}
+
+/// P2-2: a send is judged by whether our node answers now, not by a status it signed minutes
+/// ago. Two asks in a row without an answer make it silent, one alone does not, and the first
+/// answer ends it. A node known to miss an ask is asked again as a file is picked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn e16late_a_silent_node_takes_no_send_however_young_its_status() {
+    use crate::node::blob_send::{self, OwnWhy};
+    use crate::node::large_send::{refresh_target, set_status_client, REFRESH_AT_END_MS};
+    use crate::node::node_offer::{sign_own, ingest_own, tests as off, Ingested, OwnBody};
+    let _g = off::guard();
+    let (t, lookup, mute) = (tls(), Arc::new(MapLookup::default()), Arc::new(AtomicUsize::new(0)));
+    let c = client(&t, &lookup, quick());
+    let s = seal(10, 71);
+    let (raw, target) = mutable(&t, &s, 0x41, &mute).await;
+    let w = off::world(Ident::new(11, 1), &[]);
+    let (me, d, at) = (w.me.master(), "12D3KooWe16lateSilent", off::now());
+    let own = sign_own(&w.me.d[0], &me, OwnBody::Node { endpoint: target.addr.endpoint.clone(), key: target.addr.key.clone(), removed: false }, at);
+    assert!(matches!(ingest_own(&w.store, &me, &w.me.dev(0), &own, at), Ingested::Stored { .. }));
+    blob_send::note_relay_floor(d, Some(blob_send::V4_FLOOR));
+    // The scripted status names no quota: a node with room, as of now.
+    let room = || note_status_for_test(&target, serde_json::json!({ "accepting": true, "quota_bytes": 1u64 << 40 }), crate::node::types::now_ms());
+    let route = || blob_send::send_route(&blob_send::route_facts(&w.store, &me, d, &me, true, 40 << 20, None)).own;
+    let asks = || raw.requests.lock().unwrap().iter().filter(|l| l.contains("/status")).count();
+    set_status_client(Some(c.clone()));
+
+    c.status(&target).await.expect("premise: it answers");
+    room();
+    assert!(route().is_ok(), "{:?}", route());
+    mute.store(usize::MAX, Ordering::SeqCst);
+    refresh_target(&target, REFRESH_AT_END_MS, SILENT_ASKS).await;
+    assert_eq!(asks(), 1, "a young status of a node that missed nothing is not asked again");
+
+    assert!(c.status(&target).await.is_err(), "premise: one ask got no answer");
+    assert!(!silent(&target) && route().is_ok(), "one alone may be a slow answer");
+    // The file is picked: asked again, once.
+    refresh_target(&target, blob_send::STATUS_FRESH_MS, 1).await;
+    assert_eq!(asks(), 3);
+    assert!(silent(&target));
+    assert_eq!(route(), Err(OwnWhy::NodeDown), "sent to a node just found silent");
+    assert!(blob_send::unanswered(&w.store, &me, d, &route()), "a send already sealed waits for it");
+
+    mute.store(0, Ordering::SeqCst);
+    refresh_target(&target, REFRESH_AT_END_MS, SILENT_ASKS).await;
+    room();
+    assert!(!silent(&target) && route().is_ok(), "back, whatever it missed before");
+
+    // At the end of a pass its one slow answer is followed by a good one.
+    note_status_for_test(&target, serde_json::json!({}), crate::node::types::now_ms() - REFRESH_AT_END_MS - 1);
+    mute.store(1, Ordering::SeqCst);
+    refresh_target(&target, REFRESH_AT_END_MS, SILENT_ASKS).await;
+    room();
+    assert!(route().is_ok(), "one slow answer held a send back");
+    note_status_for_test(&target, serde_json::json!({}), crate::node::types::now_ms() - REFRESH_AT_END_MS - 1);
+    mute.store(usize::MAX, Ordering::SeqCst);
+    refresh_target(&target, REFRESH_AT_END_MS, SILENT_ASKS).await;
+    room();
+    assert_eq!(route(), Err(OwnWhy::NodeDown), "it does not answer at the end of the pass");
+
+    note_worked(&target);
+    assert!(route().is_ok(), "premise");
+    note_refused(&target);
+    assert_eq!(route(), Err(OwnWhy::NodeDown), "it turned us away after that status");
+    assert!(!blob_send::unanswered(&w.store, &me, d, &route()), "which is an answer: nothing waits for it");
+    set_status_client(None);
+}
+
+/// An ask the judge gives up on counts as unanswered, though the client itself waits longer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn e16late_an_ask_cut_short_is_an_unanswered_one() {
+    let _g = crate::node::node_offer::tests::guard();
+    let (t, lookup, mute) = (tls(), Arc::new(MapLookup::default()), Arc::new(AtomicUsize::new(usize::MAX)));
+    let c = client(&t, &lookup, Timeouts { small: Duration::from_secs(60), idle: Duration::from_secs(60), ..quick() });
+    let s = seal(10, 72);
+    let (_raw, target) = mutable(&t, &s, 0x42, &mute).await;
+    crate::node::large_send::set_status_client(Some(c));
+    crate::node::large_send::refresh_target(&target, 60_000, 1).await;
+    crate::node::large_send::set_status_client(None);
+    assert_eq!(health(&target).map(|h| (h.answers, h.unanswered)), Some((false, 1)));
+}
+
+/// A refusal or a changed key is no silence, and a proxy's word that the node is down is one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e16late_a_refusal_is_no_silence_and_a_dead_proxy_backend_is() {
+    let t = tls();
+    let lookup = Arc::new(MapLookup::default());
+    let c = client(&t, &lookup, quick());
+    let key = SigningKey::from_bytes(&[0x43; 32]);
+    let says = Arc::new(Mutex::new("502 Bad Gateway"));
+    let s2 = says.clone();
+    let raw = raw_server(&t, Some(Arc::new(move |_: &str| Raw::Answer(http(*s2.lock().unwrap(), &[], b"{}"))))).await;
+    let target = evil_target(&key, raw.port);
+    for _ in 0..SILENT_ASKS {
+        assert!(!silent(&target));
+        let _ = c.status(&target).await;
+    }
+    assert!(silent(&target), "the proxy answers for a node that does not");
+    *says.lock().unwrap() = "403 Forbidden";
+    let _ = c.status(&target).await;
+    assert!(!silent(&target) && turned_away(&target));
+}
+
+/// P2-3: a node that takes an upload or serves a right byte is working, whatever an ask before
+/// made of it; a wrong byte or a refused write says nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e16late_what_the_node_does_for_us_ends_a_failed_reading() {
+    let (t, lookup, mute) = (tls(), Arc::new(MapLookup::default()), Arc::new(AtomicUsize::new(0)));
+    let c = client(&t, &lookup, quick());
+    let me = Ident::new(87, 1);
+    let w = writer(&me, 0);
+    let s = seal(2 * CHUNK_PLAIN + 9, 73);
+    let (_raw, target) = mutable(&t, &s, 0x44, &mute).await;
+    c.status(&target).await.expect("its clock is known from here on");
+    let fail = async || {
+        mute.store(1, Ordering::SeqCst);
+        assert!(c.status(&target).await.is_err());
+        assert_eq!(health(&target).map(|h| (h.answers, h.reachable, h.unanswered)), Some((false, false, 1)), "premise");
+    };
+    let works = || health(&target).map(|h| (h.answers, h.accepting, h.reachable, h.unanswered)) == Some((true, true, true, 0));
+
+    fail().await;
+    let before = health(&target).unwrap().worked_ms;
+    c.put_single_observed(&target, &w, &s.index, src(&s), Arc::new(NoObserver)).await.expect("the upload lands");
+    assert!(works(), "it took an upload and still reads as not answering: {:?}", health(&target));
+    assert!(health(&target).unwrap().worked_ms >= before);
+    fail().await;
+    let opener = c.open(&target, &s.m).await.expect("the index lands");
+    assert!(works(), "the card reads the node's state as the download starts: {:?}", health(&target));
+    fail().await;
+    let mut got = Vec::new();
+    c.read_span(&target, &s.m, &opener, 0, s.m.size, &mut |b| { got.extend_from_slice(b); Ok(()) }).await.expect("the bytes land");
+    assert!(got == s.plain && works());
+
+    fail().await;
+    let bad = raw_server(&t, Some(evil(SigningKey::from_bytes(&[0x45; 32]), &s, Evil::Tamper(0)))).await;
+    let liar = evil_target(&SigningKey::from_bytes(&[0x45; 32]), bad.port);
+    let read = c.read_span(&liar, &s.m, &opener, 0, s.m.size, &mut |_| Ok(())).await;
+    assert!(read.is_err());
+    let after = health(&liar).unwrap().worked_ms;
+    let _ = c.read_span(&liar, &s.m, &opener, 0, s.m.size, &mut |_| Ok(())).await;
+    assert_eq!(health(&liar).unwrap().worked_ms, after, "a wrong byte is no work");
+}
+
+/// A node that goes silent between its status and the look at what it holds has not lost
+/// anything: "holds nothing" would outlive its return, since no upload clears that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e16late_a_probe_cut_short_never_says_the_node_lost_files() {
+    let t = tls();
+    let lookup = Arc::new(MapLookup::default());
+    let c = client(&t, &lookup, quick());
+    let s = seal(10, 74);
+    let key = SigningKey::from_bytes(&[0x46; 32]);
+    let head = Arc::new(Mutex::new(None::<&str>));
+    let (base, h2) = (evil(key.clone(), &s, Evil::Honest), head.clone());
+    let raw = raw_server(&t, Some(Arc::new(move |line: &str| match (line.starts_with("HEAD "), *h2.lock().unwrap()) {
+        (true, Some(status)) => Raw::Answer(http(status, &[], b"")),
+        (true, None) => Raw::Stall(Vec::new()),
+        _ => base(line),
+    })))
+    .await;
+    let target = evil_target(&key, raw.port);
+    let expect = [(s.m.id, s.ct.len() as u64)];
+    let look = c.probe_health(&target, &expect).await;
+    assert_eq!((look.answers, look.holds), (false, None), "it went silent");
+    *head.lock().unwrap() = Some("503 Service Unavailable");
+    assert_eq!(c.probe_health(&target, &expect).await.holds, None);
+    *head.lock().unwrap() = Some("404 Not Found");
+    let look = c.probe_health(&target, &expect).await;
+    assert_eq!((look.answers, look.holds), (true, Some(false)), "it says it has not got it");
+}
+
+/// One refusal (a proxy's 404 while the node restarts behind it), then the node is fine again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn e16late_a_refused_status_is_asked_again_when_a_file_is_picked() {
+    use crate::node::blob_send;
+    use crate::node::large_send::{refresh_target, set_status_client};
+    use crate::node::node_offer::{sign_own, ingest_own, tests as off, Ingested, OwnBody};
+    let _g = off::guard();
+    let (t, lookup) = (tls(), Arc::new(MapLookup::default()));
+    let c = client(&t, &lookup, quick());
+    let s = seal(10, 75);
+    let key = SigningKey::from_bytes(&[0x47; 32]);
+    let down = Arc::new(AtomicUsize::new(0));
+    let (base, d2) = (evil(key.clone(), &s, Evil::Honest), down.clone());
+    let handler: Handler = Arc::new(move |line: &str| {
+        if d2.load(Ordering::SeqCst) > 0 { Raw::Answer(http("404 Not Found", &[], b"404 page not found")) } else { base(line) }
+    });
+    let raw = raw_server(&t, Some(handler)).await;
+    let target = evil_target(&key, raw.port);
+    let w = off::world(Ident::new(12, 1), &[]);
+    let (me, d, at) = (w.me.master(), "12D3KooWe16lateRefused", off::now());
+    let own = sign_own(&w.me.d[0], &me, OwnBody::Node { endpoint: target.addr.endpoint.clone(), key: target.addr.key.clone(), removed: false }, at);
+    assert!(matches!(ingest_own(&w.store, &me, &w.me.dev(0), &own, at), Ingested::Stored { .. }));
+    blob_send::note_relay_floor(d, Some(blob_send::V4_FLOOR));
+    let room = || note_status_for_test(&target, serde_json::json!({ "accepting": true, "quota_bytes": 1u64 << 40 }), crate::node::types::now_ms());
+    let route = || blob_send::send_route(&blob_send::route_facts(&w.store, &me, d, &me, true, 40 << 20, None)).own;
+    let asks = || raw.requests.lock().unwrap().iter().filter(|l| l.contains("/status")).count();
+    set_status_client(Some(c.clone()));
+    c.status(&target).await.expect("premise");
+    room();
+    assert!(route().is_ok(), "premise");
+    down.store(1, Ordering::SeqCst);
+    assert!(c.status(&target).await.is_err(), "premise: one refusal");
+    down.store(0, Ordering::SeqCst);
+    let before = asks();
+    refresh_target(&target, blob_send::STATUS_FRESH_MS, 1).await;
+    room();
+    let route_picked = route();
+    // Refused every time it is asked, it stays refused, and nothing asks for ever.
+    down.store(1, Ordering::SeqCst);
+    note_refused(&target);
+    let again = asks();
+    refresh_target(&target, blob_send::STATUS_FRESH_MS, SILENT_ASKS).await;
+    set_status_client(None);
+    assert_eq!(again - before, 1, "the node works, nobody asked it");
+    assert!(route_picked.is_ok(), "{route_picked:?}");
+    assert_eq!(asks() - again, SILENT_ASKS as usize);
+    assert!(route().is_err() && turned_away(&target));
+}

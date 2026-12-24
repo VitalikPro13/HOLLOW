@@ -278,11 +278,11 @@ fn link_of(s: &crate::storage::MessageStore, me: &str, friend: &str) -> NodeLink
         .and_then(|r| no::current_choice(r).map(|c| c.accept && r.local_decline_at == 0));
     let their_node = inn.as_ref().and_then(|r| r.offer()).and_then(|o| o.node);
     // Read from the RAM book the downloads fill; nothing here contacts their node.
-    let we_reach_theirs = their_node
+    let theirs = their_node
         .clone()
         .filter(|_| we_accepted == Some(true))
-        .and_then(|addr| node::hbp_client::health(&node::hbp_client::NodeTarget { addr, own: false }))
-        .map(|h| h.reachable);
+        .and_then(|addr| node::hbp_client::health(&node::hbp_client::NodeTarget { addr, own: false }));
+    let we_reach_theirs = theirs.as_ref().map(|h| h.reachable);
     let their_node_home = we_reach_theirs == Some(false)
         && their_node.as_ref().is_some_and(|n| node::hbp_client::resolves_home(&n.endpoint) == Some(true));
     NodeLinkFfi {
@@ -290,7 +290,7 @@ fn link_of(s: &crate::storage::MessageStore, me: &str, friend: &str) -> NodeLink
         they_accepted,
         they_offer,
         we_accepted,
-        their_owner_ok: no::link_health(friend, "owner", their_node.as_ref()),
+        their_owner_ok: no::link_health_since(friend, "owner", their_node.as_ref(), theirs.as_ref().map_or(0, |h| h.worked_ms)),
         their_friend_ok: no::link_health(friend, "friend", our_node.as_ref()),
         our_node_ok: own_node_ok(s, me),
         we_reach_theirs,
@@ -392,12 +392,9 @@ pub fn storage_node_send_routes(peer_id: String, files: Vec<SendRouteAsk>) -> Re
     let node = with_store(|s| Ok(no::own_node(s, &me)))?;
     if let Some(addr) = node {
         let target = node::hbp_client::NodeTarget { addr, own: true };
-        if node::hbp_client::fresh_status_body(&target, node::blob_send::STATUS_FRESH_MS).is_none() {
-            let client = node::hbp_client::shared();
-            get_runtime().block_on(async move {
-                let _ = tokio::time::timeout(std::time::Duration::from_secs(5), client.status(&target)).await;
-            });
-        }
+        // A node that missed its last ask is asked once more here, so one known to be down
+        // refuses a large file as it is picked, not minutes into its send.
+        get_runtime().block_on(node::large_send::refresh_target(&target, node::blob_send::STATUS_FRESH_MS, 1));
     }
     let peer = node::resolver::resolve(&peer_id);
     // Large passes already running hold what they still have to write.

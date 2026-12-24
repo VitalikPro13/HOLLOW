@@ -1727,3 +1727,38 @@ async fn s9_a_restarted_node_announces_the_answer_its_last_run_owed() {
     let got = tokio::time::timeout(std::time::Duration::from_millis(HEALTH_NOTICE_MS as u64 + 1), rx.recv()).await;
     assert!(matches!(got, Ok(Some(NetworkEvent::NodeLinkChanged { .. }))), "and a change after the start");
 }
+
+// e16-late
+
+/// P2-3: the owner's word that their node is down stands until it worked for us since; a word
+/// found after that stands again.
+#[test]
+fn e16late_a_download_that_worked_outlives_an_older_no() {
+    let _g = guard();
+    let f = Ident::new(17, 1);
+    let w = world(Ident::new(37, 1), &[&f]);
+    let (t, me, m) = (now(), w.me.master(), f.master());
+    both_offer(&w, &f, t);
+    let since = |worked: i64| link_health_since(&m, "owner", Some(&addr(2)), worked);
+    assert_eq!(since(0), None, "nothing heard");
+    assert!(take_health(&w.store, &me, &f.dev(0), &note(2, "owner", false), t).is_some());
+    assert_eq!((since(0), since(t - 1), since(t)), (Some(false), Some(false), Some(false)), "it worked before that");
+    assert_eq!(since(t + 1), None, "it works for us now");
+    take_health(&w.store, &me, &f.dev(0), &note(2, "owner", false), t + 5);
+    assert_eq!(since(t + 1), Some(false), "down again, found after");
+    assert!(take_health(&w.store, &me, &f.dev(0), &note(2, "owner", true), t + 6).is_some());
+    assert_eq!(since(t + 9), Some(true), "their yes needs no word of ours");
+
+    // As the profile reads it, once we accepted their offer and downloaded from it.
+    let offer = w.store.node_in_get(&m).and_then(|r| r.offer()).expect("their offer");
+    record_own_choice(&w.store, &sign_choice(&w.me.d[0], &me, &m, &offer, true, t + 1));
+    assert!(take_health(&w.store, &me, &f.dev(0), &NodeHealthNote { age_ms: 0, ..note(2, "owner", false) }, t + 7).is_some());
+    let shown = || {
+        let l = crate::api::storage_node::link_for_test(&w.store, &me, &m);
+        (l.their_owner_ok, l.we_reach_theirs)
+    };
+    assert_eq!(shown(), (Some(false), None));
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    crate::node::hbp_client::note_worked(&crate::node::hbp_client::NodeTarget { addr: addr(2), own: false });
+    assert_eq!(shown(), (None, Some(true)));
+}

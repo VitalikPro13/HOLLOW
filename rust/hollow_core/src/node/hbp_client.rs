@@ -378,6 +378,10 @@ pub(crate) struct NodeHealth {
     /// It answered our last /status with a refusal; no answer, or a proxy's word that the
     /// node behind it is down (5xx), is none.
     pub refused: bool,
+    /// The /status asks in a row it left without an answer ([`silent`]).
+    pub unanswered: u32,
+    /// Local ms of the last time it did what was asked of it ([`note_worked`]); 0 = never.
+    pub worked_ms: i64,
     /// Local ms of the last change.
     pub at_ms: i64,
 }
@@ -410,6 +414,50 @@ fn note_health(target: &NodeTarget, f: impl FnOnce(&mut NodeHealth)) {
 /// What this client last saw of `target`.
 pub(crate) fn health(target: &NodeTarget) -> Option<NodeHealth> {
     health_book().lock().ok()?.get(&target.book_key()).map(|(h, _)| h.clone())
+}
+
+/// The asks in a row without an answer that make a node silent. One alone may be a slow
+/// answer, a connection it closed while idle, or this device changing networks.
+pub(crate) const SILENT_ASKS: u32 = 2;
+
+/// Whether `target` is silent: its last [`SILENT_ASKS`] status asks got no answer, however
+/// young the last status is, and nothing it did for us came after them.
+pub(crate) fn silent(target: &NodeTarget) -> bool {
+    health(target).is_some_and(|h| h.unanswered >= SILENT_ASKS)
+}
+
+/// A /status ask `target` did not answer.
+pub(crate) fn note_unanswered(target: &NodeTarget) {
+    note_health(target, |h| {
+        h.answers = false;
+        h.reachable = false;
+        h.refused = false;
+        h.unanswered = h.unanswered.saturating_add(1);
+    });
+}
+
+/// `target` answered a /status ask with a refusal.
+fn note_refused(target: &NodeTarget) {
+    note_health(target, |h| {
+        h.answers = false;
+        h.refused = true;
+        h.unanswered = 0;
+    });
+}
+
+/// `target` did what was asked of it: signed a status, took a write, served a right byte.
+/// Whatever an earlier ask made of it is over.
+pub(crate) fn note_worked(target: &NodeTarget) {
+    note_health(target, |h| {
+        if h.key_changed {
+            return;
+        }
+        h.answers = true;
+        h.reachable = true;
+        h.refused = false;
+        h.unanswered = 0;
+        h.worked_ms = super::types::now_ms();
+    });
 }
 
 /// Whether `target` answered and refused us, or answers for another key: asking again changes
@@ -772,11 +820,7 @@ impl HbpClient {
         let reply = match reply {
             Ok(r) => r,
             Err(e) => {
-                note_health(target, |h| {
-                    h.answers = false;
-                    h.reachable = false;
-                    h.refused = false;
-                });
+                note_unanswered(target);
                 status_failed(&e);
                 return Err(e);
             }
@@ -787,12 +831,8 @@ impl HbpClient {
                 if let Ok(mut b) = status_book().lock() {
                     book_insert(&mut b, target.book_key(), fresh.body.clone(), super::types::now_ms());
                 }
-                note_health(target, |h| {
-                    h.answers = true;
-                    h.reachable = true;
-                    h.refused = false;
-                    h.accepting = accepting;
-                });
+                note_worked(target);
+                note_health(target, |h| h.accepting = accepting);
                 Ok(fresh)
             }
             Err(StatusFault::KeyChanged) => {
@@ -800,19 +840,17 @@ impl HbpClient {
                 Err(HbpError::KeyChanged)
             }
             Err(StatusFault::NotOk(code)) => {
-                note_health(target, |h| {
-                    h.answers = false;
-                    h.refused = code < 500;
-                });
+                if code < 500 {
+                    note_refused(target);
+                } else {
+                    note_unanswered(target);
+                }
                 let e = HbpError::Denied { status: code, code: error_code(&reply.body) };
                 status_failed(&e);
                 Err(e)
             }
             Err(_) => {
-                note_health(target, |h| {
-                    h.answers = false;
-                    h.refused = true;
-                });
+                note_refused(target);
                 status_failed(&HbpError::BadStatus);
                 Err(HbpError::BadStatus)
             }
@@ -875,7 +913,10 @@ impl HbpClient {
             Err(HbpError::BadAnswer(_)) => return Err(HbpError::WrongBytes(BlobError::BadIndexLen)),
             Err(e) => return Err(e),
         };
-        BlobOpener::new(&m.id, &m.key, &m.prefix, m.size, bytes).map_err(HbpError::from_blob)
+        let opener = BlobOpener::new(&m.id, &m.key, &m.prefix, m.size, bytes).map_err(HbpError::from_blob)?;
+        // Before the first chunk: a card reads the node's state as its download starts.
+        note_worked(target);
+        Ok(opener)
     }
 
     /// Reads chunks `from..=span.last` of `span` from one source, each verified against
@@ -954,7 +995,7 @@ impl HbpClient {
                 plain.update(keep);
                 sink(keep).map_err(|e| (i, HbpError::Local(e)))?;
             }
-            note_health(target, |h| h.reachable = true);
+            note_worked(target);
         }
         // Every chunk asked for verified; whatever else the connection carries is dropped
         // unread with it (a declared length past the range was refused above).
@@ -1080,14 +1121,22 @@ impl HbpClient {
     /// Status plus HEAD on up to three blobs it should hold: the verdict S8 shows.
     pub(crate) async fn probe_health(&self, target: &NodeTarget, expect: &[(BlobId, u64)]) -> NodeHealth {
         if self.status(target).await.is_ok() && !expect.is_empty() {
-            let mut holds = true;
+            let mut holds = Some(true);
             for (id, len) in expect.iter().take(3) {
                 match self.head(target, id).await {
                     Ok(Some(l)) if l == *len => {}
-                    _ => holds = false,
+                    // It went silent since its status: that says nothing of what it holds.
+                    Err(HbpError::Unreachable(_)) | Err(HbpError::Denied { status: 500.., .. }) => {
+                        note_unanswered(target);
+                        holds = None;
+                        break;
+                    }
+                    _ => holds = Some(false),
                 }
             }
-            note_health(target, |h| h.holds = Some(holds));
+            if holds.is_some() {
+                note_health(target, |h| h.holds = holds);
+            }
         }
         health(target).unwrap_or(NodeHealth { key_changed: key_changed(target), ..Default::default() })
     }
@@ -1139,6 +1188,9 @@ impl HbpClient {
             if attempt == 0 && status == 401 && error_code(&body) == "time" {
                 storage_nodes::forget_clock(&target.addr);
                 continue;
+            }
+            if (200..300).contains(&status) {
+                note_worked(target);
             }
             return Ok((status, body));
         }

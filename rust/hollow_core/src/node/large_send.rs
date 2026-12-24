@@ -38,7 +38,7 @@ pub(crate) const ERR_SOURCE_CHANGED: &str = "storage_node:source_changed";
 pub(crate) const ERR_TOO_BIG_TO_CLEAN: &str = "storage_node:too_big_to_clean";
 /// The temp the pass writes; the loopback and Clear downloads never touch this shape.
 pub(crate) const TEMP_PREFIX: &str = ".send_";
-/// A stale status is refreshed this long at most before the branch judges.
+/// How long one status ask before a judge waits; a node slower than this left it unanswered.
 const REFRESH_WAIT: Duration = Duration::from_secs(5);
 /// At the end of a pass a status older than this is read again before the last judge.
 pub(crate) const REFRESH_AT_END_MS: i64 = 60_000;
@@ -470,7 +470,8 @@ pub(crate) fn source_len(path: &Path) -> Result<u64, String> {
     super::at_rest::Reader::open(path).map(|r| r.plain_len())
 }
 
-/// Reads our node's status again when the cached one is older than `max_age_ms`.
+/// Reads our node's status again when the cached one is older than `max_age_ms`, or its last
+/// ask got no answer; asked twice before a silence counts ([`refresh_target`]).
 pub(crate) async fn refresh_status(local_master: &str, db_path: &str, db_passphrase: &str, max_age_ms: i64) {
     let (m, p, q) = (local_master.to_owned(), db_path.to_owned(), db_passphrase.to_owned());
     let node = tokio::task::spawn_blocking(move || {
@@ -481,12 +482,29 @@ pub(crate) async fn refresh_status(local_master: &str, db_path: &str, db_passphr
     .ok()
     .flatten();
     let Some(node) = node else { return };
-    let target = super::hbp_client::NodeTarget { addr: node, own: true };
-    if super::hbp_client::fresh_status_body(&target, max_age_ms).is_some() {
+    refresh_target(&super::hbp_client::NodeTarget { addr: node, own: true }, max_age_ms, super::hbp_client::SILENT_ASKS).await;
+}
+
+/// The status of `target` as a judge may use it: read again when it is older than
+/// `max_age_ms` or an ask since got no answer or a refusal (a proxy's, while the node behind it
+/// starts again), at most `asks` times while no status comes and only until the node counts as
+/// silent (`hbp_client::silent`).
+pub(crate) async fn refresh_target(target: &super::hbp_client::NodeTarget, max_age_ms: i64, asks: u32) {
+    use super::hbp_client::{fresh_status_body, health, note_unanswered, silent};
+    let missed = || health(target).is_some_and(|h| h.unanswered > 0 || h.refused);
+    if !missed() && fresh_status_body(target, max_age_ms).is_some() {
         return;
     }
     let client = status_client();
-    let _ = tokio::time::timeout(REFRESH_WAIT, client.status(&target)).await;
+    for _ in 0..asks {
+        // A wait cut short leaves no verdict of its own.
+        if tokio::time::timeout(REFRESH_WAIT, client.status(target)).await.is_err() {
+            note_unanswered(target);
+        }
+        if !missed() || silent(target) {
+            return;
+        }
+    }
 }
 
 #[cfg(not(test))]

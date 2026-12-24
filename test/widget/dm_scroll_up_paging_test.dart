@@ -14,11 +14,13 @@ import 'package:hollow/src/core/models/chat_message.dart';
 import 'package:hollow/src/core/providers/chat_provider.dart';
 import 'package:hollow/src/core/providers/connection_status_provider.dart';
 import 'package:hollow/src/core/providers/dm_older_progress_provider.dart';
+import 'package:hollow/src/core/providers/unread_provider.dart';
 import 'package:hollow/src/rust/api/storage.dart' as storage_api;
 import 'package:hollow/src/rust/api/storage_node.dart' as node_api;
 import 'package:hollow/src/rust/frb_generated.dart';
 import 'package:hollow/src/theme/hollow_theme_data.dart';
 import 'package:hollow/src/ui/chat/chat_pane.dart';
+import 'package:hollow/src/ui/chat/chat_pane_shared.dart';
 import 'package:hollow/src/ui/chat/dm_paging.dart';
 import 'package:hollow/src/ui/chat/older_history_line.dart';
 import 'package:hollow/src/ui/components/hollow_spinner.dart';
@@ -309,6 +311,54 @@ void main() {
       final rows = _rows(c);
       expect(_n(rows.first), -150);
       _expectContiguous(rows);
+    });
+
+    testWidgets('$where: many rows landing below keep the place of a reader',
+        (tester) async {
+      _db.fill(500);
+      final c = await _pump(tester, phone: phone);
+      final chats = c.read(chatProvider.notifier);
+      await tester.drag(_list, const Offset(0, 1500));
+      await _settle(tester);
+      expect(_rows(c).length, 200, reason: 'premise: no page was read');
+      final shown = _onScreen(tester);
+      _db.fill(600);
+      await chats.loadHistory(_peer);
+      await _settle(tester);
+      expect(_n(_rows(c).first), 300);
+      expect(_n(_rows(c).last), 1099);
+      _expectContiguous(_rows(c));
+      expect(_onScreen(tester), shown);
+      c.read(chatProvider.notifier).receiveMessage(
+          _peer, 'm01100', _t0 + 1100 * 1000, 'mid1100', '');
+      _db.fill(1);
+      await _settle(tester);
+      expect(_n(_rows(c).first), 300, reason: 'an arrival took their place');
+      // Back down, a reload keeps the newest page again.
+      await _down(tester, () => _onScreen(tester).contains('m01100'));
+      await chats.loadHistory(_peer);
+      await _settle(tester);
+      expect(_rows(c).length, 200);
+      _expectContiguous(_rows(c));
+      expect(_onScreen(tester), contains('m01100'));
+    });
+
+    testWidgets('$where: the pill counts only what lies below', (tester) async {
+      _db.fill(500);
+      final c = await _pump(tester, phone: phone);
+      final unread = c.read(unreadProvider.notifier);
+      await tester.drag(_list, const Offset(0, 1500));
+      await _settle(tester);
+      unread.onDmMessage(_peer, 'late', false, above: true);
+      await _settle(tester);
+      expect(c.read(unreadProvider).dmUnreadCount(_peer), 1);
+      expect(find.byType(UnreadJumpPill), findsNothing,
+          reason: 'it leads down, away from the late one');
+      c.read(chatProvider.notifier).receiveMessage(
+          _peer, 'live', _t0 + 10000 * 1000, 'mid-live', '');
+      unread.onDmMessage(_peer, 'mid-live', false);
+      await _settle(tester);
+      expect(find.text('1 new message'), findsOneWidget);
     });
 
     testWidgets('$where: the header says older messages are loading, then not',

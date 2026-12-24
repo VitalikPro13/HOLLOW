@@ -21,6 +21,7 @@ import 'package:hollow/src/core/providers/connection_status_provider.dart';
 import 'package:hollow/src/core/providers/device_link_provider.dart';
 import 'package:hollow/src/core/providers/server_provider.dart';
 import 'package:hollow/src/core/providers/sync_progress_provider.dart';
+import 'package:hollow/src/core/providers/unread_provider.dart';
 import 'package:hollow/src/rust/api/crdt.dart' as crdt_api;
 import 'package:hollow/src/rust/api/storage.dart' as storage_api;
 import 'package:hollow/src/rust/frb_generated.dart';
@@ -476,6 +477,30 @@ void main() {
       }
     });
 
+    testWidgets('$where: the pill counts only what lies below', (tester) async {
+      _db.fill(3000);
+      final c = await _pump(tester, phone: phone);
+      final chats = c.read(channelChatProvider.notifier);
+      final unread = c.read(unreadProvider.notifier);
+      await tester.drag(_list, const Offset(0, 1500));
+      await _settle(tester);
+      unread.onChannelMessage(kServerId1, kChannelId1, 'late', false,
+          above: true);
+      await _settle(tester);
+      expect(find.byType(UnreadJumpPill), findsNothing,
+          reason: 'it leads down, away from the late one');
+      chats.receiveMessage(kServerId1, kChannelId1, 'peer1', 'live',
+          _t0 + 9000 * 1000, 'live', '');
+      unread.onChannelMessage(kServerId1, kChannelId1, 'live', false);
+      await _settle(tester);
+      expect(find.text('1 new message'), findsOneWidget);
+      // Far back the newest rows are let go: all that came lies below.
+      final rows = _rows(c).length;
+      chats.trim(kServerId1, kChannelId1, 0, rows - 1);
+      await _settle(tester);
+      expect(find.text('2 new messages'), findsOneWidget);
+    });
+
     testWidgets('$where: 250 arrivals while reading far back each show once',
         (tester) async {
       _db.fill(3000);
@@ -861,7 +886,8 @@ void main() {
         (tester) async {
       _db.fill(3000);
       final c = await _pump(tester, phone: phone);
-      // Arrives at the live end, but its time puts it among older rows.
+      // Arrives at the live end, but its time puts it among the first rows loaded,
+      // which the window still holds once the trim lets the newest go.
       const late = storage_api.StoredChannelMessage(
         id: 30000,
         serverId: kServerId1,
@@ -869,10 +895,10 @@ void main() {
         senderId: 'peer1',
         text: 'late',
         isMine: false,
-        timestamp: _t0 + 2300 * 1000 + 500,
+        timestamp: _t0 + 2805 * 1000 + 500,
         messageId: 'late',
       );
-      _db.rows.insert(2301, late);
+      _db.rows.insert(2806, late);
       c.read(channelChatProvider.notifier).receiveMessage(kServerId1, kChannelId1,
           late.senderId, late.text, late.timestamp, 'late', '');
       await _settle(tester);
@@ -1039,12 +1065,12 @@ void main() {
         '${r.text} again', r.timestamp + 5, r.messageId!, '');
     await tester.pump();
     expect(_rows(c).length, 200);
-    // A late copy of an older post lands live, then its page comes from the DB.
+    // A late copy of a post older than every row loaded: only its page adds it.
     final old = _db.rows[10];
     chats.receiveMessage(kServerId1, kChannelId1, old.senderId, old.text,
         old.timestamp, old.messageId!, '');
     await tester.pump();
-    expect(_rows(c).length, 201);
+    expect(_rows(c).length, 200);
     await chats.loadOlder(kServerId1, kChannelId1);
     await tester.pump();
     expect(_rows(c).length, 250);

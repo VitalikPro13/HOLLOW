@@ -1863,7 +1863,10 @@ class _ChatPaneState extends ConsumerState<ChatPane>
       right: 0,
       child: Center(
         child: UnreadJumpFade(
-          count: _showScrollPill ? unreadCount : 0,
+          count: _showScrollPill
+              ? unreadBelow(unreadCount,
+                  rows: allMessages.length, frozen: _frozenLen)
+              : 0,
           onTap: () {
             _scrollToBottom();
             // The display list may be frozen, so mark seen against the TRUE
