@@ -21256,6 +21256,28 @@ async fn forwarder_room_and_signal_round_trip() {
         serde_json::from_str(&err_payload.expect("payload")).expect("valid json");
     assert_eq!(v["code"], serde_json::json!("over_budget"));
 
+    // A forwards shares for others too: the answer to an ingest is still its own app's,
+    // or its own share through that forwarder never starts.
+    a.cmd_tx.send(NodeCommand::SetPeerForwardingEnabled { enabled: true }).await.unwrap();
+    a.cmd_tx
+        .send(NodeCommand::SetForwarderExpectation { origin_peer: f_id.clone(), kind: "screen".into(), active: true })
+        .await
+        .unwrap();
+    f.cmd_tx
+        .send(NodeCommand::ForwarderSendSignal {
+            forwarder_peer_id: a_id.clone(),
+            signal_type: "fwd_ingest_answer".to_string(),
+            payload: serde_json::json!({"origin": origin, "sdp": "v=0 fwd answer"}).to_string(),
+        })
+        .await
+        .unwrap();
+    let answered = wait_event(&mut a, std::time::Duration::from_secs(6), |ev| {
+        matches!(ev, NetworkEvent::ForwarderSignal { signal_type, payload, .. }
+            if signal_type == "fwd_ingest_answer" && payload.contains("v=0 fwd answer"))
+    })
+    .await;
+    assert!(answered, "our own ingest's answer must reach our app");
+
     drop(a);
     drop(f);
 }
@@ -82193,8 +82215,6 @@ fn t7ip_our_forwarder_judges_every_leg_before_serving() {
         client.contains("let envelope = super::ice_privacy::fwd_envelope_for(envelope, &forwarder_peer_id);"),
         "the client strips its SDP toward the relay's forwarder"
     );
-    let embedded = include_str!("embedded_forwarder.rs").replace("\r\n", "\n");
-    assert!(embedded.contains("super::ice_privacy::strip_fwd_envelope(\n                            MessageEnvelope::FwdIngestOffer"), "a feed strips too");
 }
 
 // t7-dmlane HOL-SEC-237: a DM call addressed by MASTER is judged as the device in the call.
@@ -91644,7 +91664,7 @@ async fn rwa_a_screen_watch_carries_one_refused_forwarder_and_no_relay_list() {
         .collect();
     let known = [
         "want", "viewer_width", "viewer_height", "route", "fwd_capable",
-        "relay_private", "fwd_simulcast", "fwd_feed", "refused",
+        "relay_private", "fwd_simulcast", "refused",
     ];
 
     // An older viewer's list and any other key it adds stay on its device's side
@@ -93551,5 +93571,74 @@ async fn seatlag_a_seat_is_told_late_after_a_quiet_time_off_screen() {
     assert!(wait_until(20, async || b.sees_in_room(&sid, &c.device_id).await).await, "B sees C in the room");
     super::resolver::unblind_for_test(&b.device_id, &c.device_id);
     assert!(wait_until(15, async || seatlag_told(&b, &c, &cid).await > 0).await, "B can place C and never says its seat");
+    drop((o, b, c));
+}
+
+// m1-third-viewer
+
+/// HOL-SEC-322: what a 0.15.2 viewer reports of a feed reaches no app of ours, over
+/// Olm or MLS. The watch behind it on the same lane shows the report was read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn thirdv_an_older_viewers_feed_report_reaches_no_app() {
+    use super::types::{MessageEnvelope, StreamOrigin};
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (mut o, mut b, c, sid, cid) = seatlag_world(&relay, [(31, 32), (33, 34), (35, 36)]).await;
+    expect_mls_group(&[&o, &b], &sid, 20).await;
+    seatlag_sit(&b, &sid, &cid).await;
+    assert!(seat_seen(&mut o, &cid, &b.device_id, 15).await, "O sees B's seat");
+    seatlag_sit(&o, &sid, &cid).await;
+    assert!(seat_seen(&mut b, &cid, &o.device_id, 15).await, "B sees O's seat");
+    drain_events(&mut o);
+
+    let report = || MessageEnvelope::VoiceChannelScreenFeedState {
+        sid: sid.clone(),
+        cid: cid.clone(),
+        origin: Box::new(StreamOrigin { peer: o.device_id.clone(), kind: "screen".into(), stream: "abcd1234".into() }),
+        forwarder: c.device_id.clone(),
+        up: true,
+        target: None,
+    };
+    let watch = || MessageEnvelope::VoiceChannelScreenWatch {
+        sid: sid.clone(),
+        cid: cid.clone(),
+        want: true,
+        viewer_width: 1920,
+        viewer_height: 1080,
+        route: "direct".into(),
+        fwd_capable: false,
+        relay_private: false,
+        fwd_simulcast: false,
+        refused: String::new(),
+        target: None,
+    };
+    let sent = [report(), watch()];
+    for olm in [true, false] {
+        for envelope in sent.clone() {
+            b.cmd_tx
+                .send(NodeCommand::TestEnvelope {
+                    olm_device: olm.then(|| o.device_id.clone()),
+                    mls_server: (!olm).then(|| sid.clone()),
+                    envelope: Box::new(envelope),
+                })
+                .await
+                .unwrap();
+        }
+        let mut heard = Vec::new();
+        let through = wait_event(&mut o, std::time::Duration::from_secs(10), |ev| {
+            if let NetworkEvent::VoiceChannelSignal { peer_id, signal_type, .. } = ev
+                && *peer_id == b.device_id
+            {
+                heard.push(signal_type.clone());
+            }
+            heard.last().is_some_and(|t| t == "screen_watch")
+        })
+        .await;
+        assert!(through, "the watch came through (olm: {olm}), heard {heard:?}");
+        assert_eq!(heard, ["screen_watch"], "a feed report reached the app (olm: {olm})");
+    }
     drop((o, b, c));
 }

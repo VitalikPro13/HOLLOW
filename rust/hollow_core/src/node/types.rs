@@ -1475,17 +1475,7 @@ pub(crate) enum NodeCommand {
     /// INTERNAL (embedded engine to swarm): a plaintext engine reply to Olm-encrypt
     /// and send through our own `fwd:{device_id}` room, or, when `to_peer` is
     /// ourselves, to short-circuit back as a `ForwarderSignal` event.
-    EmbeddedForwarderOut { to_peer: String, envelope_json: String, via_target_room: bool },
-    /// Feeder election: start or stop feeding another forwarder with a stream our
-    /// embedded engine already forwards. Driven by the stream OWNER over
-    /// `vc_screen_assign{feed_target}`.
-    SetForwarderFeed {
-        origin_peer: String,
-        kind: String,
-        stream: String,
-        target_forwarder: String,
-        active: bool,
-    },
+    EmbeddedForwarderOut { to_peer: String, envelope_json: String },
     // -- Conference commands (node/conference.rs) --
     /// `code_key` is the room's stored `conference::derive_code_key` hex, `nonce` the
     /// founding nonce its id hashes from.
@@ -1805,7 +1795,6 @@ impl NodeCommand {
             Self::SetPeerForwardingEnabled { .. } => "SetPeerForwardingEnabled",
             Self::SetForwarderExpectation { .. } => "SetForwarderExpectation",
             Self::EmbeddedForwarderOut { .. } => "EmbeddedForwarderOut",
-            Self::SetForwarderFeed { .. } => "SetForwarderFeed",
             Self::ConferenceStart { .. } => "ConferenceStart",
             Self::ConferenceEnd { .. } => "ConferenceEnd",
             Self::ConferenceRequestJoin { .. } => "ConferenceRequestJoin",
@@ -4335,12 +4324,6 @@ pub(crate) enum MessageEnvelope {
         /// one egress stream. Absent (old client) = false = single-layer ingest.
         #[serde(default)]
         fwd_simulcast: bool,
-        /// This watcher's embedded engine can also FEED another forwarder, re-emitting
-        /// the stream it already receives into a second forwarder's ingest so the
-        /// sharer uploads one copy instead of two. The sharer only sends `feed_target`
-        /// to a branch head that advertised this. Absent (old client) = false.
-        #[serde(default)]
-        fwd_feed: bool,
         /// The ONE peer forwarder of an assignment this viewer refuses (HOL-SEC-237),
         /// sent with `route` "direct_failed" so an older sharer still walks its
         /// ladder. It names no reason and no other member: the viewer's list of
@@ -4363,29 +4346,25 @@ pub(crate) enum MessageEnvelope {
         origin: Box<StreamOrigin>,
         #[serde(default)]
         forwarder: String,
-        /// Feeder election (owner to branch head): "also feed your copy of my stream
-        /// into forwarder `feed_target`". Empty or absent = stop feeding, or never
-        /// asked. It rides the assign because that carries the same
-        /// originator-authenticated trust (`inbound_origin_ok`): only the stream's
-        /// originator may direct where its own stream goes.
+        /// Read, never sent: a sharer up to 0.15.2 asks a branch head to feed its copy
+        /// into this other forwarder (empty = stop). Nobody feeds since 0.15.3
+        /// (HOL-SEC-322); our app answers such an ask with a feed state "down".
         #[serde(default, skip_serializing_if = "String::is_empty")]
         feed_target: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target: Option<String>,
     },
 
-    /// Targeted: feeder → sharer, the state of a delegated feed leg.
-    ///
-    /// The sharer keeps supplying the far forwarder's ingest itself until
-    /// `up: true` arrives, so the handover is MAKE-BEFORE-BREAK; `up: false` (the
-    /// leg died, or the far forwarder refused) makes it resume immediately.
+    /// Targeted: the answer to a `feed_target` from a sharer up to 0.15.2, always
+    /// `up: false`: that sharer then goes on supplying the forwarder itself. An older
+    /// viewer's own report is dropped on receipt.
     #[serde(rename = "vc_screen_feed_state")]
     VoiceChannelScreenFeedState {
         sid: String,
         cid: String,
         #[serde(default)]
         origin: Box<StreamOrigin>,
-        /// The forwarder being fed.
+        /// The forwarder we were asked to feed.
         #[serde(default)]
         forwarder: String,
         #[serde(default)]
@@ -4503,7 +4482,8 @@ pub(crate) enum MessageEnvelope {
         low_viewers: Vec<String>,
         /// Feeder election: the ONE peer the owner delegates to supply this stream's
         /// ingest in its place, so the originator uploads one copy instead of two.
-        /// Empty or absent = nobody, exactly the pre-feeder owner-only rule.
+        /// Empty or absent = nobody, exactly the pre-feeder owner-only rule. Read for
+        /// sharers up to 0.15.2; ours names nobody since 0.15.3 (HOL-SEC-322).
         ///
         /// SECURITY: only the owner can name a feeder (this register is
         /// Olm-authenticated and `admit_register` pins origin == sender), and the grant
@@ -6118,7 +6098,7 @@ mod screen_assign_route_tests {
             sid: "s".into(), cid: "c".into(), want: true,
             viewer_width: 2560, viewer_height: 1440,
             route: "relay".into(), fwd_capable: false, relay_private: false,
-            fwd_simulcast: false, fwd_feed: false, refused: String::new(),
+            fwd_simulcast: false, refused: String::new(),
             target: None,
         };
         let json = serde_json::to_string(&env).unwrap();
@@ -6139,18 +6119,17 @@ mod screen_assign_route_tests {
             sid: "s".into(), cid: "c".into(), want: true,
             viewer_width: 1920, viewer_height: 1080,
             route: "direct".into(), fwd_capable: true, relay_private: true,
-            fwd_simulcast: true, fwd_feed: true, refused: String::new(),
+            fwd_simulcast: true, refused: String::new(),
             target: None,
         };
         let json = serde_json::to_string(&env).unwrap();
         match serde_json::from_str::<MessageEnvelope>(&json).unwrap() {
             MessageEnvelope::VoiceChannelScreenWatch {
-                fwd_capable, relay_private, fwd_simulcast, fwd_feed, route, ..
+                fwd_capable, relay_private, fwd_simulcast, route, ..
             } => {
                 assert!(fwd_capable);
                 assert!(relay_private);
                 assert!(fwd_simulcast);
-                assert!(fwd_feed);
                 assert_eq!(route, "direct");
             }
             other => panic!("unexpected variant: {other:?}"),
@@ -6158,12 +6137,11 @@ mod screen_assign_route_tests {
         let old = r#"{"t":"vc_screen_watch","sid":"s","cid":"c","want":true,"viewer_width":1920,"viewer_height":1080,"source_quality":false,"route":"direct"}"#;
         match serde_json::from_str::<MessageEnvelope>(old).unwrap() {
             MessageEnvelope::VoiceChannelScreenWatch {
-                fwd_capable, relay_private, fwd_simulcast, fwd_feed, ..
+                fwd_capable, relay_private, fwd_simulcast, ..
             } => {
                 assert!(!fwd_capable, "absent fwd_capable must default to false");
                 assert!(!relay_private, "absent relay_private must default to false");
                 assert!(!fwd_simulcast, "absent fwd_simulcast must default to false");
-                assert!(!fwd_feed, "absent fwd_feed must default to false");
             }
             other => panic!("unexpected variant: {other:?}"),
         }
@@ -6269,9 +6247,24 @@ mod screen_assign_route_tests {
         }
     }
 
-    /// Feeder election: the delegation rides the assign, and the feeder's
-    /// answer rides its own tag. Both additive — old clients drop what they
-    /// don't know and simply never feed.
+    /// HOL-SEC-322: a 0.15.2 viewer still says `fwd_feed` in its watch. The watch reads
+    /// as before and carries nothing of it on.
+    #[test]
+    fn a_0152_watch_reads_and_its_offer_to_feed_is_gone() {
+        let wire = r#"{"t":"vc_screen_watch","sid":"s","cid":"c","want":true,"viewer_width":1920,"viewer_height":1080,"route":"direct","fwd_capable":true,"relay_private":false,"fwd_simulcast":true,"fwd_feed":true}"#;
+        let env = serde_json::from_str::<MessageEnvelope>(wire).unwrap();
+        match &env {
+            MessageEnvelope::VoiceChannelScreenWatch { want, route, fwd_capable, fwd_simulcast, .. } => {
+                assert!(*want && *fwd_capable && *fwd_simulcast);
+                assert_eq!(route, "direct");
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+        assert!(!serde_json::to_string(&env).unwrap().contains("feed"));
+    }
+
+    /// What a 0.15.2 sharer asks of a branch head, and the answer it reads: the ask
+    /// rides the assign, the answer its own tag.
     #[test]
     fn feed_delegation_and_state_round_trip() {
         let env = MessageEnvelope::VoiceChannelScreenAssign {
@@ -6322,7 +6315,7 @@ mod screen_assign_route_tests {
             r#"{"t":"vc_screen_feed_state","sid":"s","cid":"c","origin":{"peer":"p"}}"#,
         ).unwrap() {
             MessageEnvelope::VoiceChannelScreenFeedState { up, forwarder, .. } => {
-                assert!(!up, "absent up must default to down (owner keeps feeding)");
+                assert!(!up, "absent up must default to down (the owner goes on supplying)");
                 assert_eq!(forwarder, "");
             }
             other => panic!("unexpected variant: {other:?}"),

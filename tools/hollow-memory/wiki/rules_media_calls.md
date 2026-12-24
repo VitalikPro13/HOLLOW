@@ -327,13 +327,39 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   reads in clear. The builder takes the slot over (`rebindSender(fresh: true)`) only while
   its leg still holds the slot (a stale build must never unseal the newer leg), and
   refuses the leg when a sender stays unsealed. The takeover assumes no OTHER live leg
-  uses the name: a direct leg is `screen:<peer>`, our ingest to a forwarder is
-  `ingest:<fwd>` (`ingestCryptorName`, ingest sites pass `ingest: true` and drop via
-  `_dropIngestSenders`), because a viewer promoted to peer forwarder holds its direct leg
-  AND the new ingest until the self-assign closes the direct one; under one name the
-  ingest build stripped the live direct leg (frozen view, then a re-watch of the branch).
+  uses the name: a direct leg is `screen:<peer>`, and EACH ingest leg has a name of its own,
+  `ingest:<fwd>/<n>` (`_ingestName`), because a viewer promoted to peer forwarder holds its
+  direct leg AND the new ingest until the self-assign closes the direct one (under one name
+  the ingest build stripped the live direct leg), and because an ingest that ends can still be
+  closing when the next one to the same forwarder is up: under one name per forwarder the
+  new leg got no seal (0.10.0 to 0.15.2) or lost it to the old one's late drop, and the
+  forwarder could read the share (HOL-SEC-323).
   The sender name is local only (shared room key, key index in the frame, receivers key
   on `screen:<originator>`). A new kind of outgoing share leg gets its own name too.
+- An ingest leg ends ONLY through `_closeIngest`: close first, then drop its own cryptor (a
+  closing leg still sends; one that fails to close stays sealed). A leave or stop waits for
+  every ingest still closing (`_closingIngests`) before the room's cryptors go. An ingest is
+  sealed or not offered: no key service, no key or an unsealed sender = no offer, and an
+  `fwd_ingest_answer` counts only for the leg whose offer left (`_FwdBranch.offered`), since an
+  answer sent early would connect a leg that is not sealed yet.
+  `test/share_leg_close_race_test.dart`.
+- The SHARER supplies every forwarder itself: each one with viewers, a member's or the relay's,
+  gets our own ingest and keeps it (HOL-SEC-322). Up to 0.15.2 a sharer asked its first viewer to
+  FEED the relay's forwarder in its place, to save one upload copy when friends and strangers
+  watch one share; whoever watched through it was black whenever that feed was not there, and no
+  one could tell. Never bring it back without a proof of media from the VIEWER's side. What is
+  left is for 0.15.2 peers: we never say `fwd_feed`; a `feed_target` in an assign is answered
+  `screen_feed_state` down once per share and otherwise ignored, together with the stop that
+  sharer sends next (`_declineFeed`: both name the forwarder we are on, and attaching again
+  breaks our own picture); a feed state sent to us is dropped in Rust (both swarm arms); the engine still admits a
+  `feeder` a 0.15.2 sharer names. `test/vc_share_supply_test.dart`, `forwarder::supply_tests`.
+- The relay's forwarder must never send FIRST. A common home router that sees a packet from it to
+  our mapped port before we sent there drops both ways of that flow for good (Dec 23, one router:
+  0 of 10 answers when it sent first, 10 of 10 when we did). Never put a STUN mapping of ours in
+  an SDP to it: it learns us from our own checks.
+- The forwarder's leg pump serves a due str0m timeout before it waits again (`leg.rs`): under a
+  running share a packet always beats the sleep (up to 16 ms on Windows), and a leg that joined
+  late never sent an ICE check.
 - Forked `flutter_webrtc` (`packages/flutter_webrtc/`, pubspec `path:`): when iterating
   native C++, delete `build/windows/x64/plugins/flutter_webrtc/` first; test from Release
   with `--release`.
@@ -1144,7 +1170,7 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   makes one without). A voice ROOM share leg (direct or forwarder ingest) carries ONE video sender,
   the screen (simulcast layers are encodings of that one sender), and at most one sender of each
   other kind: `_enableSframeOnScreenSharePc` names its cryptors `screen:<peer>` (an ingest
-  `ingest:<fwd>`) + `screen_<kind>`
+  `ingest:<fwd>/<n>`) + `screen_<kind>`
   and `enableForSender` keeps the first per (name, kind), so a second video sender on that leg
   would leave UNSEALED. Only the DM path names a second sender of a kind `kind#n`. Never add a
   second video transceiver or track to a room share leg (a camera, a second window) without moving

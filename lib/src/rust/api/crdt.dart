@@ -633,7 +633,8 @@ Future<void> deleteVaultContent({
 
 /// Upload a file to the vault. Encrypts with AES-256-GCM, computes content_id,
 /// then sends to swarm for erasure coding + distribution + manifest broadcast.
-/// Returns the content_id immediately.
+/// Returns the content_id once the upload left this device: a video's post, which
+/// names it, goes out only after that.
 Future<String> vaultUploadFile({
   required String serverId,
   required String channelId,

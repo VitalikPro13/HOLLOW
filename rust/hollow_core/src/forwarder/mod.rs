@@ -16,6 +16,8 @@ pub(crate) mod signaling;
 pub(crate) mod simulcast;
 pub(crate) mod stream;
 pub(crate) mod stun;
+#[cfg(test)]
+mod supply_tests;
 
 use std::sync::Arc;
 

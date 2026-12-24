@@ -240,6 +240,10 @@ async fn pump(
     let mut pt_map: HashMap<Pt, (Option<Pt>, bool)> = HashMap::new();
     let mut warned_no_tx = false;
     let mut saw_inbound = false;
+    // str0m's clock moves only on a timeout input. Under a running share a packet comes
+    // before any sleep ends (a timer on Windows takes up to 16 ms), so a due timeout is
+    // served here, once per wake-up, never left to the sleep alone.
+    let mut served_timeout = false;
     // The ingest stream's SSRC, learned from its packets: `stream_rx_by_mid` can
     // miss (no MediaAdded yet, rid-less lookup), a seen SSRC always resolves.
     let mut ingest_ssrc: Option<Ssrc> = None;
@@ -351,8 +355,16 @@ async fn pump(
             }
         };
 
+        let now = Instant::now();
+        if deadline <= now && !served_timeout {
+            served_timeout = true;
+            rtc.handle_input(Input::Timeout(now)).map_err(|e| e.to_string())?;
+            continue;
+        }
+        served_timeout = false;
+
         let timeout = deadline
-            .checked_duration_since(Instant::now())
+            .checked_duration_since(now)
             .unwrap_or(Duration::from_millis(1));
 
         tokio::select! {
@@ -854,6 +866,93 @@ mod tests {
             viewer.step().await;
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
+    }
+
+    /// A leg that attaches while the share already flows must still send its own ICE
+    /// checks: behind a NAT nothing reaches it before they do.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_leg_attached_to_a_busy_stream_sends_its_checks() {
+        let (fanout_tx, mut seen) = tokio::sync::broadcast::channel::<super::super::stream::FanPkt>(512);
+        let (kf_tx, _kf_rx) = mpsc::unbounded_channel();
+        let wiring = Arc::new(StreamWiring {
+            fanout_tx: fanout_tx.clone(),
+            kf_tx,
+            ingest_params: std::sync::Mutex::new(Vec::new()),
+        });
+        // One real packet of a share, repeated below.
+        let (in_ended, _in_ended_rx) = mpsc::unbounded_channel();
+        let (in_sock, in_adv) = leg_socket().await;
+        let (in_cmd, in_rx) = mpsc::unbounded_channel();
+        tokio::spawn(run_ingest_leg(
+            in_sock, in_adv, in_rx, wiring.clone(), Arc::new(StreamCounters::default()),
+            Arc::new(AtomicBool::new(false)),
+            LegEnded { stream: Default::default(), viewer: None }, in_ended,
+        ));
+        let mut sharer = LoopPeer::new().await;
+        let mut api = sharer.rtc.sdp_api();
+        let mid = api.add_media(MediaKind::Video, Direction::SendOnly, None, None, None);
+        let (offer, pending) = api.apply().unwrap();
+        let (tx, rx) = oneshot::channel();
+        in_cmd.send(LegCmd::AcceptOffer(offer.to_sdp_string(), tx)).unwrap();
+        let answer = SdpAnswer::from_sdp_string(&rx.await.unwrap().unwrap()).unwrap();
+        sharer.rtc.sdp_api().accept_answer(pending, answer).unwrap();
+        let pt = sharer.rtc.codec_config().params().iter()
+            .find(|p| p.spec().codec == Codec::Vp8).map(|p| p.pt()).unwrap();
+        let t0 = Instant::now();
+        let mut seq = 1u64;
+        let pkt = loop {
+            assert!(t0.elapsed() < Duration::from_secs(20), "the ingest never took a packet");
+            if sharer.connected {
+                let payload: Arc<[u8]> = Arc::from([0x90u8, 0, 1, 2].as_slice());
+                sharer.rtc.direct_api().stream_tx_by_mid(mid, None).unwrap().write_rtp(
+                    RtpWrite::new(pt, seq.into(), seq as u32 * 3000, Instant::now(), payload));
+                seq += 1;
+            }
+            sharer.step().await;
+            if let Ok(p) = seen.try_recv() {
+                break p;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        };
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let flood = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    // Without a pause: a packet is always there before a timer can end,
+                    // as in a burst of video, whatever the machine's load.
+                    let _ = fanout_tx.send(pkt.clone());
+                }
+            })
+        };
+
+        let (ended_tx, _ended_rx) = mpsc::unbounded_channel();
+        let (sock, adv) = leg_socket().await;
+        let (cmd, rx) = mpsc::unbounded_channel();
+        let (offer_tx, offer_rx) = oneshot::channel();
+        let up = Arc::new(AtomicBool::new(false));
+        tokio::spawn(run_egress_leg(
+            sock, adv, rx, wiring, Arc::new(StreamCounters::default()), up.clone(), false, offer_tx,
+            LegEnded { stream: Default::default(), viewer: Some("far".into()) }, ended_tx,
+        ));
+        let mut far = LoopPeer::new().await;
+        let offer = SdpOffer::from_sdp_string(&offer_rx.await.unwrap().unwrap()).unwrap();
+        let answer = far.rtc.sdp_api().accept_offer(offer).unwrap();
+        cmd.send(LegCmd::AcceptAnswer(answer.to_sdp_string())).unwrap();
+
+        // The far end's checks die at our NAT until we have sent one ourselves.
+        let mut first = [0u8; 1];
+        let heard = tokio::time::timeout(Duration::from_secs(3), far.sock.peek_from(&mut first)).await;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while heard.is_ok() && !up.load(Ordering::Relaxed) && Instant::now() < deadline {
+            far.step().await;
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        stop.store(true, Ordering::Relaxed);
+        flood.join().unwrap();
+        assert!(heard.is_ok(), "the leg never sent a check while the share flowed");
+        assert!(up.load(Ordering::Relaxed), "the leg never connected while the share flowed");
     }
 
     /// m1-fps: libwebrtc pauses the full simulcast layer outright when its bandwidth

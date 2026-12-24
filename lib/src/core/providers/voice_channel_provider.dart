@@ -341,6 +341,9 @@ class _FwdBranch {
 
   ScreenShareService? ingest;
 
+  /// The ingest whose offer left, sealed: only that one takes an answer.
+  ScreenShareService? offered;
+
   /// The ingest carries 2 simulcast layers (rid f/q) and the engine selects
   /// per-viewer; decided at ingest creation, drives the register's low_viewers.
   bool simulcast = false;
@@ -349,20 +352,6 @@ class _FwdBranch {
   /// attached egress keeps the layer it was given, so q encodes while any of
   /// them remains, and only then (else it costs the full layer its bitrate).
   final Set<String> lowRiders = {};
-
-  /// The forwarder this branch's HEAD was elected to feed, so we upload one
-  /// copy instead of two when a peer branch and the VPS both serve. Empty = none.
-  String feedTarget = '';
-
-  /// The head's feed leg reported up: we may stop supplying [feedTarget]
-  /// ourselves. Until then we keep our own ingest there — make-before-break.
-  bool feedUp = false;
-
-  /// Gives up on an elected feeder that never reports up.
-  Timer? feedTimeout;
-
-  /// A feed leg is an egress leg: it costs the head one remote-leg slot.
-  int get usedLegs => viewers.length + (feedTarget.isEmpty ? 0 : 1);
 
   /// Tears the idle branch down ~30 s after its last viewer leaves.
   Timer? linger;
@@ -440,7 +429,6 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
             bool fwdCapable,
             bool relayPrivate,
             bool fwdSimulcast,
-            bool fwdFeed,
           })>
       _watcherRoutes = {};
 
@@ -700,11 +688,6 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
   Future<void> debugReofferIngest(String forwarderId) =>
       _reofferIngest(_fwdBranches[forwarderId]!);
 
-  /// Test seam: [headId]'s branch has delegated feeding [target].
-  @visibleForTesting
-  void debugFeedTarget(String headId, String target) =>
-      _fwdBranches[headId]!.feedTarget = target;
-
   /// Test seam: the first SFrame heal step for [peerId].
   @visibleForTesting
   Future<void> debugSframeHealReapply(String peerId) =>
@@ -842,7 +825,8 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     _incomingScreenShares.addAll(incomingShares);
     forwarderIngests.forEach((forwarder, ingest) => _fwdBranches[forwarder] =
         _FwdBranch(forwarder, isPeer: peerForwarders.contains(forwarder))
-          ..ingest = ingest);
+          ..ingest = ingest
+          ..offered = ingest);
     _audioConnectedPeers.addAll(audioConnected);
     _localCameraRenderer = cameraRenderer;
     _screenCaptureStream = captureStream;
@@ -1491,20 +1475,6 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       await _handleScreenAssign(peerId, payload);
       return;
     }
-    if (signalType == 'screen_feed_state') {
-      final v = jsonDecode(payload);
-      final origin = v['origin'];
-      final originPeer = origin is Map ? (origin['peer'] as String? ?? '') : '';
-      // Only about OUR OWN stream — a feeder can only speak for what we sent.
-      if (originPeer.isNotEmpty && originPeer == (_shareOriginPeer ?? '')) {
-        await _handleFeedState(
-          peerId,
-          v['forwarder'] as String? ?? '',
-          v['up'] as bool? ?? false,
-        );
-      }
-      return;
-    }
     if (_service == null) return;
     await _service!.handleSignal(
         peerId, signalType, payload, serverId, channelId);
@@ -2142,8 +2112,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
           continue;
         }
         branch.ingest = null;
-        await svc?.close();
-        await _dropIngestSenders(branch.forwarderId);
+        await _closeIngest(svc!, branch.forwarderId);
         await _ensureIngestLeg(branch);
       }
       if (_screenShareAudio && !_shareSuperseded(session)) {
@@ -3111,12 +3080,11 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     final fwdCapable = v['fwd_capable'] as bool? ?? false;
     final relayPrivate = v['relay_private'] as bool? ?? false;
     final fwdSimulcast = v['fwd_simulcast'] as bool? ?? false;
-    final fwdFeed = v['fwd_feed'] as bool? ?? false;
     final refused = v['refused'] as String? ?? '';
     debugPrint('[HOLLOW-VC] Screen watch from $peerId: want=$want '
         'viewer=${viewerW}x$viewerH route=$route '
         'fwd_capable=$fwdCapable relay_private=$relayPrivate '
-        'fwd_simulcast=$fwdSimulcast fwd_feed=$fwdFeed');
+        'fwd_simulcast=$fwdSimulcast');
 
     if (want) {
       // Raced our stop or leave; the peer's badge clears via
@@ -3132,7 +3100,6 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
         fwdCapable: fwdCapable,
         relayPrivate: relayPrivate,
         fwdSimulcast: fwdSimulcast,
-        fwdFeed: fwdFeed,
       );
       // A refusal takes the viewer off the refused branch first, so the
       // direct_failed path below records no failure for it.
@@ -3401,7 +3368,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
         if (b.forwarderId == viewer || failed.contains(b.forwarderId)) {
           continue;
         }
-        if (b.usedLegs >= maxPeerForwarderLegs) continue;
+        if (b.viewers.length >= maxPeerForwarderLegs) continue;
         if (!_peerForwarderAllowed(b.forwarderId, viewer: viewer)) continue;
         return b.forwarderId;
       }
@@ -3440,7 +3407,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
         if (b.forwarderId == viewer || failed.contains(b.forwarderId)) {
           continue;
         }
-        if (b.usedLegs >= maxPeerForwarderLegs) continue;
+        if (b.viewers.length >= maxPeerForwarderLegs) continue;
         if (!_peerForwarderAllowed(b.forwarderId, viewer: viewer)) continue;
         return b.forwarderId;
       }
@@ -3521,140 +3488,6 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       });
     }
     return true;
-  }
-
-  /// FEEDER ELECTION: a mixed-branch case costs TWO upload copies, one ingest
-  /// per forwarder. A peer branch head already receives the stream, so it can
-  /// re-emit that copy into the VPS ingest and we drop to ONE.
-  ///
-  /// The delegation is owner-authored end to end (our register names the
-  /// feeder, our allowlist admits it, the assign is originator-authenticated)
-  /// and is SUPPLY ONLY: a feeder can never change the allowlist or unregister.
-  ///
-  /// Skipped while any `relay_private` viewer rides the VPS branch: their
-  /// ciphertext would TRANSIT a member's machine, and the promise covers transit.
-  Future<void> _maybeElectFeeder() async {
-    if (!state.isScreenSharing || _screenCaptureStream == null) return;
-    final vpsId = ref.read(forwarderInfoProvider).peerId;
-    if (vpsId.isEmpty) return;
-    final vps = _fwdBranches[vpsId];
-    if (vps == null || vps.isPeer || vps.viewers.isEmpty) return;
-    if (_feederFor(vps).isNotEmpty) return;
-    // Privacy: a forced-relay viewer's media must not transit a member.
-    if (vps.viewers
-        .any((v) => _watcherRoutes[v]?.relayPrivate ?? false)) {
-      return;
-    }
-    _FwdBranch? head;
-    for (final b in _fwdBranches.values) {
-      if (!b.isPeer || b.feedTarget.isNotEmpty) continue;
-      if (b.ingest == null) continue; // its own ingest must be live first
-      if (!(_watcherRoutes[b.forwarderId]?.fwdFeed ?? false)) continue;
-      if (_feedFailures.contains(b.forwarderId)) continue;
-      if (b.usedLegs >= maxPeerForwarderLegs) continue;
-      head = b;
-      break;
-    }
-    if (head == null) return;
-
-    _vcLog('[HOLLOW-VC] Feeder election: delegating ${head.forwarderId} to '
-        'feed the VPS forwarder (2 upload copies → 1)');
-    head.feedTarget = vpsId;
-    head.feedUp = false;
-    // BOTH registers must land before the head starts feeding: the VPS needs
-    // the `feeder` delegation or it refuses the ingest, and the HEAD needs the
-    // VPS on its allowlist because `admit_attach` gates purely on that.
-    await _registerStreamAtForwarder(vps);
-    await _registerStreamAtForwarder(head);
-    await _sendFeedAssign(head.forwarderId, vpsId);
-
-    // Never leave a half-elected branch: without the feed we keep supplying the
-    // VPS ourselves and remember the failure so we don't retry it all session.
-    head.feedTimeout?.cancel();
-    final headId = head.forwarderId;
-    head.feedTimeout = Timer(const Duration(seconds: 10), () {
-      final b = _fwdBranches[headId];
-      if (b == null || b.feedUp) return;
-      _vcLog('[HOLLOW-VC] Feeder $headId never reported up — reverting to our '
-          'own VPS ingest');
-      _feedFailures.add(headId);
-      unawaited(_revokeFeed(b));
-    });
-  }
-
-  /// Heads that failed to feed this share session — never re-elected (the
-  /// far forwarder may be an older binary that ignores `feeder` entirely).
-  final Set<String> _feedFailures = {};
-
-  /// Tell a branch head to start (or stop) feeding [target].
-  Future<void> _sendFeedAssign(String headId, String target) async {
-    if (!state.isInVoiceChannel) return;
-    final origin = _myShareOrigin();
-    if (origin == null) return;
-    await network_api
-        .voiceChannelSendSignal(
-          serverId: state.currentServerId!,
-          channelId: state.currentChannelId!,
-          peerId: headId,
-          signalType: 'screen_assign',
-          payload: jsonEncode({
-            'origin': origin,
-            // The head stays assigned to ITSELF; this assign only carries the feed.
-            'forwarder': headId,
-            'feed_target': target,
-          }),
-        )
-        .catchError((_) {});
-  }
-
-  /// Undo a delegation: clear it locally, re-register without `feeder`, tell the
-  /// head to stop, and make sure OUR own ingest to that forwarder is back up.
-  Future<void> _revokeFeed(_FwdBranch head) async {
-    final target = head.feedTarget;
-    if (target.isEmpty) return;
-    head.feedTimeout?.cancel();
-    head.feedTimeout = null;
-    head.feedTarget = '';
-    head.feedUp = false;
-    await _sendFeedAssign(head.forwarderId, '');
-    await _registerStreamAtForwarder(head);
-    // Our own ingest may have been closed at handover.
-    final fed = _fwdBranches[target];
-    if (fed != null) {
-      await _registerStreamAtForwarder(fed);
-      await _ensureIngestLeg(fed);
-    }
-  }
-
-  /// A delegated feeder reported its leg into [forwarderId] up or down.
-  /// UP is what allows us to stop supplying that forwarder ourselves.
-  Future<void> _handleFeedState(
-      String headId, String forwarderId, bool up) async {
-    final head = _fwdBranches[headId];
-    if (head == null || head.feedTarget != forwarderId) return;
-    if (!up) {
-      _vcLog('[HOLLOW-VC] Feeder $headId reported its leg DOWN — resuming our '
-          'own ingest to $forwarderId');
-      _feedFailures.add(headId);
-      await _revokeFeed(head);
-      return;
-    }
-    if (head.feedUp) return;
-    head.feedUp = true;
-    head.feedTimeout?.cancel();
-    head.feedTimeout = null;
-    final fed = _fwdBranches[forwarderId];
-    if (fed == null) return;
-    // MAKE-BEFORE-BREAK: our ingest stayed up until the feeder's copy was
-    // admitted, so the audience sees one keyframe, not a gap.
-    final ours = fed.ingest;
-    if (ours != null) {
-      _vcLog('[HOLLOW-VC] Feed to $forwarderId is up — closing our own ingest '
-          'there (sharer down to one upload copy)');
-      fed.ingest = null;
-      await ours.close();
-      await _dropIngestSenders(forwarderId);
-    }
   }
 
   /// Sharer side: serve [viewerPeer] through [forwarderPeerId] instead of a
@@ -3743,8 +3576,6 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     _vcLog('[HOLLOW-VC] Viewer $viewerPeer assigned to '
         '${branch.isPeer ? "peer" : "infra"} forwarder '
         '(${branch.viewers.length} viewer(s) on that branch)');
-    // A mixed-branch case is exactly when a feeder takes 2 upload copies to 1.
-    unawaited(_maybeElectFeeder());
   }
 
   /// A branch's ingest cap: max(effectiveViewerCap) over ITS audience, remote
@@ -3804,22 +3635,17 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
             'origin': origin,
             'allowed_viewers': audience,
             if (branch.simulcast) 'low_viewers': low,
-            // Only this owner-authored register can set it: the security anchor.
-            if (_feederFor(branch).isNotEmpty) 'feeder': _feederFor(branch),
           }),
         )
         .catchError((_) {});
   }
 
-  /// Everyone a branch's forwarder may serve: its viewers, a peer branch's own
-  /// display, and the forwarder it feeds.
+  /// Everyone a branch's forwarder may serve: its viewers and a peer branch's
+  /// own display. Never another forwarder: we supply each one ourselves, since
+  /// a member feeding it for us could leave its viewers black (HOL-SEC-322).
   List<String> _forwarderAudience(_FwdBranch branch) => [
         ...branch.viewers,
         if (branch.isPeer) branch.forwarderId,
-        // Direction matters: a feed leg is an EGRESS leg on the FEEDER's engine
-        // whose "viewer" is the forwarder being fed, so the FED forwarder must
-        // be allowlisted HERE - `admit_attach` knows nothing about feeds.
-        if (branch.feedTarget.isNotEmpty) branch.feedTarget,
       ];
 
   /// Drops [gone] from the branch's low riders; q turns off with the last.
@@ -3833,15 +3659,6 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     await ingest
         .setLowLayerWanted(branch.lowRiders.isNotEmpty)
         .catchError((_) {});
-  }
-
-  /// The peer branch head elected to feed [branch]'s forwarder, if any (stored
-  /// on the FEEDING branch as `feedTarget`; this reads it from the fed side).
-  String _feederFor(_FwdBranch branch) {
-    for (final b in _fwdBranches.values) {
-      if (b.isPeer && b.feedTarget == branch.forwarderId) return b.forwarderId;
-    }
-    return '';
   }
 
   /// Layer choice for one branch viewer: ride the LOW layer when it already
@@ -3918,10 +3735,14 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
           identical(_fwdBranches[branch.forwarderId], branch) &&
           identical(branch.ingest, service);
       // The forwarder ends DTLS: an unsealed ingest hands it the share.
-      if (service.pc != null && _service?.frameCryptor != null) {
-        if (!await _enableSframeOnScreenSharePc(
-            service.pc!, _service!.frameCryptor!, branch.forwarderId,
-            isSender: true, ingest: true, ownsLeg: ours)) {
+      final pc = service.pc;
+      if (pc != null) {
+        final sframe = _service?.frameCryptor;
+        if (sframe == null ||
+            !await _enableSframeOnScreenSharePc(pc, sframe, branch.forwarderId,
+                isSender: true,
+                ingestName: _ingestName(service, branch.forwarderId),
+                ownsLeg: ours)) {
           if (!ours()) throw const ShareLegClosed();
           throw StateError('the ingest sender would leave unsealed');
         }
@@ -3933,6 +3754,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       }
       // A stop or a teardown closed this leg while it was sealed.
       if (!ours()) throw const ShareLegClosed();
+      branch.offered = service;
       await network_api.forwarderSendSignal(
         forwarderPeerId: branch.forwarderId,
         signalType: 'fwd_ingest_offer',
@@ -3944,10 +3766,8 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       _vcLog('[HOLLOW-VC] Ingest leg to ${branch.forwarderId} offered '
           '(${capW}x$capH)');
     } catch (e) {
-      final ours = identical(branch.ingest, service);
-      if (ours) branch.ingest = null;
-      await service.close();
-      if (ours) await _dropIngestSenders(branch.forwarderId);
+      if (identical(branch.ingest, service)) branch.ingest = null;
+      await _closeIngest(service, branch.forwarderId);
       if (e is! ShareLegClosed) {
         _vcLog('[HOLLOW-VC] Ingest leg setup failed: $e');
       }
@@ -3966,8 +3786,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       _vcLog('[HOLLOW-VC] Live ingest cap change rejected — re-offering at '
           '${capW}x$capH');
       branch.ingest = null;
-      await svc.close();
-      await _dropIngestSenders(branch.forwarderId);
+      await _closeIngest(svc, branch.forwarderId);
     }
     await _ensureIngestLeg(branch);
   }
@@ -4011,54 +3830,10 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
   }) async {
     branch.linger?.cancel();
     branch.linger = null;
-    branch.feedTimeout?.cancel();
-    branch.feedTimeout = null;
     _fwdBranches.remove(branch.forwarderId);
-    // This branch's head was feeding another forwarder: tell it to stop and
-    // resume supplying the FED forwarder ourselves.
-    if (branch.feedTarget.isNotEmpty) {
-      final target = branch.feedTarget;
-      final wasUp = branch.feedUp;
-      branch.feedTarget = '';
-      branch.feedUp = false;
-      await _sendFeedAssign(branch.forwarderId, '');
-      final fed = _fwdBranches[target];
-      if (fed != null && wasUp) {
-        _vcLog('[HOLLOW-VC] Feeder ${branch.forwarderId} is going away — '
-            'resuming our own ingest to $target');
-        await _registerStreamAtForwarder(fed);
-        await _ensureIngestLeg(fed);
-      } else if (fed != null) {
-        await _registerStreamAtForwarder(fed);
-      }
-    }
-    // ...and if THIS branch was being fed, the delegation dies with it.
-    final feeder = _feederFor(branch);
-    if (feeder.isNotEmpty) {
-      final head = _fwdBranches[feeder];
-      if (head != null) {
-        head.feedTimeout?.cancel();
-        head.feedTimeout = null;
-        head.feedTarget = '';
-        head.feedUp = false;
-        await _sendFeedAssign(feeder, '');
-        // Hygiene: the entry is authorization, not liveness.
-        await _registerStreamAtForwarder(head);
-      }
-    }
     final svc = branch.ingest;
     branch.ingest = null;
-    if (svc != null) {
-      // A leg that fails to close must not keep the forwarder registered or
-      // stop the next branch's teardown.
-      try {
-        await svc.close();
-      } catch (e) {
-        debugPrint('[HOLLOW-VC] ingest leg to ${branch.forwarderId} '
-            'failed to close: $e');
-      }
-      await _dropIngestSenders(branch.forwarderId);
-    }
+    if (svc != null) await _closeIngest(svc, branch.forwarderId);
     final origin = _myShareOrigin();
     if (unregister && origin != null) {
       await network_api
@@ -4098,6 +3873,9 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     for (final branch in List.of(_fwdBranches.values)) {
       await _teardownBranch(branch, unregister: unregister, demote: demote);
     }
+    // One replaced a moment ago may still send, and what follows a leave takes
+    // every cryptor of the room.
+    await Future.wait(_closingIngests.toList());
   }
 
   /// Leave a forwarder's relay room once neither side references it. NEVER for
@@ -4114,77 +3892,54 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
         .catchError((_) {});
   }
 
-  /// Feeder side: which forwarder we currently feed for an originator (empty = none).
-  final Map<String, String> _feedingFor = {};
+  /// Shares whose sharer asked us to feed a forwarder, by originator: the
+  /// stream we answered for, and whether its stop is still to come.
+  final Map<String, ({String stream, bool stopDue})> _feedsDeclined = {};
 
-  /// Handle the `feed_target` on an incoming assign. Returns true when this
-  /// assign CHANGED our delegation, so the caller leaves its routing alone.
-  bool _handleFeedDelegation(
-      String originPeer, dynamic origin, String feedTarget) {
-    final current = _feedingFor[originPeer] ?? '';
-    if (feedTarget == current) return false;
-    // A forced-relay user never serves anyone, in any role.
-    if (feedTarget.isNotEmpty && ref.read(alwaysRelayCallsProvider)) {
-      _vcLog('[HOLLOW-VC] Refusing feeder delegation — Always relay calls is on');
-      return false;
-    }
-    if (feedTarget.isNotEmpty && !_canForwardShares()) return false;
-    final kind = origin is Map ? (origin['kind'] as String? ?? 'screen') : 'screen';
+  /// A sharer up to 0.15.2 may ask the viewer that forwards for it to feed its
+  /// share into another forwarder too. We never do (HOL-SEC-322): the first
+  /// ask for a share is answered "down", in that version's own form, so it
+  /// goes on supplying that forwarder itself.
+  ///
+  /// True when this assign is only that ask, or the stop its sharer sends once
+  /// answered: both name the forwarder we are on, and attaching to it again
+  /// would break our own picture.
+  bool _declineFeed(String originPeer, dynamic origin, String forwarder,
+      String feedTarget) {
     final stream = origin is Map ? (origin['stream'] as String? ?? '') : '';
-    if (current.isNotEmpty) {
-      _vcLog('[HOLLOW-VC] Stopping feed of $current for $originPeer');
+    final stays = forwarder == _screenAssignments[originPeer]?.forwarder;
+    final declined = _feedsDeclined[originPeer];
+    if (feedTarget.isEmpty) {
+      if (declined == null || !declined.stopDue || declined.stream != stream) {
+        return false;
+      }
+      _feedsDeclined[originPeer] = (stream: stream, stopDue: false);
+      return stays;
+    }
+    _feedsDeclined[originPeer] = (stream: stream, stopDue: true);
+    if (declined?.stream != stream) {
+      _vcLog('[HOLLOW-VC] $originPeer asked us to feed $feedTarget — declined');
       network_api
-          .setForwarderFeed(
-            originPeer: originPeer,
-            kind: kind,
-            stream: stream,
-            targetForwarder: current,
-            active: false,
+          .voiceChannelSendSignal(
+            serverId: state.currentServerId!,
+            channelId: state.currentChannelId!,
+            peerId: originPeer,
+            signalType: 'screen_feed_state',
+            payload: jsonEncode({
+              'origin': {
+                'peer': originPeer,
+                'kind': origin is Map
+                    ? (origin['kind'] as String? ?? 'screen')
+                    : 'screen',
+                'stream': stream,
+              },
+              'forwarder': feedTarget,
+              'up': false,
+            }),
           )
           .catchError((_) {});
-      _feedingFor.remove(originPeer);
     }
-    if (feedTarget.isEmpty) {
-      // A revoke: we cleared the old delegation above, which IS a change.
-      return true;
-    }
-    _vcLog('[HOLLOW-VC] Elected as FEEDER for $originPeer → $feedTarget '
-        '(re-emitting our copy into its ingest)');
-    _feedingFor[originPeer] = feedTarget;
-    network_api
-        .setForwarderFeed(
-          originPeer: originPeer,
-          kind: kind,
-          stream: stream,
-          targetForwarder: feedTarget,
-          active: true,
-        )
-        .catchError((_) {});
-    return true;
-  }
-
-  /// Tell the stream's owner whether our feed leg is up. `up:false` makes the
-  /// owner resume supplying that forwarder; handover completes on `up:true`.
-  void _sendFeedState(String originPeer, String forwarderId, bool up) {
-    if (!state.isInVoiceChannel) return;
-    final assignment = _screenAssignments[originPeer];
-    network_api
-        .voiceChannelSendSignal(
-          serverId: state.currentServerId!,
-          channelId: state.currentChannelId!,
-          peerId: originPeer,
-          signalType: 'screen_feed_state',
-          payload: jsonEncode({
-            'origin': {
-              'peer': originPeer,
-              'kind': assignment?.kind ?? 'screen',
-              'stream': assignment?.stream ?? '',
-            },
-            'forwarder': forwarderId,
-            'up': up,
-          }),
-        )
-        .catchError((_) {});
+    return stays;
   }
 
   /// Viewer side of `vc_screen_assign`: the sharer routed us to a forwarder.
@@ -4205,17 +3960,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       return;
     }
 
-    // FEEDER ELECTION, feeder side: the stream's OWNER delegated us to re-emit
-    // our copy into another forwarder's ingest. Honoured only for a stream we
-    // actually forward, and never under Always-relay.
-    final feedChanged = _handleFeedDelegation(originPeer, origin, feedTarget);
-    // A delegation-carrying assign leaves our OWN routing untouched: returning
-    // here stops a feed set/revoke retiring and re-attaching a good display leg
-    // (one needless blink, and worse during a revoke).
-    if (feedChanged &&
-        forwarder == (_screenAssignments[originPeer]?.forwarder ?? '')) {
-      return;
-    }
+    if (_declineFeed(originPeer, origin, forwarder, feedTarget)) return;
     if (forwarder.isEmpty) {
       // Revert-to-direct: forget the assignment; the direct offer follows.
       final prev = _screenAssignments.remove(originPeer);
@@ -4349,25 +4094,18 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     }
     switch (signalType) {
       case 'fwd_ingest_answer':
+        // Before its offer left, a leg is not sealed yet: an answer then would
+        // connect it and send the forwarder the share in clear.
         final branch = _fwdBranches[fromPeer];
-        if (branch == null) return;
+        final ingest = branch?.ingest;
+        if (ingest == null || !identical(branch!.offered, ingest)) return;
         final sdp = v['sdp'] as String? ?? '';
         if (sdp.isEmpty) return;
-        await branch.ingest?.handleAnswer(sdp);
+        await ingest.handleAnswer(sdp);
       case 'fwd_egress_offer':
         await _handleFwdEgressOffer(fromPeer, v);
       case 'fwd_error':
         await _handleFwdError(fromPeer, v);
-      case 'fwd_feed_up':
-        // The forwarder we were delegated to feed ADMITTED our ingest: tell the
-        // owner so it can stop supplying that forwarder itself.
-        final origin = v['origin'];
-        final originPeer =
-            origin is Map ? (origin['peer'] as String? ?? '') : '';
-        if (originPeer.isEmpty) return;
-        if (_feedingFor[originPeer] != fromPeer) return;
-        _vcLog('[HOLLOW-VC] Feed leg into $fromPeer admitted — reporting up');
-        _sendFeedState(originPeer, fromPeer, true);
     }
   }
 
@@ -4415,15 +4153,6 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     final origin = v['origin'];
     final originPeer = origin is Map ? (origin['peer'] as String? ?? '') : '';
     final code = v['code'] as String? ?? '';
-    // FEEDER side: most likely a forwarder binary older than feeder election.
-    // Report DOWN so the owner resumes supplying it itself.
-    if (_feedingFor[originPeer] == fromPeer) {
-      _vcLog('[HOLLOW-VC] Fed forwarder $fromPeer refused our ingest ($code) — '
-          'reporting the feed down');
-      _sendFeedState(originPeer, fromPeer, false);
-      _feedingFor.remove(originPeer);
-      return;
-    }
     // Sharer side: our stream/ingest was refused by one of our branches.
     final branch = _fwdBranches[fromPeer];
     if (branch != null && originPeer == (_shareOriginPeer ?? '')) {
@@ -4541,9 +4270,8 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       // The sharer offers a simulcast ingest only to forwarders that said so:
       // an old engine would interleave both layers down one egress stream.
       'fwd_simulcast': canFwd,
-      // Our engine can also FEED another forwarder, so the sharer may elect us
-      // when we head a branch. Same capability gate as forwarding itself.
-      'fwd_feed': canFwd,
+      // Never `fwd_feed`: a sharer up to 0.15.2 has whoever says it supply the
+      // relay's forwarder in its place (HOL-SEC-322).
     };
   }
 
@@ -4909,15 +4637,36 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     }
   }
 
-  /// Drops the cryptors of our ingest leg to [forwarderId]; a direct leg to
-  /// the same member keeps its own.
-  Future<void> _dropIngestSenders(String forwarderId) async {
-    try {
-      await _service?.frameCryptor
-          ?.disableSendersFor(ingestCryptorName(forwarderId));
-    } catch (e) {
-      debugPrint('[HOLLOW-VC] dropIngestSenders($forwarderId) failed: $e');
-    }
+  /// The cryptor name of [leg], our ingest to [forwarderId]: its own, since a
+  /// name shared with the leg that replaces it let the old one's late drop
+  /// unseal the new one, and a forwarder reads an unsealed share.
+  String _ingestName(ScreenShareService leg, String forwarderId) =>
+      _ingestNames[leg] ??= ingestCryptorName(forwarderId, ++_ingestLegs);
+  final Expando<String> _ingestNames = Expando();
+  int _ingestLegs = 0;
+
+  /// Ingest legs on their way out, each still under its cryptor.
+  final Set<Future<void>> _closingIngests = {};
+
+  /// Closes [leg], our ingest to [forwarderId], and only then drops its
+  /// cryptor. Never throws; a leg that fails to close may still send, so it
+  /// stays sealed.
+  Future<void> _closeIngest(ScreenShareService leg, String forwarderId) {
+    final sframe = _service?.frameCryptor;
+    final name = _ingestName(leg, forwarderId);
+    late final Future<void> closing;
+    closing = () async {
+      try {
+        await leg.close();
+        await sframe?.disableSendersFor(name);
+      } catch (e) {
+        debugPrint('[HOLLOW-VC] ingest leg to $forwarderId '
+            'failed to close: $e');
+      }
+    }()
+        .whenComplete(() => _closingIngests.remove(closing));
+    _closingIngests.add(closing);
+    return closing;
   }
 
   /// Drops only the decryptors of a share leg [peerId] originated to us.
@@ -5058,6 +4807,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
   /// the forwarding offer and the ladder counters.
   void _forgetWatchOf(String originPeer) {
     _watchConnectTimers.remove(originPeer)?.cancel();
+    _feedsDeclined.remove(originPeer);
     _routeReprobeTimers.remove(originPeer)?.cancel();
     _lastRouteHintSent.remove(originPeer);
     network_api
@@ -5187,20 +4937,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     _watcherRoutes.clear();
     _viewerFwdFailures.clear();
     _viewerFwdRefusals.clear();
-    // Stop feeding anyone: the far forwarder should learn it now.
-    for (final entry in _feedingFor.entries) {
-      network_api
-          .setForwarderFeed(
-            originPeer: entry.key,
-            kind: 'screen',
-            stream: '',
-            targetForwarder: entry.value,
-            active: false,
-          )
-          .catchError((_) {});
-    }
-    _feedingFor.clear();
-    _feedFailures.clear();
+    _feedsDeclined.clear();
     await _teardownAllBranches(unregister: true, demote: false);
     for (final origin in _screenAssignments.keys) {
       network_api
@@ -5341,10 +5078,11 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       // OLD index - every viewer behind that forwarder goes MissingKey/black.
       for (final b in _fwdBranches.values.toList()) {
         if (!identical(_fwdBranches[b.forwarderId], b)) continue;
-        final ingestPc = b.ingest?.pc;
+        final ingest = b.ingest;
+        final ingestPc = ingest?.pc;
         if (ingestPc != null) {
           await _enableSframeOnScreenSharePc(ingestPc, fc, b.forwarderId,
-              isSender: true, ingest: true);
+              isSender: true, ingestName: _ingestName(ingest!, b.forwarderId));
         }
       }
     }
@@ -5578,10 +5316,11 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       }
       // A peer served THROUGH a branch needs the branch's ingest sender healed
       // too - it lives outside the two maps above.
-      final ingestPc = _fwdBranches[peerId]?.ingest?.pc;
+      final ingest = _fwdBranches[peerId]?.ingest;
+      final ingestPc = ingest?.pc;
       if (ingestPc != null) {
         await _enableSframeOnScreenSharePc(ingestPc, fc, peerId,
-            isSender: true, ingest: true);
+            isSender: true, ingestName: _ingestName(ingest!, peerId));
       }
     }
   }
@@ -5681,9 +5420,9 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
 
   /// Puts our SFrame cryptors on a share leg's senders, or its receivers.
   ///
-  /// [ingest] names the senders of our ingest leg to the forwarder [peerId]
-  /// apart from a direct leg to the same member, so neither leg's cryptor is
-  /// ever moved onto the other's sender.
+  /// [ingestName] marks our ingest leg to the forwarder [peerId] and names its
+  /// cryptors apart from every other leg to it. Such a leg runs sealed or not
+  /// at all: true means it is.
   ///
   /// [ownsLeg] marks a leg being BUILT: each of its senders must end up under
   /// our cryptor, taking its slot over from a cryptor left on another sender
@@ -5691,17 +5430,17 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
   /// would leave unsealed and the leg must not be offered.
   Future<bool> _enableSframeOnScreenSharePc(
       RTCPeerConnection pc, FrameCryptorService frameCryptor,
-      String peerId, {required bool isSender, bool ingest = false,
+      String peerId, {required bool isSender, String? ingestName,
       bool Function()? ownsLeg}) async {
-    assert(isSender || !ingest);
+    assert(isSender || ingestName == null);
     // No key material (MLS-less server): leave the share PC untransformed on
     // BOTH sides. A keyless sender cryptor silently DROPS every frame, and a
     // one-sided enable was the asymmetry behind issue #27.
     if (!frameCryptor.isEnabled) {
       debugPrint('[HOLLOW-VC] No SFrame key yet — share PC stays untransformed (peer=$peerId)');
-      return true;
+      return ingestName == null;
     }
-    final name = ingest ? ingestCryptorName(peerId) : 'screen:$peerId';
+    final name = ingestName ?? 'screen:$peerId';
     try {
       if (isSender) {
         final senders = cryptorTargets(await pc.getSenders(),

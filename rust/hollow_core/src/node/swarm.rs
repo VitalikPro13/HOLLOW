@@ -3449,41 +3449,16 @@ async fn run_event_loop(
                         #[cfg(not(all(feature = "forwarder", not(any(target_os = "android", target_os = "ios")))))]
                         let _ = (origin_peer, kind, active);
                     }
-                    NodeCommand::EmbeddedForwarderOut { to_peer, envelope_json, via_target_room } => {
+                    NodeCommand::EmbeddedForwarderOut { to_peer, envelope_json } => {
                         #[cfg(all(feature = "forwarder", not(any(target_os = "android", target_os = "ios"))))]
                         super::embedded_forwarder::handle_engine_out(
                             &mut olm, &crypto_store, &event_tx, &ws_cmd_tx,
                             &mut pending_messages, &mut key_request_in_flight,
                             &device_keypair, &device_peer_id,
-                            to_peer, envelope_json, via_target_room,
+                            to_peer, envelope_json,
                         ).await;
                         #[cfg(not(all(feature = "forwarder", not(any(target_os = "android", target_os = "ios")))))]
-                        let _ = (to_peer, envelope_json, via_target_room);
-                    }
-                    NodeCommand::SetForwarderFeed { origin_peer, kind, stream, target_forwarder, active } => {
-                        #[cfg(all(feature = "forwarder", not(any(target_os = "android", target_os = "ios"))))]
-                        {
-                            // Joining the target's room is what makes the feed
-                            // offer deliverable (deterministic-room rule); we
-                            // stay in it for the life of the feed.
-                            if active {
-                                let _ = ws_cmd_tx.send(super::ws_client::WsCommand::JoinRoom {
-                                    room_code: format!("fwd:{target_forwarder}"),
-                                });
-                            } else {
-                                let _ = ws_cmd_tx.send(super::ws_client::WsCommand::LeaveRoom {
-                                    room_code: format!("fwd:{target_forwarder}"),
-                                });
-                            }
-                            embedded_fwd.set_feed(
-                                Box::new(StreamOrigin { peer: origin_peer, kind, stream }),
-                                target_forwarder,
-                                active,
-                                &cmd_tx,
-                            );
-                        }
-                        #[cfg(not(all(feature = "forwarder", not(any(target_os = "android", target_os = "ios")))))]
-                        let _ = (origin_peer, kind, stream, target_forwarder, active);
+                        let _ = (to_peer, envelope_json);
                     }
 
                     // -- Conference commands (node/conference.rs) --
@@ -12604,11 +12579,11 @@ async fn handle_incoming_request_inner(
                         origin, &local_peer_str,
                     ).await;
                 }
-                Ok(MessageEnvelope::VoiceChannelScreenWatch { sid, cid, want, viewer_width, viewer_height, route, fwd_capable, relay_private, fwd_simulcast, fwd_feed, refused, .. }) => {
+                Ok(MessageEnvelope::VoiceChannelScreenWatch { sid, cid, want, viewer_width, viewer_height, route, fwd_capable, relay_private, fwd_simulcast, refused, .. }) => {
                     voice_handler::handle_envelope_voice_channel_screen_watch(
                         voice_channel_participants, event_tx,
                         peer_str.to_string(), sid, cid, want,
-                        viewer_width, viewer_height, route, fwd_capable, relay_private, fwd_simulcast, fwd_feed, refused,
+                        viewer_width, viewer_height, route, fwd_capable, relay_private, fwd_simulcast, refused,
                     ).await;
                 }
                 Ok(MessageEnvelope::VoiceChannelScreenAssign { sid, cid, origin, forwarder, feed_target, .. }) => {
@@ -12617,12 +12592,8 @@ async fn handle_incoming_request_inner(
                         peer_str.to_string(), sid, cid, origin, forwarder, feed_target,
                     ).await;
                 }
-                Ok(MessageEnvelope::VoiceChannelScreenFeedState { sid, cid, origin, forwarder, up, .. }) => {
-                    voice_handler::handle_envelope_voice_channel_screen_feed_state(
-                        voice_channel_participants, event_tx,
-                        peer_str.to_string(), sid, cid, origin, forwarder, up, &local_peer_str,
-                    ).await;
-                }
+                // An older viewer's word on a feed: we never ask for one (HOL-SEC-322).
+                Ok(MessageEnvelope::VoiceChannelScreenFeedState { .. }) => {}
                 Ok(MessageEnvelope::VoiceChannelRenegOffer { sid, cid, sdp, ice_restart, .. }) => {
                     voice_handler::handle_envelope_voice_channel_reneg_offer(
                         voice_channel_participants, event_tx,
@@ -12657,45 +12628,14 @@ async fn handle_incoming_request_inner(
                     if let Some(why) = super::sdp_gate::refusal(&sdp) {
                         hollow_log!("[HOLLOW-SECURITY] BLOCKED fwd_ingest_answer from {peer_str}: {why}");
                     } else {
-                        // Feeder election: when WE are feeding this forwarder,
-                        // its ingest answer belongs to OUR engine's feed leg
-                        // (structurally an egress answer), not to Dart — we
-                        // never offered an ingest of our own to it.
-                        #[cfg(all(feature = "forwarder", not(any(target_os = "android", target_os = "ios"))))]
-                        let consumed = {
-                            let (embedded_fwd, _) = fwd_bridge;
-                            embedded_fwd.handle_feed_answer(
-                                peer_str,
-                                MessageEnvelope::FwdIngestAnswer {
-                                    origin: origin.clone(),
-                                    sdp: sdp.clone(),
-                                },
-                            )
-                        };
-                        #[cfg(not(all(feature = "forwarder", not(any(target_os = "android", target_os = "ios")))))]
-                        let consumed = false;
-                        if consumed {
-                            // The fed forwarder ADMITTED our ingest; any refusal,
-                            // including an old binary that ignores the `feeder`
-                            // field, answers with fwd_error. Tell Dart so it can
-                            // report the feed up to the owner: make-before-break.
-                            let payload = serde_json::json!({
-                                "origin": {"peer": origin.peer, "kind": origin.kind, "stream": origin.stream},
-                            }).to_string();
-                            let _ = event_tx.send(NetworkEvent::ForwarderSignal {
-                                from_peer: peer_str.to_string(),
-                                signal_type: "fwd_feed_up".to_string(), payload,
-                            }).await;
-                        } else {
-                            let payload = serde_json::json!({
-                                "origin": {"peer": origin.peer, "kind": origin.kind, "stream": origin.stream},
-                                "sdp": sdp,
-                            }).to_string();
-                            let _ = event_tx.send(NetworkEvent::ForwarderSignal {
-                                from_peer: peer_str.to_string(),
-                                signal_type: "fwd_ingest_answer".to_string(), payload,
-                            }).await;
-                        }
+                        let payload = serde_json::json!({
+                            "origin": {"peer": origin.peer, "kind": origin.kind, "stream": origin.stream},
+                            "sdp": sdp,
+                        }).to_string();
+                        let _ = event_tx.send(NetworkEvent::ForwarderSignal {
+                            from_peer: peer_str.to_string(),
+                            signal_type: "fwd_ingest_answer".to_string(), payload,
+                        }).await;
                     }
                 }
                 Ok(MessageEnvelope::FwdEgressOffer { origin, sdp }) => {
@@ -12745,7 +12685,6 @@ async fn handle_incoming_request_inner(
                             let _ = cmd_tx.try_send(NodeCommand::EmbeddedForwarderOut {
                                 to_peer: peer_str.to_string(),
                                 envelope_json: serde_json::to_string(&refusal).unwrap_or_default(),
-                                via_target_room: false,
                             });
                         } else if !embedded_fwd.handle_inbound(peer_str, env, cmd_tx) {
                             hollow_log!("[HOLLOW-SECURITY] Forwarder-bound fwd_* signal received by client from {peer_str} — ignoring");
@@ -14241,11 +14180,11 @@ async fn handle_incoming_request_inner(
                                     peer_str.to_string(), sid, cid, enabled, quality,
                                 ).await;
                             }
-                            MessageEnvelope::VoiceChannelScreenWatch { sid, cid, want, viewer_width, viewer_height, route, fwd_capable, relay_private, fwd_simulcast, fwd_feed, refused, .. } => {
+                            MessageEnvelope::VoiceChannelScreenWatch { sid, cid, want, viewer_width, viewer_height, route, fwd_capable, relay_private, fwd_simulcast, refused, .. } => {
                                 voice_handler::handle_envelope_voice_channel_screen_watch(
                                     voice_channel_participants, event_tx,
                                     peer_str.to_string(), sid, cid, want,
-                                    viewer_width, viewer_height, route, fwd_capable, relay_private, fwd_simulcast, fwd_feed, refused,
+                                    viewer_width, viewer_height, route, fwd_capable, relay_private, fwd_simulcast, refused,
                                 ).await;
                             }
 
@@ -14256,13 +14195,7 @@ async fn handle_incoming_request_inner(
                                 ).await;
                             }
 
-                            MessageEnvelope::VoiceChannelScreenFeedState { sid, cid, origin, forwarder, up, .. } => {
-                                voice_handler::handle_envelope_voice_channel_screen_feed_state(
-                                    voice_channel_participants, event_tx,
-                                    peer_str.to_string(), sid, cid, origin, forwarder, up,
-                                    local_peer_str,
-                                ).await;
-                            }
+                            MessageEnvelope::VoiceChannelScreenFeedState { .. } => {}
 
                             // -- Voice channel camera --
                             MessageEnvelope::VoiceChannelRenegOffer { sid, cid, sdp, ice_restart, .. } => {

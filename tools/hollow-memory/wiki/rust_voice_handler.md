@@ -635,19 +635,20 @@ arm, VC rate-limiter list, `is_vc_participant` gate, and the `inbound_origin_ok`
 offer-direction form (`handle_envelope_voice_channel_screen_assign`).
 
 **§9 wire additions (2026-08-15), all additive + serde-pinned:**
-- `vc_screen_watch` gained `fwd_feed` — this watcher's engine can also FEED another
-  forwarder (feeder election). Absent (old client) = false = never asked.
-- `vc_screen_assign` gained `feed_target` — owner→branch head, "also feed your copy
-  into forwarder X"; empty = stop/never. Rides the same originator-authenticated
-  trust as the assign itself.
-- NEW `vc_screen_feed_state {sid, cid, origin, forwarder, up}` (feeder→owner) with
-  the full new-variant touch list. `up:false` is the SAFE default so a missing/old
-  reply leaves the owner supplying that forwarder itself (make-before-break).
+- Feeder election (a viewer supplies another forwarder in the sharer's place) is GONE since
+  0.15.3 (HOL-SEC-322, `rules_media_calls`). Clients of 0.10.0 to 0.15.2 still speak its fields:
+  - `vc_screen_watch.fwd_feed`: no longer a field; serde drops it, we never send it, so a
+    0.15.2 sharer never elects us.
+  - `vc_screen_assign.feed_target`: read, never sent (`build_vc_signal_envelope` leaves it empty).
+    Dart answers the first one of a share "down" and does nothing else.
+  - `vc_screen_feed_state {sid, cid, origin, forwarder, up}`: sent only as that answer, always
+    `up: false`; a received one is dropped in both swarm arms.
 - `vc_reneg_offer` gained `ice_restart` — this renegotiation exists ONLY to apply an
   ICE restart, so the answerer must SKIP its camera-track safety net
   (`_checkRemoteVideoTrack`); without it that net invents a camera tile for the
   peer's inactive video transceiver. Absent = false = today's behaviour.
-- `fwd_stream_register` gained `feeder` (owner-delegated ingest supplier).
+- `fwd_stream_register.feeder` (owner-delegated ingest supplier): the engine still honours it for
+  0.15.2 sharers (`admit_ingest_offer`); `build_fwd_signal_envelope` never names one.
 - **REMOVED:** `source_quality` on BOTH `vc_screen_watch` and `call_screen_watch`
   (see the "Source quality" removal in `ui_voice_channel_pane.md`). Serde drops the
   unknown key, so an older client's request is simply ignored → it gets the clamp.

@@ -1133,25 +1133,6 @@ Future<void> setForwarderExpectation({
   active: active,
 );
 
-/// Feeder election: start or stop FEEDING another forwarder with a stream this
-/// client's embedded engine already forwards, on a branch head whose stream OWNER
-/// delegated it. The far forwarder still applies its own admission and accepts our
-/// ingest only because the owner named us as `feeder` in an owner-authenticated
-/// register, so this grants no authority the owner had not already granted.
-Future<void> setForwarderFeed({
-  required String originPeer,
-  required String kind,
-  required String stream,
-  required String targetForwarder,
-  required bool active,
-}) => RustLib.instance.api.crateApiNetworkSetForwarderFeed(
-  originPeer: originPeer,
-  kind: kind,
-  stream: stream,
-  targetForwarder: targetForwarder,
-  active: active,
-);
-
 /// Report data channel keepalive RTT for gossip peer scoring.
 Future<void> webrtcPingReport({required String peerId, required int rttMs}) =>
     RustLib.instance.api.crateApiNetworkWebrtcPingReport(

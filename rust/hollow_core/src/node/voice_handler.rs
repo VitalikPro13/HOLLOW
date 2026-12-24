@@ -1656,7 +1656,6 @@ fn build_vc_signal_envelope(
             fwd_capable: v["fwd_capable"].as_bool().unwrap_or(false),
             relay_private: v["relay_private"].as_bool().unwrap_or(false),
             fwd_simulcast: v["fwd_simulcast"].as_bool().unwrap_or(false),
-            fwd_feed: v["fwd_feed"].as_bool().unwrap_or(false),
             refused: refused_forwarder(jstr(&v, "refused")),
             target: None,
         }),
@@ -1667,7 +1666,7 @@ fn build_vc_signal_envelope(
                 sid, cid,
                 origin,
                 forwarder: jstr(&v, "forwarder"),
-                feed_target: jstr(&v, "feed_target"),
+                feed_target: String::new(),
                 target: None,
             })
         }),
@@ -1678,7 +1677,7 @@ fn build_vc_signal_envelope(
                 sid, cid,
                 origin,
                 forwarder: jstr(&v, "forwarder"),
-                up: v["up"].as_bool().unwrap_or(false),
+                up: false,
                 target: None,
             })
         }),
@@ -2611,7 +2610,6 @@ pub(crate) async fn handle_envelope_voice_channel_screen_watch(
     fwd_capable: bool,
     relay_private: bool,
     fwd_simulcast: bool,
-    fwd_feed: bool,
     refused: String,
 ) {
     let vc_key = format!("{sid}:{cid}");
@@ -2620,7 +2618,7 @@ pub(crate) async fn handle_envelope_voice_channel_screen_watch(
         return;
     }
     let refused = refused_forwarder(refused);
-    hollow_log!("[HOLLOW-VC] Screen watch from {sender_peer_id}: want={want} viewer={viewer_width}x{viewer_height} route={route} fwd_capable={fwd_capable} relay_private={relay_private} fwd_simulcast={fwd_simulcast} fwd_feed={fwd_feed} refusal={}", !refused.is_empty());
+    hollow_log!("[HOLLOW-VC] Screen watch from {sender_peer_id}: want={want} viewer={viewer_width}x{viewer_height} route={route} fwd_capable={fwd_capable} relay_private={relay_private} fwd_simulcast={fwd_simulcast} refusal={}", !refused.is_empty());
     // Only the fields Dart reads, named one by one: whatever else a peer's watch
     // carried (an old client's `relay_with` list) never reaches the sharer.
     let mut payload = serde_json::json!({
@@ -2631,7 +2629,6 @@ pub(crate) async fn handle_envelope_voice_channel_screen_watch(
         "fwd_capable": fwd_capable,
         "relay_private": relay_private,
         "fwd_simulcast": fwd_simulcast,
-        "fwd_feed": fwd_feed,
     });
     if !refused.is_empty() {
         payload["refused"] = serde_json::Value::String(refused);
@@ -2677,44 +2674,6 @@ pub(crate) async fn handle_envelope_voice_channel_screen_assign(
     let _ = event_tx.send(NetworkEvent::VoiceChannelSignal {
         server_id: sid, channel_id: cid, peer_id: sender_peer_id,
         signal_type: "screen_assign".to_string(), payload,
-    }).await;
-}
-
-/// Feeder election: a delegated feeder reports whether its leg into another
-/// forwarder is up, so the owner knows when it may stop supplying that forwarder
-/// itself (make-before-break handover).
-///
-/// Gated exactly like the assign it answers: VC participant, plus an origin that
-/// names ourselves, since the direction is feeder to OWNER.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn handle_envelope_voice_channel_screen_feed_state(
-    voice_channel_participants: &HashMap<String, std::collections::HashSet<String>>,
-    event_tx: &mpsc::Sender<NetworkEvent>,
-    sender_peer_id: String,
-    sid: String,
-    cid: String,
-    origin: Box<StreamOrigin>,
-    forwarder: String,
-    up: bool,
-    local_peer_str: &str,
-) {
-    let vc_key = format!("{sid}:{cid}");
-    if !is_vc_participant(voice_channel_participants, &vc_key, &sender_peer_id) {
-        hollow_log!("[HOLLOW-SECURITY] BLOCKED VC feed state from non-participant {sender_peer_id} in {cid}");
-        return;
-    }
-    if !super::resolver::same_identity(&origin.peer, local_peer_str) {
-        hollow_log!("[HOLLOW-SECURITY] BLOCKED VC feed state from {sender_peer_id} — it names a stream that is not ours");
-        return;
-    }
-    let payload = serde_json::json!({
-        "origin": origin_json_value(&origin),
-        "forwarder": forwarder,
-        "up": up,
-    }).to_string();
-    let _ = event_tx.send(NetworkEvent::VoiceChannelSignal {
-        server_id: sid, channel_id: cid, peer_id: sender_peer_id,
-        signal_type: "screen_feed_state".to_string(), payload,
     }).await;
 }
 
@@ -2790,6 +2749,29 @@ mod tests {
         assert!(serde_json::to_value(&env).unwrap().get("refused").is_none());
     }
 
+    /// HOL-SEC-322: no share of ours is ever fed by a member and we feed nobody's,
+    /// whatever our own app hands the node.
+    #[test]
+    fn our_signals_never_offer_or_ask_a_feed() {
+        let build = |t: &str, p: serde_json::Value| {
+            serde_json::to_value(build_vc_signal_envelope(t, "s", "c", &p.to_string()).unwrap()).unwrap()
+        };
+        let origin = serde_json::json!({"peer": "p", "kind": "screen", "stream": "ab"});
+        let watch = build("screen_watch", serde_json::json!({"want": true, "fwd_capable": true, "fwd_feed": true}));
+        assert!(watch.get("fwd_feed").is_none() && watch["fwd_capable"] == true, "{watch}");
+        let assign = build("screen_assign", serde_json::json!({"origin": origin, "forwarder": "f", "feed_target": "g"}));
+        assert!(assign.get("feed_target").is_none() && assign["forwarder"] == "f", "{assign}");
+        let state = build("screen_feed_state", serde_json::json!({"origin": origin, "forwarder": "g", "up": true}));
+        assert_eq!((&state["up"], &state["forwarder"]), (&serde_json::json!(false), &serde_json::json!("g")));
+        let register = super::super::forwarder_client::build_fwd_signal_envelope(
+            "fwd_stream_register",
+            &serde_json::json!({"origin": origin, "allowed_viewers": ["v"], "feeder": "m"}).to_string(),
+        )
+        .unwrap();
+        let register = serde_json::to_value(register).unwrap();
+        assert!(register.get("feeder").is_none() && register["allowed_viewers"][0] == "v", "{register}");
+    }
+
     /// Both swarm arms (Olm and MLS) hand the watch's refusal on; no current
     /// sender puts a targeted watch on MLS, so only this guard sees that arm.
     #[test]
@@ -2805,7 +2787,7 @@ mod tests {
             .collect();
         assert_eq!(arms.len(), 2, "the Olm and the MLS arm");
         for args in arms {
-            assert!(args.trim_end().ends_with("fwd_feed, refused,"), "an arm drops the refusal: {args}");
+            assert!(args.trim_end().ends_with("fwd_simulcast, refused,"), "an arm drops the refusal: {args}");
         }
     }
 
@@ -2823,7 +2805,7 @@ mod tests {
         for refused in ["not a peer", fwd] {
             handle_envelope_voice_channel_screen_watch(
                 &participants, &tx, "viewer-dev".into(), "srv".into(), "vc".into(), true,
-                0, 0, "direct_failed".into(), false, false, false, false, refused.into(),
+                0, 0, "direct_failed".into(), false, false, false, refused.into(),
             ).await;
             match rx.try_recv() {
                 Ok(NetworkEvent::VoiceChannelSignal { payload, .. }) => {
@@ -3198,7 +3180,8 @@ mod tests {
 
     /// HOL-SEC-037 (M3). The origin guard also took an origin naming ourselves, so
     /// any participant could assign viewers to our own sibling's share and point
-    /// our view of it at a forwarder of its choosing.
+    /// our view of it at a forwarder of its choosing. The audit cites this name; the
+    /// report it speaks of (a feed's) is gone (HOL-SEC-322).
     #[tokio::test]
     #[allow(clippy::await_holding_lock)] // the resolver guard is process-global
     async fn authz_a_share_is_assigned_by_its_originator_and_reported_to_its_owner() {
@@ -3222,16 +3205,6 @@ mod tests {
         assign(sibling, sibling).await;
         assert!(rx.try_recv().is_ok(), "the originator assigns its own viewers");
 
-        let report = |of: &str| {
-            handle_envelope_voice_channel_screen_feed_state(
-                &participants, &tx, mallory.into(), "s".into(), "c".into(), origin(of),
-                "fwd".into(), true, me,
-            )
-        };
-        report(mallory).await;
-        assert!(rx.try_recv().is_err(), "a feeder reports on OUR stream, to us");
-        report(sibling).await;
-        assert!(rx.try_recv().is_ok());
         super::super::resolver::clear_all();
     }
 
@@ -3267,7 +3240,7 @@ mod tests {
             let (s, i, c) = at();
             handle_envelope_voice_channel_screen_ice(p, &tx, s, i, c, "candidate:1".into(), "0".into(), 0, "sender".into(), None, me).await;
             let (s, i, c) = at();
-            handle_envelope_voice_channel_screen_watch(p, &tx, s, i, c, true, 1280, 720, "direct".into(), false, false, false, false, String::new()).await;
+            handle_envelope_voice_channel_screen_watch(p, &tx, s, i, c, true, 1280, 720, "direct".into(), false, false, false, String::new()).await;
             let (s, i, c) = at();
             handle_envelope_voice_channel_leg_restart(p, &tx, s, i, c).await;
             let (s, i, c) = at();
