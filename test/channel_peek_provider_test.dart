@@ -9,8 +9,10 @@ import 'package:fake_async/fake_async.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hollow/src/core/models/channel_chat_message.dart';
+import 'package:hollow/src/core/models/file_attachment.dart';
 import 'package:hollow/src/core/providers/channel_chat_provider.dart';
 import 'package:hollow/src/core/providers/channel_peek_provider.dart';
+import 'package:hollow/src/core/providers/unsent_files_provider.dart';
 import 'package:hollow/src/rust/api/network.dart' as network_api;
 import 'package:hollow/src/rust/frb_generated.dart';
 import 'package:hollow/src/ui/chat/channel_peek_section.dart';
@@ -119,6 +121,42 @@ void main() {
     expect(_state(c), isNull, reason: 'a page landed after the pane closed');
     expect(node.closed, [_key], reason: 'the node was not told the pane closed');
   });
+
+  for (final sent in [false, true]) {
+    test('a card of a file ${sent ? 'on its way' : 'not sent'} is not where the saved rows begin', () {
+      final node = _Node();
+      final c = _container(node);
+      _peek(c).paneOpened(_s, _c);
+      _saved(c, [500]);
+      _peek(c).loadOlder(_s, _c);
+      _peek(c).onPage(_page(node.sent.last.request, _rows(100, 200)));
+      _peek(c).trim(_s, _c, 0, 50);
+      // Its time lies inside the stretch asked next.
+      final at = DateTime.fromMillisecondsSinceEpoch(_t0 + 160 * 1000);
+      if (!sent) {
+        c.read(unsentFilesProvider.notifier).state = {
+          'card': UnsentFile(messageId: 'card', serverId: _s, channelId: _c, path: '/a', name: 'a', sizeBytes: 1, atMs: at.millisecondsSinceEpoch),
+        };
+      }
+      final chats = c.read(channelChatProvider.notifier);
+      chats.state = {
+        _key: [
+          ChannelChatMessage(
+              senderId: 'me',
+              text: '',
+              isMe: true,
+              messageId: 'card',
+              timestamp: at,
+              fileAttachment: const FileAttachment(
+                  fileId: 'card', fileName: 'a', fileExt: '', mimeType: '', sizeBytes: 1, isImage: false, totalChunks: 0)),
+          ...c.read(channelChatProvider)[_key]!,
+        ],
+      };
+      _peek(c).loadNewer(_s, _c);
+      _peek(c).onPage(_page(node.sent.last.request, _rows(150, 200), newer: true));
+      expect(_state(c)!.rows, hasLength(100));
+    });
+  }
 
   test('a page outside the asked gap is ignored', () {
     final node = _Node();

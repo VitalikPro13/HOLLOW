@@ -2276,6 +2276,12 @@ class UnreadJumpPill extends StatelessWidget { // design-ignore: the unread jump
   }
 }
 
+/// What the pill counts of [unread]: the arrivals held back below [frozen], the
+/// end of the [rows] on screen. A late post stands above them, and the pill only
+/// leads down.
+int unreadBelow(int unread, {required int rows, required int? frozen}) =>
+    frozen == null ? 0 : math.min(unread, math.max(0, rows - frozen));
+
 /// [UnreadJumpPill] fading in and out; a [count] of 0 hides it.
 class UnreadJumpFade extends StatefulWidget {
   final int count;

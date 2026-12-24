@@ -277,7 +277,7 @@ class UnsentFilesNotifier extends Notifier<Map<String, UnsentFile>> {
       if (unread.dmLastSeen[peer] != file.messageId) return;
       ref
           .read(unreadProvider.notifier)
-          .markDmSeen(peer, file.messageId)
+          .markDmSeen(peer, file.messageId, late: false)
           .catchError((_) {});
     } else if (unread.channelLastSeen['${file.serverId}:${file.channelId}'] ==
         file.messageId) {
@@ -415,6 +415,54 @@ class UnsentFilesNotifier extends Notifier<Map<String, UnsentFile>> {
 final unsentFilesProvider =
     NotifierProvider<UnsentFilesNotifier, Map<String, UnsentFile>>(
         UnsentFilesNotifier.new);
+
+/// Whether a row is the card of a file of ours still on its way: named by its
+/// message until the node has the file's own id, and not among the ones that were
+/// not sent ([unsent]). Only memory knows it.
+bool isOnItsWay(
+        Map<String, UnsentFile> unsent, String? messageId, FileAttachment? file) =>
+    messageId != null &&
+    file?.fileId == messageId &&
+    !unsent.containsKey(messageId);
+
+/// Whether a row is the card of a file of ours without a post: one that was not
+/// sent, or one on its way. No store holds it and its time may lie far from the
+/// rows around it, so no page is ever read from it and no range ends at it.
+bool hasNoPost(
+        Map<String, UnsentFile> unsent, String? messageId, FileAttachment? file) =>
+    unsent.containsKey(messageId) || isOnItsWay(unsent, messageId, file);
+
+/// [rows] without the [n] oldest by time, less those [keeps] names. Not the first
+/// [n]: an arrival older than its neighbours would outlive them, and scrolling up
+/// would go on from it past every row let go.
+List<T> withoutOldest<T>(List<T> rows, int n,
+    {required DateTime Function(T) atOf, required bool Function(T) keeps}) {
+  // An arrival at the cap lets one row go, which must not cost a sort.
+  if (n == 1) {
+    var oldest = -1;
+    DateTime? oldestAt;
+    for (var i = 0; i < rows.length; i++) {
+      final at = atOf(rows[i]);
+      if ((oldestAt == null || at.isBefore(oldestAt)) && !keeps(rows[i])) {
+        oldest = i;
+        oldestAt = at;
+      }
+    }
+    return oldest < 0 ? [...rows] : ([...rows]..removeAt(oldest));
+  }
+  final byTime = [
+    for (var i = 0; i < rows.length; i++)
+      if (!keeps(rows[i])) i,
+  ]..sort((a, b) {
+      final c = atOf(rows[a]).compareTo(atOf(rows[b]));
+      return c != 0 ? c : a - b;
+    });
+  final gone = byTime.take(n).toSet();
+  return [
+    for (var i = 0; i < rows.length; i++)
+      if (!gone.contains(i)) rows[i],
+  ];
+}
 
 /// Puts [unsent] rows among [rows] (oldest first) where their time belongs,
 /// skipping the ones [rows] already holds.

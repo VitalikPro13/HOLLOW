@@ -27,7 +27,9 @@ import 'package:hollow/src/core/models/chat_message.dart';
 import 'package:hollow/src/core/providers/app_shortcuts_provider.dart';
 import 'package:hollow/src/core/providers/chat_provider.dart';
 import 'package:hollow/src/core/providers/dm_older_progress_provider.dart';
-import 'package:hollow/src/ui/chat/channel_paging.dart' show frozenLenAfterBy;
+import 'package:hollow/src/core/providers/app_lifecycle_provider.dart';
+import 'package:hollow/src/ui/chat/channel_paging.dart'
+    show endsInNewRow, frozenLenAfterBy;
 import 'package:hollow/src/ui/chat/dm_paging.dart';
 import 'package:hollow/src/ui/chat/older_history_line.dart';
 import 'package:hollow/src/core/providers/composer_focus_provider.dart';
@@ -936,7 +938,7 @@ class _ChatPaneState extends ConsumerState<ChatPane>
       _frozenLen = frozenLenAfterBy(before, after, _frozenLen, _idOf);
       return;
     }
-    if (after.length <= before.length) return;
+    if (!endsInNewRow(before, after, _idOf)) return;
     if (!_isNearBottom) {
       // Scroll-away raced the freeze, so freeze at the newest row shown before
       // the growth and hold this arrival back too.
@@ -944,9 +946,24 @@ class _ChatPaneState extends ConsumerState<ChatPane>
       return;
     }
     _jumpToBottom();
+    // What a sync lands is counted, and nothing else reads it.
+    if (_inFront) _markSeenAtBottom(after);
   }
 
   static String? _idOf(ChatMessage m) => m.messageId;
+
+  /// Whether the person has this window in front of them, as the event arms judge
+  /// it for an arrival.
+  bool get _inFront =>
+      ref.read(windowVisibleProvider) &&
+      (Platform.isAndroid || Platform.isIOS
+          ? !ref.read(appLifecycleProvider).isBackground
+          : ref.read(windowFocusedProvider));
+
+  /// Reads what stands at the bottom; a late post further up stays unread.
+  void _markSeenAtBottom(List<ChatMessage> rows) => ref
+      .read(unreadProvider.notifier)
+      .markDmSeen(widget.peerId, rows.last.messageId, late: false);
 
   /// The header's line while this conversation's older history arrives.
   Widget? _olderLine() {
@@ -961,9 +978,7 @@ class _ChatPaneState extends ConsumerState<ChatPane>
     if (!_isNearBottom || _frozenLen != null) return;
     final msgs = ref.read(chatProvider)[widget.peerId];
     if (msgs == null || msgs.isEmpty) return;
-    ref
-        .read(unreadProvider.notifier)
-        .markDmSeen(widget.peerId, msgs.last.messageId);
+    _markSeenAtBottom(msgs);
   }
 
   /// DM header: avatar, name(s), connection status, and pane actions.
@@ -1878,7 +1893,10 @@ class _ChatPaneState extends ConsumerState<ChatPane>
       right: 0,
       child: Center(
         child: UnreadJumpFade(
-          count: _showScrollPill ? unreadCount : 0,
+          count: _showScrollPill
+              ? unreadBelow(unreadCount,
+                  rows: allMessages.length, frozen: _frozenLen)
+              : 0,
           onTap: () {
             _scrollToBottom();
             // The display list may be frozen, so mark seen against the TRUE

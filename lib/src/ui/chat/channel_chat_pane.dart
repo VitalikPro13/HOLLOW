@@ -2346,7 +2346,13 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
       right: 0,
       child: Center(
         child: UnreadJumpFade(
-          count: _showScrollPill ? unreadCount : 0,
+          // A window far back holds what arrives apart from its rows.
+          count: !_showScrollPill
+              ? 0
+              : _window.detached
+                  ? unreadCount
+                  : unreadBelow(unreadCount,
+                      rows: allMessages.length, frozen: _frozenLen),
           onTap: () {
             _scrollToBottom();
             // The display list may be frozen or far back, so mark seen against

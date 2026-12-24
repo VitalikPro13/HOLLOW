@@ -27942,7 +27942,8 @@ fn harness_fixed_sleep_budget_does_not_grow() {
     // node splits a file gets none of it, and a spawn stagger of two devices (3.5 s).
     // 2026-12-23 (vault-keep fix round): one absence proof that a member past its share of
     // our sends gets no more, and one wait for an answer no event marks (2.0 s).
-    const BUDGET_MS: u64 = 1_494_400;
+    // 2026-12-24 (chat-hole): the newest-first return test added one spawn stagger (1.2 s).
+    const BUDGET_MS: u64 = 1_495_600;
 
     let src = include_str!("test_harness.rs");
     // Built from pieces so this scan does not count its own source text.
@@ -93441,4 +93442,59 @@ async fn vk_stop_then_play_again_opens_while_the_author_streams() {
     assert_eq!(end, Some(Ok(())), "the author is here with the file and the second press failed");
     assert_eq!(relay.stream_opens(&o.device_id, &m.device_id).len(), opened + 3, "a shard already on its way was sent twice");
     drop((o, m, x, relay, global_tmp));
+}
+
+// b-chat-hole
+
+/// The order a chat's rows in memory rely on (`ChatNotifier._readHistory`, Dart): a long
+/// return lands the newest rows far above the older ones, so a chat that joined the two at the
+/// first word of it would never look between them again. Every landing is told once its rows are
+/// stored, and the pages Dart reads down from the newest hold every row stored by then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn dmh_a_return_newest_first_tells_every_landing_and_a_range_read_misses_none() {
+    let _g = test_guard();
+    let tmp = crate::test_tmp::tempdir().expect("tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", tmp.path()); }
+    let relay = MockRelay::new();
+    let ids = dmh_ids();
+    const N: usize = 3_100;
+    const OLD: usize = 100;
+    let f = spawn_node_with_friends(&relay, DMH_F, DMH_F, &[&ids.m_master]).await;
+    // Spawn stagger against the symmetric KeyBundle glare (counted in BUDGET_MS).
+    sleep_ms(1200).await;
+    let mut n2 = spawn_node_full(&relay, DMH_M, DMH_D2, &[&ids.f_master], Some(&[DMH_D1, DMH_D2])).await;
+    expect_dm_pair_ready(&relay, &f, &n2, 15).await;
+    relay.set_online(&n2.device_id, false);
+    assert!(wait_until(10, async || !relay.online_devices().contains(&n2.device_id)).await);
+    dmh_plant(&n2, &ids, N, 0..OLD, false);
+    dmh_plant(&f, &ids, N, 0..N, true);
+    drain_events(&mut n2);
+    relay.set_online(&n2.device_id, true);
+
+    let number = |m: &crate::storage::messages::StoredMessage| m.message_id.as_deref().unwrap()[3..].parse::<usize>().unwrap();
+    let (mut apart, mut held) = (false, 0);
+    while held < N {
+        let told = wait_event(&mut n2, std::time::Duration::from_secs(90), |ev| {
+            matches!(ev, NetworkEvent::DmSyncCompleted { peer_id, .. } if *peer_id == ids.f_master)
+        });
+        assert!(told.await, "rows landed and nothing told the chat: {held} of {N} read");
+        let store = n2.store();
+        let stored: Vec<usize> = store.load_for_peer(&ids.f_master, N as i32).unwrap().iter().map(number).collect();
+        let mut rows = store.load_for_peer(&ids.f_master, 200).unwrap();
+        while number(&rows[0]) > 0 {
+            let mut page = store.load_dm_messages_before(&ids.f_master, rows[0].timestamp, rows[0].message_id.as_deref(), 500).unwrap();
+            assert!(!page.is_empty(), "the read down stopped at row {}", number(&rows[0]));
+            page.append(&mut rows);
+            rows = page;
+        }
+        let read: Vec<usize> = rows.iter().map(number).collect();
+        // Rows may land between the two reads, none may be missing from the later one.
+        assert!(stored.iter().all(|n| read.binary_search(n).is_ok()), "a stored row is missing from the range read");
+        // The newest page stands on rows far older than its own: nothing between is stored yet.
+        apart |= read.windows(2).any(|w| w[1] - w[0] > 1_000);
+        held = read.len();
+    }
+    assert!(apart, "premise: the return landed newest first");
+    drop((f, n2));
 }

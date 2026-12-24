@@ -71,7 +71,7 @@ More forgiving than `_isNearBottom`. Returns `true` if any of the last 3 message
 Listener invoked whenever visible items change. Updates `_showScrollPill` (inverted from `_isNearBottom`). Writes to `chatAtBottomProvider` (shared `StateProvider<bool>` in `member_panel_provider.dart`). When `_isNearBottom` is true, marks the DM as read via `unreadProvider.notifier.markDmSeen()` — but ONLY on a bottom re-ENTRY transition.
 
 ### Focus-return mark-seen (2026-07-10)
-A `ref.listen(windowFocusedProvider)` in `build()` (next to the auto-scroll listener; mirrored in `channel_chat_pane.dart`): on the unfocused→focused edge, if `_isNearBottom && _frozenLen == null`, marks the newest message seen. Closes the ghost-unread: a message arriving while the window is unfocused counts as unread (event_provider's `isViewingDm` gate requires focus) and neither the scroll handler (needs a re-entry) nor chat-open (already open) ever cleared it. Scrolled-up readers keep the pill (`_frozenLen` guard). Mobile needs no equivalent — its arrival listener calls `_scrollToBottom()` which marks seen at arrival.
+A `ref.listen(windowFocusedProvider)` in `build()` (next to the auto-scroll listener; mirrored in `channel_chat_pane.dart`): on the unfocused→focused edge, if `_isNearBottom && _frozenLen == null`, marks the newest message seen (`late: false`: a late post further up stays unread). Closes the ghost-unread: a message arriving while the window is unfocused counts as unread (event_provider's `isViewingDm` gate requires focus) and neither the scroll handler (needs a re-entry) nor chat-open (already open) ever cleared it. Scrolled-up readers keep the pill (`_frozenLen` guard). Mobile does the same on the app's return (`_onLifecycleChanged`).
 
 ### _jumpToBottom()
 Post-frame callback. Calls `_itemScrollController.jumpTo(index: messages.length, alignment: 1.0)` to instantly jump to the sentinel item at the end. Used after history load and after sending a file.
@@ -89,7 +89,7 @@ Guarded by `_historyLoaded` flag (prevents double-load). Calls `chatProvider.not
 
 ## Auto-Scroll on New Messages
 
-In `build()`, a `ref.listen` on `chatProvider` compares previous and next message counts for this peerId. If `nextLen > prevLen` (new message arrived) AND `_isInAutoScrollZone` is true, calls `_scrollToBottom()`. Otherwise the unread pill handles notification.
+In `build()`, a `ref.listen` on `chatProvider` asks whether the rows of this peerId now end in one it did not hold (`endsInNewRow`, `channel_paging.dart`; the phone route too). NEVER by length: a reload keeps the newest 200, so a sync leaves a full chat as long as it was, and older rows put on top make it longer. If so, and the reader is at the bottom, it jumps there and marks the chat read (`late: false`), when the window is visible and focused (phone: the app is in front): a sync's rows are counted by `recomputeDmUnread` and nothing else reads them. That recount drops its result when the marker moved during it. Otherwise the unread pill handles notification (`unreadBelow`: only the arrivals held back below the frozen rows; a late post stands above them).
 
 ## Text Input and Typing Indicators
 

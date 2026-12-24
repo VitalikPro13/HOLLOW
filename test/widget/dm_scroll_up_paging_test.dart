@@ -2,7 +2,8 @@
 // newest 200, never doubles a row, never moves what is on screen, lets the far
 // older rows go once the reader is back down, reads again when rows land below
 // the oldest one read, and shows "Loading older messages" while the node fills
-// the conversation's history, on the desktop pane and the phone route alike.
+// the conversation's history, on the desktop pane and the phone route alike. What
+// lands at the bottom in front of the reader is read, and nothing else is.
 import 'dart:async';
 import 'dart:math';
 
@@ -11,18 +12,25 @@ import 'package:flutter_local_notifications_platform_interface/flutter_local_not
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hollow/src/core/models/chat_message.dart';
+import 'package:hollow/src/core/providers/app_lifecycle_provider.dart';
 import 'package:hollow/src/core/providers/chat_provider.dart';
 import 'package:hollow/src/core/providers/connection_status_provider.dart';
 import 'package:hollow/src/core/providers/dm_older_progress_provider.dart';
+import 'package:hollow/src/core/providers/event_provider.dart';
+import 'package:hollow/src/core/providers/member_panel_provider.dart';
+import 'package:hollow/src/core/providers/unread_provider.dart';
+import 'package:hollow/src/rust/api/network.dart';
 import 'package:hollow/src/rust/api/storage.dart' as storage_api;
 import 'package:hollow/src/rust/frb_generated.dart';
 import 'package:hollow/src/theme/hollow_theme_data.dart';
 import 'package:hollow/src/ui/chat/chat_pane.dart';
+import 'package:hollow/src/ui/chat/chat_pane_shared.dart';
 import 'package:hollow/src/ui/chat/dm_paging.dart';
 import 'package:hollow/src/ui/chat/older_history_line.dart';
 import 'package:hollow/src/ui/components/hollow_spinner.dart';
 import 'package:hollow/src/ui/mobile/mobile_chat_route.dart';
 import 'package:hollow/src/ui/mobile/mobile_page_route.dart';
+import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:scrollable_positioned_list/scrollable_positioned_list.dart';
 
 import '../helpers/test_app.dart';
@@ -43,6 +51,9 @@ class _Db implements RustLibApi {
   /// Pages also carry the cursor row and the row above it, as a page started AT
   /// the cursor's millisecond does once the cursor row is gone.
   bool overlap = false;
+
+  /// How long a read of the newest page takes.
+  Duration readTime = Duration.zero;
 
   void fill(int n) {
     final start = rows.length;
@@ -70,8 +81,32 @@ class _Db implements RustLibApi {
 
   @override
   Future<List<storage_api.StoredMessage>> crateApiStorageLoadMessages(
-          {required String peerId, required int limit}) async =>
-      rows.sublist(max(0, rows.length - limit));
+          {required String peerId, required int limit}) async {
+    final page = rows.sublist(max(0, rows.length - limit));
+    if (readTime > Duration.zero) await Future<void>.delayed(readTime);
+    return page;
+  }
+
+  /// As Rust counts them: theirs, newer than the row the marker names.
+  @override
+  Future<int> crateApiStorageCountUnreadDm(
+          {required String peerId, required String lastSeenMessageId}) async =>
+      rows.skip(_at(lastSeenMessageId) + 1).where((r) => !r.isMine).length;
+
+  @override
+  Future<void> crateApiStorageSaveSetting(
+      {required String key, required String value}) async {}
+
+  @override
+  String crateApiNetworkMintDmMessageId({required String peerId}) => 'reply';
+
+  @override
+  Future<void> crateApiNetworkSendMessage(
+      {required String peerId,
+      required String text,
+      required String messageId,
+      String? replyToMid,
+      LinkPreviewRef? linkPreview}) async {}
 
   @override
   Future<List<storage_api.StoredMessage>> crateApiStorageLoadMessagesBefore(
@@ -91,7 +126,22 @@ class _Db implements RustLibApi {
   @override
   Future<storage_api.StoredFileInfo?> crateApiStorageGetFileMetadata(
           {required String fileId}) async =>
-      null;
+      storage_api.StoredFileInfo(
+        fileId: fileId,
+        fileName: 'a.png',
+        fileExt: 'png',
+        mimeType: 'image/png',
+        sizeBytes: BigInt.from(10),
+        chunkCount: 0,
+        chunksReceived: 0,
+        isImage: true,
+        contextType: 'dm',
+        contextId: _peer,
+        senderId: _peer,
+        isMine: false,
+        createdAt: 1,
+        nodePinned: false,
+      );
 
   @override
   Future<List<storage_api.StoredReaction>> crateApiStorageLoadReactions(
@@ -107,7 +157,7 @@ class _QuietTray extends FlutterLocalNotificationsPlatform {}
 final _db = _Db();
 
 Future<ProviderContainer> _pump(WidgetTester tester,
-    {required bool phone}) async {
+    {required bool phone, bool settle = true}) async {
   tester.view.physicalSize =
       phone ? const Size(400, 800) : const Size(1280, 800);
   tester.view.devicePixelRatio = 1.0;
@@ -117,6 +167,7 @@ Future<ProviderContainer> _pump(WidgetTester tester,
     key: UniqueKey(),
     overrides: hollowTestOverrides(extra: [
       chatProvider.overrideWith(ChatNotifier.new),
+      unreadProvider.overrideWith(UnreadNotifier.new),
       connectionStatusProvider.overrideWith(TestRelayStatus.new),
     ]),
     child: MaterialApp(
@@ -133,10 +184,32 @@ Future<ProviderContainer> _pump(WidgetTester tester,
       builder: (_) => const MobileChatRoute(peerId: _peer),
     )));
   }
-  await _settle(tester);
-  return ProviderScope.containerOf(
-      tester.element(find.byType(ScrollablePositionedList)));
+  final c = ProviderScope.containerOf(
+      tester.element(find.byType(Scaffold).first));
+  c.read(appLifecycleProvider.notifier).state = AppLifecycleState.resumed;
+  if (settle) await _settle(tester);
+  return c;
 }
+
+/// What a sync does once it stored [n] more messages.
+Future<void> _synced(WidgetTester tester, ProviderContainer c, int n) async {
+  _db.fill(n);
+  c.read(eventStreamProvider.notifier).debugDispatch(
+      NetworkEvent.dmSyncCompleted(peerId: _peer, newMessageCount: n));
+  await _settle(tester);
+}
+
+/// A late post above everything the chat holds: counted, not on screen.
+void _late(ProviderContainer c) => c
+    .read(unreadProvider.notifier)
+    .onDmMessage(_peer, 'late', false, above: true);
+
+int _unread(ProviderContainer c) =>
+    c.read(unreadProvider).dmUnreadCount(_peer);
+
+/// The read marker's timer runs out before a test ends.
+Future<void> _markerSent(WidgetTester tester) =>
+    tester.pump(const Duration(seconds: 1));
 
 Future<void> _settle(WidgetTester tester) async {
   for (var i = 0; i < 6; i++) {
@@ -210,6 +283,7 @@ void main() {
     _db.pages = 0;
     _db.gate = null;
     _db.overlap = false;
+    _db.readTime = Duration.zero;
   });
 
   for (final phone in [false, true]) {
@@ -304,6 +378,176 @@ void main() {
       final rows = _rows(c);
       expect(_n(rows.first), -150);
       _expectContiguous(rows);
+    });
+
+    testWidgets('$where: many rows landing below keep the place of a reader',
+        (tester) async {
+      _db.fill(500);
+      final c = await _pump(tester, phone: phone);
+      final chats = c.read(chatProvider.notifier);
+      await tester.drag(_list, const Offset(0, 1500));
+      await _settle(tester);
+      expect(_rows(c).length, 200, reason: 'premise: no page was read');
+      final shown = _onScreen(tester);
+      _db.fill(600);
+      await chats.loadHistory(_peer);
+      await _settle(tester);
+      expect(_n(_rows(c).first), 300);
+      expect(_n(_rows(c).last), 1099);
+      _expectContiguous(_rows(c));
+      expect(_onScreen(tester), shown);
+      c.read(chatProvider.notifier).receiveMessage(
+          _peer, 'm01100', _t0 + 1100 * 1000, 'mid1100', '');
+      _db.fill(1);
+      await _settle(tester);
+      expect(_n(_rows(c).first), 300, reason: 'an arrival took their place');
+      // Back down, a reload keeps the newest page again.
+      await _down(tester, () => _onScreen(tester).contains('m01100'));
+      await chats.loadHistory(_peer);
+      await _settle(tester);
+      expect(_rows(c).length, 200);
+      _expectContiguous(_rows(c));
+      expect(_onScreen(tester), contains('m01100'));
+    });
+
+    testWidgets('$where: the pill counts only what lies below', (tester) async {
+      _db.fill(500);
+      final c = await _pump(tester, phone: phone);
+      final unread = c.read(unreadProvider.notifier);
+      await tester.drag(_list, const Offset(0, 1500));
+      await _settle(tester);
+      unread.onDmMessage(_peer, 'late', false, above: true);
+      await _settle(tester);
+      expect(c.read(unreadProvider).dmUnreadCount(_peer), 1);
+      expect(find.byType(UnreadJumpPill), findsNothing,
+          reason: 'it leads down, away from the late one');
+      c.read(chatProvider.notifier).receiveMessage(
+          _peer, 'live', _t0 + 10000 * 1000, 'mid-live', '');
+      unread.onDmMessage(_peer, 'mid-live', false);
+      await _settle(tester);
+      expect(find.text('1 new message'), findsOneWidget);
+    });
+
+    // A chat of 200 rows or more is as long after the reload as before it.
+    for (final n in [50, 300]) {
+      testWidgets('$where, $n rows: what a sync lands in front of the reader is read',
+          (tester) async {
+        _db.fill(n);
+        final c = await _pump(tester, phone: phone);
+        expect(_unread(c), 0, reason: 'premise');
+        await _synced(tester, c, 7);
+        expect(_onScreen(tester),
+            contains('m${(n + 6).toString().padLeft(5, '0')}'));
+        expect(_unread(c), 0);
+        _late(c);
+        await _synced(tester, c, 7);
+        expect(_unread(c), 1, reason: 'the late one is not on screen');
+        await _markerSent(tester);
+      });
+    }
+
+    testWidgets('$where: what lands while the person is elsewhere stays unread',
+        (tester) async {
+      _db.fill(300);
+      final c = await _pump(tester, phone: phone);
+      _late(c);
+      final away = [
+        if (phone)
+          (bool on) => c.read(appLifecycleProvider.notifier).state =
+              on ? AppLifecycleState.paused : AppLifecycleState.resumed
+        else ...[
+          (bool on) => c.read(windowFocusedProvider.notifier).state = !on,
+          // Not focused with it, or coming back into view reads nothing.
+          (bool on) {
+            c.read(windowVisibleProvider.notifier).state = !on;
+            if (!on) {
+              c.read(windowFocusedProvider.notifier)
+                ..state = false
+                ..state = true;
+            }
+          },
+        ]
+      ];
+      for (final go in away) {
+        go(true);
+        await _synced(tester, c, 8);
+        expect(_unread(c), 1 + 6);
+        go(false);
+        await _settle(tester);
+        expect(_unread(c), 1,
+            reason: 'back at the bottom: read there, the late one still not');
+      }
+      // Reading further up.
+      await tester.drag(_list, const Offset(0, 1500));
+      await _settle(tester);
+      await _synced(tester, c, 8);
+      expect(_unread(c), 1 + 6);
+      // Back at the bottom after scrolling counts as having read the chat.
+      await _down(tester, () => _onScreen(tester).contains(_rows(c).last.text));
+      expect(_unread(c), 0);
+      await _markerSent(tester);
+    });
+
+    if (phone) {
+      testWidgets('phone: opening the chat reads a late post', (tester) async {
+        _db.fill(300);
+        final c = await _pump(tester, phone: true);
+        final nav = tester.state<NavigatorState>(find.byType(Navigator).first);
+        nav.pop();
+        await _settle(tester);
+        _late(c);
+        expect(_unread(c), 1);
+        unawaited(nav.push(hollowMobileRoute<void>(
+          settings: const RouteSettings(name: MobileChatRoute.routeName),
+          builder: (_) => const MobileChatRoute(peerId: _peer),
+        )));
+        await _settle(tester);
+        expect(_unread(c), 0);
+        await _markerSent(tester);
+      });
+    }
+
+    testWidgets('$where: our answer and older rows on top read no late post',
+        (tester) async {
+      _db.fill(500);
+      final c = await _pump(tester, phone: phone);
+      _late(c);
+      await tester.enterText(find.byType(EditableText).last, 'answer');
+      await tester.pump();
+      await tester.tap(find.byIcon(LucideIcons.send));
+      await _settle(tester);
+      expect(_rows(c).last.text, 'answer', reason: 'premise');
+      expect(_unread(c), 1);
+      expect(await c.read(chatProvider.notifier).loadOlder(_peer), 100);
+      await _settle(tester);
+      expect(_unread(c), 1);
+      await _markerSent(tester);
+    });
+
+    testWidgets('$where: files landing while a chat opens never move its reader',
+        (tester) async {
+      _db.fill(300);
+      _db.readTime = const Duration(milliseconds: 80);
+      final c = await _pump(tester, phone: phone, settle: false);
+      final events = c.read(eventStreamProvider.notifier);
+      // Faster than one read, each reloading the chat.
+      Future<void> burst() async {
+        for (var i = 0; i < 20; i++) {
+          events.debugDispatch(
+              const NetworkEvent.fileCompleted(fileId: 'f', diskPath: ''));
+          await tester.pump(const Duration(milliseconds: 60));
+        }
+      }
+
+      await burst();
+      expect(_rows(c), isNotEmpty, reason: 'premise');
+      await tester.drag(_list, const Offset(0, 1500));
+      await burst();
+      final shown = _onScreen(tester);
+      expect(shown, isNot(contains('m00299')), reason: 'premise');
+      await _settle(tester);
+      expect(_onScreen(tester), shown);
+      await _markerSent(tester);
     });
 
     testWidgets('$where: the header says older messages are loading, then not',

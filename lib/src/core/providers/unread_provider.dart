@@ -25,6 +25,10 @@ class UnreadNotifier extends Notifier<UnreadState> {
   /// at the bottom of a busy channel moves the pointer once per message.
   final Map<String, Timer> _markerPush = {};
 
+  /// Per DM, the unread posts that arrived late, above everything loaded: they
+  /// are older than the read marker, so the database never counts them.
+  final Map<String, Set<String>> _lateDms = {};
+
   @override
   UnreadState build() {
     // A blocked person's conversation leaves the screen, and its badge with
@@ -83,6 +87,7 @@ class UnreadNotifier extends Notifier<UnreadState> {
         final peer = m.key.substring(3);
         if (m.messageId.isNotEmpty) dmSeen[peer] = m.messageId;
         dmCounts.remove(peer);
+        _lateDms.remove(peer);
         dmPeers.add(peer);
       } else if (m.key.startsWith('ch:')) {
         final rest = m.key.substring(3);
@@ -264,10 +269,9 @@ class UnreadNotifier extends Notifier<UnreadState> {
   /// Recompute unread count for a single DM peer from DB.
   /// Called after DM sync completes.
   Future<void> recomputeDmUnread(String peerId) async {
-    final updatedCounts = Map<String, int>.from(state.dmUnreadCounts);
+    final lastSeen = state.dmLastSeen[peerId];
+    int count;
     try {
-      final lastSeen = state.dmLastSeen[peerId];
-      final int count;
       if (lastSeen != null) {
         count = await storage_api.countUnreadDm(
           peerId: peerId,
@@ -276,12 +280,18 @@ class UnreadNotifier extends Notifier<UnreadState> {
       } else {
         count = await storage_api.countAllUnreadDm(peerId: peerId);
       }
-      if (count > 0) {
-        updatedCounts[peerId] = count;
-      } else {
-        updatedCounts.remove(peerId);
-      }
-    } catch (_) {}
+    } catch (_) {
+      return;
+    }
+    // Read during the count: whatever moved the marker set the badge as well.
+    if (state.dmLastSeen[peerId] != lastSeen) return;
+    count += _lateDms[peerId]?.length ?? 0;
+    final updatedCounts = Map<String, int>.from(state.dmUnreadCounts);
+    if (count > 0) {
+      updatedCounts[peerId] = count;
+    } else {
+      updatedCounts.remove(peerId);
+    }
     state = state.copyWith(dmUnreadCounts: updatedCounts);
   }
 
@@ -389,21 +399,25 @@ class UnreadNotifier extends Notifier<UnreadState> {
           if (key.startsWith('$serverId:')) key.substring(serverId.length + 1),
       };
 
-  /// Mark a DM as seen.
-  Future<void> markDmSeen(String peerId, String? latestMessageId) async {
+  /// Mark a DM as seen. Not [late] when a message only came or went at the bottom:
+  /// that moves the marker, but a late post stands above what is on screen.
+  Future<void> markDmSeen(String peerId, String? latestMessageId,
+      {bool late = true}) async {
     // A file of ours that was not sent has no row, and Rust counts unread from
     // the row a marker names.
     if (ref.read(unsentFilesProvider).containsKey(latestMessageId)) {
       latestMessageId = ref.read(chatProvider.notifier).newestSentId(peerId);
     }
     if (latestMessageId == null) return;
+    if (late) _lateDms.remove(peerId);
+    final left = _lateDms[peerId]?.length ?? 0;
     // See markChannelSeen: the entry pointer is captured before it moves.
     ref.read(unreadMarkerProvider.notifier)
         .noteSeen(dmMarkerKey(peerId), state.dmLastSeen[peerId]);
     // No-op guard: already seen up to this message and no pending unread —
     // skip the map clones, state replacement, and FFI settings write.
     if (state.dmLastSeen[peerId] == latestMessageId &&
-        !state.dmUnreadCounts.containsKey(peerId)) {
+        (state.dmUnreadCounts[peerId] ?? 0) == left) {
       return;
     }
 
@@ -411,7 +425,7 @@ class UnreadNotifier extends Notifier<UnreadState> {
     updatedSeen[peerId] = latestMessageId;
 
     final updatedCounts = Map<String, int>.from(state.dmUnreadCounts);
-    updatedCounts.remove(peerId);
+    left > 0 ? updatedCounts[peerId] = left : updatedCounts.remove(peerId);
 
     state = state.copyWith(
       dmLastSeen: updatedSeen,
@@ -423,6 +437,16 @@ class UnreadNotifier extends Notifier<UnreadState> {
       value: latestMessageId,
     );
     _pushReadMarker('dm:$peerId', latestMessageId);
+  }
+
+  /// The post [messageId] was deleted: one that came late and was never read
+  /// takes its count along.
+  void lateDmGone(String peerId, String messageId) {
+    if (!(_lateDms[peerId]?.remove(messageId) ?? false)) return;
+    final left = (state.dmUnreadCounts[peerId] ?? 0) - 1;
+    final counts = Map<String, int>.from(state.dmUnreadCounts);
+    left > 0 ? counts[peerId] = left : counts.remove(peerId);
+    state = state.copyWith(dmUnreadCounts: counts);
   }
 
   /// Marks the DM with [peerId] read up to its newest message.
@@ -445,6 +469,7 @@ class UnreadNotifier extends Notifier<UnreadState> {
     }
     // A count with no message behind it: the conversation is gone but the badge
     // outlived it. There is no watermark to move, so drop the count.
+    _lateDms.remove(peerId);
     if (!state.dmUnreadCounts.containsKey(peerId)) return true;
     final counts = Map<String, int>.from(state.dmUnreadCounts);
     counts.remove(peerId);
@@ -490,10 +515,11 @@ class UnreadNotifier extends Notifier<UnreadState> {
   }
 
   /// Called when a new live channel message arrives.
-  /// Increments unread count if the channel is not currently viewed.
+  /// Increments unread count if the channel is not currently viewed. [above]: see
+  /// [onDmMessage].
   void onChannelMessage(String serverId, String channelId,
       String messageId, bool isCurrentlyViewing,
-      {bool isMention = false}) {
+      {bool isMention = false, bool above = false}) {
     final gate = ref.read(ageGateProvider);
     if (gate.hidden.contains(serverId) ||
         gate.hidesChannel(serverId, channelId)) {
@@ -511,7 +537,7 @@ class UnreadNotifier extends Notifier<UnreadState> {
 
     final updatedLatest =
         Map<String, String>.from(state.channelLatestId);
-    updatedLatest[key] = messageId;
+    if (!above) updatedLatest[key] = messageId;
 
     Map<String, int>? updatedMentions;
     if (isMention) {
@@ -526,16 +552,23 @@ class UnreadNotifier extends Notifier<UnreadState> {
     );
   }
 
-  /// Called when a new live DM arrives.
-  void onDmMessage(
-      String peerId, String messageId, bool isCurrentlyViewing) {
+  /// Called when a new live DM arrives. [above]: a late one, older than the rows
+  /// the chat holds, so it counts without being the newest.
+  void onDmMessage(String peerId, String messageId, bool isCurrentlyViewing,
+      {bool above = false}) {
     if (isCurrentlyViewing) {
-      markDmSeen(peerId, messageId);
+      markDmSeen(peerId, messageId, late: false);
       return;
     }
 
     final updatedCounts = Map<String, int>.from(state.dmUnreadCounts);
     updatedCounts[peerId] = (updatedCounts[peerId] ?? 0) + 1;
+
+    if (above) {
+      _lateDms.putIfAbsent(peerId, () => {}).add(messageId);
+      state = state.copyWith(dmUnreadCounts: updatedCounts);
+      return;
+    }
 
     final updatedLatest = Map<String, String>.from(state.dmLatestId);
     updatedLatest[peerId] = messageId;
