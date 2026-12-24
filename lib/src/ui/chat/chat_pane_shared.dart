@@ -605,6 +605,9 @@ Widget chatSelectionArea({Key? key, required Widget child}) => SelectionArea(
 /// every revIndex by one (guarded by
 /// test/widget/chat_list_element_reuse_test.dart).
 ///
+/// [indexByMessageId] holds every row's own id first, then the folded album
+/// items as aliases of their anchor's index; only a row's own id moves a row.
+///
 /// Also the one chokepoint for the chat text size preference (issue #20): the
 /// list is wrapped in [ChatTextScale], so DM, channel and mobile surfaces scale
 /// together.
@@ -633,6 +636,7 @@ Widget reversedChatList({
   // Desktop only, and a real column beside the list rather than an overlay on
   // top of it; see [chatListWithRail].
   final showRail = scrollRail && !_isTouchForm;
+  final rowIds = _rowIdsByIndex(indexByMessageId);
 
   final list = ScrollConfiguration(
     behavior: ScrollConfiguration.of(context).copyWith(scrollbars: false),
@@ -651,7 +655,9 @@ Widget reversedChatList({
         final id = key.value;
         if (id is! String) return null;
         final i = indexByMessageId[id];
-        if (i == null) return null;
+        // A folded album item is no row of its own: two live rows naming one
+        // index leave one of them stuck in the sliver, and the list goes dead.
+        if (i == null || rowIds[i] != id) return null;
         return itemCount - 1 - i;
       },
       itemBuilder: perRowSelection
@@ -687,22 +693,21 @@ Widget reversedChatList({
         positions: itemPositionsListener,
         onJumpToNewest: onJumpToNewest,
         unreadRevIndex: unreadRevIndex,
-        rowKeyAt: _rowKeysByRevIndex(indexByMessageId, itemCount),
+        rowKeyAt: (revIndex) => rowIds[itemCount - 1 - revIndex] ?? revIndex,
         scrollOffsetController: scrollOffsetController,
       ),
     ),
   );
 }
 
-/// The message id of each reversed row, for [ChatScrollRail.rowKeyAt]. The
-/// first id per index is the row's own; album items alias their anchor after it.
-Object Function(int revIndex) _rowKeysByRevIndex(
-    Map<String, int> indexByMessageId, int itemCount) {
-  final byIndex = <int, String>{};
+/// The id each row is keyed by, per chronological index. The first id of an
+/// index is the row's own; album items alias their anchor after it.
+Map<int, String> _rowIdsByIndex(Map<String, int> indexByMessageId) {
+  final ids = <int, String>{};
   for (final e in indexByMessageId.entries) {
-    byIndex.putIfAbsent(e.value, () => e.key);
+    ids.putIfAbsent(e.value, () => e.key);
   }
-  return (revIndex) => byIndex[itemCount - 1 - revIndex] ?? revIndex;
+  return ids;
 }
 
 /// Puts the scrollbar [rail] in a column of its own to the right of [list].
