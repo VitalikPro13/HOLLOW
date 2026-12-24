@@ -135,6 +135,31 @@ void main() {
       expect(k.runningCount, 0);
     });
 
+    test('it says copying only once bytes go to the node', () {
+      pass('m1', 40);
+      pass('m1', 97);
+      expect(log.views.map((v) => v.preparing), [true, true]);
+      pass('m1', 0, done: true);
+      truth['f1'] = 'queued';
+      k.onFileStored('f1');
+      placement('f1', 'uploading', 97, 100);
+      expect(log.views.map((v) => v.preparing), [true, true, false],
+          reason: 'a new title at the same percent is shown too');
+    });
+
+    test('with two sends it speaks of the one it names', () {
+      pass('m1', 97);
+      pass('m1', 0, done: true);
+      truth['f1'] = 'queued';
+      k.onFileStored('f1');
+      placement('f1', 'uploading', 5, 100);
+      pass('m2', 10);
+      expect((log.views.last.name, log.views.last.preparing), ('m1.mkv', false));
+      truth['f1'] = 'placed';
+      placement('f1', 'placed', 100, 100);
+      expect((log.views.last.name, log.views.last.preparing), ('m2.mkv', true));
+    });
+
     test('nothing after the pass: it lets go after the grace', () {
       fakeAsync((async) {
         pass('m1', 97);

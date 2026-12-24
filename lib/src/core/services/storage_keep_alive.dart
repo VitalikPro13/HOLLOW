@@ -62,6 +62,7 @@ class AndroidKeepAlive implements KeepAliveBinding {
     _call(method, {
       'name': shown ? view.name : '',
       'percent': view.percent,
+      'preparing': view.preparing,
       'hidden': !shown,
       'sent': view.sentBytes,
       'total': view.totalBytes,

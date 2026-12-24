@@ -157,7 +157,8 @@ device, device targeting, channel push fan-out, the NSE) stay in CLAUDE.md; wiki
   `StorageKeepAliveRules.kt`. Dart: `KeepAliveController` (fed by `FilePlacement`/`LargePass`
   events) drives `AndroidKeepAlive` (`storage_keep_alive.dart`), put in place by
   `storageKeepAliveProvider`, which `relayTriggersProvider` watches; the notification "Copying to
-  your storage node", "{file}, {percent}%" follows the OLDEST running upload (never flips between
+  your storage node" ("Preparing to send" while a large send's own pass runs, before any byte goes
+  to the node), "{file}, {percent}%" follows the OLDEST running upload (never flips between
   two); while `osContentAllowedProvider` says no (App Lock, unknown protection) its title is a
   plain "Hollow" and it shows the percent only (HOL-SEC-155); the lock screen never shows the
   name. Ends: the last upload's end; per-key ends are NOT trusted alone (a lost one held the

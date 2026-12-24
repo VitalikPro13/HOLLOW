@@ -29,7 +29,13 @@ class _Log implements KeepAliveBinding {
 }
 
 KeepAliveView _v(String name, int percent, [int sent = 0, int total = 0]) =>
-    (name: name, percent: percent, sentBytes: sent, totalBytes: total);
+    (
+      name: name,
+      percent: percent,
+      preparing: false,
+      sentBytes: sent,
+      totalBytes: total,
+    );
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -66,6 +72,24 @@ void main() {
       'stop null null null null/null',
       'wipe null null null null/null',
     ]);
+  });
+
+  test('the binding says whether the file is still prepared', () async {
+    final calls = <Object?>[];
+    final b = AndroidKeepAlive(
+      invoke: (m, a) async => calls.add(a?['preparing']),
+      namesShown: () => true,
+    );
+    final v = _v('film.mkv', 30);
+    b.start(v);
+    b.update((
+      name: v.name,
+      percent: v.percent,
+      preparing: true,
+      sentBytes: 0,
+      totalBytes: 0,
+    ));
+    expect(calls, [false, true]);
   });
 
   test(

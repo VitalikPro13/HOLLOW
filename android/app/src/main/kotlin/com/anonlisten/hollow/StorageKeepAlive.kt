@@ -58,6 +58,9 @@ object StorageKeepAlive {
     private var name = ""
     private var percent = 0
 
+    /** A large send is still being prepared: nothing goes to the node yet. */
+    private var preparing = false
+
     /** App Lock or an unknown protection state: a neutral title and no name (HOL-SEC-155). */
     private var hidden = true
 
@@ -129,6 +132,7 @@ object StorageKeepAlive {
     private fun take(call: MethodCall) {
         name = call.argument<String>("name") ?: ""
         percent = StorageKeepAliveRules.percent(call.argument<Int>("percent") ?: 0)
+        preparing = call.argument<Boolean>("preparing") ?: false
         hidden = call.argument<Boolean>("hidden") ?: true
         sent = (call.argument<Number>("sent") ?: 0).toLong().coerceAtLeast(0L)
         total = (call.argument<Number>("total") ?: 0).toLong().coerceAtLeast(0L)
@@ -339,7 +343,7 @@ object StorageKeepAlive {
             context.getSystemService(NotificationManager::class.java)?.createNotificationChannel(
                 NotificationChannel(NOTIFICATION_CHANNEL_ID, "Storage node uploads", NotificationManager.IMPORTANCE_LOW))
         }
-        val title = StorageKeepAliveRules.title(hidden)
+        val title = StorageKeepAliveRules.title(hidden, preparing)
         val text = StorageKeepAliveRules.text(if (hidden) "" else name, percent)
         // The lock screen shows the title and the bar, never the file name.
         val public = NotificationCompat.Builder(context, NOTIFICATION_CHANNEL_ID)

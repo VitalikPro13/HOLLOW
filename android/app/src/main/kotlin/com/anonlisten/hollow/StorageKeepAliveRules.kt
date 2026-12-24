@@ -31,7 +31,11 @@ object StorageKeepAliveRules {
     }
 
     /** The notification title; a neutral one while names may not show (App Lock, HOL-SEC-155). */
-    fun title(hidden: Boolean): String = if (hidden) "Hollow" else "Copying to your storage node"
+    fun title(hidden: Boolean, preparing: Boolean): String = when {
+        hidden -> "Hollow"
+        preparing -> "Preparing to send"
+        else -> "Copying to your storage node"
+    }
 
     /**
      * Whether to ask for the job or service now. Never after the wipe or while one is up. A

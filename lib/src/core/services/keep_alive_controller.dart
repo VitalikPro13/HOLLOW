@@ -2,12 +2,14 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 
-/// What the hold shows and reports: the oldest upload's name and percent, and
-/// the network bytes of the whole hold so far (Android sizes a transfer job
+/// What the hold shows and reports: the oldest upload's name and percent
+/// (`preparing`: of a large send's own pass, before anything goes to the node),
+/// and the network bytes of the whole hold so far (Android sizes a transfer job
 /// by them).
 typedef KeepAliveView = ({
   String name,
   int percent,
+  bool preparing,
   int sentBytes,
   int totalBytes,
 });
@@ -15,7 +17,7 @@ typedef KeepAliveView = ({
 /// What keeps the process alive while a node-only upload or a large send's
 /// pass runs with the app in the background (D15). The upload itself stays in
 /// Rust; a binding only holds the process and shows the progress notification
-/// ("Copying to your storage node", "{file}, {percent}%").
+/// ("Preparing to send" or "Copying to your storage node", "{file}, {percent}%").
 abstract class KeepAliveBinding {
   void start(KeepAliveView view);
   void update(KeepAliveView view);
@@ -47,6 +49,7 @@ class _Entry {
   /// Held since the send's own pass, which names the file as the person does;
   /// the upload's events may not know the name yet.
   final bool fromPass;
+  bool preparing = false;
   int percent = 0;
   int sent = 0;
   int total = 0;
@@ -168,7 +171,7 @@ class KeepAliveController {
   /// a local file, so it adds no network bytes.
   void onLargePass(String key, String fileName, int percent) {
     if (_wiped) return;
-    _begin(key, fileName, percent);
+    _begin(key, fileName, percent, preparing: true);
   }
 
   /// A large send's pass ended, whatever its outcome.
@@ -213,6 +216,7 @@ class KeepAliveController {
             e.key == key ? fileId : e.key,
             () => e.key == key
                 ? (_Entry(e.value.name, clock(), fromPass: true)
+                  ..preparing = e.value.preparing
                   ..percent = e.value.percent)
                 : e.value);
       }
@@ -259,6 +263,7 @@ class KeepAliveController {
     String key,
     String fileName,
     int percent, {
+    bool preparing = false,
     int sent = 0,
     int total = 0,
   }) {
@@ -271,6 +276,7 @@ class KeepAliveController {
     final e = _running.putIfAbsent(key, () => _Entry(fileName, now));
     if (!e.fromPass) e.name = fileName;
     e
+      ..preparing = preparing
       ..percent = percent
       ..sent = sent < 0 ? 0 : sent
       ..total = total < 0 ? 0 : total
@@ -330,16 +336,17 @@ class KeepAliveController {
     return (
       name: first.name,
       percent: first.percent,
+      preparing: first.preparing,
       sentBytes: sent,
       totalBytes: total,
     );
   }
 
-  // Bytes move with every event; a post goes out only when a percent the
-  // person or the scheduler sees moved.
+  // Bytes move with every event; a post goes out only when the title, or a
+  // percent the person or the scheduler sees, moved.
   static String _keyOf(KeepAliveView v) {
     final overall = v.totalBytes > 0 ? v.sentBytes * 100 ~/ v.totalBytes : 0;
-    return '${v.name}\u0000${v.percent}\u0000$overall';
+    return '${v.name}\u0000${v.percent}\u0000${v.preparing}\u0000$overall';
   }
 
   void _show({bool force = false}) {

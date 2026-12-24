@@ -80,8 +80,14 @@ class StorageKeepAliveRulesTest {
 
     @Test
     fun underAppLockTheTitleIsNeutral() {
-        assertEquals("Hollow", StorageKeepAliveRules.title(hidden = true))
-        assertEquals("Copying to your storage node", StorageKeepAliveRules.title(hidden = false))
+        assertEquals("Hollow", StorageKeepAliveRules.title(hidden = true, preparing = false))
+        assertEquals("Hollow", StorageKeepAliveRules.title(hidden = true, preparing = true))
+    }
+
+    @Test
+    fun theTitleSaysCopyingOnlyWhileBytesGoToTheNode() {
+        assertEquals("Copying to your storage node", StorageKeepAliveRules.title(hidden = false, preparing = false))
+        assertEquals("Preparing to send", StorageKeepAliveRules.title(hidden = false, preparing = true))
     }
 
     @Test
