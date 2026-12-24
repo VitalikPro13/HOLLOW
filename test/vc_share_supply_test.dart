@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -163,6 +164,207 @@ void main() {
         }
         expect(api.count(supply), 1, reason: 'y sees a break at each one');
         expect(api.log.where(asksToFeed), isEmpty);
+      });
+    });
+  });
+
+  group('a forwarder the sharer cannot supply', () {
+    /// We share to friends `w` and `v` and to `y` and `z`, all connected; each
+    /// leg made is the next of [ingests] or [directs], then a working one.
+    void room(
+      void Function(FakeAsync, VoiceChannelNotifier, List<_Leg> made) body, {
+      List<bool> ingestFails = const [],
+      bool allIngestsFail = false,
+      List<bool> directFails = const [],
+    }) {
+      fakeAsync((async) {
+        final c = container(_SharingRoom.new);
+        final vc = c.read(voiceChannelProvider.notifier);
+        final made = <_Leg>[];
+        var directs = 0;
+        vc.debugIngestLegFactory = () {
+          final n = made.length;
+          made.add(_Leg('ingest', api.log,
+              fails: allIngestsFail || (n < ingestFails.length && ingestFails[n])));
+          return made.last;
+        };
+        vc.debugDirectLegFactory = () {
+          final n = directs++;
+          return _Leg('direct', api.log,
+              fails: n < directFails.length && directFails[n]);
+        };
+        late VoiceChannelService mesh;
+        _keyedMesh().then((m) => mesh = m);
+        async.flushMicrotasks();
+        vc.debugAdoptCall(mesh,
+            captureStream: _Capture(), audioConnected: {'v', 'w', 'y', 'z'});
+        vc.debugAdoptShare(originPeer: 'me-device');
+        body(async, vc, made);
+        vc.stopScreenShare();
+        async.elapse(const Duration(minutes: 2));
+        c.dispose();
+        async.flushMicrotasks();
+      });
+    }
+
+    void refuses(FakeAsync async, VoiceChannelNotifier vc, String forwarder) {
+      vc.handleForwarderSignal(
+          forwarder,
+          'fwd_error',
+          jsonEncode({
+            'origin': {'peer': 'me-device'},
+            'code': 'shutting_down',
+          }));
+      async.flushMicrotasks();
+    }
+
+    test('hands its viewer a direct leg, and is not tried again for it', () {
+      room(allIngestsFail: true, (async, vc, made) {
+        _watch(vc, 'y', route: 'relay');
+        async.flushMicrotasks();
+        expect(api.log, contains('assign>y fwd='));
+        expect(api.count('offer>y'), 1);
+        expect(api.log, isNot(contains('assign>y fwd=fwd-vps')),
+            reason: 'its leg there would connect and stay dry');
+        for (var i = 0; i < 10; i++) {
+          _watch(vc, 'y', route: i.isEven ? 'direct_failed' : 'relay');
+          async.elapse(const Duration(minutes: 1));
+        }
+        expect(made, hasLength(1), reason: 'a build that keeps failing loops');
+      });
+    });
+
+    test('promoting a friend that fails leaves everyone the legs they had', () {
+      room(ingestFails: [false, true], (async, vc, made) {
+        for (final viewer in ['y', 'z']) {
+          _watch(vc, viewer, route: 'relay');
+          async.flushMicrotasks();
+        }
+        expect(api.count(supply), 1);
+        api.log.clear();
+        _watch(vc, 'w', route: 'direct', fwd: true);
+        async.flushMicrotasks();
+        expect(made, hasLength(2), reason: 'one try, not one a viewer');
+        expect(api.count('offer>w'), 1);
+        expect(api.log, isNot(contains('assign>w fwd=w')));
+        async.elapse(const Duration(minutes: 5));
+        expect(api.log.where((e) => e.contains('>y') || e.contains('>z')),
+            isEmpty, reason: 'they keep the relay forwarder\'s copy');
+        expect(made.first.closing, isNull);
+        expect(api.log, isNot(contains('fwd_stream_unregister>fwd-vps')));
+      });
+    });
+
+    test('costs the friend it was built for no direct leg it has', () {
+      room(allIngestsFail: true, (async, vc, made) {
+        _watch(vc, 'w', route: 'direct', fwd: true);
+        async.flushMicrotasks();
+        expect(api.count('offer>w'), 1);
+        _watch(vc, 'y', route: 'relay');
+        async.elapse(const Duration(minutes: 5));
+        expect(api.log, isNot(contains('assign>w fwd=w')));
+        expect(api.log, isNot(contains('close direct')));
+        expect(api.count('offer>y'), 1);
+      });
+    });
+
+    test('a direct leg that fails too costs no other viewer its own', () {
+      room(directFails: [true], (async, vc, made) {
+        for (final viewer in ['y', 'z']) {
+          _watch(vc, viewer, route: 'relay');
+          async.flushMicrotasks();
+        }
+        refuses(async, vc, 'fwd-vps');
+        expect(api.log, isNot(contains('offer>y')));
+        expect(api.count('offer>z'), 1);
+      });
+    });
+
+    test('nor does the direct leg of the friend whose branch ended', () {
+      room(directFails: [false, true], (async, vc, made) {
+        _watch(vc, 'w', route: 'direct', fwd: true);
+        async.flushMicrotasks();
+        _watch(vc, 'y', route: 'relay');
+        async.flushMicrotasks();
+        expect(api.count('fwd_ingest_offer>w'), 1);
+        refuses(async, vc, 'w');
+        expect(api.count('offer>w'), 1);
+        expect(api.count('offer>y'), 1);
+      });
+    });
+
+    test('a viewer that moved on while its old branch closed keeps the new one',
+        () {
+      room((async, vc, made) {
+        _watch(vc, 'y', route: 'relay');
+        async.flushMicrotasks();
+        final closing = made.single.closing = Completer<void>();
+        refuses(async, vc, 'fwd-vps');
+        _watch(vc, 'w', route: 'direct', fwd: true);
+        async.flushMicrotasks();
+        _watch(vc, 'y', route: 'relay');
+        async.flushMicrotasks();
+        expect(api.log.last, 'assign>y fwd=w');
+        closing.complete();
+        async.flushMicrotasks();
+        expect(api.log.last, 'assign>y fwd=w');
+        expect(api.log, isNot(contains('offer>y')));
+      });
+    });
+
+    test('is not picked again by a viewer asking while it closes', () {
+      room((async, vc, made) {
+        _watch(vc, 'y', route: 'relay');
+        async.flushMicrotasks();
+        final closing = made.single.closing = Completer<void>();
+        refuses(async, vc, 'fwd-vps');
+        _watch(vc, 'y', route: 'relay');
+        async.flushMicrotasks();
+        closing.complete();
+        async.flushMicrotasks();
+        expect(made, hasLength(1));
+        expect(api.count('offer>y'), 1);
+      });
+    });
+
+    test('its late cleanup leaves the stream of a viewer who came meanwhile',
+        () {
+      room((async, vc, made) {
+        _watch(vc, 'y', route: 'relay');
+        async.flushMicrotasks();
+        leaves(async, vc, 'y');
+        final closing = made.single.closing = Completer<void>();
+        async.elapse(const Duration(seconds: 30));
+        expect(api.log.last, 'close ingest', reason: 'the idle branch closes');
+        api.log.clear();
+        _watch(vc, 'z', route: 'relay');
+        async.flushMicrotasks();
+        expect(api.count(supply), 1);
+        closing.complete();
+        async.elapse(const Duration(seconds: 5));
+        expect(api.log, isNot(contains('fwd_stream_unregister>fwd-vps')),
+            reason: 'it ends the new stream: ${api.log}');
+      });
+    });
+
+    test('nor takes a friend promoted again off its own engine', () {
+      room((async, vc, made) {
+        _watch(vc, 'w', route: 'direct', fwd: true);
+        async.flushMicrotasks();
+        _watch(vc, 'y', route: 'relay');
+        async.flushMicrotasks();
+        leaves(async, vc, 'y');
+        final closing = made.single.closing = Completer<void>();
+        async.elapse(const Duration(seconds: 30));
+        api.log.clear();
+        _watch(vc, 'z', route: 'relay');
+        async.flushMicrotasks();
+        expect(api.log, contains('assign>w fwd=w'));
+        closing.complete();
+        async.elapse(const Duration(seconds: 5));
+        expect(api.log, isNot(contains('fwd_stream_unregister>w')));
+        expect(api.log, isNot(contains('assign>w fwd=')));
+        expect(api.log, isNot(contains('offer>w')));
       });
     });
   });
@@ -384,6 +586,7 @@ class _Api implements RustLibApi {
       feedStates.add({...v, 'to': peerId});
       log.add('feed_state>$peerId up=${v['up']}');
     }
+    if (signalType == 'screen_offer') log.add('offer>$peerId');
     if (signalType != 'screen_assign') return;
     log.add(v.containsKey('feed_target')
         ? 'assign>$peerId feed=${v['feed_target']}'
@@ -463,9 +666,16 @@ class _Mesh extends VoiceChannelService {
 }
 
 class _Leg extends ScreenShareService {
-  _Leg(this.what, this.log) : super(localPeerId: 'me', iceServers: const {});
+  _Leg(this.what, this.log, {this.fails = false})
+      : super(localPeerId: 'me', iceServers: const {});
   final String what;
   final List<String> log;
+
+  /// The native side cannot make this leg.
+  final bool fails;
+
+  /// Holds a close until completed.
+  Completer<void>? closing;
   final answers = <String>[];
 
   @override
@@ -482,7 +692,7 @@ class _Leg extends ScreenShareService {
     int fps = 60,
     ScreenContentProfile profile = ScreenContentProfile.motion,
     bool simulcast = false,
-  }) async => 'v=0';
+  }) async => fails ? throw StateError('native: no leg') : 'v=0';
 
   @override
   Future<String?> gatheredLocalSdp({
@@ -496,7 +706,10 @@ class _Leg extends ScreenShareService {
   Future<void> setLowLayerWanted(bool wanted) async {}
 
   @override
-  Future<void> close() async => log.add('close $what');
+  Future<void> close() async {
+    log.add('close $what');
+    await closing?.future;
+  }
 }
 
 class _Capture extends MediaStream {

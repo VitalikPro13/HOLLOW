@@ -68,6 +68,8 @@ void main() {
     final audio = _Audio();
     vc.debugShareAudioStarter = audio.start;
     vc.debugDirectLegFactory = _Leg.new;
+    // Built, or the viewers it was for go back to direct legs.
+    vc.debugIngestLegFactory = _Leg.new;
     vc.debugAdoptCall(
       await _keyedMesh(),
       captureStream: _Capture(),
@@ -1169,6 +1171,11 @@ class _Leg extends ScreenShareService {
     int fps = 60,
     ScreenContentProfile profile = ScreenContentProfile.motion,
     bool simulcast = false,
+  }) async => 'v=0';
+
+  @override
+  Future<String?> gatheredLocalSdp({
+    Duration timeout = const Duration(seconds: 10),
   }) async => 'v=0';
 
   @override

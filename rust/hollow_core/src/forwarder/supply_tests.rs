@@ -35,6 +35,9 @@ struct End {
     /// The last payload byte of the newest packet: each sharer tags its own.
     last_tag: u8,
     seq: u64,
+    keyframe_asks: usize,
+    /// Packets that start a VP8 keyframe.
+    keyframes: usize,
 }
 
 impl End {
@@ -43,7 +46,7 @@ impl End {
         let addr = sock.local_addr().unwrap();
         let mut rtc = Rtc::builder().set_rtp_mode(true).build(Instant::now());
         rtc.add_local_candidate(Candidate::host(addr, "udp").unwrap());
-        Self { rtc, sock, addr, connected: false, rtp_in: 0, last_tag: 0, seq: 1 }
+        Self { rtc, sock, addr, connected: false, rtp_in: 0, last_tag: 0, seq: 1, keyframe_asks: 0, keyframes: 0 }
     }
 
     /// The two-layer offer the app sends every forwarder that selects layers.
@@ -59,13 +62,17 @@ impl End {
 
     /// One keyframe packet on the full layer.
     fn send_frame(&mut self, mid: Mid, tag: u8) {
+        self.send_packet(mid, tag, true);
+    }
+
+    fn send_packet(&mut self, mid: Mid, tag: u8, key: bool) {
         let pt = self.rtc.codec_config().params().iter()
             .find(|p| p.spec().codec == Codec::Vp8).map(|p| p.pt()).unwrap();
         let seq = self.seq;
         self.seq += 1;
         if let Some(tx) = self.rtc.direct_api().stream_tx_by_mid(mid, Some(RID_FULL.into())) {
             let payload: Arc<[u8]> =
-                Arc::from([0x90u8, 0x80, 0x80 | (seq >> 8) as u8 & 0x7f, seq as u8, 0, 0xAA, tag].as_slice());
+                Arc::from([0x90u8, 0x80, 0x80 | (seq >> 8) as u8 & 0x7f, seq as u8, !key as u8, 0xAA, tag].as_slice());
             tx.write_rtp(
                 RtpWrite::new(pt, seq.into(), seq as u32 * 3000, Instant::now(), payload).marker(true).nackable(true),
             );
@@ -78,7 +85,9 @@ impl End {
                 Output::Transmit(t) => { let _ = self.sock.send_to(&t.contents, t.destination).await; }
                 Output::Timeout(_) => break,
                 Output::Event(Event::Connected) => self.connected = true,
+                Output::Event(Event::KeyframeRequest(_)) => self.keyframe_asks += 1,
                 Output::Event(Event::RtpPacket(p)) => {
+                    self.keyframes += (p.payload.get(4) == Some(&0)) as usize;
                     self.rtp_in += 1;
                     self.last_tag = p.payload.last().copied().unwrap_or(0);
                 }
@@ -168,7 +177,8 @@ impl Room {
         self.watches.iter().find(|w| w.viewer == viewer && w.of == of).unwrap().end.rtp_in
     }
 
-    async fn step(&mut self) {
+    /// Takes what the engine sent out.
+    fn answer(&mut self) {
         while let Ok(o) = self.out.try_recv() {
             match o.envelope {
                 MessageEnvelope::FwdIngestAnswer { origin, sdp } => {
@@ -186,6 +196,10 @@ impl Room {
                 e => panic!("{e:?}"),
             }
         }
+    }
+
+    async fn step(&mut self) {
+        self.answer();
         for s in &mut self.sharers {
             if s.end.connected {
                 s.end.send_frame(s.mid, s.tag);
@@ -234,4 +248,43 @@ async fn two_shares_and_their_viewers_leave_each_other_alone() {
         })
         .await;
     }
+}
+
+/// A viewer promoted to its own engine connects a moment after the sharer's ingest, whose
+/// first keyframe it then misses. The engine's first ask finds no stream to ask on, and
+/// that must not hold the viewer's own ask back for a second.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_viewer_connecting_just_after_its_ingest_gets_a_keyframe_at_once() {
+    let mut r = Room::new();
+    r.share(ANN, 1, &["head"]).await;
+    r.watch("head", ANN).await;
+    let t0 = Instant::now();
+    let (mut ingest_up, mut viewer_up) = (None::<Instant>, None::<Instant>);
+    let (mut answered, mut first) = (0, true);
+    let waited = loop {
+        assert!(t0.elapsed() < Duration::from_secs(20), "no keyframe ever came");
+        r.answer();
+        let s = &mut r.sharers[0];
+        if s.end.connected {
+            ingest_up.get_or_insert_with(Instant::now);
+            // As an encoder does: a keyframe first, then one for each ask.
+            let key = first || s.end.keyframe_asks > answered;
+            first = false;
+            answered = s.end.keyframe_asks;
+            s.end.send_packet(s.mid, s.tag, key);
+        }
+        s.end.step().await;
+        if ingest_up.is_some_and(|t| t.elapsed() > Duration::from_millis(60)) {
+            let viewer = &mut r.watches[0].end;
+            viewer.step().await;
+            if viewer.connected {
+                let up = *viewer_up.get_or_insert_with(Instant::now);
+                if viewer.keyframes > 0 {
+                    break up.elapsed();
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    assert!(waited < Duration::from_millis(600), "the viewer waited {waited:?} for a keyframe");
 }

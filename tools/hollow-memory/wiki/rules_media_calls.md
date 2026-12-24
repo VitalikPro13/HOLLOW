@@ -337,12 +337,20 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   The sender name is local only (shared room key, key index in the frame, receivers key
   on `screen:<originator>`). A new kind of outgoing share leg gets its own name too.
 - An ingest leg ends ONLY through `_closeIngest`: close first, then drop its own cryptor (a
-  closing leg still sends; one that fails to close stays sealed). A leave or stop waits for
+  closing leg still sends; `ScreenShareService.close` swallows a failed native close, so the
+  cryptor goes after that too). A leave or stop waits for
   every ingest still closing (`_closingIngests`) before the room's cryptors go. An ingest is
   sealed or not offered: no key service, no key or an unsealed sender = no offer, and an
   `fwd_ingest_answer` counts only for the leg whose offer left (`_FwdBranch.offered`), since an
   answer sent early would connect a leg that is not sealed yet.
   `test/share_leg_close_race_test.dart`.
+- An ingest that cannot be built hands its branch's viewers back to direct legs
+  (`_revertBranchViewersToDirect`), since a viewer cannot report a connected leg that stays dry.
+  Each keeps that forwarder in `_viewerFwdFailures`, written before the first await, so a build
+  that keeps failing is never repeated for it. After any await in a branch's life look again
+  whose branch and whose leg it is: a late unregister or demote ended the stream of the viewer
+  who came meanwhile, and a second re-offer orphaned the first one's ingest.
+  `test/vc_share_supply_test.dart` "a forwarder the sharer cannot supply".
 - The SHARER supplies every forwarder itself: each one with viewers, a member's or the relay's,
   gets our own ingest and keeps it (HOL-SEC-322). Up to 0.15.2 a sharer asked its first viewer to
   FEED the relay's forwarder in its place, to save one upload copy when friends and strangers
@@ -357,6 +365,11 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   our mapped port before we sent there drops both ways of that flow for good (Dec 23, one router:
   0 of 10 answers when it sent first, 10 of 10 when we did). Never put a STUN mapping of ours in
   an SDP to it: it learns us from our own checks.
+- A forwarder asks its ingest for keyframes at most once a second (`stream.rs`), and only a round
+  that really went out counts (`LegCmd::RequestKeyframe` answers): as an ingest connects its
+  stream has not started, and an ask that failed there used up the second, so a viewer moved to
+  its own engine saw nothing for 1.1 to 1.9 s. Failed rounds pause 100 ms. The task waits at most
+  1 s for a leg's answer and never under `ingest_cmd`'s lock, which the engine takes.
 - The forwarder's leg pump serves a due str0m timeout before it waits again (`leg.rs`): under a
   running share a packet always beats the sleep (up to 16 ms on Windows), and a leg that joined
   late never sent an ICE check.

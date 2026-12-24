@@ -36,8 +36,10 @@ pub(crate) enum LegCmd {
     AcceptAnswer(String),
     /// Ingest leg: a downstream viewer wants a keyframe, pre-aggregated by the
     /// stream's 1 s min-interval task. `Some(rid)` targets that simulcast layer's
-    /// source, `None` or an unknown rid every source seen.
-    RequestKeyframe(Option<Rid>),
+    /// source, `None` or an unknown rid every source seen. Answers whether an ask
+    /// went out; skipped once the asker stopped waiting, so a stalled leg never
+    /// sends a backlog.
+    RequestKeyframe(Option<Rid>, oneshot::Sender<bool>),
     /// Engine-initiated teardown.
     Shutdown,
 }
@@ -428,7 +430,10 @@ async fn pump(
                             rtc.sdp_api().accept_answer(p, answer).map_err(|e| e.to_string())?;
                         }
                     }
-                    LegCmd::RequestKeyframe(rid) => {
+                    LegCmd::RequestKeyframe(rid, sent) => {
+                        if sent.is_closed() {
+                            continue;
+                        }
                         // A viewer joining mid-stream can only start decoding at a keyframe and
                         // encoders rarely emit one, so a lost request costs it MINUTES of black.
                         let mut api = rtc.direct_api();
@@ -472,6 +477,7 @@ async fn pump(
                                     "ssrc"
                                 })
                         });
+                        let _ = sent.send(how.is_some());
                         match how {
                             Some(h) => hollow_log!("[HOLLOW-FWD] PLI sent upstream (via {h})"),
                             None => hollow_log!(
@@ -719,6 +725,7 @@ mod tests {
         last_tag: Option<u8>,
         /// The media the peer took, from its MediaAdded event.
         mid: Option<Mid>,
+        keyframe_asks: usize,
     }
 
     impl LoopPeer {
@@ -727,7 +734,7 @@ mod tests {
             let addr = sock.local_addr().unwrap();
             let mut rtc = Rtc::builder().set_rtp_mode(true).build(Instant::now());
             rtc.add_local_candidate(Candidate::host(addr, "udp").unwrap());
-            Self { rtc, sock, addr, connected: false, rtp_in: 0, last_tag: None, mid: None }
+            Self { rtc, sock, addr, connected: false, rtp_in: 0, last_tag: None, mid: None, keyframe_asks: 0 }
         }
 
         async fn step(&mut self) {
@@ -739,6 +746,7 @@ mod tests {
                     Output::Timeout(_) => break,
                     Output::Event(Event::Connected) => self.connected = true,
                     Output::Event(Event::MediaAdded(m)) => self.mid = Some(m.mid),
+                    Output::Event(Event::KeyframeRequest(_)) => self.keyframe_asks += 1,
                     Output::Event(Event::RtpPacket(p)) => {
                         self.rtp_in += 1;
                         self.last_tag = p.payload.last().copied();
@@ -1276,6 +1284,25 @@ mod tests {
             }
             all
         }
+    }
+
+    /// A keyframe ask is sent while its asker waits and skipped once it gave up.
+    #[tokio::test]
+    async fn an_ask_its_asker_gave_up_on_never_goes_upstream() {
+        let mut r = Rig::new().await;
+        r.until("the viewer sees the share", Duration::from_secs(30), |r, _| r.viewer.rtp_in > 20).await;
+        r.run_for(Duration::from_millis(300)).await;
+        let before = r.sharer.keyframe_asks;
+        for _ in 0..5 {
+            let (sent, _) = oneshot::channel();
+            r._keep.0.send(LegCmd::RequestKeyframe(None, sent)).ok().unwrap();
+        }
+        r.run_for(Duration::from_millis(500)).await;
+        assert_eq!(r.sharer.keyframe_asks, before, "a leg that wakes up sends its backlog");
+        let (sent, mut was_sent) = oneshot::channel();
+        r._keep.0.send(LegCmd::RequestKeyframe(None, sent)).ok().unwrap();
+        r.until("the ask reaches the sharer", Duration::from_secs(5), |r, _| r.sharer.keyframe_asks > before).await;
+        assert_eq!(was_sent.try_recv(), Ok(true));
     }
 
     /// A phone sends NOTHING while its screen is still. Both layers quiet

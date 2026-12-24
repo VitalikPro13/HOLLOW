@@ -151,6 +151,8 @@ void main() {
     final sframe = FrameCryptorService(factory: factory);
     await sframe.init();
     await sframe.rotateKey(1, Uint8List(32));
+    // Built, or bob goes back to a direct leg.
+    vc.debugIngestLegFactory = _IngestLeg.new;
     vc.debugAdoptCall(_Mesh()..frameCryptor = sframe,
         captureStream: _Capture());
     vc.debugAdoptShare(originPeer: 'me-device', shareAudio: true);
@@ -751,6 +753,13 @@ class _Leg extends ScreenShareService {
     closes++;
     await closeGate?.future;
   }
+}
+
+class _IngestLeg extends _Leg {
+  @override
+  Future<String?> gatheredLocalSdp(
+          {Duration timeout = const Duration(seconds: 10)}) async =>
+      'v=0';
 }
 
 class _RenderingLeg extends _Leg {

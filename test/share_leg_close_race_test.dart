@@ -1000,6 +1000,128 @@ void main() {
       });
     }
 
+    test('an ingest build that fails after its branch ended leaves the next '
+        'branch there alone', () async {
+      final r = await ingesting();
+      final failing = _SealLeg(FakeRtpSender('screen-1'))
+        ..sdp = null
+        ..sdpGate = Completer<void>();
+      final fresh = _SealLeg(FakeRtpSender('screen-1'));
+      final next = [failing, fresh];
+      r.vc.debugIngestLegFactory = () => next.removeAt(0);
+      final reoffer = r.vc.debugReofferIngest('fwd-vps');
+      await pumpEventQueue();
+      await r.vc.handleForwarderSignal(
+          'fwd-vps',
+          'fwd_error',
+          jsonEncode({
+            'origin': {'peer': 'me'},
+            'code': 'shutting_down',
+          }));
+      await relayWatch(r.vc, 'z');
+      expect(fresh.offeredFrom, isNotNull);
+      failing.sdpGate!.complete();
+      await reoffer;
+      expect(fresh.closes, 0);
+      await r.vc.stopScreenShare();
+      expect(fresh.closes, 1, reason: 'its branch was dropped, not closed');
+    });
+
+    test('an ingest build that fails as the share stops still ends the stream',
+        () async {
+      final r = await ingesting();
+      final failing = _SealLeg(FakeRtpSender('screen-1'))
+        ..sdp = null
+        ..sdpGate = Completer<void>();
+      r.vc.debugIngestLegFactory = () => failing;
+      final audioStopped = Completer<void>();
+      r.vc.debugShareAudioStarter = (_) async => _Audio(audioStopped);
+      r.vc.debugAdoptShare(originPeer: 'me', shareAudio: true);
+      await r.vc.debugStartShareAudio();
+      final reoffer = r.vc.debugReofferIngest('fwd-vps');
+      await pumpEventQueue();
+      final stop = r.vc.stopScreenShare();
+      await pumpEventQueue();
+      failing.sdpGate!.complete();
+      await reoffer;
+      audioStopped.complete();
+      await stop;
+      expect(api.signals, contains('fwd_stream_unregister'),
+          reason: 'the forwarder keeps a stream nobody shares');
+    });
+
+    test('two size changes at once leave no ingest behind', () async {
+      final r = room(relayForwarder: true);
+      final legs = <_CapLeg>[];
+      r.vc.debugIngestLegFactory = () {
+        legs.add(_CapLeg());
+        return legs.last;
+      };
+      r.vc.debugAdoptCall(await _keyedMesh(), captureStream: _capture());
+      r.vc.debugAdoptShare(originPeer: 'me');
+      await relayWatch(r.vc, 'y');
+      final first = r.vc.debugReofferIngest('fwd-vps');
+      final second = r.vc.debugReofferIngest('fwd-vps');
+      await pumpEventQueue();
+      expect(legs.single.caps, hasLength(2));
+      legs.first.caps[0].complete(false);
+      await first;
+      expect(legs, hasLength(2));
+      legs.first.caps[1].complete(false);
+      await second;
+      expect(legs, hasLength(2), reason: 'the size is right by now');
+      expect(legs.last.closes, 0);
+      await r.vc.stopScreenShare();
+      expect([for (final l in legs) l.closes], [1, 1],
+          reason: 'a leg never closed keeps the capture running');
+    });
+
+    test('a size change under way as the branch ends keeps the seal until the '
+        'connection closed', () async {
+      final r = room(relayForwarder: true);
+      final mesh = await _keyedMesh();
+      final factory = mesh.frameCryptor!.factory as FakeFrameCryptorFactory;
+      final sender = FakeRtpSender('screen-1');
+      final pc = _GatePc(sender);
+      // The real service: its second close returns while the first still runs.
+      final leg = ScreenShareService(localPeerId: 'me', iceServers: const {})
+        ..debugAdoptOutgoingPc(pc,
+            maxWidth: 1280,
+            maxHeight: 720,
+            fps: 30,
+            connected: true,
+            simulcast: true,
+            answered: true);
+      r.vc.debugAdoptCall(mesh,
+          forwarderIngests: {'fwd-vps': leg}, captureStream: _capture());
+      r.vc.debugAdoptShare(originPeer: 'me');
+      await r.vc.onEpochChanged('srv', 2, Uint8List(32));
+      expect(factory.seals(sender), isTrue);
+      pc.statsGate = Completer<void>();
+      pc.closeGate = Completer<void>();
+
+      final reoffer = r.vc.debugReofferIngest('fwd-vps');
+      await pumpEventQueue();
+      final ending = r.vc.handleForwarderSignal(
+          'fwd-vps',
+          'fwd_error',
+          jsonEncode({
+            'origin': {'peer': 'me'},
+            'code': 'shutting_down',
+          }));
+      await pumpEventQueue();
+      expect(pc.closing, 1);
+      pc.statsGate!.complete();
+      await pumpEventQueue();
+      expect(factory.seals(sender), isTrue,
+          reason: 'the connection still closes and may still send');
+      pc.closeGate!.complete();
+      await ending;
+      await reoffer;
+      expect(factory.seals(sender), isFalse);
+      await r.vc.stopScreenShare();
+    });
+
     test('an epoch change survives a forwarder branch torn down meanwhile',
         () async {
       final r = room();
@@ -1227,6 +1349,51 @@ class _Leg extends ScreenShareService {
 
   @override
   Future<void> handleAnswer(String sdp) async => answers.add(sdp);
+}
+
+/// A leg whose size change waits for the test.
+class _CapLeg extends _Leg {
+  final caps = <Completer<bool>>[];
+
+  @override
+  Future<bool> updateResolutionCap(int maxWidth, int maxHeight) {
+    caps.add(Completer<bool>());
+    return caps.last.future;
+  }
+}
+
+/// A connection whose stats and close wait for the test.
+class _GatePc extends Fake implements RTCPeerConnection {
+  _GatePc(this.sender);
+  final RTCRtpSender sender;
+  Completer<void>? statsGate;
+  Completer<void>? closeGate;
+  int closing = 0;
+
+  @override
+  Function(RTCPeerConnectionState state)? onConnectionState;
+
+  @override
+  Function(RTCIceCandidate candidate)? onIceCandidate;
+
+  @override
+  Future<List<RTCRtpSender>> getSenders() async =>
+      closing > 0 ? throw StateError('native: closed') : [sender];
+
+  @override
+  Future<List<StatsReport>> getStats([MediaStreamTrack? track]) async {
+    await statsGate?.future;
+    return [];
+  }
+
+  @override
+  Future<void> close() async {
+    closing++;
+    await closeGate?.future;
+  }
+
+  @override
+  Future<void> dispose() async {}
 }
 
 class _Vps extends ForwarderInfoNotifier {

@@ -3469,15 +3469,19 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     _vcLog('[HOLLOW-VC] Opportunistic rebalance: promoting $candidate — '
         'migrating ${migrate.length}/${vps.viewers.length} viewer(s) off the '
         'VPS branch');
+    final moved = <String>[];
     for (final viewer in migrate) {
       // MAKE-BEFORE-BREAK: assign to the peer branch and remove the viewer from
       // the VPS branch LOCALLY only. An eager `fwd_stream_auth` removal lets the
       // VPS kill the old egress before the assign lands, which reads as branch
       // failure and permanently marks the fresh candidate failed for that viewer.
       await _assignViewerToForwarder(viewer, candidate);
+      // No branch, no supply there: whoever has not moved keeps the VPS copy.
+      if (!_fwdBranches.containsKey(candidate)) break;
       vps.viewers.remove(viewer);
+      moved.add(viewer);
     }
-    await _dropLowRiders(vps, migrate);
+    await _dropLowRiders(vps, moved);
     if (vps.viewers.isEmpty) {
       vps.linger?.cancel();
       vps.linger = Timer(const Duration(seconds: 30), () {
@@ -3536,6 +3540,8 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     // forwarder's instant local self-attach can race it (unknown_stream).
     await _registerStreamAtForwarder(branch);
     await _ensureIngestLeg(branch);
+    // Its ingest failed or it ended meanwhile: its viewers were handed back.
+    if (!identical(_fwdBranches[forwarderPeerId], branch)) return;
     if (isNewPeerBranch) {
       // Self-assignment switches the forwarder's display onto its own engine,
       // so the close below lands on an already-superseded leg.
@@ -3768,8 +3774,14 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     } catch (e) {
       if (identical(branch.ingest, service)) branch.ingest = null;
       await _closeIngest(service, branch.forwarderId);
-      if (e is! ShareLegClosed) {
-        _vcLog('[HOLLOW-VC] Ingest leg setup failed: $e');
+      if (e is ShareLegClosed) return;
+      _vcLog('[HOLLOW-VC] Ingest leg setup failed: $e');
+      // Nothing builds another one, and its viewers' legs to the forwarder
+      // would stay up without a picture, which they cannot report.
+      if (!_legOutlived(session) &&
+          identical(_fwdBranches[branch.forwarderId], branch) &&
+          branch.ingest == null) {
+        await _revertBranchViewersToDirect(branch);
       }
     }
   }
@@ -3783,6 +3795,8 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     if (svc != null) {
       final (capW, capH) = _ingestCap(branch);
       if (await svc.updateResolutionCap(capW, capH)) return;
+      // Another re-offer replaced it meanwhile, or its branch ended.
+      if (!identical(branch.ingest, svc)) return;
       _vcLog('[HOLLOW-VC] Live ingest cap change rejected — re-offering at '
           '${capW}x$capH');
       branch.ingest = null;
@@ -3835,7 +3849,10 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     branch.ingest = null;
     if (svc != null) await _closeIngest(svc, branch.forwarderId);
     final origin = _myShareOrigin();
-    if (unregister && origin != null) {
+    // A viewer may land on this forwarder at any await here: the stream and
+    // the head's display are then the new branch's, no longer ours to end.
+    bool replaced() => _fwdBranches.containsKey(branch.forwarderId);
+    if (unregister && origin != null && !replaced()) {
       await network_api
           .forwarderSendSignal(
             forwarderPeerId: branch.forwarderId,
@@ -3845,7 +3862,10 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
           .catchError((_) {});
     }
     _maybeLeaveFwdRoom(branch.forwarderId);
-    if (demote && branch.isPeer && _watchers.contains(branch.forwarderId)) {
+    if (demote &&
+        branch.isPeer &&
+        !replaced() &&
+        _watchers.contains(branch.forwarderId)) {
       if (state.isInVoiceChannel && origin != null) {
         network_api
             .voiceChannelSendSignal(
@@ -3860,7 +3880,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       if (_audioConnectedPeers.contains(branch.forwarderId) &&
           !_outgoingScreenShares.containsKey(branch.forwarderId) &&
           _outgoingScreenShares.length < maxScreenShareOutgoing) {
-        await _sendScreenShareToPeer(branch.forwarderId);
+        await _handBackDirect(branch.forwarderId);
       }
     }
   }
@@ -4200,10 +4220,15 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
   Future<void> _revertBranchViewersToDirect(_FwdBranch branch) async {
     final origin = _myShareOrigin();
     final viewers = List.of(branch.viewers);
-    await _teardownBranch(branch, unregister: false, demote: true);
+    // Before the first await: a re-watch during the close must not pick this
+    // forwarder again.
     for (final viewer in viewers) {
       (_viewerFwdFailures[viewer] ??= <String>{}).add(branch.forwarderId);
-      if (!_watchers.contains(viewer)) continue;
+    }
+    await _teardownBranch(branch, unregister: false, demote: true);
+    for (final viewer in viewers) {
+      // Gone, or served by another branch since.
+      if (!_watchers.contains(viewer) || _branchOf(viewer) != null) continue;
       if (state.isInVoiceChannel && origin != null) {
         network_api
             .voiceChannelSendSignal(
@@ -4218,8 +4243,18 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       if (_audioConnectedPeers.contains(viewer) &&
           !_outgoingScreenShares.containsKey(viewer) &&
           _outgoingScreenShares.length < maxScreenShareOutgoing) {
-        await _sendScreenShareToPeer(viewer);
+        await _handBackDirect(viewer);
       }
+    }
+  }
+
+  /// Offers [viewer], off a branch that ended, a direct leg. A failure is
+  /// logged, so it costs no other viewer of that branch its picture.
+  Future<void> _handBackDirect(String viewer) async {
+    try {
+      await _sendScreenShareToPeer(viewer);
+    } catch (e) {
+      _vcLog('[HOLLOW-VC] Direct leg to $viewer not built: $e');
     }
   }
 
@@ -4649,8 +4684,9 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
   final Set<Future<void>> _closingIngests = {};
 
   /// Closes [leg], our ingest to [forwarderId], and only then drops its
-  /// cryptor. Never throws; a leg that fails to close may still send, so it
-  /// stays sealed.
+  /// cryptor. Never throws. A close that throws keeps the seal, since the leg
+  /// may still send; [ScreenShareService.close] itself throws none of its
+  /// native failures, so after one of those the cryptor does go.
   Future<void> _closeIngest(ScreenShareService leg, String forwarderId) {
     final sframe = _service?.frameCryptor;
     final name = _ingestName(leg, forwarderId);
@@ -5300,7 +5336,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     if (!state.isInVoiceChannel || svc == null) return;
     await _keyRoom(force: true);
     await svc.rebindReceiversFor(peerId);
-    // Share-PC cryptors live under 'screen:$peerId' and 'ingest:$peerId',
+    // Share-PC cryptors live under 'screen:$peerId' and [_ingestName],
     // which the voice rebind above cannot reach (setKeyIndexForPeer prefix-matches '$peerId:').
     final fc = svc.frameCryptor;
     if (fc != null) {

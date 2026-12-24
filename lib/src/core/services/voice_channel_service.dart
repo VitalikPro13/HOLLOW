@@ -491,9 +491,10 @@ class VoiceChannelService {
       return;
     }
     cryptor.onCryptorStateChanged = (participantId, kind, isReceiver, state) {
-      // Screen-share cryptors use participant 'screen:$peerId' (or, for our
-      // ingest to a forwarder, 'ingest:$peerId') - collapse to the mesh peer
-      // so the heal ladder tracks one entry per peer.
+      // Screen-share cryptors use participant 'screen:$peerId' - collapse to
+      // the mesh peer so the heal ladder tracks one entry per peer. Our ingest
+      // to a forwarder ([ingestCryptorName]) yields '<forwarder>/<n>', which is
+      // no mesh peer; the ladder ignores its sender side anyway.
       final peerId = participantId.startsWith('screen:')
           ? participantId.substring('screen:'.length)
           : participantId.startsWith('ingest:')
