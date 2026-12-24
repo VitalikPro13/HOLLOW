@@ -3459,6 +3459,16 @@ class CallNotifier extends Notifier<CallState> {
 
     // Connected, fed and black (#202).
     incoming.onBlind = (why) => rewatch('shows nothing ($why)');
+    incoming.onDisconnected = () {
+      // A leg only suspected dead often comes back by itself, and until then
+      // it shows the last picture.
+      if (!incoming.failed || lost()) return;
+      if (_shareRewatches < 3) return rewatch('lost its connection');
+      _callLog('[HOLLOW-CALL] The share we watch lost its connection for the '
+          'last time; no longer watching it');
+      unawaited(stopWatchingRemoteScreenShare().catchError((Object _) {}));
+      _showToast("Couldn't connect to the screen share");
+    };
     incoming.onSoundUnopened = () {
       if (!lost()) _dropShareTrack('has a sound nothing opens');
     };

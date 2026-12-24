@@ -572,6 +572,117 @@ void main() {
     expect(b.hears(a), {'channel'});
   });
 
+  group('a share whose connection fails', () {
+    testWidgets('is asked for afresh, three times, and then given up',
+        (tester) async {
+      await showApp(tester);
+      await tester.runAsync(() async {
+        await a.share();
+        await b.watch();
+        for (var legs = 2; legs <= 4; legs++) {
+          await b.fail();
+          expect(b.pcs, hasLength(legs));
+          expect(b.pcs.where((pc) => !pc.closed), hasLength(1));
+          expect(b.call.state.watchingRemoteShare, isTrue);
+          expect(b.hears(a), {'track'});
+        }
+      });
+      expect(await toldOfFailedShare(tester), isFalse);
+      await tester.runAsync(b.fail);
+      expect(b.call.state.watchingRemoteShare, isFalse);
+      expect(b.pcs, hasLength(4));
+      expect(b.pcs.every((pc) => pc.closed), isTrue);
+      expect(a.pcs.every((pc) => pc.closed), isTrue,
+          reason: 'the sharer encodes for nobody');
+      expect(await toldOfFailedShare(tester), isTrue);
+    });
+
+    test('is left alone while it may still connect', () async {
+      await a.share();
+      await b.watch();
+      final leg = b.legs.single
+        ..setupFailureGrace = const Duration(seconds: 2);
+      await b.act(() => leg
+        ..debugConnectionState(
+            RTCPeerConnectionState.RTCPeerConnectionStateConnecting)
+        ..debugConnectionState(
+            RTCPeerConnectionState.RTCPeerConnectionStateFailed));
+      await b.act(() => leg.debugConnectionState(
+          RTCPeerConnectionState.RTCPeerConnectionStateConnected));
+      await wire.flush();
+      expect(b.pcs, hasLength(1));
+      expect(b.hears(a), {'track'});
+    });
+
+    test('is asked for afresh too when it had connected', () async {
+      await a.share();
+      await b.watch();
+      await b.act(() => b.legs.single
+        ..debugConnectionState(
+            RTCPeerConnectionState.RTCPeerConnectionStateConnected)
+        ..debugConnectionState(
+            RTCPeerConnectionState.RTCPeerConnectionStateFailed));
+      await wire.flush();
+      expect(b.pcs, hasLength(2));
+      expect(b.hears(a), {'track'});
+    });
+
+    test('is left alone while it is only suspected dead', () async {
+      await a.share();
+      await b.watch();
+      await b.act(() => b.legs.single.onDisconnected!());
+      await wire.flush();
+      expect(b.pcs, hasLength(1));
+      expect(b.call.state.watchingRemoteShare, isTrue);
+    });
+
+    test('is not asked for twice when the sharer offered it again', () async {
+      await a.share();
+      await b.watch();
+      await a.act(sounds.single.quit);
+      await wire.flush();
+      expect(b.pcs, hasLength(2));
+      await b.act(() => b.legs.first
+        ..setupFailureGrace = Duration.zero
+        ..debugConnectionState(
+            RTCPeerConnectionState.RTCPeerConnectionStateFailed));
+      await wire.flush();
+      expect(b.pcs, hasLength(2));
+    });
+
+    testWidgets('says nothing once the share ended', (tester) async {
+      await showApp(tester);
+      await tester.runAsync(() async {
+        await a.share();
+        await b.watch();
+        for (var i = 0; i < 3; i++) {
+          await b.fail();
+        }
+        await a.act(a.call.stopScreenShare);
+        await wire.flush();
+        wire.sent.clear();
+        await b.fail();
+      });
+      expect(await toldOfFailedShare(tester), isFalse);
+      expect(wire.sent, isEmpty);
+    });
+
+    testWidgets('nor once we stopped watching it', (tester) async {
+      await showApp(tester);
+      await tester.runAsync(() async {
+        await a.share();
+        await b.watch();
+        for (var i = 0; i < 3; i++) {
+          await b.fail();
+        }
+        await b.unwatch();
+        wire.sent.clear();
+        await b.fail();
+      });
+      expect(await toldOfFailedShare(tester), isFalse);
+      expect(wire.sent, isEmpty);
+    });
+  });
 }
 
 /// Each media section of [sdp] by kind.

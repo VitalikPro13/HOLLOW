@@ -523,6 +523,115 @@ void main() {
     expect(b.hears(a), {'track'}, reason: 'another share, another try');
   });
 
+  group('a share whose connection fails', () {
+    setUp(() {
+      final settle = VoiceChannelNotifier.oldPeerDropSettle;
+      VoiceChannelNotifier.oldPeerDropSettle = const Duration(milliseconds: 5);
+      addTearDown(() => VoiceChannelNotifier.oldPeerDropSettle = settle);
+    });
+
+    testWidgets('is asked for afresh, three times, and then given up',
+        (tester) async {
+      await showApp(tester);
+      late _Member a, b;
+      await tester.runAsync(() async {
+        a = await room.sharer('alice');
+        b = await room.member('bob');
+        await b.watch('alice');
+        for (var legs = 2; legs <= 4; legs++) {
+          await b.fail();
+          expect(b.pcs, hasLength(legs));
+          expect(b.pcs.where((pc) => !pc.closed), hasLength(1));
+          expect(b.vc.state.watchingScreenShares, {'alice'});
+          expect(b.hears(a), {'track'});
+        }
+      });
+      expect(await toldOfFailedShare(tester), isFalse);
+      await tester.runAsync(b.fail);
+      expect(b.vc.state.watchingScreenShares, isEmpty);
+      expect(b.pcs, hasLength(4));
+      expect(b.pcs.every((pc) => pc.closed), isTrue);
+      expect(a.pcs.every((pc) => pc.closed), isTrue,
+          reason: 'the sharer encodes for nobody');
+      expect(await toldOfFailedShare(tester), isTrue);
+    });
+
+    test('is left alone while it may still connect', () async {
+      final a = await room.sharer('alice');
+      final b = await room.member('bob');
+      await b.watch('alice');
+      final leg = b.legs.single
+        ..setupFailureGrace = const Duration(seconds: 2);
+      await b.act(() => leg
+        ..debugConnectionState(
+            RTCPeerConnectionState.RTCPeerConnectionStateConnecting)
+        ..debugConnectionState(
+            RTCPeerConnectionState.RTCPeerConnectionStateFailed));
+      await b.act(() => leg.debugConnectionState(
+          RTCPeerConnectionState.RTCPeerConnectionStateConnected));
+      await room.flush();
+      expect(b.pcs, hasLength(1));
+      expect(b.hears(a), {'track'});
+    });
+
+    test('keeps its picture while it is only suspected dead', () async {
+      await room.sharer('alice');
+      final b = await room.member('bob');
+      await b.watch('alice');
+      for (var i = 0; i < 4; i++) {
+        await b.act(() => b.legs.single.onDisconnected!());
+        await room.flush();
+      }
+      expect(b.pcs.single.closed, isFalse);
+      expect(b.vc.state.watchingScreenShares, {'alice'});
+    });
+
+    for (final (what, after) in <(String, VoiceChannelState Function(VoiceChannelState))>[
+      ('the share ended', (s) => s.copyWith(peerScreenSharing: const {})),
+      ('we left the room', (s) => const VoiceChannelState()),
+    ]) {
+      testWidgets('says nothing once $what', (tester) async {
+        await showApp(tester);
+        await tester.runAsync(() async {
+          await room.sharer('alice');
+          final b = await room.member('bob');
+          await b.watch('alice');
+          for (var i = 0; i < 3; i++) {
+            await b.fail();
+          }
+          // The state moves before the leg is closed.
+          // ignore: invalid_use_of_protected_member, invalid_use_of_visible_for_testing_member
+          b.vc.state = after(b.vc.state);
+          room.sent.clear();
+          await b.fail();
+          expect(room.sent, isEmpty);
+        });
+        expect(await toldOfFailedShare(tester), isFalse);
+      });
+    }
+
+    test('starts afresh too once no forwarder is left to try', () async {
+      final a = await room.sharer('alice');
+      final b = await room.member('bob')
+        ..route = 'direct';
+      final c = await room.member('carol')
+        ..route = 'relay';
+      await b.watch('alice');
+      await c.watch('alice');
+      expect(room.attached, isNotEmpty);
+      final before = c.pcs.length;
+      // Both requests for another way are lost.
+      room.hold = true;
+      for (var i = 0; i < 2; i++) {
+        await c.act(() => c.legs.last.onDisconnected!());
+      }
+      room.hold = false;
+      await c.fail();
+      expect(c.pcs.length, greaterThan(before));
+      expect(c.hears(a), isNotEmpty);
+    });
+  });
+
   /// The server on screen lists an open room of the same id, which decides
   /// nothing (R-ME-23).
   group('in a restricted room', () {

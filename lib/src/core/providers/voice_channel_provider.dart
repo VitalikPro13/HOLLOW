@@ -3071,6 +3071,10 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       // forwarder is an availability helper, never authority.
       service.onDisconnected = () {
         if (_incomingScreenShares[originPeer] != service) return;
+        if ((_fwdFallbackCount[originPeer] ?? 0) >= 2) {
+          _replaceFailedShareLeg(originPeer);
+          return;
+        }
         _vcLog('[HOLLOW-VC] Forwarder leg for $originPeer disconnected — '
             'walking the fallback ladder');
         _fallbackToDirect(originPeer);
@@ -3080,7 +3084,9 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       // doctrine), but only while the originator still advertises the share.
       service.onDisconnected = () {
         if (_incomingScreenShares[originPeer] != service) return;
-        _rerequestDirectShare(originPeer);
+        service.failed
+            ? _replaceFailedShareLeg(originPeer)
+            : _rerequestDirectShare(originPeer);
       };
     }
 
@@ -4668,7 +4674,8 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
   /// [_fwdFallbackCount]: this path never claims a forwarder failed.
   final Map<String, int> _directRerequestCount = {};
 
-  /// A direct incoming share leg died while we still want the share.
+  /// A direct incoming share leg looks dead while we still want the share. One
+  /// that truly is fails by itself soon after, see [_replaceFailedShareLeg].
   ///
   /// Deliberately NOT [_fallbackToDirect]: that re-watches with
   /// `route: "direct_failed"`, telling the sharer to descend onto a forwarder,
@@ -4680,10 +4687,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     if (!state.isInVoiceChannel) return;
     if (_screenAssignments.containsKey(originPeer)) return; // forwarder-served
     final attempts = _directRerequestCount[originPeer] ?? 0;
-    if (attempts >= 2) {
-      _vcLog('[HOLLOW-VC] Direct share from $originPeer died again — giving up');
-      return;
-    }
+    if (attempts >= 2) return;
     _directRerequestCount[originPeer] = attempts + 1;
     _vcLog('[HOLLOW-VC] Direct share leg from $originPeer died — re-requesting '
         '(attempt ${attempts + 1}, receiver-initiates)');
@@ -5057,6 +5061,23 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
                 focusedScreenSharePeerId: focus, focusedSourceType: focusType);
       }
     }());
+  }
+
+  /// The leg that brought [originPeer]'s share failed for good: fresh legs at
+  /// both ends (a repeated watch alone is a cap change to a sharer that still
+  /// holds its end), and after the last try no tile that stays black.
+  void _replaceFailedShareLeg(String originPeer) {
+    if (!state.isInVoiceChannel) return;
+    // The originator stopped sharing: a clean end, not a failure.
+    if (state.peerScreenSharing[originPeer] != true) return;
+    if ((_shareRewatches[originPeer] ?? 0) < 3) {
+      _rewatchShare(originPeer);
+      return;
+    }
+    _vcLog('[HOLLOW-VC] The share from $originPeer failed for the last time — '
+        'no longer watching it');
+    unawaited(stopWatchingScreenShare(originPeer).catchError((Object _) {}));
+    _toast("Couldn't connect to the screen share", HollowToastType.error);
   }
 
   /// Viewer-side bookkeeping for [originPeer]'s share: timers, route hints,

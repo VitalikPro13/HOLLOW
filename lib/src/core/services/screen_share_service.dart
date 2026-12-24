@@ -154,11 +154,18 @@ class ScreenShareService {
   late final SetupFailureGrace _setupFailure = SetupFailureGrace(onExpired: () {
     _log('[HOLLOW-SCREEN] Still failed after the setup grace — dropping the leg');
     _stopLivenessWatchdog();
+    _failed = true;
     onDisconnected?.call();
   });
 
   /// Whether the current peer connection has reached `connected` once.
   bool _everConnected = false;
+
+  /// Whether the transport itself gave up, so only a new leg can help. An
+  /// [onDisconnected] without it is the liveness watchdog's suspicion, and that
+  /// leg can still come back by itself.
+  bool get failed => _failed;
+  bool _failed = false;
 
   RTCVideoRenderer? get remoteRenderer => _remoteRenderer;
   RTCVideoRenderer? get localRenderer => _localRenderer;
@@ -1554,6 +1561,7 @@ class ScreenShareService {
 
   void _setupCallbacks() {
     _everConnected = false;
+    _failed = false;
     _setupFailure.cancel();
     _pc!.onIceCandidate = (candidate) {
       if (candidate.candidate == null || candidate.candidate!.isEmpty) return;
@@ -1602,6 +1610,7 @@ class ScreenShareService {
       case RTCPeerConnectionState.RTCPeerConnectionStateClosed:
         _stopLivenessWatchdog();
         _publishRoute(null);
+        _failed = true;
         onDisconnected?.call();
       case RTCPeerConnectionState.RTCPeerConnectionStateDisconnected:
         _publishRoute(null);

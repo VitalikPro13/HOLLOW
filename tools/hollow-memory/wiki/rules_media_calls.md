@@ -1168,6 +1168,15 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   the share, `_showsShare`), a direct leg or a spent ladder re-watches (`_rewatchShare`, 3 per share),
   a DM leg uses the call's 3 re-watches. The liveness watchdog can never see this: packets arrive.
   `test/share_blind_leg_test.dart`, `vc_share_stop_keeps_watch_test.dart` "#202".
+- A watched share leg whose transport FAILS (`ScreenShareService.failed`: libwebrtc's `failed` after
+  the setup grace, or later) gets fresh legs from the same three re-watches; the next failure stops
+  the watch and says "Couldn't connect to the screen share" (`_replaceFailedShareLeg` in a room, the
+  incoming leg's `onDisconnected` in a DM call). The re-watch says `want:false` first: a sharer that
+  still holds its end takes a second watch for a cap change and offers nothing. The liveness
+  watchdog's `onDisconnected` is only a suspicion (`failed` false): a room asks again and keeps the
+  last picture, a DM leg is left alone, it often comes back. A failing try lasts about 23 s (15 s ICE
+  and 8 s grace), so the message comes after about 1.5 min. Groups "a share whose connection
+  fails" in `share_sound_call_test.dart` and `share_sound_room_test.dart`.
 - A capture that fails for good (shared window closed) ends the share through the ONE existing
   path: wrapper `OnError` -> plugin `desktopCaptureEnded` -> track `muted` -> the 2 s share
   pollers -> `stopScreenShare()`. Never a second stop path. Wiki `services_voice_webrtc`.
