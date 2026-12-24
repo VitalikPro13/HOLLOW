@@ -115,6 +115,10 @@ lands on the full profile with the showcase board.
 DM/self contexts (user_bar, bottom_bar, DM `_MemberTile`, DM bubbles) —
 no server context, no Manage Member.
 
+Both stand above a split's panes, so each carries the pane it was opened from in a
+`SplitPane` (wiki `ui_shell_layout`, "Which pane am I in"): Message opens the DM there.
+`_expand` opens the dialog from the root navigator's context and passes `pane:` itself.
+
 ## showProfileDialog() — Full Profile (dialogs/profile_dialog.dart)
 
 Desktop (option B, approved 2026-09-25): one `HollowDialogSurface(padded:

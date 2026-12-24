@@ -150,6 +150,11 @@ class _ChannelsPageState extends ConsumerState<ChannelsPage> {
     }
   }
 
+  void _readAgain() {
+    ref.read(channelListProvider.notifier).retry(_sid);
+    ref.read(channelLayoutProvider.notifier).loadForServer(_sid);
+  }
+
   void _newCategory() {
     promptForName(
       context: context,
@@ -265,7 +270,18 @@ class _ChannelsPageState extends ConsumerState<ChannelsPage> {
             toolbar,
             const SizedBox(height: HollowSpacing.md),
             // Not read is not empty.
-            if (ref.read(channelListProvider.notifier).serverId != _sid)
+            if (ref.read(channelListProvider.notifier).failed(_sid))
+              HollowEmptyState(
+                dense: true,
+                title: "The channel list didn't load",
+                action: HollowButton.ghost(
+                  compact: true,
+                  touch: touch,
+                  onPressed: _readAgain,
+                  child: const Text('Try again'),
+                ),
+              )
+            else if (ref.read(channelListProvider.notifier).serverId != _sid)
               const Center(child: HollowSpinner.medium(delayed: true))
             else if (layout.isEmpty)
               const HollowEmptyState(

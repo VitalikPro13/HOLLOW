@@ -309,6 +309,8 @@ Holds the channel map for the currently selected server. State is `Map<String, C
 
 **`serverId`** — whose channels the state is, null until some are loaded. NOT the selected server: a load can be on its way or have failed. `ChannelLayoutNotifier` keeps the same for the layout.
 
+**`failed(serverId)`** — tells those two apart: the last read asked for ended in an error and no list of that server is held. It turning true or false publishes the same channels again, so a watcher rebuilds. `retry(serverId)` clears it and reads again. A list already held outlives a failed re-read.
+
 **`fetchChannels(serverId)`** — static method, callable without a notifier instance. Calls `crdt_api.getServerChannels(serverId:)`, maps each `ChannelFfi` to `ChannelInfo`. Channel type is determined by string comparison: `"voice"` -> `ChannelType.voice`, anything else -> `ChannelType.text`. Returns the map without updating state. This enables batched provider updates (caller can fetch channels and set them atomically with other provider writes).
 
 **`setChannels(channels, serverId:)`** — direct state setter for batched updates. Used by the server-switching code to avoid async gaps between provider writes.

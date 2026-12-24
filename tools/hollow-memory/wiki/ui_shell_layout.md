@@ -10,7 +10,7 @@ The file defines the following widget classes:
 
 - **`HollowShell`** — `ConsumerStatefulWidget`. The root layout. Owns the startup fade controller (`_shellFade`), bootstrap logic, keyboard handler, and the top-level `build()` that dispatches to dock/classic/mobile.
 - **`_MemberPanelSlot`** — `StatelessWidget`. The member panel's place in the row: `_MemberPanelWithSeam` when `visible`, else `SizedBox.shrink()`. It shows and hides instantly; a width animation would re-wrap the chat text on every frame.
-- **`_SplitChatArea`** — `ConsumerStatefulWidget`. Renders two chat panes side by side with a draggable divider. The right pane gets its own `ProviderScope` overriding `selectedServerProvider`, `selectedChannelProvider`, and `selectedPeerProvider`.
+- **`_DockChatArea`** — `ConsumerStatefulWidget`. The dock's centre, split or not: the main pane, and in a split the draggable divider and the right section beside it. The right section gets its own `ProviderScope` overriding `selectedServerProvider`, `selectedChannelProvider`, and `selectedPeerProvider`.
 - **`_RightPaneSidebar`** — `ConsumerWidget`. Channel sidebar for the right split pane, over the list, layout and `visibleChannelsProvider` its `ForeignServerSettingsScope` holds. Moves the pane off a channel that leaves that list, and says why when it was marked NSFW (`_leaveHidden`). Fixed width 200px.
 - **`_RightPaneChatContent`** — `ConsumerWidget`. Chat content for the right split pane. Reads from the overridden providers to show either a channel chat, DM chat, or empty state.
 - **`_RightChannelChat`** — `StatefulWidget`. Loads channel name from FFI and renders `ChannelChatPane` for the right split pane. Maintains a `_nameCache` map to avoid redundant FFI calls.
@@ -159,7 +159,7 @@ Column
 
 **Voice channel full-bleed detection:** When the selected channel is a voice channel AND the user is in that channel AND screen share or camera is active, the member panel is hidden (`vcScreenShareFullBleed = true`). This gives the video content maximum width.
 
-**Main pane keying:** `_mainPaneKey()` names what the pane shows: `'archive'`, `'conference'`, `'shop'`, `'settings-{serverId}'`, else `selectedChannelId ?? selectedPeerId ?? 'empty'`. The `Container`'s `ValueKey` resets the pane's state per view. Switching is instant, with no cross-fade.
+**Main pane keying:** `_mainPaneKey()` names what the pane shows: `'archive'`, `'conference'`, `'shop'` (never in a split, where no centre tab shows), else the record `(server, channel, peer)`. The server is in it, and in the keys of the chat and voice panes, because two servers can hold a channel of the same id: with the channel alone the files staged in one server stood in the other's message box. The `Container`'s `ValueKey` resets the pane's state per view. Switching is instant, with no cross-fade.
 
 ## Dock Layout Mode
 
@@ -173,7 +173,7 @@ Column
   ├── Expanded Row (ClipRect)
   │   ├── if server selected: Row(ChannelSidebar (240px, dockMode=true, no UserBar) + _ChannelSidebarSeam)
   │   ├── Expanded: chat area
-  │   │   └── _SplitChatArea (key 'split') OR RepaintBoundary (key 'single') → AmbientBackground → Container(key: (singleKey, _mainPaneKey))
+  │   │   └── _DockChatArea → (layout under "Split View System") → Container(key: _mainPaneKey)
   │   ├── _MemberPanelSlot (if not in split view; + server selected, panel open, not VC full-bleed)
   │   └── HelpPanelSlider
   └── BottomBar (RepaintBoundary)
@@ -188,7 +188,7 @@ Key differences from classic:
 - When no peer or channel is selected, shows `HomeDashboard` instead of the empty chat placeholder.
 - **Pending join tiles (rung 1, 2026-08-29) ride the same `BottomBar` strip as real servers.** A `PendingStripItem` renders alongside `ServerStripItem`s, same as in Classic's `ServerStrip`. The one visual difference is the awaiting-setup badge's corner (top-left here vs top-right in Classic, since the Dock's unread badge already owns top-right); full detail in `ui_server_strip.md` § Pending Join Tile.
 
-**Pending migration handling:** When split view's left pane is closed, the right pane's context is stored as `pendingMigration` in `SplitViewState`. The dock layout checks for this in a `addPostFrameCallback` and migrates the right pane's context (server/channel/peer) to the global providers atomically (batch all writes to avoid intermediate rebuilds), then calls `clearPendingMigration()`. The batch includes fetching channels and layout for the server before writing to providers — this follows the critical rule about atomic server switching.
+**Pending migration handling:** When split view's left pane is closed, the right pane's context is stored as `pendingMigration` in `SplitViewState`. The dock layout checks for this in a `addPostFrameCallback` and migrates the right pane's context (server/channel/peer) to the global providers atomically (batch all writes to avoid intermediate rebuilds), then calls `clearPendingMigration()`. It is cleared even when that server cannot be read (the left conversation then stays): a kept one was tried again on every rebuild and could pull the person away later. The batch includes fetching channels and layout for the server before writing to providers — this follows the critical rule about atomic server switching.
 
 **Effective server ID for member panel:** During split view, if the focused pane is the right pane (`focusedPane == 1`), the member panel shows the right pane's server. Otherwise it shows the global `selectedServerId`.
 
@@ -244,16 +244,22 @@ Split view is dock-mode only. Activated by `Ctrl+Shift+\` or programmatically vi
 **Visual layout:**
 ```
 LayoutBuilder → Row
-  ├── SizedBox(worked-out width): Left pane chat (uses global providers)
-  │   └── GestureDetector(onTap: setFocus(0)) → AnimatedContainer(border) → RepaintBoundary → AmbientBackground → Container(keyed) → content
-  ├── _SplitDivider (6px, draggable)
-  └── Expanded → ProviderScope(right selection) → Row
+  ├── SizedBox(worked-out width; all of it with no split): main pane (uses global providers)
+  │   └── GestureDetector(onTap: setFocus(0)) → Column
+  │       ├── the 2 px focus strip (split only)
+  │       └── Expanded → SplitPane(0, null with no split) → RepaintBoundary → AmbientBackground → Container(keyed) → content
+  ├── _SplitDivider (6px, draggable; split only)
+  └── Expanded (split only) → SplitPane(1) → ProviderScope(right selection) → Row
       ├── _RightPaneSidebar (200px fixed, if server selected)
       └── Flexible: Right pane chat (uses overridden providers)
           └── GestureDetector(onTap: setFocus(1)) → AnimatedContainer(border) → RepaintBoundary → AmbientBackground → content
 ```
 
-**Focus indicator:** The focused pane gets a 2px accent-colored top border. The unfocused pane's border is `accent` at alpha 0, never `Colors.transparent` (which lerps through black in the `AnimatedContainer`); the divider's rest colour follows the same rule.
+**One tree, split or not:** the main pane sits at the same place in the tree with and without a split, and `_channelChat` / `_dmChat` give a conversation one key for both, so its scroll place, staged files and open reply live on as a split opens and closes around it (until 0.15.2 two subtrees swapped and it started over). Keep it so: anything that comes and goes with the split goes beside it, never around it. Closing the LEFT pane brings the right conversation over, which does start again. What the main pane shows still differs: a voice room gives way to its text chat in a split, Home to "Select a conversation".
+
+**Which pane am I in:** `SplitPane.of(context)` (`split_view_provider.dart`): 0 left, 1 right, null outside both or with no split. A route (a profile card, the full profile) is built above both panes, so `showProfileCardPopup` and `showProfileDialog` put a `SplitPane` of the pane they were opened from around it; a new route with a way into a conversation does the same. `openDmConversation` goes by it, else by the focused pane, and moves the focus there. The right pane's `ref` reads that pane's selection, never the app's: what must close a conversation in both panes goes through `SplitViewNotifier.leavePeer`.
+
+**Focus indicator:** The focused pane gets a 2px accent-colored line on top (the right pane's is a border). The unfocused pane's border is `accent` at alpha 0, never `Colors.transparent` (which lerps through black in the `AnimatedContainer`); the divider's rest colour follows the same rule.
 
 **Divider position:** Stored as a 0.0-1.0 ratio, clamped to 0.3-0.7. Converted to two shares by multiplying by 1000 and rounding; they divide the width that the divider and the right list leave. The left width is that sum, not a flex: the right list is inside the scope, so in one flat Row it could not leave the flex sum first (`split_view_server_test` pins every part's place). Dragging uses delta-based computation (`details.delta.dx / totalWidth`) to avoid snap-to-center behavior.
 
@@ -310,8 +316,8 @@ The zoom trio ignores Shift on `+`/`-` (on most layouts `+` IS Shift+`=`) and ac
 2. `conferenceTabOpenProvider == true` → `ConferenceDashboard`
 2b. The open server is held out (`heldOutPaneForOpenServer`: `serverHeldOutProvider`, our own fold no longer counts us) → `HeldOutServerPane`, whatever channel was open ("You may no longer be a member of X" + Leave; wiki `providers_server`). The channel sidebar then lists nothing and drops its invite button (`ChannelSidebar` reads `selectedServer.heldOut`), the member panel slot stays closed in Classic and Dock, and the rail menu drops Invite people. Split view's panes still show the chat, with the `held-out-banner` strip and a closed composer. `test/widget/held_out_shell_test.dart` pumps the real HollowShell (identity on disk, unlock pending) for both layouts.
 3. `selectedChannelId != null`:
-   - If `channel.channelType == ChannelType.voice` → `VoiceChannelPane` (keyed by `'vc:$channelId'`)
-   - Otherwise → `ChannelChatPane` (keyed by `'ch:$channelId'`)
+   - If `channel.channelType == ChannelType.voice` → `VoiceChannelPane` (keyed by server and channel)
+   - Otherwise → `ChannelChatPane` (keyed by server and channel)
    - Fallback → `_buildChannelPlaceholder()` (shows `#channelName` header + placeholder text)
 4. `selectedPeerId == null`:
    - Dock mode → `HomeDashboard`

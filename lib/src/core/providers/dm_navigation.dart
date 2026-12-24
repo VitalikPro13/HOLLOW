@@ -9,13 +9,16 @@ import 'package:hollow/src/core/providers/split_view_provider.dart';
 import 'package:hollow/src/core/providers/unread_provider.dart';
 
 /// Open the DM conversation with [peerId] (MASTER identity) in the desktop
-/// shell: honors a focused right split pane, closes any exclusive centre tab,
-/// and batches the selection providers in one synchronous block. Every caller
-/// is a person's own action, so the composer takes the keyboard (#105).
+/// shell: in the split pane [ref] sits in, else the focused one, which takes the
+/// focus. Closes any exclusive centre tab and batches the selection providers in
+/// one synchronous block. Every caller is a person's own action, so the composer
+/// takes the keyboard (#105).
 void openDmConversation(WidgetRef ref, String peerId) {
   final split = ref.read(splitViewProvider);
-  if (split.isSplit &&
-      (split.focusedPane == 1 || ref.read(inRightPaneProvider))) {
+  final pane =
+      split.isSplit ? SplitPane.of(ref.context) ?? split.focusedPane : 0;
+  ref.read(splitViewProvider.notifier).setFocus(pane);
+  if (pane == 1) {
     ref.read(splitViewProvider.notifier).navigateRightToPeer(peerId);
   } else {
     setShellTab(ref.read, null);
