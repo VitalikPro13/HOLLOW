@@ -151,6 +151,72 @@ void main() {
 
   // Over the relay these are the only way to the sharer: a peer that holds none
   // of them watches a black picture.
+  group('the peer holds every candidate of the leg it was offered', () {
+    setUp(() => SharePc.gathers = 3);
+    const sent = ['alice0-0', 'alice0-1', 'alice0-2'];
+
+    test('0.15.2 too, which drops one that comes before the offer', () async {
+      await a.share();
+      await b.watch();
+      expect(b.pcs.single.taken, sent);
+      expect(a.pcs.single.taken, ['bob0-0', 'bob0-1', 'bob0-2']);
+      final types = [for (final m in wire.sent) if (m.from == 'alice') m.type];
+      expect(types.indexOf('screen_ice'),
+          greaterThan(types.indexOf('screen_offer')));
+    });
+
+    test('from 0.15.2, which sends them before the offer', () async {
+      wire.offerLast = true;
+      await a.share();
+      await b.watch();
+      expect(b.pcs.single.taken, sent);
+    });
+
+    test('only of that leg when the share is offered again', () async {
+      wire.offerLast = true;
+      await a.share();
+      await b.watch();
+      wire.offerLast = false;
+      await a.act(sounds.single.quit);
+      await wire.flush();
+      expect(b.pcs, hasLength(2));
+      expect(b.pcs.last.taken, ['alice1-0', 'alice1-1', 'alice1-2']);
+    });
+
+    test('and none of a leg that never came', () async {
+      wire.drop = {'screen_offer'};
+      wire.offerLast = true;
+      await a.share();
+      await b.watch();
+      await b.unwatch();
+      wire.drop = {};
+      await b.watch();
+      expect(b.pcs.single.taken, ['alice1-0', 'alice1-1', 'alice1-2']);
+    });
+
+    test('but not without end before an offer', () async {
+      SharePc.gathers = 500;
+      wire.offerLast = true;
+      await a.share();
+      await b.watch();
+      expect(b.pcs.single.taken, hasLength(64));
+    });
+
+    test('nor when it watches nothing', () async {
+      await a.share();
+      final ice = jsonEncode({
+        'call_id': 'c1',
+        'candidate': 'stray',
+        'sdpMid': '0',
+        'sdpMLineIndex': 0,
+        'role': 'offerer',
+      });
+      await b.act(() => b.call.handleCallSignal('alice', 'screen_ice', ice));
+      await b.watch();
+      expect(b.pcs.single.taken, sent);
+    });
+  });
+
   group('of an entire screen', () {
     setUp(() => a.window = b.window = 0);
     List<String> steps() => [

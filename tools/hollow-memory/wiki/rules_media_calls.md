@@ -283,6 +283,11 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   firewall or NAT no pair came up and both sides hung up after the 45 s hold-open window (an
   emulator against a Windows PC, 1 rebuild of 2; two peers on one machine never show it).
   `test/voice_build_race_test.dart`.
+- A DM share leg sends its candidates only AFTER its offer (`_sendDmScreenOffer`), and the viewer
+  keeps up to 64 that came first (`_earlyShareIce`, from sharers up to 0.15.2). The leg gathers while
+  it is sealed, and an early candidate found no leg: on a LAN the sharer's own checks hid it, over
+  the relay the share stayed black (a relay-only end pairs only with the sharer's relay candidate).
+  Test share changes once with "Always relay calls" on.
 - Every local description of a voice leg (DM call, voice room, meeting) goes through `_mungeOpusParams`,
   renegotiation offers and answers too: the FAR end's Opus encoder follows OUR description's `stereo=1`
   and bitrate, and libwebrtc writes its default fmtp into every offer and answer it makes. The 1:1

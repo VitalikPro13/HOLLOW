@@ -337,6 +337,12 @@ class CallNotifier extends Notifier<CallState> {
   ScreenAudioReceiver? _screenAudioRenderer;
   ScreenShareService? _incomingScreenShare; // They share their screen to us
 
+  /// The sharer's candidates that came while we had no leg for them: up to
+  /// 0.15.2 a sharer sends them before its offer. Bounded, the peer picks how
+  /// many there are.
+  final List<RTCIceCandidate> _earlyShareIce = [];
+  static const _maxEarlyShareIce = 64;
+
   /// The call's share cryptors, kept apart from the voice session's so a
   /// media rebuild leaves a live share sealed (R-ME-01).
   Future<FrameCryptorService?>? _shareCryptors;
@@ -1903,7 +1909,12 @@ class CallNotifier extends Notifier<CallState> {
     // An unwatch, stop, hang-up or newer offer took the share meanwhile.
     bool lost() => !identical(leg, _outgoingScreenShare);
 
-    leg.onIceCandidate = (candidate) {
+    // The leg gathers while it is sealed, and up to 0.15.2 a viewer drops what
+    // comes before the offer: over the relay it then never reaches us.
+    final gathered = <RTCIceCandidate>[];
+    var offerSent = false;
+    void sendIce(RTCIceCandidate candidate) {
+      if (!offerSent) return gathered.add(candidate);
       _sendSignal(peerId, 'screen_ice', jsonEncode({
         'call_id': callId,
         'candidate': candidate.candidate,
@@ -1911,7 +1922,9 @@ class CallNotifier extends Notifier<CallState> {
         'sdpMLineIndex': candidate.sdpMLineIndex,
         'role': 'offerer',
       }));
-    };
+    }
+
+    leg.onIceCandidate = sendIce;
 
     leg.onSoftwareEncoder = (_) {
       if (!lost()) _onShareEncodedInSoftware(leg, peerId, callId);
@@ -1981,7 +1994,9 @@ class CallNotifier extends Notifier<CallState> {
           'screen_offer',
           jsonEncode(
               {'call_id': callId, 'sdp': markShareSeals(offerSdp, sealed)}));
+      offerSent = true;
       _dmLegInBuild = null;
+      gathered.forEach(sendIce);
 
       if (!leg.carriesSound) {
         await _releaseDmRedirect();
@@ -2511,6 +2526,7 @@ class CallNotifier extends Notifier<CallState> {
     final callId = state.callId!;
 
     state = state.copyWith(watchingRemoteShare: true);
+    _earlyShareIce.clear();
     _offersPredateOurRebuild = false;
     // Ship our display resolution so the sharer clamps to what we can show.
     final (viewerW, viewerH) = largestDisplayResolution();
@@ -3453,6 +3469,14 @@ class CallNotifier extends Notifier<CallState> {
       incoming.preferredAudioOutputDeviceId = output;
     } catch (_) {}
 
+    // The leg queues them until the offer below is applied.
+    final early = List.of(_earlyShareIce);
+    _earlyShareIce.clear();
+    for (final c in early) {
+      await incoming.handleIceCandidate(
+          c.candidate!, c.sdpMid, c.sdpMLineIndex);
+    }
+
     // Its sound is taken on this leg only when the sharer sealed it and we hold
     // the call's key; any other way it comes over the data channel.
     final opener = _takesShareTrack &&
@@ -3542,8 +3566,12 @@ class CallNotifier extends Notifier<CallState> {
 
     // Offerer's candidates go to our incoming PC, answerer's to our outgoing.
     if (role == 'offerer') {
-      await _incomingScreenShare?.handleIceCandidate(
-          candidate, sdpMid, sdpMLineIndex);
+      final leg = _incomingScreenShare;
+      if (leg != null) {
+        await leg.handleIceCandidate(candidate, sdpMid, sdpMLineIndex);
+      } else if (_earlyShareIce.length < _maxEarlyShareIce) {
+        _earlyShareIce.add(RTCIceCandidate(candidate, sdpMid, sdpMLineIndex));
+      }
     } else {
       await _outgoingScreenShare?.handleIceCandidate(
           candidate, sdpMid, sdpMLineIndex);
