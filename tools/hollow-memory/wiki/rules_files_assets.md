@@ -126,6 +126,12 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
   The storage limit neither counts nor removes a transfer temp (`file_transfer::is_transfer_temp`):
   what others ask of us must never push our own files out.
   `feedback_stream_send_temp_cleanup`.
+- A new send that answers a PEER'S ask passes a share before it writes: whole files
+  `WaitingFileAsks::judge` (past it the ask waits here, since nobody asks us twice), shards
+  `shard_admits` (past it silence, the reader walks on). Rank Member = an answer, counted;
+  rank Own = our own send, never. Pass `stream_to_peer` the asked file: an answer cut short
+  (its channel died, its relay stream was displaced) must wait again, since its asker holds
+  our header and asks nobody else. Wiki `security_write_gates` §117.
 - Storage Manager: caps ENFORCED via `enforce_storage_caps` on `FileCompleted`.
   `project_storage_manager`.
 - `get_missing_file_ids()` checks DISK, not just the DB: files can exist without

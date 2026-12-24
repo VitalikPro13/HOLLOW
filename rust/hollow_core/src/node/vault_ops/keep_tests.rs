@@ -532,7 +532,7 @@ fn an_identity_has_one_share_of_our_shard_sends() {
     let (us, bob, bob_two, carol) = ("share-us", "share-bob", "share-bob-2", "share-carol");
     super::super::resolver::update(bob_two, bob);
     let send = |to: &str, bytes: u64, rank: RelayRank, kind: StreamKind| WebrtcSend {
-        target: to.into(), kind, path: std::path::PathBuf::from("x"), total_size: bytes, rank, since: std::time::Instant::now(),
+        target: to.into(), kind, path: std::path::PathBuf::from("x"), total_size: bytes, rank, since: std::time::Instant::now(), asked_file: None,
     };
     let shard = || StreamKind::Shard { shard_index: 1 };
     let ask = |asker: &str| ShardWanted { asker: asker.into(), sid: "srv".into(), cid: "c".repeat(64), si: 9 };
@@ -577,7 +577,7 @@ fn a_send_with_no_reported_end_does_not_stand_for_ever() {
         std::fs::write(&path, b"x").unwrap();
         sends.insert(id.into(), WebrtcSend {
             target: "bob".into(), kind: StreamKind::Shard { shard_index: 0 }, path: path.clone(), total_size: 1, rank,
-            since: std::time::Instant::now() - std::time::Duration::from_secs(mins * 60),
+            since: std::time::Instant::now() - std::time::Duration::from_secs(mins * 60), asked_file: None,
         });
         path
     };
@@ -585,11 +585,15 @@ fn a_send_with_no_reported_end_does_not_stand_for_ever() {
     let stuck = add("stuck", ".stream_shard_b.tmp", RelayRank::Member, 11);
     let ours = add("ours", ".stream_shard_c.tmp", RelayRank::Own, 50);
     let lost = add("lost", ".stream_send_d.tmp", RelayRank::Own, 61);
+    let file = add("file", ".stream_send_e.tmp", RelayRank::Member, 50);
+    if let Some(send) = sends.get_mut("file") {
+        send.kind = StreamKind::File;
+    }
     drop_outlived_sends(&mut sends);
     let mut left: Vec<_> = sends.keys().cloned().collect();
     left.sort();
-    assert_eq!(left, ["ours", "young"]);
-    assert!(young.exists() && ours.exists() && !stuck.exists() && !lost.exists(), "a temp outlived its send, or went before it");
+    assert_eq!(left, ["file", "ours", "young"], "an asked file waits its turn on a slow link");
+    assert!(young.exists() && ours.exists() && file.exists() && !stuck.exists() && !lost.exists(), "a temp outlived its send, or went before it");
 }
 
 fn now_secs_for_test() -> i64 {

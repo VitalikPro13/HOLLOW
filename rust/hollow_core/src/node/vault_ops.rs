@@ -416,7 +416,7 @@ pub(crate) const FETCHING: &str = "fetching";
 
 /// Shards one download pulls from a file's author at once, so that a phone on a slow
 /// uplink lands each in time and one asker never fills its relay places.
-const AUTHOR_PIECES_AT_ONCE: usize = 4;
+pub(crate) const AUTHOR_PIECES_AT_ONCE: usize = 4;
 
 /// Why a file's author gave a download nothing. The app tells them apart by these words
 /// (`vaultFailureLine`).
@@ -1447,6 +1447,8 @@ pub(crate) struct ShardAsks {
     ended: HashMap<String, String>,
     /// The other side: shards of our own files made again for members who ask.
     pub(crate) remade: RemadeShards,
+    /// The other side too: asks for whole files, past their asker's share.
+    pub(crate) files: super::file_serves::WaitingFileAsks,
     /// Cards whose missing manifest a press asked members for (`ask_card_manifests`).
     card_asks: HashMap<String, CardAsk>,
     /// Presses waiting for an ask's answer to hand their card a manifest (file id ->
@@ -2437,13 +2439,13 @@ fn shard_admits(
     webrtc_peers: &std::collections::HashSet<String>,
     pending_webrtc_sends: &super::file_handler::WebrtcSends,
 ) -> ShardAdmit {
-    use super::ws_stream_transfer::{relay_share_of, relay_stream_admits, RelayAdmit, RelayRank, MAX_RELAY_STREAMS_PER_ASKER, RELAY_STAGED_BYTES};
+    use super::ws_stream_transfer::{relay_stream_admits, RelayAdmit, RelayRank, MAX_RELAY_STREAMS_PER_ASKER, RELAY_STAGED_BYTES};
     let ShardWanted { asker, cid, si, .. } = wanted;
     let len = len.unwrap_or(0);
     let stream_id = shard_stream_id(cid, *si, us, asker);
     match relay_stream_admits(us, asker, &stream_id, RelayRank::Member, len) {
         RelayAdmit::Running => return ShardAdmit::Coming,
-        RelayAdmit::Busy if super::file_handler::rides_relay(webrtc_peers, pending_webrtc_sends, asker, &stream_id) => {
+        RelayAdmit::Busy if super::file_handler::rides_relay(us, webrtc_peers, pending_webrtc_sends, asker, &stream_id, RelayRank::Member, len) => {
             return ShardAdmit::Later;
         }
         RelayAdmit::Busy | RelayAdmit::Start => {}
@@ -2451,13 +2453,8 @@ fn shard_admits(
     if super::resolver::same_identity(us, asker) {
         return ShardAdmit::Start;
     }
-    let who = super::resolver::resolve(asker);
-    let (mut sends, mut staged) = relay_share_of(us, &who);
-    for send in pending_webrtc_sends.values().filter(|s| s.answers_shard_ask() && super::resolver::resolve(&s.target) == who) {
-        sends += 1;
-        staged = staged.saturating_add(send.total_size);
-    }
-    if sends >= MAX_RELAY_STREAMS_PER_ASKER || (sends > 0 && staged.saturating_add(len) > RELAY_STAGED_BYTES) {
+    let share = super::file_serves::share_of(us, asker, &stream_id, true, pending_webrtc_sends);
+    if share.sends >= MAX_RELAY_STREAMS_PER_ASKER || (share.sends > 0 && share.bytes.saturating_add(len) > RELAY_STAGED_BYTES) {
         return ShardAdmit::Later;
     }
     ShardAdmit::Start

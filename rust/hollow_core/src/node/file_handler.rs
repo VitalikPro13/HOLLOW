@@ -1966,7 +1966,7 @@ async fn stream_dm_file_live(
                 webrtc_peers, pending_webrtc_sends, event_tx,
                 peer_str, &ws_stream_transfer::StreamKind::File,
                 &file_stream_id(msg.file_id, msg.device_peer_id, peer_str),
-                &temp_path, enc.ciphertext.len() as u64, ws_stream_transfer::RelayRank::Own,
+                &temp_path, enc.ciphertext.len() as u64, ws_stream_transfer::RelayRank::Own, None,
             ).await;
             hollow_log!("[HOLLOW-FILE] Streaming {} ({} bytes) to DM {peer_str}", msg.file_id, enc.ciphertext.len());
             let _ = tokio::fs::remove_file(&temp_path).await;
@@ -2417,7 +2417,7 @@ async fn replicate_channel_file_full(
                 webrtc_peers, pending_webrtc_sends, event_tx,
                 &dev, &ws_stream_transfer::StreamKind::File,
                 &file_stream_id(file_id, device_peer_id, &dev), temp_path, ct_size,
-                ws_stream_transfer::RelayRank::Own,
+                ws_stream_transfer::RelayRank::Own, None,
             ).await;
         }
     }
@@ -2720,8 +2720,8 @@ fn remove_send_temp(path: &std::path::Path) {
 }
 
 /// How long a data-channel send may stand with no word of its end: Dart waits as long as a
-/// channel takes nothing. A device that asked for a shard gave up on it long before; a send we
-/// started may rightly wait its turn behind others.
+/// channel takes nothing. A device that asked for a shard gave up on it long before; a file,
+/// or a send we started, may rightly wait its turn behind others on a slow link.
 const ASKED_SHARD_SEND_KEPT: std::time::Duration = std::time::Duration::from_secs(600);
 const WEBRTC_SEND_KEPT: std::time::Duration = std::time::Duration::from_secs(3600);
 
@@ -2729,7 +2729,7 @@ const WEBRTC_SEND_KEPT: std::time::Duration = std::time::Duration::from_secs(360
 /// counts against its asker's share for as long as it stands.
 pub(crate) fn drop_outlived_sends(pending_webrtc_sends: &mut WebrtcSends) {
     pending_webrtc_sends.retain(|id, send| {
-        let kept = if send.answers_shard_ask() { ASKED_SHARD_SEND_KEPT } else { WEBRTC_SEND_KEPT };
+        let kept = if send.answers_ask() && send.is_shard() { ASKED_SHARD_SEND_KEPT } else { WEBRTC_SEND_KEPT };
         let stands = send.since.elapsed() < kept;
         if !stands {
             hollow_log!("[HOLLOW-WEBRTC] No end of {id} to {} was ever reported: dropped", send.target);
@@ -2753,18 +2753,28 @@ pub(crate) async fn handle_webrtc_transfer_failed(
     ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
     ws_room_peers: &HashMap<String, std::collections::HashSet<String>>,
     event_tx: &mpsc::Sender<NetworkEvent>,
+    waiting: &mut super::file_serves::WaitingFileAsks,
 ) {
     hollow_log!("[HOLLOW-WEBRTC] Transfer failed: {transfer_id} to/from {peer_id}: {error}");
     webrtc_peers.remove(&peer_id);
     // Sender-side retry: the same transfer over the relay, from its own temp.
-    if let Some(WebrtcSend { target, kind, path, total_size, rank, .. }) = pending_webrtc_sends.remove(&transfer_id) {
-        hollow_log!("[HOLLOW-WEBRTC] Sender fallback: retrying {transfer_id} via WSS relay");
+    if let Some(WebrtcSend { target, kind, path, total_size, rank, asked_file, .. }) = pending_webrtc_sends.remove(&transfer_id) {
         webrtc_peers.remove(&target);
-        stream_to_peer(
-            ws_cmd_tx, us, ws_room_peers,
-            webrtc_peers, pending_webrtc_sends, event_tx,
-            &target, &kind, &transfer_id, &path, total_size, rank,
-        ).await;
+        // A channel dies with every file on it, more than the relay takes at once, and often
+        // with its peer's relay session. The asker holds this one's header and turns to nobody
+        // else, so its ask waits here for a fresh answer when it cannot go on now.
+        let goes = asked_file.as_ref().is_none_or(|file_id| {
+            let here = super::crypto_handler::send_room_for_peer(ws_room_peers, &target).is_some();
+            waiting.dropped(us, &target, file_id, &transfer_id, total_size, here, webrtc_peers, pending_webrtc_sends)
+        });
+        hollow_log!("[HOLLOW-WEBRTC] Sender fallback: {transfer_id} {} via WSS relay", if goes { "goes on" } else { "waits" });
+        if goes {
+            stream_to_peer(
+                ws_cmd_tx, us, ws_room_peers,
+                webrtc_peers, pending_webrtc_sends, event_tx,
+                &target, &kind, &transfer_id, &path, total_size, rank, asked_file.as_deref(),
+            ).await;
+        }
         let _ = tokio::fs::remove_file(&path).await;
     }
     // Receiver-side retry: ask the sender again for the file its header named.
@@ -3636,26 +3646,37 @@ pub(crate) struct WebrtcSend {
     pub(crate) total_size: u64,
     pub(crate) rank: ws_stream_transfer::RelayRank,
     pub(crate) since: std::time::Instant,
+    /// The file its target asked us for (`FileRequest`), `None` for a shard or our own send.
+    pub(crate) asked_file: Option<String>,
 }
 
 impl WebrtcSend {
-    /// Whether it carries a shard its target asked us for.
-    pub(crate) fn answers_shard_ask(&self) -> bool {
-        self.rank == ws_stream_transfer::RelayRank::Member && matches!(self.kind, ws_stream_transfer::StreamKind::Shard { .. })
+    /// Whether its target asked us for what it carries.
+    pub(crate) fn answers_ask(&self) -> bool {
+        self.rank == ws_stream_transfer::RelayRank::Member
+    }
+
+    pub(crate) fn is_shard(&self) -> bool {
+        matches!(self.kind, ws_stream_transfer::StreamKind::Shard { .. })
     }
 }
 
 /// Data-channel sends in flight, by transfer id.
 pub(crate) type WebrtcSends = HashMap<String, WebrtcSend>;
 
-/// Whether a send of transfer `id` to `peer` rides the relay rather than its data channel.
+/// Whether a send of transfer `id`, `len` bytes, to `peer` rides the relay rather than its
+/// data channel.
 pub(crate) fn rides_relay(
+    us: &str,
     webrtc_peers: &std::collections::HashSet<String>,
     pending_webrtc_sends: &WebrtcSends,
     peer: &str,
     id: &str,
+    rank: ws_stream_transfer::RelayRank,
+    len: u64,
 ) -> bool {
     debug_files_relay_only() || !webrtc_peers.contains(peer) || pending_webrtc_sends.contains_key(id)
+        || super::file_serves::channels_full(us, peer, rank, len, pending_webrtc_sends)
 }
 
 /// Debug builds only: `<data dir>/debug_files_relay_only` sends every file over the
@@ -3673,7 +3694,8 @@ fn debug_files_relay_only() -> bool {
 /// Stream file or shard data from `us` to a peer under the transfer's wire id. Prefers
 /// WebRTC data channel if available, falls back to WS binary frames via relay, where
 /// `rank` places it among this device's relay streams. `source_path` stays the caller's:
-/// either way the send streams from a staged copy of its own.
+/// either way the send streams from a staged copy of its own. `asked`: the file, when the
+/// peer asked for it, so an answer cut short goes back to waiting.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn stream_to_peer(
     ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
@@ -3688,10 +3710,11 @@ pub(crate) async fn stream_to_peer(
     source_path: &std::path::Path,
     total_size: u64,
     rank: ws_stream_transfer::RelayRank,
+    asked: Option<&str>,
 ) {
     // A data-channel send owns its temp until it ends, so a repeat of a transfer still
     // running there rides the relay.
-    let staged = if !rides_relay(webrtc_peers, pending_webrtc_sends, peer_str, id) {
+    let staged = if !rides_relay(us, webrtc_peers, pending_webrtc_sends, peer_str, id, rank, total_size) {
         stage_send_temp(source_path, id).await
     } else {
         None
@@ -3708,7 +3731,7 @@ pub(crate) async fn stream_to_peer(
         };
         pending_webrtc_sends.insert(id.to_string(), WebrtcSend {
             target: peer_str.to_string(), kind: kind.clone(), path: staged.clone(), total_size, rank,
-            since: std::time::Instant::now(),
+            since: std::time::Instant::now(), asked_file: asked.map(str::to_string),
         });
         let _ = event_tx.send(NetworkEvent::WebRtcSendFile {
             peer_id: peer_str.to_string(),
@@ -3724,7 +3747,7 @@ pub(crate) async fn stream_to_peer(
     // Fallback: WSS relay binary streaming.
     if let Some(room) = super::crypto_handler::send_room_for_peer(ws_room_peers, peer_str) {
         ws_stream_transfer::ws_stream_send(
-            ws_cmd_tx, us, &room, peer_str, kind, id, source_path, total_size, rank,
+            ws_cmd_tx, us, &room, peer_str, kind, id, source_path, total_size, rank, asked,
         ).await;
     } else {
         hollow_log!("[HOLLOW-STREAM] Peer {peer_str} unreachable via WS — cannot stream {id}");
@@ -3750,7 +3773,7 @@ pub(crate) async fn stream_to_peer_bytes(
 ) {
     // A data-channel send owns its temp until it ends, so a repeat of a transfer still
     // running there rides the relay.
-    if !rides_relay(webrtc_peers, pending_webrtc_sends, peer_str, id) {
+    if !rides_relay(us, webrtc_peers, pending_webrtc_sends, peer_str, id, rank, data.len() as u64) {
         // WebRTC: Dart reads from file path — must write temp file.
         // Vault shard bytes are already AES ciphertext and the WS fallback streams
         // this file raw, so it is staged as-is.
@@ -3768,7 +3791,7 @@ pub(crate) async fn stream_to_peer_bytes(
         };
         pending_webrtc_sends.insert(id.to_string(), WebrtcSend {
             target: peer_str.to_string(), kind: kind.clone(), path: temp_path.to_path_buf(), total_size, rank,
-            since: std::time::Instant::now(),
+            since: std::time::Instant::now(), asked_file: None,
         });
         let _ = event_tx.send(NetworkEvent::WebRtcSendFile {
             peer_id: peer_str.to_string(),
@@ -4655,7 +4678,7 @@ mod tests {
 
         let first = tmp.path().join("first.tmp");
         std::fs::write(&first, b"first ciphertext").unwrap();
-        stream_to_peer(&ws_tx, "us", &rooms, &webrtc, &mut sends, &event_tx, "bob", &StreamKind::File, &id, &first, 16, ws_stream_transfer::RelayRank::Member).await;
+        stream_to_peer(&ws_tx, "us", &rooms, &webrtc, &mut sends, &event_tx, "bob", &StreamKind::File, &id, &first, 16, ws_stream_transfer::RelayRank::Member, None).await;
         std::fs::remove_file(&first).unwrap();
         let Ok(NetworkEvent::WebRtcSendFile { transfer_id, file_path, .. }) = events.try_recv() else {
             panic!("the send never went to the data channel");
@@ -4666,7 +4689,7 @@ mod tests {
 
         let again = tmp.path().join("again.tmp");
         std::fs::write(&again, b"second ciphertext").unwrap();
-        stream_to_peer(&ws_tx, "us", &rooms, &webrtc, &mut sends, &event_tx, "bob", &StreamKind::File, &id, &again, 17, ws_stream_transfer::RelayRank::Member).await;
+        stream_to_peer(&ws_tx, "us", &rooms, &webrtc, &mut sends, &event_tx, "bob", &StreamKind::File, &id, &again, 17, ws_stream_transfer::RelayRank::Member, None).await;
         assert!(events.try_recv().is_err(), "a repeat went to the data channel while the first send runs");
         assert_eq!(std::fs::read(&file_path).ok().as_deref(), Some(&b"first ciphertext"[..]), "the running send's temp was rewritten");
         let relayed = tokio::time::timeout(std::time::Duration::from_secs(5), ws_rx.recv()).await;
@@ -4690,21 +4713,24 @@ mod tests {
         let (ws_tx, _ws_rx) = tokio::sync::mpsc::unbounded_channel();
         let rooms = HashMap::from([("room".to_string(), std::collections::HashSet::from(["bob".to_string()]))]);
         let us = "fallback_rank_us";
+        // Held, so the short stream is still there to look at.
+        ws_stream_transfer::pause_relay_streams(us, true);
         for rank in [RelayRank::Member, RelayRank::Own] {
             let mut webrtc = std::collections::HashSet::from(["bob".to_string()]);
             let mut sends = HashMap::new();
             let id = file_stream_id(&format!("{rank:?}").repeat(16), us, "bob");
             let src = tmp.path().join("fallback.tmp");
             std::fs::write(&src, b"ciphertext").unwrap();
-            stream_to_peer(&ws_tx, us, &rooms, &webrtc, &mut sends, &event_tx, "bob", &StreamKind::File, &id, &src, 10, rank).await;
+            stream_to_peer(&ws_tx, us, &rooms, &webrtc, &mut sends, &event_tx, "bob", &StreamKind::File, &id, &src, 10, rank, None).await;
             assert!(sends.contains_key(&id), "the send never went to the data channel");
             handle_webrtc_transfer_failed(
                 id.clone(), "bob".to_string(), "closed".to_string(), us, &mut webrtc, &mut sends,
-                &HashMap::new(), &mut HashMap::new(), &ws_tx, &rooms, &event_tx,
+                &HashMap::new(), &mut HashMap::new(), &ws_tx, &rooms, &event_tx, &mut Default::default(),
             ).await;
             assert_eq!(ws_stream_transfer::relay_stream_rank(us, &id), Some(rank), "the fallback changed the send's rank");
             ws_stream_transfer::end_relay_streams_to(us, "bob");
         }
+        ws_stream_transfer::pause_relay_streams(us, false);
     }
 
     /// A-F7: what a stream may declare follows what we expect of it: its own header's

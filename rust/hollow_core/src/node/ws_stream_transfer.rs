@@ -118,7 +118,7 @@ pub struct WsTransferState {
 
 /// Relay streams one device runs for askers outside our identity, all together and per
 /// asking identity (the receiver's own bound).
-const MAX_RELAY_STREAMS: usize = 64;
+pub(crate) const MAX_RELAY_STREAMS: usize = 64;
 pub(crate) const MAX_RELAY_STREAMS_PER_ASKER: usize = MAX_RECV_STREAMS_PER_SENDER;
 /// Bytes those streams may hold staged on disk; one stream alone may hold more.
 pub(crate) const RELAY_STAGED_BYTES: u64 = 8 * super::file_transfer::DEFAULT_MAX_FILE_SIZE;
@@ -181,6 +181,10 @@ struct RelayEntry {
     /// Its device left every room we share: still delivered to while it only hides, and
     /// replaced when that device asks for it again.
     stale: bool,
+    /// The file its target asked us for (`FileRequest`): cut short, that ask waits again.
+    asked: Option<String>,
+    /// Displaced once before, so it keeps its place now: no file leaves over and over.
+    spared: bool,
     /// Dropping it ends the stream.
     _end: tokio::sync::oneshot::Sender<()>,
 }
@@ -191,6 +195,47 @@ struct RelaySender {
     /// Chunks of ours the socket has taken or dropped, all streams together.
     written: Arc<AtomicU64>,
     streams: Vec<RelayEntry>,
+    /// Answers cut short since the event loop last took them back.
+    cut: Vec<CutAnswer>,
+    /// Ids of displaced answers, until their next stream ends by itself.
+    cut_once: std::collections::VecDeque<String>,
+}
+
+/// An answer whose stream was ended before all of it left. Its asker already holds our
+/// header and asks nobody again.
+pub(crate) struct CutAnswer {
+    pub(crate) target: String,
+    pub(crate) file_id: String,
+    pub(crate) bytes: u64,
+}
+
+/// Displaced answers remembered at once.
+const MAX_CUT_ONCE: usize = 1024;
+
+impl RelaySender {
+    /// End the streams `ends` picks, but for `successor`, whose own stream goes on under its
+    /// id; what was asked for is handed back through [`take_cut_answers`].
+    fn end(&mut self, successor: Option<&str>, ends: impl Fn(&RelayEntry) -> bool) -> usize {
+        let (gone, left): (Vec<_>, Vec<_>) = std::mem::take(&mut self.streams).into_iter().partition(|s| ends(s));
+        self.streams = left;
+        let ended = gone.len();
+        for s in gone.into_iter().filter(|s| successor != Some(s.id.as_str())) {
+            let Some(file_id) = s.asked else { continue };
+            self.cut.push(CutAnswer { target: s.target, file_id, bytes: s.bytes });
+            if successor.is_some() {
+                self.cut_once.push_back(s.id);
+                if self.cut_once.len() > MAX_CUT_ONCE {
+                    self.cut_once.pop_front();
+                }
+            }
+        }
+        ended
+    }
+}
+
+/// The answers of `us` cut short since the last call.
+pub(crate) fn take_cut_answers(us: &str) -> Vec<CutAnswer> {
+    relay_senders().get_mut(us).map(|s| std::mem::take(&mut s.cut)).unwrap_or_default()
 }
 
 static RELAY_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -222,7 +267,8 @@ fn relay_rank(us: &str, target: &str, rank: RelayRank) -> RelayRank {
 
 /// The streams a new one for `asker` displaces, or why it may not start. Past a bound
 /// the lowest rank gives way, within it the asker holding the most (streams, or staged
-/// bytes), with its newest stream; on a tie the newcomer waits, so equals never churn.
+/// bytes), with its newest stream not displaced before; on a tie, or when it has none, the
+/// newcomer waits, so equals never churn.
 fn relay_plan(streams: &[RelayEntry], id: &str, asker: &str, rank: RelayRank, bytes: u64) -> Result<Vec<u64>, RelayAdmit> {
     let mut displaced = Vec::new();
     if let Some(running) = streams.iter().find(|s| s.id == id) {
@@ -243,8 +289,8 @@ fn relay_plan(streams: &[RelayEntry], id: &str, asker: &str, rank: RelayRank, by
         return Err(RelayAdmit::Busy);
     }
     const NEWCOMER: u64 = u64::MAX;
-    let mut kept: Vec<(u64, &str, RelayRank, u64)> = capped().map(|s| (s.seq, s.asker.as_str(), s.rank, s.bytes)).collect();
-    kept.push((NEWCOMER, asker, rank, bytes));
+    let mut kept: Vec<(u64, &str, RelayRank, u64, bool)> = capped().map(|s| (s.seq, s.asker.as_str(), s.rank, s.bytes, s.spared)).collect();
+    kept.push((NEWCOMER, asker, rank, bytes, false));
     loop {
         let by_count = kept.len() > MAX_RELAY_STREAMS;
         let staged: u64 = kept.iter().map(|k| k.3).sum();
@@ -252,16 +298,14 @@ fn relay_plan(streams: &[RelayEntry], id: &str, asker: &str, rank: RelayRank, by
             return Ok(displaced);
         }
         let low = kept.iter().map(|k| k.2).min().unwrap_or(rank);
-        let mut shares: HashMap<&str, (u64, u64)> = HashMap::new();
+        let mut shares: HashMap<&str, (u64, Option<u64>)> = HashMap::new();
         for k in kept.iter().filter(|k| k.2 == low) {
             let share = shares.entry(k.1).or_default();
             share.0 += if by_count { 1 } else { k.3 };
-            share.1 = share.1.max(k.0);
+            share.1 = share.1.max((!k.4).then_some(k.0));
         }
-        let newest = shares.into_values().max().map_or(NEWCOMER, |(_, newest)| newest);
-        if newest == NEWCOMER {
-            return Err(RelayAdmit::Busy);
-        }
+        let newest = shares.into_values().max().and_then(|(_, newest)| newest);
+        let Some(newest) = newest.filter(|n| *n != NEWCOMER) else { return Err(RelayAdmit::Busy) };
         kept.retain(|k| k.0 != newest);
         displaced.push(newest);
     }
@@ -279,21 +323,36 @@ pub(crate) fn relay_stream_admits(us: &str, target: &str, id: &str, rank: RelayR
     }
 }
 
-/// The relay streams `us` runs for the identity `asker`, and the bytes they hold staged.
-pub(crate) fn relay_share_of(us: &str, asker: &str) -> (usize, u64) {
+/// Whether relay stream `id`, an answer to `target`, finds room without ending any stream
+/// but its own older one, and leaves `places` and `spare` bytes free.
+pub(crate) fn relay_stream_fits(us: &str, target: &str, id: &str, bytes: u64, places: usize, spare: u64) -> bool {
+    let senders = relay_senders();
+    let Some(sender) = senders.get(us) else { return true };
+    let others = sender.streams.iter().filter(|s| s.rank != RelayRank::Own && s.id != id).count();
+    others + places < MAX_RELAY_STREAMS
+        && relay_plan(&sender.streams, id, &super::resolver::resolve(target), RelayRank::Member, bytes.saturating_add(spare))
+            .is_ok_and(|ends| sender.streams.iter().all(|s| s.id == id || !ends.contains(&s.seq)))
+}
+
+/// The identities `us` runs relay streams for.
+pub(crate) fn relay_askers(us: &str) -> std::collections::HashSet<String> {
+    relay_senders().get(us).into_iter().flat_map(|s| &s.streams).map(|s| s.asker.clone()).collect()
+}
+
+/// The relay streams `us` runs for the identity `asker` beside stream `id`, the bytes they
+/// hold staged, and whether `id` is one of them too.
+pub(crate) fn relay_share_of(us: &str, asker: &str, id: &str) -> (usize, u64, bool) {
     let senders = relay_senders();
     let theirs = senders.get(us).into_iter().flat_map(|s| &s.streams).filter(|s| s.rank != RelayRank::Own && s.asker == asker);
-    theirs.fold((0, 0), |(n, bytes), s| (n + 1, bytes + s.bytes))
+    theirs.fold((0, 0, false), |(n, bytes, held), s| if s.id == id { (n, bytes, true) } else { (n + 1, bytes + s.bytes, held) })
 }
 
 /// End every relay stream of `us` to `device`: it came back on a fresh session, so its
-/// receive state is gone and its next ask starts a stream afresh.
+/// receive state is gone. What it had asked for goes out again.
 pub(crate) fn end_relay_streams_to(us: &str, device: &str) -> usize {
     let mut senders = relay_senders();
     let Some(sender) = senders.get_mut(us) else { return 0 };
-    let before = sender.streams.len();
-    sender.streams.retain(|s| s.target != device);
-    before - sender.streams.len()
+    sender.end(None, |s| s.target == device)
 }
 
 /// `device` left every room `us` shares with it: a hidden device still takes our frames,
@@ -317,26 +376,64 @@ pub(crate) struct HeldRelayPlaces(#[allow(dead_code)] Vec<RelayStart>);
 
 #[cfg(test)]
 pub(crate) fn hold_relay_places(us: &str, target: &str) -> HeldRelayPlaces {
+    hold_some_relay_places(us, target, MAX_RELAY_STREAMS_PER_ASKER)
+}
+
+/// TEST-ONLY: `n` of the relay places `us` keeps for `target`'s identity.
+#[cfg(test)]
+pub(crate) fn hold_some_relay_places(us: &str, target: &str, n: usize) -> HeldRelayPlaces {
     HeldRelayPlaces(
-        (0..MAX_RELAY_STREAMS_PER_ASKER)
+        (0..n)
             .filter_map(|n| start_relay_stream(us, target, &format!("{:064x}", n + 1), RelayRank::Member, 1).ok())
             .collect(),
     )
 }
 
-/// Streams of `us` that send nothing, by the newest sequence each pause holds.
+/// TEST-ONLY: relay stream `id` answering `target`'s ask for `file_id`, until dropped.
 #[cfg(test)]
-static PAUSED: std::sync::Mutex<Vec<(String, u64)>> = std::sync::Mutex::new(Vec::new());
+pub(crate) fn hold_relay_answer(us: &str, target: &str, id: &str, file_id: &str, bytes: u64) -> Option<HeldRelayPlaces> {
+    let start = start_relay_stream(us, target, id, RelayRank::Member, bytes).ok()?;
+    name_asked(us, start.place.seq, Some(file_id));
+    Some(HeldRelayPlaces(vec![start]))
+}
+
+#[cfg(test)]
+impl HeldRelayPlaces {
+    /// Whether one of them was ended under its holder.
+    pub(crate) fn any_ended(&mut self) -> bool {
+        self.0.iter_mut().any(|s| matches!(s.ended.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Closed)))
+    }
+}
+
+/// TEST-ONLY: every relay stream of `us` counts as displaced once.
+#[cfg(test)]
+pub(crate) fn spare_relay_streams(us: &str) {
+    if let Some(sender) = relay_senders().get_mut(us) {
+        sender.streams.iter_mut().for_each(|s| s.spared = true);
+    }
+}
+
+/// Streams of `us` that send nothing past a number of chunks, by the newest sequence each
+/// pause holds.
+#[cfg(test)]
+static PAUSED: std::sync::Mutex<Vec<(String, u64, u64)>> = std::sync::Mutex::new(Vec::new());
 
 /// TEST-ONLY: hold or release every relay stream of `us`, so a test can ask again while
 /// one is still running, however fast the machine sends.
 #[cfg(test)]
 pub(crate) fn pause_relay_streams(us: &str, paused: bool) {
     let mut held = PAUSED.lock().unwrap_or_else(|e| e.into_inner());
-    held.retain(|(s, _)| s != us);
+    held.retain(|(s, ..)| s != us);
     if paused {
-        held.push((us.to_string(), u64::MAX));
+        held.push((us.to_string(), u64::MAX, 0));
     }
+}
+
+/// TEST-ONLY: hold every relay stream of `us` once it has sent `chunks`.
+#[cfg(test)]
+pub(crate) fn pause_relay_streams_after(us: &str, chunks: u64) {
+    pause_relay_streams(us, true);
+    PAUSED.lock().unwrap_or_else(|e| e.into_inner()).iter_mut().filter(|(s, ..)| s == us).for_each(|p| p.2 = chunks);
 }
 
 /// TEST-ONLY: how many relay streams `us` runs.
@@ -358,21 +455,21 @@ pub(crate) fn file_stream_frames(total_size: u64) -> usize {
 pub(crate) fn pause_only_running_relay_streams(us: &str) {
     let newest = relay_senders().get(us).and_then(|s| s.streams.iter().map(|e| e.seq).max()).unwrap_or(0);
     let mut held = PAUSED.lock().unwrap_or_else(|e| e.into_inner());
-    held.retain(|(s, _)| s != us);
-    held.push((us.to_string(), newest));
+    held.retain(|(s, ..)| s != us);
+    held.push((us.to_string(), newest, 0));
 }
 
-/// Waits while a test holds stream `seq` of `us`; false once the stream was ended.
-async fn wait_while_paused(us: &str, seq: u64, ended: &mut tokio::sync::oneshot::Receiver<()>) -> bool {
+/// Waits while a test holds stream `seq` of `us` at `chunk`; false once the stream was ended.
+async fn wait_while_paused(us: &str, seq: u64, chunk: u64, ended: &mut tokio::sync::oneshot::Receiver<()>) -> bool {
     #[cfg(test)]
-    while PAUSED.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(s, newest)| s == us && seq <= *newest) {
+    while PAUSED.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(s, newest, from)| s == us && seq <= *newest && chunk >= *from) {
         if !matches!(ended.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)) {
             return false;
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     #[cfg(not(test))]
-    let _ = (us, seq);
+    let _ = (us, seq, chunk);
     matches!(ended.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty))
 }
 
@@ -388,8 +485,11 @@ impl Drop for RelayStream {
         if let Some(path) = &self.staged {
             let _ = std::fs::remove_file(path);
         }
-        if let Some(sender) = relay_senders().get_mut(&self.us) {
-            sender.streams.retain(|s| s.seq != self.seq);
+        if let Some(sender) = relay_senders().get_mut(&self.us)
+            && let Some(at) = sender.streams.iter().position(|s| s.seq == self.seq)
+        {
+            let done = sender.streams.remove(at);
+            sender.cut_once.retain(|id| *id != done.id);
         }
     }
 }
@@ -410,12 +510,15 @@ fn start_relay_stream(us: &str, target: &str, id: &str, rank: RelayRank, bytes: 
         credit: Arc::new(tokio::sync::Semaphore::new(RELAY_STREAM_QUEUE_BYTES)),
         written: Arc::default(),
         streams: Vec::new(),
+        cut: Vec::new(),
+        cut_once: Default::default(),
     });
     let displaced = relay_plan(&sender.streams, id, &asker, rank, bytes)?;
     if !displaced.is_empty() {
         hollow_log!("[HOLLOW-WS-STREAM] {id} to {target} replaces or displaces {} relay stream(s)", displaced.len());
-        sender.streams.retain(|s| !displaced.contains(&s.seq));
+        sender.end(Some(id), |s| displaced.contains(&s.seq));
     }
+    let spared = sender.cut_once.iter().any(|cut| cut == id);
     let seq = RELAY_SEQ.fetch_add(1, Ordering::Relaxed);
     let (end, ended) = tokio::sync::oneshot::channel();
     sender.streams.push(RelayEntry {
@@ -426,6 +529,8 @@ fn start_relay_stream(us: &str, target: &str, id: &str, rank: RelayRank, bytes: 
         rank,
         bytes,
         stale: false,
+        asked: None,
+        spared,
         _end: end,
     });
     Ok(RelayStart {
@@ -434,6 +539,13 @@ fn start_relay_stream(us: &str, target: &str, id: &str, rank: RelayRank, bytes: 
         written: sender.written.clone(),
         ended,
     })
+}
+
+/// Names the file stream `seq` of `us` answers an ask for.
+fn name_asked(us: &str, seq: u64, asked: Option<&str>) {
+    if let Some(s) = relay_senders().get_mut(us).and_then(|s| s.streams.iter_mut().find(|s| s.seq == seq)) {
+        s.asked = asked.map(str::to_string);
+    }
 }
 
 /// Where stream `seq` of `id` stages its bytes: its own name, so no other stream of the
@@ -446,6 +558,7 @@ fn relay_stage_path(id: &str, seq: u64) -> PathBuf {
 /// Send a file or shard from `us` to a peer via chunked WS binary frames, from disk in
 /// WS_CHUNK_SIZE pieces at the socket's pace. Returns once the stream has its own link
 /// (else copy) of `source_path`; a stream of `id` still running is not started again.
+/// `asked`: the file, when the peer asked for it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn ws_stream_send(
     ws_cmd_tx: &mpsc::UnboundedSender<WsCommand>,
@@ -457,6 +570,7 @@ pub(crate) async fn ws_stream_send(
     source_path: &std::path::Path,
     total_size: u64,
     rank: RelayRank,
+    asked: Option<&str>,
 ) {
     let mut start = match start_relay_stream(us, target_peer, id, rank, total_size) {
         Ok(start) => start,
@@ -465,6 +579,7 @@ pub(crate) async fn ws_stream_send(
             return;
         }
     };
+    name_asked(us, start.place.seq, asked);
     let staged = relay_stage_path(id, start.place.seq);
     if tokio::fs::hard_link(source_path, &staged).await.is_err() && tokio::fs::copy(source_path, &staged).await.is_err() {
         hollow_log!("[HOLLOW-WS-STREAM] Could not stage the relay send of {id}");
@@ -613,7 +728,7 @@ async fn send_relay_chunks(
             header.push(TYPE_CONTINUATION);
             header.extend_from_slice(&id_padded);
         }
-        if !wait_while_paused(stream.us, stream.seq, ended).await {
+        if !wait_while_paused(stream.us, stream.seq, chunk_count, ended).await {
             hollow_log!("[HOLLOW-WS-STREAM] {id} to {target_peer} ended at {bytes_sent}/{total_size}");
             return;
         }
@@ -1294,10 +1409,10 @@ mod tests {
         let others: Vec<String> = (0..2).map(|i| super::super::file_handler::file_stream_id(&format!("{i}").repeat(64), us, "asker")).collect();
 
         for _ in 0..4 {
-            ws_stream_send(&ws_tx, us, "room", "asker", &StreamKind::File, &asked, &source, SIZE, RelayRank::Member).await;
+            ws_stream_send(&ws_tx, us, "room", "asker", &StreamKind::File, &asked, &source, SIZE, RelayRank::Member, None).await;
         }
         for id in &others {
-            ws_stream_send(&ws_tx, us, "room", "asker", &StreamKind::File, id, &source, SIZE, RelayRank::Member).await;
+            ws_stream_send(&ws_tx, us, "room", "asker", &StreamKind::File, id, &source, SIZE, RelayRank::Member, None).await;
         }
         let (most, opened) = watch_queue(&mut ws_rx).await;
         assert!(most <= RELAY_STREAM_QUEUE_BYTES, "{most} bytes queued for a socket that takes nothing");
@@ -1402,7 +1517,50 @@ mod tests {
         for (asker, rank, n) in [("bob", RelayRank::Member, 0), ("bob", RelayRank::Member, 1), ("bob", RelayRank::Own, 2), ("carol", RelayRank::Member, 0)] {
             held.push(start_relay_stream(us, asker, &stream_of(us, asker, n), rank, 10).unwrap());
         }
-        assert_eq!((relay_share_of(us, "bob"), relay_share_of(us, "carol"), relay_share_of(us, "dan")), ((2, 20), (1, 10), (0, 0)));
+        let share = |asker: &str| relay_share_of(us, asker, "");
+        assert_eq!((share("bob"), share("carol"), share("dan")), ((2, 20, false), (1, 10, false), (0, 0, false)));
+    }
+
+    /// An answer cut short is handed back, unless its own successor took its place. A
+    /// displaced one keeps its next place, and that ends with the stream that had it; a
+    /// device's fresh session displaces nothing.
+    #[test]
+    fn an_answer_cut_short_is_handed_back_and_displaced_once() {
+        let _g = crate::node::resolver::test_lock();
+        let us = "cut_us";
+        let heavy = |id: &str| hold_relay_answer(us, "heavy", id, "file", RELAY_STAGED_BYTES);
+        // A small ask, which displaces the heavy asker's stream.
+        let newcomer = |n: usize| start_relay_stream(us, "light", &stream_of(us, "light", n), RelayRank::Member, 1);
+        let handed_back = || take_cut_answers(us).into_iter().map(|c| (c.target, c.file_id, c.bytes)).collect::<Vec<_>>();
+        let one = [("heavy".to_string(), "file".to_string(), RELAY_STAGED_BYTES)];
+
+        let first = heavy("a");
+        orphan_relay_streams_to(us, "heavy");
+        let mut again = heavy("a").expect("replaces its stale stream");
+        drop(first);
+        assert!(handed_back().is_empty(), "a stream its successor replaced waits too");
+
+        assert_eq!(end_relay_streams_to(us, "heavy"), 1);
+        assert!(again.any_ended());
+        assert_eq!(handed_back(), one, "a fresh session lost what was on its way");
+        let mut again = heavy("a").expect("room");
+        let light = newcomer(0).expect("a fresh session spares nothing");
+        assert!(again.any_ended());
+        assert_eq!(handed_back(), one, "a displaced answer was lost");
+        drop(light);
+
+        let again = heavy("a").expect("room");
+        assert!(matches!(newcomer(1), Err(RelayAdmit::Busy)), "displaced twice");
+        drop(again);
+        let _once_more = heavy("a").expect("room");
+        newcomer(2).expect("a file asked for anew is spared for good");
+
+        for n in 0..=MAX_CUT_ONCE {
+            let _held = heavy(&format!("n{n}")).expect("room");
+            newcomer(3).expect("it displaces");
+        }
+        assert_eq!(relay_senders()[us].cut_once.len(), MAX_CUT_ONCE);
+        take_cut_answers(us);
     }
 
     fn was_ended(start: &mut RelayStart) -> bool {

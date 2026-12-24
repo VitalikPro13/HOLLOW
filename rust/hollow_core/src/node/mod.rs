@@ -32,6 +32,7 @@ pub(crate) mod file_asks;
 pub(crate) mod file_commit;
 pub(crate) mod mid_commit;
 pub(crate) mod file_handler;
+pub(crate) mod file_serves;
 pub(crate) mod on_screen;
 pub(crate) mod file_transfer;
 pub(crate) mod floor;
