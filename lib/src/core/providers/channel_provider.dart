@@ -15,22 +15,38 @@ import 'package:hollow/src/rust/api/crdt.dart' as crdt_api;
 class ChannelListNotifier extends Notifier<Map<String, ChannelInfo>> {
   String? _serverId;
   String? _wantedId;
+  String? _failedId;
 
   /// The server whose channels these are, null until some are loaded. Not the
   /// selected one: a load can be on its way, or have failed.
   String? get serverId => _serverId;
 
+  /// Whether [serverId]'s list was asked for and could not be read: no more is on
+  /// its way. A list already held stays, whatever a later read does.
+  bool failed(String serverId) =>
+      _failedId == serverId && _serverId != serverId;
+
+  void _setFailed(String? serverId) {
+    if (_failedId == serverId) return;
+    _failedId = serverId;
+    // The channels are the same; what [failed] answers is not.
+    state = Map.of(state);
+  }
+
   /// Reads the list again if it is [serverId]'s whose read failed. False when
   /// it is not [serverId]'s list that is open.
   bool retry(String serverId) {
     if (_wantedId != serverId) return false;
-    if (_serverId != serverId) loadForServer(serverId);
+    if (_serverId != serverId) {
+      _setFailed(null);
+      loadForServer(serverId);
+    }
     return true;
   }
 
   @override
   Map<String, ChannelInfo> build() {
-    _serverId = _wantedId = null;
+    _serverId = _wantedId = _failedId = null;
     return {};
   }
 
@@ -41,9 +57,13 @@ class ChannelListNotifier extends Notifier<Map<String, ChannelInfo>> {
       // Another server was opened during the read, and its list stays.
       if (_wantedId != serverId) return;
       _serverId = serverId;
+      _failedId = null;
       state = channels;
     } catch (e) {
       debugPrint('[HOLLOW] Failed to load channels: $e');
+      if (_wantedId == serverId && _serverId != serverId) {
+        _setFailed(serverId);
+      }
     }
   }
 
@@ -79,6 +99,7 @@ class ChannelListNotifier extends Notifier<Map<String, ChannelInfo>> {
   void setChannels(Map<String, ChannelInfo> channels,
       {required String serverId}) {
     _serverId = _wantedId = serverId;
+    _failedId = null;
     state = channels;
   }
 
@@ -131,7 +152,7 @@ class ChannelListNotifier extends Notifier<Map<String, ChannelInfo>> {
   }
 
   void clear() {
-    _serverId = _wantedId = null;
+    _serverId = _wantedId = _failedId = null;
     state = {};
   }
 }
@@ -406,6 +427,13 @@ class ChannelLayoutNotifier extends Notifier<String> {
     ref.onDispose(() => _disposed = true);
     return '[]';
   }
+
+  /// The layout held, as JSON.
+  String get saved => state;
+
+  /// [layout] with every channel of the list placed.
+  List<LayoutItem> placed(List<LayoutItem> layout) =>
+      effectiveLayoutFrom(layout, ref.read(channelListProvider));
 
   /// The server whose layout [state] is, null until one is read: '[]' after a
   /// failed read is not a layout to edit.

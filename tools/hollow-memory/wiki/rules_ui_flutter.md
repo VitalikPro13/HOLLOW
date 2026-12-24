@@ -303,6 +303,10 @@ guard catches the breakage, this page says why. Mobile-only UI rules are in
   `effectiveLayoutFrom`, never the stored layout, and a list that leaves channels out and
   offers edits goes through `shownLayout` (places in the FULL layout). Both CI-guarded.
   `feedback_one_mutation_path_per_state`.
+- A route (dialog, card, menu) is built ABOVE a split's panes: its `ref` reads the app's
+  selection and it does not know its pane. One that can open a conversation carries a
+  `SplitPane` from the context it was opened at; from the right pane, what must reach the
+  app's own selection goes through `splitViewProvider.notifier`. Wiki `ui_shell_layout`.
 - `channelListProvider` / `channelLayoutProvider` are the server ON SCREEN's, never "this
   `serverId`'s". Code that is handed a `serverId` reads `serverChannelsProvider(id)` or
   `channelInfoProvider`, or sits in `ForeignServerSettingsScope` (which carries `visibleChannelsProvider` too: a provider

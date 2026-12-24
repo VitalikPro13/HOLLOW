@@ -24,6 +24,8 @@ import 'package:hollow/src/core/providers/channel_chat_provider.dart';
 import 'package:hollow/src/core/providers/channel_provider.dart';
 import 'package:hollow/src/core/providers/composer_insert_provider.dart';
 import 'package:hollow/src/core/providers/connection_status_provider.dart';
+import 'package:hollow/src/core/providers/friends_provider.dart';
+import 'package:hollow/src/core/providers/layout_prefs_provider.dart';
 import 'package:hollow/src/core/providers/layout_provider.dart';
 import 'package:hollow/src/core/providers/selected_peer_provider.dart';
 import 'package:hollow/src/core/providers/server_banner_provider.dart';
@@ -42,6 +44,10 @@ import 'package:hollow/src/ui/app.dart' show hollowNavigatorKey;
 import 'package:hollow/src/ui/chat/channel_chat_pane.dart';
 import 'package:hollow/src/ui/chat/chat_pane.dart';
 import 'package:hollow/src/ui/components/hollow_toggle.dart';
+import 'package:hollow/src/ui/components/profile_card_popup.dart';
+import 'package:hollow/src/ui/dialogs/confirm_remove_friend.dart';
+import 'package:hollow/src/ui/dialogs/profile_dialog.dart';
+import 'package:hollow/src/ui/shell/home_dashboard.dart';
 import 'package:hollow/src/ui/chat/chat_drop_zone.dart';
 import 'package:hollow/src/ui/chat/staged_attachments.dart';
 import 'package:hollow/src/ui/shell/channel_sidebar.dart';
@@ -76,6 +82,7 @@ class _Store implements RustLibApi {
   /// Channels only an admin may post in, and channels that take media only.
   final readOnly = <String>{};
   final mediaOnly = <String>{};
+  final voice = <String>{};
 
   /// Every post and typing notice that left: server, channel and text.
   final sent = <(String, String, String)>[];
@@ -100,6 +107,7 @@ class _Store implements RustLibApi {
     visibility.clear();
     readOnly.clear();
     mediaOnly.clear();
+    voice.clear();
     sent.clear();
     typing.clear();
     vault.clear();
@@ -118,7 +126,7 @@ class _Store implements RustLibApi {
           nsfwHidden: false,
           channelId: e.key,
           name: e.value,
-          channelType: 'text',
+          channelType: voice.contains(e.key) ? 'voice' : 'text',
           visibility: 'everyone',
           posting: 'everyone',
           slowMode: 0,
@@ -300,6 +308,15 @@ class _Videos extends ChannelChatNotifier {
             ),
           ],
       };
+}
+
+/// The node's answer to a removal, held until the test lets it go.
+class _Friends extends FriendsNotifier {
+  final answer = Completer<void>();
+  @override
+  Map<String, FriendInfo> build() => testFriends;
+  @override
+  Future<void> removeFriend(String peerId) => answer.future;
 }
 
 class _Banners extends ServerBannerNotifier {
@@ -798,7 +815,7 @@ void main() {
         for (final at in [0.3, 0.3337, 0.5, 0.6181, 0.7]) {
           split.setDividerPosition(at);
           await beat(tester);
-          final area = tester.getRect(typed('_SplitChatArea'));
+          final area = tester.getRect(typed('_DockChatArea'));
           final l = (at * 1000).round(), r = ((1 - at) * 1000).round();
           final left = (area.width - 6 - list) * l / (l + r);
           final right = area.left + left + 6 + list;
@@ -999,4 +1016,336 @@ void main() {
       await leave(tester);
     });
   }
+
+  const file = StagedAttachment(path: '/x/a.png', name: 'a.png', sizeBytes: 9);
+  Finder conversation() =>
+      find.byWidgetPredicate((w) => w is ChannelChatPane || w is ChatPane);
+
+  /// Stages a file and types in the left (or only) conversation.
+  Future<State> startSomething(WidgetTester t) async {
+    final chat = conversation().first;
+    t
+        .widget<ChatDropZone>(
+            find.descendant(of: chat, matching: find.byType(ChatDropZone)))
+        .onFilesDropped(const [file]);
+    await beat(t);
+    expect(find.descendant(of: chat, matching: find.byType(StagedAttachmentStrip)),
+        findsOneWidget);
+    return t.state(chat);
+  }
+
+  for (final where in ['one window', 'the left pane', 'Classic']) {
+    testWidgets('$where starts over when the next server holds a channel with '
+        'the same id', (tester) async {
+      store.names[_b] = {'a1': 'general'};
+      store.layouts[_b] = [#a1];
+      final c = await pumpShell(tester, split: where == 'the left pane');
+      if (where == 'Classic') {
+        c.read(layoutModeProvider.notifier).state = LayoutMode.classic;
+        await beat(tester);
+      }
+      final before = await startSomething(tester);
+      await c.read(channelListProvider.notifier).loadForServer(_b);
+      await c.read(channelLayoutProvider.notifier).loadForServer(_b);
+      c.read(selectedServerProvider.notifier).state = _b;
+      await beat(tester);
+      expect(tester.widget<ChannelChatPane>(conversation().first).serverId, _b);
+      expect(tester.state(conversation().first), isNot(same(before)));
+      expect(
+          find.descendant(
+              of: conversation().first,
+              matching: find.byType(StagedAttachmentStrip)),
+          findsNothing);
+      await leave(tester);
+    });
+  }
+
+  for (final (what, left) in [('a channel', _a), ('a direct message', null)]) {
+    testWidgets('$what on the left stays as it is while the split opens and closes',
+        (tester) async {
+      final c = await pumpShell(tester, left: left, split: false);
+      final split = c.read(splitViewProvider.notifier);
+      final before = await startSomething(tester);
+      void same_(int? index) {
+        final chat = conversation().first;
+        expect(tester.state(chat), same(before));
+        expect(
+            find.descendant(
+                of: chat, matching: find.byType(StagedAttachmentStrip)),
+            findsOneWidget);
+        expect(
+            switch (tester.widget(chat)) {
+              ChannelChatPane(:final splitPaneIndex) => splitPaneIndex,
+              ChatPane(:final splitPaneIndex) => splitPaneIndex,
+              _ => -1,
+            },
+            index);
+      }
+
+      split.openSplit();
+      await beat(tester);
+      same_(0);
+      split.navigateRightToServer(_b, channelId: 'b1');
+      await beat(tester);
+      same_(0);
+      split.closePane(1);
+      await beat(tester);
+      same_(null);
+      expect(conversation(), findsOneWidget);
+      split.openSplit();
+      await beat(tester);
+      same_(0);
+      split.closeSplit();
+      await beat(tester);
+      same_(null);
+      await leave(tester);
+    });
+  }
+
+  testWidgets('one window gives the chat its whole place, and the split none of it '
+      'back late', (tester) async {
+    final c = await pumpShell(tester, split: false);
+    final area = tester.getRect(typed('_DockChatArea'));
+    expect(tester.getRect(conversation()), area);
+    c.read(splitViewProvider.notifier).openSplit();
+    // Two frames: nothing slides into place.
+    await tester.pump();
+    await tester.pump();
+    final opened = tester.getRect(pane(0));
+    await beat(tester);
+    expect(tester.getRect(pane(0)), opened);
+    c.read(splitViewProvider.notifier).closeSplit();
+    await tester.pump();
+    await tester.pump();
+    expect(tester.getRect(conversation()), area);
+    await leave(tester);
+  });
+
+  testWidgets('closing the left pane brings the right conversation over',
+      (tester) async {
+    final c = await pumpShell(tester);
+    c.read(splitViewProvider.notifier).closePane(0);
+    await beat(tester);
+    expect(c.read(selectedServerProvider), _b);
+    expect(tester.widget<ChannelChatPane>(conversation()).channelId, 'b1');
+    expect(tester.widget<ChannelChatPane>(conversation()).splitPaneIndex, isNull);
+    await leave(tester);
+  });
+
+  testWidgets('a right pane whose server cannot be read is let go, not tried '
+      'again later', (tester) async {
+    final c = await pumpShell(tester);
+    final left = c.read(selectedServerProvider);
+    store.unreadableChannels.add(_b);
+    c.read(splitViewProvider.notifier).closePane(0);
+    await beat(tester);
+    expect(tester.takeException(), isNull);
+    expect(c.read(splitViewProvider).pendingMigration, isNull);
+    store.unreadableChannels.clear();
+    c.read(splitViewProvider.notifier).setDividerPosition(0.6);
+    await beat(tester);
+    expect(c.read(selectedServerProvider), left);
+    await leave(tester);
+  });
+
+  testWidgets('opening a split takes the keyboard from the left message box',
+      (tester) async {
+    final c = await pumpShell(tester, split: false);
+    final box = find
+        .descendant(of: conversation(), matching: find.byType(EditableText))
+        .last;
+    await tester.tap(box);
+    await beat(tester);
+    final keyboard = tester.widget<EditableText>(box).focusNode;
+    expect(keyboard.hasFocus, isTrue);
+    c.read(splitViewProvider.notifier).openSplit();
+    await beat(tester);
+    expect(c.read(splitViewProvider).focusedPane, 1);
+    expect(keyboard.hasFocus, isFalse);
+    await leave(tester);
+  });
+
+  testWidgets('Home on the left makes room for the split and comes back',
+      (tester) async {
+    final c = await pumpShell(tester, left: null, split: false);
+    c.read(selectedPeerProvider.notifier).state = null;
+    await beat(tester);
+    expect(find.byType(HomeDashboard), findsOneWidget);
+    c.read(splitViewProvider.notifier).openSplit();
+    await beat(tester);
+    expect(find.byType(HomeDashboard), findsNothing);
+    expect(find.text('Select a conversation'), findsNWidgets(2));
+    c.read(splitViewProvider.notifier).closeSplit();
+    await beat(tester);
+    expect(find.byType(HomeDashboard), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await leave(tester);
+  });
+
+  testWidgets('a voice room on the left gives way to its chat and comes back',
+      (tester) async {
+    store.voice.add('a1');
+    final c = await pumpShell(tester, split: false);
+    expect(typed('VoiceChannelPane'), findsOneWidget);
+    c.read(splitViewProvider.notifier).openSplit();
+    await beat(tester);
+    expect(typed('VoiceChannelPane'), findsNothing);
+    expect(pane(0), findsOneWidget);
+    c.read(splitViewProvider.notifier).closeSplit();
+    await beat(tester);
+    expect(typed('VoiceChannelPane'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await leave(tester);
+  });
+
+  const friend = kFriendPeerId1;
+
+  WidgetRef refAt(Element row) {
+    WidgetRef? ref;
+    row.visitAncestorElements((e) {
+      if (e is WidgetRef) ref = e as WidgetRef;
+      return ref == null;
+    });
+    return ref!;
+  }
+
+  void openCard(Element row) => showProfileCardPopup(
+      context: row,
+      ref: refAt(row),
+      peerId: friend,
+      anchorOf: () => const Offset(600, 300));
+
+  for (final (how, open) in <(String, Future<void> Function(WidgetTester, Element, ProviderContainer))>[
+    ('the card', (t, row, c) async => openCard(row)),
+    ('the card opened wide', (t, row, c) async {
+      openCard(row);
+      await beat(t);
+      await t.tap(find.byIcon(LucideIcons.maximize2));
+      await beat(t);
+      expect(find.byType(ProfileDialog), findsOneWidget);
+    }),
+    ('the full profile', (t, row, c) async {
+      c.read(profileCardStyleProvider.notifier).state = ProfileCardStyle.expanded;
+      openCard(row);
+      await beat(t);
+      expect(find.byType(ProfileDialog), findsOneWidget);
+    }),
+    ("the menu's profile", (t, row, c) async {
+      showUserContextMenu(
+          context: row,
+          ref: refAt(row),
+          peerId: friend,
+          anchor: const Offset(600, 300));
+      await beat(t);
+      await t.tap(find.text('Profile'));
+    }),
+    ('the menu', (t, row, c) async => showUserContextMenu(
+        context: row,
+        ref: refAt(row),
+        peerId: friend,
+        anchor: const Offset(600, 300))),
+  ]) {
+    testWidgets('Message in $how opens in the pane it was opened from, which gets '
+        'the focus', (tester) async {
+      final c = await pumpShell(tester);
+      final split = c.read(splitViewProvider.notifier);
+
+      split.setFocus(0);
+      await beat(tester);
+      await open(tester, tester.element(box(1)), c);
+      await beat(tester);
+      await tester.tap(find.text('Message'));
+      await beat(tester);
+      expect(c.read(splitViewProvider).rightPane!.peerId, friend);
+      expect(c.read(splitViewProvider).focusedPane, 1);
+      expect(tester.widget<ChatPane>(pane(1)).peerId, friend);
+      expect(c.read(selectedServerProvider), _a);
+      expect(c.read(selectedPeerProvider), isNull);
+
+      split.navigateRightToServer(_b, channelId: 'b1');
+      split.setFocus(1);
+      await beat(tester);
+      await open(tester, tester.element(box(0)), c);
+      await beat(tester);
+      await tester.tap(find.text('Message'));
+      await beat(tester);
+      expect(c.read(selectedPeerProvider), friend);
+      expect(c.read(splitViewProvider).focusedPane, 0);
+      expect(c.read(splitViewProvider).rightPane!.channelId, 'b1');
+      expect(tester.widget<ChatPane>(pane(0)).peerId, friend);
+      expect(find.byType(ProfileDialog), findsNothing);
+      await leave(tester);
+    });
+  }
+
+  testWidgets('Message on a card whose split closed opens in the one window',
+      (tester) async {
+    final c = await pumpShell(tester);
+    openCard(tester.element(box(1)));
+    await beat(tester);
+    c.read(splitViewProvider.notifier).closeSplit();
+    await beat(tester);
+    await tester.tap(find.text('Message'));
+    await beat(tester);
+    expect(c.read(selectedPeerProvider), friend);
+    expect(c.read(splitViewProvider).isSplit, isFalse);
+    expect(tester.takeException(), isNull);
+    await leave(tester);
+  });
+
+  // Who is open left and right (null = a channel), from which pane the friend is
+  // removed, and what stays: the left person, and the right one if the split does.
+  for (final (left, right_, from, leftAfter, rightAfter) in [
+    (friend, friend, 0, null, null),
+    (friend, friend, 1, null, null),
+    (friend, 'p_nova', 0, null, 'p_nova'),
+    (friend, 'p_nova', 1, null, 'p_nova'),
+    ('p_nova', friend, 0, 'p_nova', null),
+    ('p_nova', friend, 1, 'p_nova', null),
+  ]) {
+    testWidgets('removing a friend from pane $from with ${left == friend ? 'them' : 'another'} '
+        'left and ${right_ == friend ? 'them' : 'another'} right lets go of them in '
+        'both', (tester) async {
+      final friends = _Friends();
+      final c = await pumpShell(tester,
+          left: null, extra: [friendsProvider.overrideWith(() => friends)]);
+      c.read(selectedPeerProvider.notifier).state = left;
+      c.read(splitViewProvider.notifier).navigateRightToPeer(right_);
+      await beat(tester);
+      final done = removeFriendAndTidy(refAt(tester.element(box(from))), friend);
+      await beat(tester);
+      expect(c.read(selectedPeerProvider), left, reason: 'not removed yet');
+      expect(c.read(splitViewProvider).rightPane?.peerId, right_);
+      friends.answer.complete();
+      await done;
+      await beat(tester);
+      expect(c.read(selectedPeerProvider), leftAfter);
+      expect(c.read(splitViewProvider).rightPane?.peerId, rightAfter);
+      expect(c.read(splitViewProvider).isSplit, rightAfter != null);
+      expect(find.byWidgetPredicate((w) => w is ChatPane && w.peerId == friend),
+          findsNothing);
+      expect(tester.takeException(), isNull);
+      await leave(tester);
+    });
+  }
+
+  testWidgets('a pane that closed during the removal is not an error, and a chat '
+      'opened meanwhile stays', (tester) async {
+    final friends = _Friends();
+    final c = await pumpShell(tester,
+        left: null, extra: [friendsProvider.overrideWith(() => friends)]);
+    c.read(selectedPeerProvider.notifier).state = friend;
+    c.read(splitViewProvider.notifier).navigateRightToPeer(friend);
+    await beat(tester);
+    final done = removeFriendAndTidy(refAt(tester.element(box(1))), friend);
+    c.read(splitViewProvider.notifier).closeSplit();
+    c.read(selectedPeerProvider.notifier).state = 'p_nova';
+    await beat(tester);
+    friends.answer.complete();
+    await done;
+    await beat(tester);
+    expect(c.read(selectedPeerProvider), 'p_nova');
+    expect(tester.takeException(), isNull);
+    await leave(tester);
+  });
 }

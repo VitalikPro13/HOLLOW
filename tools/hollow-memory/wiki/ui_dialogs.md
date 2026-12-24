@@ -501,7 +501,8 @@ Tab content sits under `HollowFlushRows`, so rows are on the tab row's and searc
 THE remove-friend question, every surface: `showHollowConfirm` "Remove <name>?", "You'll both drop
 off each other's friend list. Your conversation stays on this device.", danger "Remove friend",
 `onConfirm` = `removeFriendAndTidy(ref, peerId)` (remove, drop the favourite, close the open DM
-and the split pane showing them; reads everything BEFORE the await). The toast "Friend removed"
+in whichever panes show them, from either one: `SplitViewNotifier.leavePeer`; a DM with someone else beside
+it stays; the notifiers are read BEFORE the await). The toast "Friend removed"
 goes to the root overlay captured up front (the removal usually unmounts the asking row).
 
 ---

@@ -17,6 +17,7 @@ import 'package:hollow/src/core/providers/server_settings_provider.dart';
 import 'package:hollow/src/rust/api/crdt.dart' as crdt_api;
 import 'package:hollow/src/rust/frb_generated.dart';
 import 'package:hollow/src/theme/hollow_theme_data.dart';
+import 'package:hollow/src/ui/components/hollow_spinner.dart';
 import 'package:hollow/src/ui/mobile/mobile_server_settings_route.dart';
 import 'package:hollow/src/ui/server_settings/pages/channels_page.dart';
 import 'package:hollow/src/ui/server_settings/server_settings_place.dart';
@@ -26,16 +27,21 @@ import '../helpers/test_app.dart';
 import '../helpers/test_data.dart';
 
 const _s = kServerId1;
+const _didNotLoad = "The channel list didn't load";
 
 /// One server: Reading (b1, b2), Cellar (b3). Either read can fail.
 class _Store implements RustLibApi {
   bool noChannels = false;
   bool noLayout = false;
+
+  /// Reads in flight, answered when the test says so.
+  Completer<void>? hold;
   var layout = '';
   final writes = <String>[];
 
   void reset() {
     noChannels = noLayout = false;
+    hold = null;
     layout = layoutToJson(const [
       CategoryItem('Reading'),
       ChannelItem('b1'),
@@ -49,6 +55,7 @@ class _Store implements RustLibApi {
   @override
   Future<List<crdt_api.ChannelFfi>> crateApiCrdtGetServerChannels(
       {required String serverId}) async {
+    await hold?.future;
     if (noChannels) throw 'Message store is not open';
     return [
       for (final id in ['b1', 'b2', 'b3'])
@@ -99,6 +106,7 @@ class _Store implements RustLibApi {
 class _Servers extends ServerListNotifier {
   @override
   Map<String, ServerInfo> build() => testServers;
+  void touch() => state = {...state, _s: state[_s]!.copyWith()};
 }
 
 void main() {
@@ -200,6 +208,53 @@ void main() {
       });
     }
 
+    testWidgets('$where: a channel list that cannot be read says so and can be '
+        'tried again', (tester) async {
+      store.hold = Completer();
+      store.noChannels = true;
+      final c = await open(tester, phone: phone);
+      await tester.pump(const Duration(seconds: 2));
+      expect(find.text(_didNotLoad), findsNothing, reason: 'still loading');
+      expect(find.byType(HollowSpinner), findsOneWidget);
+      store.hold!.complete();
+      store.hold = null;
+      await beat(tester);
+      expect(find.text(_didNotLoad), findsOneWidget);
+      expect(find.byType(HollowSpinner), findsNothing);
+
+      // A second failure says it again, after the wait has shown.
+      store.hold = Completer();
+      await tester.tap(find.text('Try again'));
+      await tester.pump(const Duration(seconds: 2));
+      expect(find.text(_didNotLoad), findsNothing);
+      expect(find.byType(HollowSpinner), findsOneWidget);
+      store.hold!.complete();
+      store.hold = null;
+      await beat(tester);
+      expect(find.text(_didNotLoad), findsOneWidget);
+
+      store.noChannels = false;
+      await tester.tap(find.text('Try again'));
+      await beat(tester);
+      expect(find.text(_didNotLoad), findsNothing);
+      expect(find.text('Cellar'), findsOneWidget);
+      // A later read that fails keeps the list there is.
+      store.noChannels = true;
+      (c.read(serverListProvider.notifier) as _Servers).touch();
+      await beat(tester);
+      expect(find.text(_didNotLoad), findsNothing);
+      expect(find.text('Cellar'), findsOneWidget);
+    });
+
+    testWidgets('$where: Try again reads the layout too', (tester) async {
+      store.noChannels = store.noLayout = true;
+      await open(tester, phone: phone);
+      store.noChannels = store.noLayout = false;
+      await tester.tap(find.text('Try again'));
+      await beat(tester);
+      expect(find.text('Cellar'), findsOneWidget);
+    });
+
     testWidgets('$where: "New category" says it in its dialog and keeps the name',
         (tester) async {
       store.noChannels = true;
@@ -233,6 +288,70 @@ void main() {
       await tester.pump(const Duration(seconds: 5));
     });
   }
+
+  test('a failed read is told for the server asked for, until something else opens',
+      () async {
+    final c = ProviderContainer();
+    addTearDown(c.dispose);
+    final list = c.read(channelListProvider.notifier);
+    var told = 0;
+    c.listen(channelListProvider, (_, _) => told++);
+    Future<void> fails() async {
+      store.noChannels = true;
+      await list.loadForServer(_s);
+      expect(list.failed(_s), isTrue);
+      expect(list.failed(kServerId2), isFalse);
+      store.noChannels = false;
+    }
+
+    await fails();
+    expect(told, 1);
+    list.clear();
+    expect(list.failed(_s), isFalse);
+    await fails();
+    list.setChannels(const {}, serverId: kServerId2);
+    expect(list.failed(_s), isFalse);
+    await fails();
+    await list.loadForServer(kServerId2);
+    expect(list.failed(_s), isFalse);
+
+    // Its answer comes after another server was opened.
+    store.noChannels = true;
+    store.hold = Completer();
+    final late = list.loadForServer(_s);
+    list.setChannels(const {}, serverId: kServerId2);
+    store.hold!.complete();
+    await late;
+    expect(list.failed(_s), isFalse);
+  });
+
+  test('a read that fails after its list is gone is not an error', () async {
+    store.noChannels = true;
+    store.hold = Completer();
+    final c = ProviderContainer();
+    final list = c.read(channelListProvider.notifier);
+    final read = list.loadForServer(_s);
+    c.dispose();
+    store.hold!.complete();
+    await read;
+  });
+
+  test('a staged list is not saved, nor asked about, where the saved one is not read',
+      () async {
+    final c = ProviderContainer();
+    addTearDown(c.dispose);
+    final list = c.read(channelListProvider.notifier);
+    final layout = c.read(channelLayoutProvider.notifier);
+    final draft = c.read(channelLayoutDraftProvider(_s).notifier);
+    await list.loadForServer(_s);
+    await layout.loadForServer(_s);
+    draft.stage(const [ChannelItem('b1')], layout);
+    layout.clear();
+    expect(() => draft.save(c.read(channelListProvider), layout),
+        throwsA(isA<FriendlyException>()));
+    expect(staged(c), isNotNull);
+    expect(store.writes, isEmpty);
+  });
 
   test('nothing is staged before both are read, whoever asks', () async {
     for (final listFirst in [true, false]) {

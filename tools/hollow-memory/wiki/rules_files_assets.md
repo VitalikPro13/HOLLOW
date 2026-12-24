@@ -208,16 +208,18 @@ Gates and tests: `security_write_gates.md` section 103 (connect, health reads), 
   node is never in that list and never copied to `files/unsent/` (nor is any other file over the
   send limit): Rust's `large_sends` row brings its card back after a restart, and
   `FileTransferNotifier` follows it (`FileTransferState.notSent`, for `viaNode` sends only).
-  `sendFile` puts a send in exactly ONE of the two (`large`). Ask `notSentIdsProvider`, never one
-  store, whether a card has no post: it holds both kinds, and large sends on their way and files
-  waiting for their turn too, so it is wider than "was not sent", which is `unsentFileOf` (the red
-  line). `UnsentFilesLine` draws both, `notSentCaption`/`notSentLine` word both (the
-  toast too), `canSendAgain` answers for both, `UnsentFilesNotifier.sendAgain` sends both (a large
-  one through `ChatNotifier.resendFile`) and `ChatNotifier.deleteMessage` deletes both. No
-  such card is a read marker, a DM's last word or the row `loadOlder` reads from, and each is woven
-  in by time at every read. Where only a post counts, a large send's card must be forgotten
-  (`forgetSend`) or restored (`restoreSend`) BEFORE `loadHistory` orders the rows. Its row's picks
-  and the sealed copies in `files/unsent/` have a sweep each at launch, and neither folder is the
+  `sendFile` puts a send in exactly ONE of the two (`large`). Two questions, never one store asked
+  alone: whether a ROW has a post is `hasNoPost` (wiki `providers_chat`), which knows both kinds
+  and an ordinary file on its way by the card itself; whether an ID may be used by a read marker,
+  a menu or the chat list is `notSentIdsProvider`, which holds both kinds, and large sends on
+  their way and files waiting for their turn too, so it is wider than "was not sent", which is
+  `unsentFileOf` (the red line). `UnsentFilesLine` draws both, `notSentCaption`/`notSentLine` word
+  both (the toast too), `canSendAgain` answers for both, `UnsentFilesNotifier.sendAgain` sends
+  both (a large one through `ChatNotifier.resendFile`) and `ChatNotifier.deleteMessage` deletes
+  both. No such card is a read marker, a DM's last word or the row `loadOlder` reads from, and
+  each is woven in by time at every read. A large send is forgotten (`forgetSend`) or restored
+  (`restoreSend`) BEFORE `loadHistory` moves the read marker. Its row's picks and the sealed
+  copies in `files/unsent/` have a sweep each at launch, and neither folder is the
   other's (`PickedCopies.sweep` / `UnsentCopies.sweep`).
 - FFI `send_file` answers whether the node is done with the file (`send_file_after_read`, the
   waiter rides `SendFilePayload.read`; a dropped command, a large send or 15 s = `false`; refused = `Err`). A caller

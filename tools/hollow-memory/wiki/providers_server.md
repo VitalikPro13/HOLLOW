@@ -309,6 +309,8 @@ Holds the channel map for the currently selected server. State is `Map<String, C
 
 **`serverId`** — whose channels the state is, null until some are loaded. NOT the selected server: a load can be on its way or have failed. `ChannelLayoutNotifier` keeps the same for the layout.
 
+**`failed(serverId)`** — tells those two apart: the last read asked for ended in an error and no list of that server is held. It turning true or false publishes the same channels again, so a watcher rebuilds. `retry(serverId)` clears it and reads again. A list already held outlives a failed re-read.
+
 **`fetchChannels(serverId)`** — static method, callable without a notifier instance. Calls `crdt_api.getServerChannels(serverId:)`, maps each `ChannelFfi` to `ChannelInfo`. Channel type is determined by string comparison: `"voice"` -> `ChannelType.voice`, anything else -> `ChannelType.text`. Returns the map without updating state. This enables batched provider updates (caller can fetch channels and set them atomically with other provider writes).
 
 **`setChannels(channels, serverId:)`** — direct state setter for batched updates. Used by the server-switching code to avoid async gaps between provider writes.
@@ -704,7 +706,7 @@ Takes a map of `serverId -> List<channelId>` and a list of DM peer IDs. For each
 
 **`markDmSeen(peerId, latestMessageId)`**:
 - Same pattern: update `dmLastSeen`, clear `dmUnreadCounts`, persist.
-- `late: false` (a send, a live arrival at the bottom, the self-heal) moves the marker and leaves the count of late posts, which stand above the rows on screen (wiki `providers_chat`).
+- `late: false` (a send, an arrival or a sync at the bottom, the app or window coming back in front, the self-heal, a file that failed) moves the marker and leaves the count of late posts, which stand above the rows on screen (wiki `providers_chat`).
 - **A null `latestMessageId` is a NO-OP**, exactly as in `markChannelSeen`. That is why
   `openDmConversation`'s trailing `markDmSeen(peerId, null)` has never actually cleared anything, and why
   anything that only knows a PEER has to resolve a watermark first (below).

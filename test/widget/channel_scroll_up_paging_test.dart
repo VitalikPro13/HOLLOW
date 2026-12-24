@@ -361,6 +361,22 @@ void main() {
     test('no freeze stays none', () {
       expect(frozenLenAfter(base, base, null), isNull);
     });
+    test('only a new last row came in at the bottom', () {
+      bool cameIn(List<ChannelChatMessage> next) =>
+          endsInNewRow(base, next, (r) => r.messageId);
+      // As many rows as before, the oldest let go for the one that landed.
+      expect(cameIn([...base.skip(1), m(99)]), isTrue);
+      expect(cameIn([m(1), ...base]), isFalse);
+      expect(cameIn(base.sublist(0, 9)), isFalse, reason: 'the newest deleted');
+      expect(cameIn(const []), isFalse);
+      final notice = ChannelChatMessage(senderId: 'p', text: '!', isMe: true);
+      expect(cameIn([...base, notice]), isTrue);
+      expect(endsInNewRow([...base, notice], [m(1), ...base, notice],
+          (r) => r.messageId), isFalse);
+      final another = ChannelChatMessage(senderId: 'p', text: '!', isMe: true);
+      expect(endsInNewRow([...base, notice], [...base, notice, another],
+          (r) => r.messageId), isTrue);
+    });
   });
 
   for (final phone in [false, true]) {

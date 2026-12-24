@@ -269,10 +269,9 @@ class UnreadNotifier extends Notifier<UnreadState> {
   /// Recompute unread count for a single DM peer from DB.
   /// Called after DM sync completes.
   Future<void> recomputeDmUnread(String peerId) async {
-    final updatedCounts = Map<String, int>.from(state.dmUnreadCounts);
+    final lastSeen = state.dmLastSeen[peerId];
+    int count;
     try {
-      final lastSeen = state.dmLastSeen[peerId];
-      int count;
       if (lastSeen != null) {
         count = await storage_api.countUnreadDm(
           peerId: peerId,
@@ -281,13 +280,18 @@ class UnreadNotifier extends Notifier<UnreadState> {
       } else {
         count = await storage_api.countAllUnreadDm(peerId: peerId);
       }
-      count += _lateDms[peerId]?.length ?? 0;
-      if (count > 0) {
-        updatedCounts[peerId] = count;
-      } else {
-        updatedCounts.remove(peerId);
-      }
-    } catch (_) {}
+    } catch (_) {
+      return;
+    }
+    // Read during the count: whatever moved the marker set the badge as well.
+    if (state.dmLastSeen[peerId] != lastSeen) return;
+    count += _lateDms[peerId]?.length ?? 0;
+    final updatedCounts = Map<String, int>.from(state.dmUnreadCounts);
+    if (count > 0) {
+      updatedCounts[peerId] = count;
+    } else {
+      updatedCounts.remove(peerId);
+    }
     state = state.copyWith(dmUnreadCounts: updatedCounts);
   }
 

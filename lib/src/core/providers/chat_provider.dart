@@ -379,15 +379,17 @@ class ChatNotifier extends Notifier<Map<String, List<ChatMessage>>> {
           _unsentRows(peer,
               from: rows.length < _maxMessages || _olderDone.contains(peer)
                   ? null
-                  : rows.first.timestamp));
+                  : _oldestPost(rows)?.timestamp));
     }
     state = updated;
   }
 
-  /// Whether [m] is the card of a file of ours that has no post
-  /// ([notSentIdsProvider]).
+  /// Whether [m] is the card of a file of ours that has no post ([hasNoPost]).
   bool _isCardOnly(ChatMessage m) =>
-      ref.read(notSentIdsProvider).contains(m.messageId);
+      hasNoPost(ref.read(unsentFilesProvider), m.messageId, m.fileAttachment);
+
+  bool _isOnItsWay(ChatMessage m) =>
+      isOnItsWay(ref.read(unsentFilesProvider), m.messageId, m.fileAttachment);
 
   /// Whether [m] is a message sent or received, neither such a card nor a
   /// notice of ours.
@@ -399,14 +401,13 @@ class ChatNotifier extends Notifier<Map<String, List<ChatMessage>>> {
   /// alone an album's sent photo would pass the files still on their way.
   Map<String, ChatMessage> _cardsInPlace(
       List<ChatMessage> rows, Map<String, DateTime> times) {
-    final noPost = ref.read(notSentIdsProvider);
     final out = <String, ChatMessage>{};
     DateTime? above;
     for (final m in rows) {
       if (!m.isMe) continue;
       final id = m.messageId;
       var at = times[id] ?? m.timestamp;
-      if (id != null && noPost.contains(id)) {
+      if (id != null && _isCardOnly(m)) {
         if (above != null && at.isBefore(above)) at = above;
         out[id] = at == m.timestamp ? m : m.copyWith(timestamp: at);
       }
@@ -416,25 +417,26 @@ class ChatNotifier extends Notifier<Map<String, List<ChatMessage>>> {
   }
 
   /// The messages of [peerId] in memory that have a post, by id.
-  Map<String, ChatMessage> _postsInMemory(String peerId) {
-    final noPost = ref.read(notSentIdsProvider);
-    return {
-      for (final m in state[peerId] ?? const <ChatMessage>[])
-        if (!noPost.contains(m.messageId)) ?m.messageId: m,
-    };
-  }
+  Map<String, ChatMessage> _postsInMemory(String peerId) => {
+        for (final m in state[peerId] ?? const <ChatMessage>[])
+          if (!_isCardOnly(m)) ?m.messageId: m,
+      };
 
   /// The oldest message of [rows] by time that has a post. Not simply the first
   /// row: an arrival stands where it arrived.
   ChatMessage? _oldestPost(List<ChatMessage> rows) {
-    final noPost = ref.read(notSentIdsProvider);
     ChatMessage? oldest;
     for (final m in rows) {
-      if (m.messageId == null || noPost.contains(m.messageId)) continue;
-      if (oldest == null || m.timestamp.isBefore(oldest.timestamp)) oldest = m;
+      if (oldest != null && !m.timestamp.isBefore(oldest.timestamp)) continue;
+      if (m.messageId != null && !_isCardOnly(m)) oldest = m;
     }
     return oldest;
   }
+
+  /// The row of [rows] a page up is read from; null when they are all cards
+  /// without a post, and the page is then the newest one.
+  ChatMessage? _topOf(List<ChatMessage> rows) =>
+      _oldestPost(rows) ?? rows.where((m) => !_isCardOnly(m)).firstOrNull;
 
   /// Whether a message of [at] lies above the rows of [peerId] in memory, with
   /// others between them that only the database holds.
@@ -450,39 +452,53 @@ class ChatNotifier extends Notifier<Map<String, List<ChatMessage>>> {
   /// The newest message of [peerId] in memory that was sent, which is what a
   /// read marker may name.
   String? newestSentId(String peerId) =>
-      state[peerId]?.reversed.where(_isPost).firstOrNull?.messageId;
+      _newestSent(state[peerId] ?? const [])?.messageId;
+
+  ChatMessage? _newestSent(List<ChatMessage> rows) {
+    final notSent = ref.read(notSentIdsProvider);
+    return rows.reversed
+        .where((m) => m.messageId != null && !notSent.contains(m.messageId))
+        .firstOrNull;
+  }
 
   /// Load chat history from SQLCipher for a peer.
   /// False when the local read failed, so the pane can offer a retry.
   ///
   /// One read at a time, and once more for every call meanwhile: of two side by
-  /// side, what landed between them would be in neither.
-  Future<bool> loadHistory(String peerId) async {
+  /// side, what landed between them would be in neither. A call is answered by the
+  /// first read begun after it, not by the last one: in a burst of files that is
+  /// long after the rows are on screen.
+  Future<bool> loadHistory(String peerId) {
     _loadingOlder[peerId]?.stale = true;
+    final asked = Completer<bool>();
     final running = _loads[peerId];
     if (running != null) {
       running.stale = true;
-      return running.done.future;
+      running.asked.add(asked);
+    } else {
+      _runLoads(peerId, _loads[peerId] = _Load()..asked.add(asked));
     }
-    final load = _loads[peerId] = _Read();
-    var ok = false;
-    try {
-      do {
-        load.stale = false;
-        ok = await _readHistory(peerId);
-      } while (load.stale);
-    } finally {
-      _loads.remove(peerId);
-      load.done.complete(ok);
-    }
-    return ok;
+    return asked.future;
+  }
+
+  Future<void> _runLoads(String peerId, _Load load) async {
+    do {
+      load.stale = false;
+      final asked = load.asked;
+      load.asked = [];
+      final ok = await _readHistory(peerId);
+      for (final a in asked) {
+        a.complete(ok);
+      }
+    } while (load.stale);
+    _loads.remove(peerId);
   }
 
   /// THE rule of the rows in memory: no stored row lies between the oldest and the
   /// newest of them unseen, for scrolling up reads on from the oldest. Rows land
   /// anywhere (a long catch-up comes newest first), so each read takes the newest
   /// page and lets the rows above it go, or, for a reader among those, reads that
-  /// stretch again down to the oldest one held ([_reachesHeld]).
+  /// stretch again down to the oldest one held ([_reachesHeld]). Never throws.
   Future<bool> _readHistory(String peerId) async {
     try {
       final storageService = ref.read(storageServiceProvider);
@@ -532,8 +548,8 @@ class ChatNotifier extends Notifier<Map<String, List<ChatMessage>>> {
               !unsent.containsKey(m.messageId))
             if (!over.containsKey(m.messageId)) m else ?over[m.messageId],
       ];
-      // Before the rows are put in order: a send that is over has a post now, one
-      // Rust holds has none.
+      // Before the read marker moves: the post of a send that is over may be the
+      // newest one.
       over.keys.forEach(transfers.forgetSend);
       rows.length > _maxMessages ? _paged.add(peerId) : _paged.remove(peerId);
       bool stays(ChatMessage m) =>
@@ -552,16 +568,17 @@ class ChatNotifier extends Notifier<Map<String, List<ChatMessage>>> {
       final sent = _stableSortByTimestamp([
         ...rows,
         for (final m in carryOver)
-          if (!_isCardOnly(m) && stays(m)) m,
+          if (!_isOnItsWay(m) && stays(m)) m,
       ]);
       // Our unsent files older than every row in memory come with the page they
-      // belong to. A large send's card stands wherever its time puts it, and one
+      // belong to. A file still on its way stays wherever its time puts it: until
+      // its post is stored only memory, or Rust for a large one, knows it. A card
       // in memory stays the one it is.
       final merged = _joined(sent, [
         ..._unsentRows(peerId,
             from: full ? sent.firstOrNull?.timestamp : null),
         for (final m in carryOver)
-          if (_isCardOnly(m)) inPlace[m.messageId] ?? m,
+          if (_isOnItsWay(m)) inPlace[m.messageId] ?? m,
         for (final card in cards)
           if (!carryOver.any((m) => m.messageId == card.messageId)) card,
       ]);
@@ -578,7 +595,7 @@ class ChatNotifier extends Notifier<Map<String, List<ChatMessage>>> {
 
       // Self-heal the unread pill: if the newest message here is our own there is
       // nothing for US to read below it, so advance the seen-pointer to it.
-      final newest = merged.where(_isPost).lastOrNull;
+      final newest = _newestSent(merged);
       if (newest != null && newest.isMe) {
         ref
             .read(unreadProvider.notifier)
@@ -662,10 +679,15 @@ class ChatNotifier extends Notifier<Map<String, List<ChatMessage>>> {
     final file = await _fileOf(fileId);
     final rows = state[peerId];
     if (file == null || rows == null) return;
+    // With its file's own id a card counts as a post, which none may do from above
+    // the range: scrolling up reads this one in its place.
+    bool standsApart(ChatMessage m) =>
+        _isOnItsWay(m) && _isAbove(peerId, m.timestamp);
     state = {
       ...state,
       peerId: [
-        for (final m in rows) isIt(m) ? m.copyWith(fileAttachment: file) : m,
+        for (final m in rows)
+          isIt(m) && !standsApart(m) ? m.copyWith(fileAttachment: file) : m,
       ],
     };
   }
@@ -731,6 +753,9 @@ class ChatNotifier extends Notifier<Map<String, List<ChatMessage>>> {
   /// Rows kept once the reader is back within this many of the newest.
   static const softCap = 1000;
 
+  /// A time later than every row's.
+  static const _afterAll = 1 << 53;
+
   /// Conversations whose oldest row on this device is in memory.
   final _olderDone = <String>{};
   final _loadingOlder = <String, _Read>{};
@@ -744,7 +769,7 @@ class ChatNotifier extends Notifier<Map<String, List<ChatMessage>>> {
   final _toOldest = <String, bool>{};
 
   /// The [loadHistory] under way of a conversation.
-  final _loads = <String, _Read>{};
+  final _loads = <String, _Load>{};
 
   /// The open panes of a conversation: each says whether its reader is away from
   /// the newest message.
@@ -786,19 +811,18 @@ class ChatNotifier extends Notifier<Map<String, List<ChatMessage>>> {
       for (var attempt = 0; attempt < 5; attempt++) {
         final held = state[peerId] ?? const <ChatMessage>[];
         if (held.isEmpty) return 0;
-        final top = _oldestPost(held) ?? held.first;
+        final top = _topOf(held);
         read.stale = false;
         final stored = await ref.read(storageServiceProvider).loadMessagesBefore(
               peerId: peerId,
-              beforeTs: top.timestamp.millisecondsSinceEpoch,
-              beforeMid: top.messageId,
+              beforeTs: top?.timestamp.millisecondsSinceEpoch ?? _afterAll,
+              beforeMid: top?.messageId,
               limit: olderPage,
             );
         final page = await _toChatMessages(stored);
         final done = stored.length < olderPage;
         final now = state[peerId] ?? const <ChatMessage>[];
-        if (read.stale ||
-            (_oldestPost(now) ?? now.firstOrNull)?.messageId != top.messageId) {
+        if (read.stale || _topOf(now)?.messageId != top?.messageId) {
           continue;
         }
         return _putOnTop(peerId, now, page, top: top, done: done);
@@ -812,25 +836,30 @@ class ChatNotifier extends Notifier<Map<String, List<ChatMessage>>> {
     }
   }
 
-  /// Puts [page], read from [top] up, above the rows [now]; how many it added.
+  /// Puts [page], read from [top] up, above the rows [now]; how many it added. The
+  /// cards that stood above [top] take their place among them.
   int _putOnTop(String peerId, List<ChatMessage> now, List<ChatMessage> page,
-      {required ChatMessage top, required bool done}) {
-    final held = {
-      for (final m in now)
-        if (m.messageId != null) m.messageId!
-    };
+      {required ChatMessage? top, required bool done}) {
+    final held = _postsInMemory(peerId);
     final fresh = [
       for (final m in page)
-        if (m.messageId == null || !held.contains(m.messageId)) m
+        if (!held.containsKey(m.messageId)) m,
     ];
     if (done) _olderDone.add(peerId);
     _toOldest[peerId] = done;
-    final rows = _joined(
-        fresh,
-        _unsentRows(peerId,
-            from: done || page.isEmpty ? null : page.first.timestamp,
-            before: top.timestamp)
-          ..removeWhere((m) => held.contains(m.messageId)));
+    final landed = {for (final m in fresh) ?m.messageId};
+    final cards = [
+      for (final m in now)
+        if (_isCardOnly(m) &&
+            (top == null || m.timestamp.isBefore(top.timestamp)))
+          m,
+    ];
+    final rows = _joined(fresh, [
+      for (final m in _unsentRows(peerId,
+          from: done || page.isEmpty ? null : page.first.timestamp,
+          before: top?.timestamp))
+        if (!now.any((n) => n.messageId == m.messageId)) m,
+    ]);
     if (rows.isEmpty) return 0;
     _paged.add(peerId);
     state = {
@@ -838,8 +867,8 @@ class ChatNotifier extends Notifier<Map<String, List<ChatMessage>>> {
       peerId: _joined([
         ...rows,
         for (final m in now)
-          if (!_isCardOnly(m)) m,
-      ], now.where(_isCardOnly).toList()),
+          if (!cards.contains(m) && !landed.contains(m.messageId)) m,
+      ], cards),
     };
     return rows.length;
   }
@@ -1072,8 +1101,7 @@ class ChatNotifier extends Notifier<Map<String, List<ChatMessage>>> {
   /// previews). Skips peers already in memory.
   Future<void> loadLastMessagePreviews(List<String> peerIds) async {
     final storageService = ref.read(storageServiceProvider);
-    final updated = Map.of(state);
-    var changed = false;
+    final read = <String, List<ChatMessage>>{};
     for (final peerId in peerIds) {
       if (state.containsKey(peerId)) continue;
       try {
@@ -1083,7 +1111,7 @@ class ChatNotifier extends Notifier<Map<String, List<ChatMessage>>> {
         );
         if (stored.isNotEmpty) {
           final m = stored.first;
-          updated[peerId] = [
+          read[peerId] = [
             ChatMessage(
               text: m.text,
               isMe: m.isMine,
@@ -1091,11 +1119,11 @@ class ChatNotifier extends Notifier<Map<String, List<ChatMessage>>> {
               messageId: m.messageId,
             ),
           ];
-          changed = true;
         }
       } catch (_) {}
     }
-    if (changed) state = updated;
+    // What came into memory during the reads stays: a chat may have been opened.
+    if (read.isNotEmpty) state = {...read, ...state};
   }
 
   /// Clear cached messages for a peer (forces reload from DB on next view).
@@ -1141,28 +1169,20 @@ class ChatNotifier extends Notifier<Map<String, List<ChatMessage>>> {
   int _capOf(String peerId) =>
       _paged.contains(peerId) ? hardCap : _maxMessages;
 
-  /// [rows] without the [n] oldest by time. Not the first [n]: an arrival older
-  /// than its neighbours would outlive them, and scrolling up would go on from it
-  /// past every row let go.
-  static List<ChatMessage> _withoutOldest(List<ChatMessage> rows, int n) {
-    final byTime = [for (var i = 0; i < rows.length; i++) i]
-      ..sort((a, b) {
-        final c = rows[a].timestamp.compareTo(rows[b].timestamp);
-        return c != 0 ? c : a - b;
-      });
-    final gone = byTime.take(n).toSet();
-    return [
-      for (var i = 0; i < rows.length; i++)
-        if (!gone.contains(i)) rows[i],
-    ];
-  }
+  List<ChatMessage> _withoutOldest(List<ChatMessage> rows, int n) =>
+      withoutOldest(rows, n,
+          atOf: (m) => m.timestamp, keeps: _isOnItsWay);
 }
 
 /// One read of a conversation's rows under way; [stale] once a row may have landed
 /// after it began, so it reads again.
 class _Read {
   bool stale = false;
-  final done = Completer<bool>();
+}
+
+class _Load extends _Read {
+  /// The calls the next read answers.
+  var asked = <Completer<bool>>[];
 }
 
 /// Sort by timestamp with the ORIGINAL index as tie-break — a stable sort.

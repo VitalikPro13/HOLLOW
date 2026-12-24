@@ -421,11 +421,12 @@ final unsentFilesProvider =
     NotifierProvider<UnsentFilesNotifier, Map<String, UnsentFile>>(
         UnsentFilesNotifier.new);
 
-/// Every card of ours whose file has no post, by message id: the ones kept above,
+/// The ids no read marker, menu or chat list may use: our files that were not sent,
 /// and those [FileTransferNotifier] follows, which are the files waiting for their
-/// turn and the large sends through our storage node, on their way or not sent.
-/// No other device knows such an id. Whatever treats a card as no post (a menu, a
-/// read marker, a page read above it) asks here, never one of the two.
+/// turn and the large sends through our storage node, on their way or not sent. No
+/// other device knows such an id. An ordinary file the node has is not among them:
+/// it counts as sent until it is refused. Whether a row has a post is another
+/// question ([hasNoPost]).
 final notSentIdsProvider =
     NotifierProvider<NotSentIdsNotifier, Set<String>>(NotSentIdsNotifier.new);
 
@@ -441,6 +442,56 @@ class NotSentIdsNotifier extends Notifier<Set<String>> {
   @override
   bool updateShouldNotify(Set<String> previous, Set<String> next) =>
       !setEquals(previous, next);
+}
+
+/// Whether a row is the card of a file of ours still on its way: named by its
+/// message until the node has the file's own id, and not among the ones that were
+/// not sent ([unsent]). Only memory knows it. A large send through our storage node
+/// is one too, failed or not: Rust keeps its row, which only a reload reads.
+bool isOnItsWay(
+        Map<String, UnsentFile> unsent, String? messageId, FileAttachment? file) =>
+    messageId != null &&
+    file?.fileId == messageId &&
+    !unsent.containsKey(messageId);
+
+/// Whether a row is the card of a file of ours without a post: one that was not
+/// sent, or one on its way. No store holds it and its time may lie far from the
+/// rows around it, so no page is ever read from it and no range ends at it. THE
+/// question about a row; [notSentIdsProvider] answers what an id may be used for.
+bool hasNoPost(
+        Map<String, UnsentFile> unsent, String? messageId, FileAttachment? file) =>
+    unsent.containsKey(messageId) || isOnItsWay(unsent, messageId, file);
+
+/// [rows] without the [n] oldest by time, less those [keeps] names. Not the first
+/// [n]: an arrival older than its neighbours would outlive them, and scrolling up
+/// would go on from it past every row let go.
+List<T> withoutOldest<T>(List<T> rows, int n,
+    {required DateTime Function(T) atOf, required bool Function(T) keeps}) {
+  // An arrival at the cap lets one row go, which must not cost a sort.
+  if (n == 1) {
+    var oldest = -1;
+    DateTime? oldestAt;
+    for (var i = 0; i < rows.length; i++) {
+      final at = atOf(rows[i]);
+      if ((oldestAt == null || at.isBefore(oldestAt)) && !keeps(rows[i])) {
+        oldest = i;
+        oldestAt = at;
+      }
+    }
+    return oldest < 0 ? [...rows] : ([...rows]..removeAt(oldest));
+  }
+  final byTime = [
+    for (var i = 0; i < rows.length; i++)
+      if (!keeps(rows[i])) i,
+  ]..sort((a, b) {
+      final c = atOf(rows[a]).compareTo(atOf(rows[b]));
+      return c != 0 ? c : a - b;
+    });
+  final gone = byTime.take(n).toSet();
+  return [
+    for (var i = 0; i < rows.length; i++)
+      if (!gone.contains(i)) rows[i],
+  ];
 }
 
 /// Puts [unsent] rows among [rows] (oldest first) where their time belongs,

@@ -3,7 +3,6 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/providers/favourite_friends_provider.dart';
 import 'package:hollow/src/core/providers/friends_provider.dart';
-import 'package:hollow/src/core/providers/selected_peer_provider.dart';
 import 'package:hollow/src/core/providers/split_view_provider.dart';
 import 'package:hollow/src/ui/components/hollow_dialog.dart';
 import 'package:hollow/src/ui/components/hollow_toast.dart';
@@ -46,18 +45,13 @@ Future<bool> confirmRemoveFriend(
 }
 
 /// Removes a friend and closes whatever still shows them: the favourite, the
-/// open DM, the split pane. Throws when the removal fails, and then nothing
-/// else changes.
+/// open DM in either pane. Throws when the removal fails, and then nothing else
+/// changes.
 Future<void> removeFriendAndTidy(WidgetRef ref, String peerId) async {
   // Read up front: the awaited removal may unmount whoever owns [ref].
   final favourites = ref.read(favouriteFriendsProvider.notifier);
-  final selectedPeer = ref.read(selectedPeerProvider.notifier);
-  final wasSelected = ref.read(selectedPeerProvider) == peerId;
-  final splitView = ref.read(splitViewProvider.notifier);
-  final split = ref.read(splitViewProvider);
-  final shownInSplit = split.isSplit && split.rightPane?.peerId == peerId;
+  final panes = ref.read(splitViewProvider.notifier);
   await ref.read(friendsProvider.notifier).removeFriend(peerId);
   favourites.remove(peerId);
-  if (wasSelected) selectedPeer.state = null;
-  if (shownInSplit) splitView.closeSplit();
+  panes.leavePeer(peerId);
 }

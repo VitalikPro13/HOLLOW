@@ -32,6 +32,16 @@ int? frozenLenAfterBy<M>(
   return frozen.clamp(0, next.length);
 }
 
+/// Whether [next] ends in a row [prev] did not hold, so something came in at the bottom.
+/// Their lengths do not say: a reload lets older rows go for the ones that landed, and
+/// older rows are put on top.
+bool endsInNewRow<M>(List<M> prev, List<M> next, String? Function(M) idOf) {
+  if (next.isEmpty) return false;
+  final id = idOf(next.last);
+  return !prev.reversed
+      .any((m) => id == null ? identical(m, next.last) : idOf(m) == id);
+}
+
 /// Scroll-up paging of one channel pane, shared by the desktop pane and the phone
 /// route: near the top it reads older rows from this device, near the bottom of a
 /// window that let its newest rows go it reads newer ones, and once scrolling stops it

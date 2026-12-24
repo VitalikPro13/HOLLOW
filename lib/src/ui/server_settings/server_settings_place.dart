@@ -11,6 +11,7 @@ import 'package:hollow/src/theme/hollow_theme.dart';
 import 'package:hollow/src/theme/hollow_typography.dart';
 import 'package:hollow/src/ui/components/server_name_text.dart';
 import 'package:hollow/src/ui/components/hollow_button.dart';
+import 'package:hollow/src/ui/components/hollow_dialog.dart';
 import 'package:hollow/src/ui/components/hollow_empty_state.dart';
 import 'package:hollow/src/ui/components/hollow_toast.dart';
 import 'package:hollow/src/ui/components/server_avatar.dart';
@@ -189,16 +190,50 @@ class ServerSettingsUnsavedBar extends ConsumerWidget {
 }
 
 /// Saves the staged channel list and says how it went; a refused one stays staged.
-void saveChannelLayout(BuildContext context, WidgetRef ref, String serverId) {
+/// When the saved list changed since the draft began, asks first which one stays.
+Future<void> saveChannelLayout(
+    BuildContext context, WidgetRef ref, String serverId) async {
+  final draft = ref.read(channelLayoutDraftProvider(serverId).notifier);
   try {
-    ref.read(channelLayoutDraftProvider(serverId).notifier).save(
-        ref.read(channelListProvider), ref.read(channelLayoutProvider.notifier));
+    while (!draft.save(ref.read(channelListProvider),
+        ref.read(channelLayoutProvider.notifier))) {
+      final seen = ref.read(channelLayoutProvider);
+      final keepMine = await _askWhichChannelList(context);
+      if (keepMine == false) draft.discard();
+      if (keepMine != true || !context.mounted) return;
+      draft.keepOver(seen);
+    }
     HollowToast.show(context, 'Channel list saved',
         type: HollowToastType.success);
   } on FriendlyException catch (e) {
     HollowToast.show(context, e.message, type: HollowToastType.error);
   }
 }
+
+/// True for the person's own list, false for the saved one, null for neither yet.
+Future<bool?> _askWhichChannelList(BuildContext context) =>
+    showHollowDialog<bool>(
+      context: context,
+      builder: (context) => HollowDialog(
+        title: 'The channel list changed',
+        width: 420,
+        showClose: true,
+        content: const HollowDialogText(
+            'The saved list changed after you started editing. Keep your version '
+            'and it replaces that list for everyone, or use the saved list and '
+            'lose your edits.'),
+        actions: [
+          HollowButton.ghost(
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('Use the saved list'),
+          ),
+          HollowButton.filled(
+            onPressed: () => Navigator.of(context).pop(true),
+            child: const Text('Keep my version'),
+          ),
+        ],
+      ),
+    );
 
 /// Saves the draft and says how it went.
 Future<void> saveServerDraft(

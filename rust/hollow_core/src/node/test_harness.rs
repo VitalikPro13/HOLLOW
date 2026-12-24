@@ -27989,6 +27989,8 @@ fn harness_fixed_sleep_budget_does_not_grow() {
     // our sends gets no more, and one wait for an answer no event marks (2.0 s).
     // 2026-12-23 (the storage epic takes slow-album and vault-keep): 1_516_362 + 5_500.
     // 2026-12-24 (e16-late): the spawn stagger of the newest-first return test (1.2 s).
+    // 2026-12-24 (chat-hole): the newest-first return test added one spawn stagger (1.2 s).
+    // The two lines above are one test, which came by both ways and counts once.
     const BUDGET_MS: u64 = 1_523_062;
 
     let src = include_str!("test_harness.rs");
@@ -98295,13 +98297,15 @@ async fn e16late_a_node_silent_at_the_end_holds_the_send_whatever_its_last_statu
     super::large_send::set_status_client(None);
 }
 
-/// P1-2, the order a chat's rows in memory rely on (`ChatNotifier._readHistory`, Dart): a long
+// b-chat-hole
+
+/// The order a chat's rows in memory rely on (`ChatNotifier._readHistory`, Dart): a long
 /// return lands the newest rows far above the older ones, so a chat that joined the two at the
 /// first word of it would never look between them again. Every landing is told once its rows are
 /// stored, and the pages Dart reads down from the newest hold every row stored by then.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[allow(clippy::await_holding_lock)]
-async fn e16late_a_return_newest_first_tells_every_landing_and_a_range_read_misses_none() {
+async fn dmh_a_return_newest_first_tells_every_landing_and_a_range_read_misses_none() {
     let _g = test_guard();
     let tmp = crate::test_tmp::tempdir().expect("tmp");
     unsafe { std::env::set_var("HOLLOW_DATA_DIR", tmp.path()); }
@@ -98310,6 +98314,7 @@ async fn e16late_a_return_newest_first_tells_every_landing_and_a_range_read_miss
     const N: usize = 3_100;
     const OLD: usize = 100;
     let f = spawn_node_with_friends(&relay, DMH_F, DMH_F, &[&ids.m_master]).await;
+    // Spawn stagger against the symmetric KeyBundle glare (counted in BUDGET_MS).
     sleep_ms(1200).await;
     let mut n2 = spawn_node_full(&relay, DMH_M, DMH_D2, &[&ids.f_master], Some(&[DMH_D1, DMH_D2])).await;
     expect_dm_pair_ready(&relay, &f, &n2, 15).await;

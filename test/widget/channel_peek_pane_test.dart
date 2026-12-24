@@ -48,8 +48,12 @@ class _Db implements RustLibApi {
   final asks = <({int request, bool newer, (int, String)? from})>[];
   int closed = 0;
 
+  /// Asks for the page below the node's hole, one each time the top is reached.
+  int tops = 0;
+
   void fill(int n) {
-    for (var i = 0; i < n; i++) {
+    final from = rows.length;
+    for (var i = from; i < from + n; i++) {
       rows.add(storage_api.StoredChannelMessage(
         id: i,
         serverId: kServerId1,
@@ -64,7 +68,7 @@ class _Db implements RustLibApi {
   }
 
   @override
-  Future<void> crateApiNetworkRequestOlderChannelHistory({required String serverId, required String channelId}) async {}
+  Future<void> crateApiNetworkRequestOlderChannelHistory({required String serverId, required String channelId}) async => tops++;
 
   @override
   Future<void> crateApiNetworkPeekChannelHistory(
@@ -249,6 +253,7 @@ void main() {
     _db.asks.clear();
     _db.remote = 0;
     _db.closed = 0;
+    _db.tops = 0;
     _db.reason = 'window';
   });
 
@@ -296,6 +301,27 @@ void main() {
       expect(_peek(c)!.rows.length, greaterThan(rows), reason: 'no page landed');
       expect(tester.getRect(_row(id).first).top, before, reason: 'a peek page moved the row on screen');
     });
+
+    // The second is more than a window holds.
+    for (final n in [5, 2550]) {
+      testWidgets('$where: $n posts landing move nothing under a reader of peeked rows', (tester) async {
+        _db.fill(120);
+        _db.remote = 300;
+        final c = await _pump(tester, phone: phone);
+        await _up(tester, c, () => (_peek(c)?.rows.length ?? 0) >= 200);
+        await _rest(tester);
+        final id = _visibleRow(tester);
+        expect(id, startsWith('rid'), reason: 'premise');
+        final before = tester.getRect(_row(id).first).top;
+        final tops = _db.tops;
+        _db.fill(n);
+        await c.read(channelChatProvider.notifier).mergeFromDb(kServerId1, kChannelId1);
+        await _rest(tester);
+        expect(_row(id), findsWidgets);
+        expect(tester.getRect(_row(id).first).top, before);
+        expect(_db.tops, tops + 1, reason: 'a sync lets the node ask below its hole again');
+      });
+    }
 
     testWidgets('$where: a peeked row is read-only', (tester) async {
       _db.fill(60);
