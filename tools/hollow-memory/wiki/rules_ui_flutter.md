@@ -243,7 +243,9 @@ guard catches the breakage, this page says why. Mobile-only UI rules are in
   `feedback_listview_state_reuse_keys`.
 - Chat lists are `reverse: true` via the shared `reversedChatList()`: newest = index 0,
   bottom-pinned, instant post-frame `jumpTo(0,0)` ONLY, scrolled-up reading FREEZES the
-  display, `findChildIndexCallback` mandatory (CI-guarded). Extend the shared module,
+  display, `findChildIndexCallback` mandatory (CI-guarded) and it answers a row's OWN id
+  only: two live rows naming one index kill the list, in release too
+  (`ui_chat_pane_shared` "One live row per index"). Extend the shared module,
   never copy it. `feedback_reverse_chat_lists`.
 - A second section in a chat list (the channel peek, T5) composes through a PURE filter
   (`withPeekedRows` / `peekDisplayRows`), never `_displayMessages`' own side effects (its
