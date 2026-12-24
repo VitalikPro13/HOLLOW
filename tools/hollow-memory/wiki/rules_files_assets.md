@@ -132,6 +132,10 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
   rank Own = our own send, never. Pass `stream_to_peer` the asked file: an answer cut short
   (its channel died, its relay stream was displaced) must wait again, since its asker holds
   our header and asks nobody else. Wiki `security_write_gates` §117.
+- A held file header (`PendingFileStream`) carries `stopped` and `reasks`: every place that
+  registers one again keeps them from the header it replaces, else "Stop waiting" ends with
+  the next header and a file that never gets through is sent for ever. Only a person's ask
+  (`note_asked_by_hand`) clears them.
 - Storage Manager: caps ENFORCED via `enforce_storage_caps` on `FileCompleted`.
   `project_storage_manager`.
 - `get_missing_file_ids()` checks DISK, not just the DB: files can exist without

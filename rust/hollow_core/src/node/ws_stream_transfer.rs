@@ -1563,6 +1563,24 @@ mod tests {
         take_cut_answers(us);
     }
 
+    /// What must stay free beside a stream is judged without its own older one and without
+    /// the sends outside every cap.
+    #[test]
+    fn free_places_are_counted_among_the_others() {
+        let _g = crate::node::resolver::test_lock();
+        let us = "relay-free-us";
+        let running = |n: usize, rank: RelayRank, tag: &str| -> Vec<RelayStart> {
+            (0..n).map(|i| start_relay_stream(us, &format!("{tag}-{i}"), &format!("{tag}{i}"), rank, 1).unwrap()).collect()
+        };
+        let _ours = running(MAX_RELAY_STREAMS, RelayRank::Own, "own");
+        let _others = running(MAX_RELAY_STREAMS - 5, RelayRank::Member, "member");
+        assert!(relay_stream_fits(us, "asker", "id", 1, 4, 0), "our own sends take places");
+        assert!(!relay_stream_fits(us, "asker", "id", 1, 5, 0), "one place short");
+        let _older = start_relay_stream(us, "asker", "id", RelayRank::Member, 1).unwrap();
+        orphan_relay_streams_to(us, "asker");
+        assert!(relay_stream_fits(us, "asker", "id", 1, 4, 0), "it waits behind its own older stream");
+    }
+
     fn was_ended(start: &mut RelayStart) -> bool {
         !matches!(start.ended.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty))
     }

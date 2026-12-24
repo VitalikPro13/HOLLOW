@@ -3224,6 +3224,7 @@ async fn run_event_loop(
                         // but the rowless path below never reaches the table, so stamp here.
                         requested_file_receipts.insert(file_id.clone(), std::time::Instant::now());
                         declined_file_ids.lift(&file_id);
+                        file_handler::note_asked_by_hand(&mut pending_file_streams, &file_id);
                         file_handler::handle_request_file(
                             file_id, peer_id_str, chunks,
                             &ws_cmd_tx, &ws_room_peers,
@@ -3239,13 +3240,17 @@ async fn run_event_loop(
                     NodeCommand::CancelFileRequest { file_id } => {
                         // Stop waiting: the queued ask and its explicit-pull receipt go together, so an
                         // answer already on its way faces the size cap and the auto-download gate as
-                        // the unsolicited push it now is.
+                        // the unsolicited push it now is. One whose header came is not asked for again
+                        // when its stream dies.
                         hollow_log!("[HOLLOW-FILE] Cancelling the pending ask for {file_id}");
                         file_asks::cancel(
                             &mut pending_file_asks,
                             &mut requested_file_receipts,
                             &file_id,
                         );
+                        if let Some(p) = pending_file_streams.get_mut(&file_id) {
+                            p.stopped = true;
+                        }
                         vault_ops::stop_download(&mut vault_shard_asks, &mut pending_vault_downloads, &file_id, &db_path, &db_passphrase);
                     }
 
@@ -7710,8 +7715,8 @@ async fn run_event_loop(
                 for (sender, back) in judged {
                     file_senders_back.remove(&sender);
                     file_handler::reask_dead_file_streams(
-                        |s| s.sender == sender && s.last_frame_at < back, Some(&sender), &webrtc_peers,
-                        &mut pending_ws_transfers, &pending_file_streams,
+                        |s| s.sender == sender && s.last_frame_at < back, Some((&sender, back)), &webrtc_peers,
+                        &mut pending_ws_transfers, &mut pending_file_streams,
                         &ws_cmd_tx, &ws_room_peers, &server_states, &event_tx,
                         &mut pending_file_asks, &mut requested_file_receipts, &mut declined_file_ids,
                         &local_peer_str, &device_peer_id, &db_path, &db_passphrase,
@@ -7719,7 +7724,7 @@ async fn run_event_loop(
                 }
                 file_handler::reask_dead_file_streams(
                             |s| s.last_frame_at.elapsed() >= super::ws_stream_transfer::dead_file_stream_idle(), None, &webrtc_peers,
-                            &mut pending_ws_transfers, &pending_file_streams,
+                            &mut pending_ws_transfers, &mut pending_file_streams,
                             &ws_cmd_tx, &ws_room_peers, &server_states, &event_tx,
                             &mut pending_file_asks, &mut requested_file_receipts, &mut declined_file_ids,
                             &local_peer_str, &device_peer_id, &db_path, &db_passphrase,
@@ -11997,7 +12002,7 @@ async fn handle_incoming_request_inner(
                     };
                     // A channel push lands only in the channel on screen.
                     let auto_ok = explicitly_requested
-                        || pending_file_streams.contains_key(&fid)
+                        || file_handler::stream_let_in(pending_file_streams.get(&fid))
                         || if sid_str.is_empty() {
                             file_handler::auto_download_allows(size, &name, &ext, &auto_dl_key, voice)
                         } else {
@@ -12169,6 +12174,7 @@ async fn handle_incoming_request_inner(
                         let carried_retry = pending_file_streams.get(&fid)
                             .map(|p| p.retry_count)
                             .unwrap_or(0);
+                        let (stopped, reasks) = pending_file_streams.get(&fid).map_or((false, 0), |p| (p.stopped, p.reasks));
                         let pushed = file_handler::header_is_push(explicitly_requested, pending_file_streams.get(&fid));
                         // Only this header's own lift marks; a later header starts clean,
                         // which costs at most one re-request.
@@ -12192,6 +12198,9 @@ async fn handle_incoming_request_inner(
                             size,
                             pushed,
                             stale_push,
+                            stopped,
+                            reasks,
+                            since: std::time::Instant::now(),
                         });
                         hollow_log!("[HOLLOW-FILE] Registered pending stream for {fid} (streamed transfer)");
 

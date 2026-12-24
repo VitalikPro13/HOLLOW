@@ -523,6 +523,42 @@ fn ties_go_to_whoever_was_served_longest_ago() {
     assert_eq!(judge(&mut relay, &dan), FileAdmit::Start, "whoever was never served waits behind one who was");
 }
 
+/// A look at the queue counts what an identity has on its way as an ask is judged: its
+/// shards and our own sends fill no share of files, bytes on the relay weigh in its turn,
+/// and our own device has no share to fill.
+#[test]
+fn a_look_counts_what_is_on_its_way() {
+    let _g = crate::node::resolver::test_lock();
+    let (us, ours, bob, carol) = ("fs-look-us", "fs-look-us-2", "fs-look-bob", "fs-look-carol");
+    crate::node::resolver::update(ours, us);
+    let (peers, here) = (set(&[ours, bob, carol]), rooms(&[ours, bob, carol]));
+    let next = |waiting: &mut WaitingFileAsks, sends: &WebrtcSends| {
+        waiting.look_again = None;
+        waiting.next(us, &here, &peers, sends).map(|(m, _)| m)
+    };
+    let of = |to: &str, rank: RelayRank, kind: StreamKind| -> WebrtcSends {
+        (0..FILES_PER_ASKER).map(|i| (format!("s{i}"), send(to, 1, rank, kind.clone()))).collect()
+    };
+    for (to, sends, why) in [
+        (bob, of(bob, RelayRank::Member, StreamKind::Shard { shard_index: 0 }), "shards filled the share of files"),
+        (bob, of(bob, RelayRank::Own, StreamKind::File), "our own sends filled it"),
+        (ours, of(ours, RelayRank::Member, StreamKind::File), "our own device has a share"),
+    ] {
+        let mut waiting = WaitingFileAsks::default();
+        waiting.want(to, "f", 1, false);
+        assert_eq!(next(&mut waiting, &sends).as_deref(), Some(to), "{why}");
+    }
+
+    // Bob was served before and has nothing on its way, Carol never was and has a file.
+    let mut waiting = WaitingFileAsks::default();
+    waiting.note_served(bob.into());
+    waiting.want(carol, "f", 1, false);
+    waiting.want(bob, "f", 1, false);
+    let relayed = hold_relay_answer(us, carol, "id-c", "c", 1);
+    assert_eq!(next(&mut waiting, &WebrtcSends::new()).as_deref(), Some(bob), "a file on the relay weighs nothing");
+    drop(relayed);
+}
+
 /// The memory of who was served is bounded, and past the bound it only puts whoever was
 /// served longest ago where they stood already.
 #[test]
@@ -533,6 +569,8 @@ fn the_memory_of_turns_is_bounded() {
     }
     waiting.note_served("m6".into());
     assert_eq!(waiting.served.len(), TURNS_KEPT);
+    let newest = format!("m{}", TURNS_KEPT + 4);
+    assert!(waiting.served.contains_key(&newest) && !waiting.served.contains_key("m4"), "the newest turn was forgotten");
     assert!(waiting.standing("m4", 0) < waiting.standing("m5", 0), "SETUP the first five are forgotten");
     assert!(waiting.standing("m5", 0) < waiting.standing("m7", 0) && waiting.standing("m7", 0) < waiting.standing("m6", 0), "the order changed");
     assert!(waiting.standing("m6", 0) < waiting.standing("m4", 1), "a turn outweighs what is on its way");

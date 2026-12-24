@@ -27943,7 +27943,9 @@ fn harness_fixed_sleep_budget_does_not_grow() {
     // 2026-12-23 (vault-keep fix round): one absence proof that a member past its share of
     // our sends gets no more, and one wait for an answer no event marks (2.0 s).
     // 2026-12-24 (chat-hole): the newest-first return test added one spawn stagger (1.2 s).
-    const BUDGET_MS: u64 = 1_495_600;
+    // 2026-12-24: the asked-file tests added one settle, a cancel that tells nobody, and two
+    // absence proofs, a second copy of a file that must never leave (6.3 s).
+    const BUDGET_MS: u64 = 1_501_900;
 
     let src = include_str!("test_harness.rs");
     // Built from pieces so this scan does not count its own source text.
@@ -93976,4 +93978,195 @@ async fn fac_an_answer_cut_short_comes_again() {
     }
     assert_eq!(landed, [1, 1], "the file cut before its first byte, and the one cut half way");
     drop((o, m, relay, global_tmp));
+}
+
+// file-ask-cap-b
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum AskedCut {
+    HolderRestarts,
+    HolderRestartsBeforeBytes,
+    ChunksLost,
+    HolderFreshSession,
+}
+
+/// What becomes of the ask before its stream is lost.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum AskedMeanwhile {
+    Nothing,
+    Stopped,
+    ExpiredHere,
+}
+
+/// B asked A for a file and holds its header and part of its bytes; `meanwhile` happens, and
+/// the rest is lost on the way as `cut` says. Returns whether the file came by itself
+/// within `secs`, and how often A's stream of it began.
+async fn asked_file_cut(seeds: (u8, u8), cut: AskedCut, meanwhile: AskedMeanwhile, secs: u64) -> (bool, usize) {
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (mut a, mut b) = blip_pair(&relay, seeds.0, seeds.1).await;
+    if meanwhile == AskedMeanwhile::Stopped {
+        // What comes after "Stop waiting" is a push nobody asked for.
+        super::file_handler::set_auto_download_conf(169, std::collections::HashMap::from([(format!("dm:{}", a.master_id), false)]));
+    }
+    let files = fac_files(&a, &[&b], None, "asked-cut", 1, 4 * 1024 * 1024);
+    let stream = super::file_handler::file_stream_id(&files[0].0, &a.device_id, &b.device_id);
+    relay.hold_streams(&a.device_id, &b.device_id);
+    drain_events(&mut b);
+    fac_download(&b, &a, &files).await;
+    assert_eq!(fac_told(&mut b, 1).await, 1, "SETUP B is told its file is coming");
+    assert!(wait_until(20, async || relay.held_stream_count(&a.device_id, &b.device_id) > 4).await, "SETUP A streams it");
+    let before_bytes = cut == AskedCut::HolderRestartsBeforeBytes;
+    relay.release_streams_part(&a.device_id, &b.device_id, if before_bytes { 0 } else { 3 });
+    if !before_bytes {
+        assert!(wait_until(10, async || stream_bytes_received(&stream) > 0).await, "SETUP B holds part of it");
+    }
+    match meanwhile {
+        AskedMeanwhile::Nothing => {}
+        AskedMeanwhile::Stopped => {
+            b.cmd_tx.send(NodeCommand::CancelFileRequest { file_id: files[0].0.clone() }).await.unwrap();
+            // The cancel has no event (counted in BUDGET_MS).
+            sleep_ms(300).await;
+        }
+        AskedMeanwhile::ExpiredHere => {
+            let vault_dir = global_tmp.path().join("vault");
+            let vault = crate::vault::content_store::ContentStore::open(&b.db_path, &b.passphrase, &vault_dir).expect("open B's vault store");
+            assert!(vault.mark_file_expired(&files[0].0, 1).unwrap(), "SETUP B's row expires");
+        }
+    }
+    super::ws_stream_transfer::DEAD_FILE_STREAM_IDLE_MS.store(2_000, std::sync::atomic::Ordering::Relaxed);
+    match cut {
+        AskedCut::HolderRestarts | AskedCut::HolderRestartsBeforeBytes => {
+            relay.drop_socket_silently(&a.device_id);
+            a = restart_node(&relay, a, seeds.0, seeds.0).await;
+        }
+        AskedCut::HolderFreshSession => {
+            relay.set_online(&a.device_id, false);
+            assert!(wait_until(10, async || !b.sees_peer(&a.device_id).await).await, "SETUP B never saw A go");
+            relay.set_online(&a.device_id, true);
+        }
+        AskedCut::ChunksLost => {}
+    }
+    let landed = fac_landed(&mut b, &files, secs).await == 1;
+    if landed {
+        // That no second copy follows is an absence (counted in BUDGET_MS).
+        sleep_ms(3_000).await;
+    }
+    super::ws_stream_transfer::DEAD_FILE_STREAM_IDLE_MS.store(150_000, std::sync::atomic::Ordering::Relaxed);
+    super::file_handler::set_auto_download_conf(169, std::collections::HashMap::new());
+    let begun = relay.stream_opens(&a.device_id, &b.device_id).iter().filter(|id| **id == stream).count();
+    drop((a, b, relay, global_tmp));
+    (landed, begun)
+}
+
+/// A file somebody asked for comes back by itself, once, however its stream was lost: its
+/// holder restarted half way or before the first byte, chunks went missing on the way, or
+/// the holder's relay session was replaced by a fresh one.
+macro_rules! an_asked_file_comes_back {
+    ($name:ident, $seeds:expr, $cut:expr) => {
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+        async fn $name() {
+            let _g = test_guard();
+            assert_eq!(asked_file_cut($seeds, $cut, AskedMeanwhile::Nothing, 30).await, (true, 2), "it came by itself, its stream began");
+        }
+    };
+}
+an_asked_file_comes_back!(asked_file_comes_back_when_its_holder_restarts_half_way, (219, 220), AskedCut::HolderRestarts);
+an_asked_file_comes_back!(asked_file_comes_back_when_its_holder_restarts_before_bytes, (219, 220), AskedCut::HolderRestartsBeforeBytes);
+an_asked_file_comes_back!(asked_file_comes_back_when_chunks_are_lost, (219, 220), AskedCut::ChunksLost);
+an_asked_file_comes_back!(asked_file_comes_back_when_its_holder_has_a_fresh_session, (219, 220), AskedCut::HolderFreshSession);
+
+/// "Stop waiting" holds for an asked file that was already coming: it is not asked for
+/// again when its stream dies, and what its holder sends anew is judged as a push.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a_stopped_file_never_comes_back() {
+    let _g = test_guard();
+    for cut in [AskedCut::HolderRestarts, AskedCut::ChunksLost, AskedCut::HolderFreshSession] {
+        let (landed, begun) = asked_file_cut((219, 220), cut, AskedMeanwhile::Stopped, 8).await;
+        assert!(!landed, "{cut:?}: a file B stopped waiting for came");
+        // A holder whose own session was replaced sends again of its own accord.
+        assert!(begun == 1 || cut == AskedCut::HolderFreshSession, "{cut:?}: B asked again for a file it stopped waiting for");
+    }
+}
+
+/// A file that expired here while it was coming is not asked for again when its stream dies.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn an_asked_file_that_expired_here_is_not_asked_for_again() {
+    let _g = test_guard();
+    let end = asked_file_cut((219, 220), AskedCut::ChunksLost, AskedMeanwhile::ExpiredHere, 8).await;
+    assert_eq!(end, (false, 1), "it came all the same, its stream began");
+}
+
+/// A path that loses every stream part way does not have a file sent for ever: it is asked
+/// for again a few times, and once more when the person presses Download.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn an_asked_file_that_never_gets_through_is_asked_for_a_few_times() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (a, mut b) = blip_pair(&relay, 221, 222).await;
+    let files = fac_files(&a, &[&b], None, "asked-lossy", 1, 2 * 1024 * 1024);
+    super::ws_stream_transfer::DEAD_FILE_STREAM_IDLE_MS.store(1_000, std::sync::atomic::Ordering::Relaxed);
+    let begun = || relay.stream_opens(&a.device_id, &b.device_id).len();
+    let lose_each = async |most: usize| {
+        relay.hold_streams(&a.device_id, &b.device_id);
+        fac_download(&b, &a, &files).await;
+        for _ in 0..most {
+            // Quiet for longer than a dead stream is noticed: nobody asks any more.
+            if !wait_until(8, async || relay.held_stream_count(&a.device_id, &b.device_id) > 4).await {
+                return;
+            }
+            relay.release_streams_part(&a.device_id, &b.device_id, 2);
+            relay.hold_streams(&a.device_id, &b.device_id);
+        }
+    };
+    lose_each(12).await;
+    let first = begun();
+    lose_each(1).await;
+    relay.release_streams(&a.device_id, &b.device_id, true);
+    let landed = fac_landed(&mut b, &files, 20).await;
+    super::ws_stream_transfer::DEAD_FILE_STREAM_IDLE_MS.store(150_000, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(first, 1 + super::file_handler::FILE_STREAM_REASKS as usize, "streams of one press");
+    assert_eq!(landed, 1, "a press after that brought nothing");
+    drop((a, b, relay, global_tmp));
+}
+
+/// The holder of an album comes back on a fresh relay session while part of it streams and
+/// part still waits there: every file comes, and the holder's own return of what was cut and
+/// the asker's new ask together send none more than once again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn an_asked_album_comes_once_more_after_its_holder_returns() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (a, mut b) = blip_pair(&relay, 223, 224).await;
+    let files = fac_files(&a, &[&b], None, "asked-album", 12, 1024 * 1024);
+    super::ws_stream_transfer::pause_relay_streams_after(&a.device_id, 2);
+    drain_events(&mut b);
+    fac_download(&b, &a, &files).await;
+    assert_eq!(fac_told(&mut b, 8).await, 8, "SETUP eight are coming, the rest wait");
+    relay.set_online(&a.device_id, false);
+    assert!(wait_until(10, async || !b.sees_peer(&a.device_id).await).await, "SETUP B never saw A go");
+    super::ws_stream_transfer::DEAD_FILE_STREAM_IDLE_MS.store(2_000, std::sync::atomic::Ordering::Relaxed);
+    relay.set_online(&a.device_id, true);
+    super::ws_stream_transfer::pause_relay_streams(&a.device_id, false);
+    let landed = fac_landed(&mut b, &files, 40).await;
+    // That no second copy follows is an absence (counted in BUDGET_MS).
+    sleep_ms(3_000).await;
+    super::ws_stream_transfer::DEAD_FILE_STREAM_IDLE_MS.store(150_000, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(landed, 12, "files of the album that came");
+    let opens = relay.stream_opens(&a.device_id, &b.device_id);
+    for (fid, _) in &files {
+        let stream = super::file_handler::file_stream_id(fid, &a.device_id, &b.device_id);
+        let begun = opens.iter().filter(|id| **id == stream).count();
+        assert!((1..=2).contains(&begun), "one file was sent {begun} times");
+    }
+    drop((a, b, relay, global_tmp));
 }

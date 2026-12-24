@@ -5244,6 +5244,13 @@ pub(crate) struct PendingFileStream {
     /// those bytes were still arriving: they fail this header's key and are deleted with
     /// no re-request. Any other bytes failing it keep the safety re-request.
     pub stale_push: Option<std::path::PathBuf>,
+    /// The person stopped waiting for it: we ask for it no more, and a header that comes all
+    /// the same is a push for the auto-download gate. Asking for the file again ends this.
+    pub stopped: bool,
+    /// How often its cut stream was asked for again since somebody last asked for the file.
+    pub reasks: u8,
+    /// When this header came, or its file was last asked for again.
+    pub since: std::time::Instant,
 }
 
 /// A completed file stream whose FileHeader has not landed yet, held under its stream id.
