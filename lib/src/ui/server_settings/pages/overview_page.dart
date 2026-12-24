@@ -458,7 +458,7 @@ class _IconThumb extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final hollow = HollowTheme.of(context);
     final name = ref.watch(serverListProvider)[serverId]?.name ?? '';
-    final radius = BorderRadius.circular(hollow.radiusMd);
+    final radius = BorderRadius.circular(hollow.avatarRadius(_kThumb));
     final Widget tile = staged != null
         ? ClipRRect(
             borderRadius: radius,
@@ -548,7 +548,7 @@ class _InvitePreview extends ConsumerWidget {
     final members = ref.watch(serverMembersProvider(serverId)).valueOrNull?.length ??
         ref.watch(serverListProvider)[serverId]?.memberCount ??
         0;
-    final radius = BorderRadius.circular(hollow.radiusMd);
+    final radius = BorderRadius.circular(hollow.avatarRadius(_icon));
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -590,8 +590,9 @@ class _InvitePreview extends ConsumerWidget {
                         children: [
                           DecoratedBox(
                             decoration: BoxDecoration(
-                              borderRadius:
-                                  BorderRadius.circular(hollow.radiusLg),
+                              borderRadius: BorderRadius.circular(
+                                  hollow.avatarRadius(_icon,
+                                      ring: HollowSpacing.xs)),
                               border: Border.all(
                                   color: hollow.elevated,
                                   width: HollowSpacing.xs),

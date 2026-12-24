@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/friendly_error.dart';
@@ -347,6 +349,8 @@ class PinnedMessageRow extends ConsumerStatefulWidget {
 }
 
 class _PinnedMessageRowState extends ConsumerState<PinnedMessageRow> {
+  static const _imageHeight = 80.0;
+
   bool _hovered = false;
   bool _focused = false;
 
@@ -367,6 +371,10 @@ class _PinnedMessageRowState extends ConsumerState<PinnedMessageRow> {
     final image = attachment != null && attachment.isImage
         ? attachment.diskPath
         : null;
+    // The width follows the picture. One of unknown size may be a sliver.
+    final (w, h) = (attachment?.width ?? 0, attachment?.height ?? 0);
+    final shortest =
+        w > 0 && h > 0 ? math.min(_imageHeight, _imageHeight * w / h) : 0.0;
     final inset = HollowListRow.insetOf(touch: touch);
 
     final content = Column(
@@ -396,8 +404,9 @@ class _PinnedMessageRowState extends ConsumerState<PinnedMessageRow> {
         const SizedBox(height: HollowSpacing.xxs),
         if (image != null)
           ClipRRect(
-            borderRadius: BorderRadius.circular(hollow.radiusMd),
-            child: gifAwareImage(image, height: 80),
+            borderRadius: BorderRadius.circular(
+                hollow.pictureRadius(hollow.radiusMd, shortest: shortest)),
+            child: gifAwareImage(image, height: _imageHeight),
           )
         else
           Text(

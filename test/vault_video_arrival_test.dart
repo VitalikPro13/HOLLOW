@@ -92,7 +92,7 @@ void main() {
     ));
     final c = ProviderScope.containerOf(
         tester.element(find.byType(VideoMessageBubble).first));
-    c.read(selectedServerProvider.notifier).state = 'srv';
+    c.read(selectedServerProvider.notifier).state = 'elsewhere';
     await tester.pump(const Duration(seconds: 1));
     return c;
   }
@@ -121,7 +121,7 @@ void main() {
   testWidgets('a video starts when it lands, also after a clip that ended long ago',
       (tester) async {
     final c = await pump(tester,
-        Center(child: VideoMessageBubble(attachment: _video('slow'), senderId: 'ann')));
+        Center(child: VideoMessageBubble(attachment: _video('slow'), senderId: 'ann', serverId: 'srv')));
     // The audio slot is never given back.
     c.read(currentlyPlayingAudioProvider.notifier).state = 'a-clip-that-ended';
     await press(tester, c, 'slow');
@@ -136,8 +136,8 @@ void main() {
     final c = await pump(
         tester,
         Column(children: [
-          VideoMessageBubble(attachment: _video('slow'), senderId: 'ann'),
-          VideoMessageBubble(attachment: _video('next'), senderId: 'ann'),
+          VideoMessageBubble(attachment: _video('slow'), senderId: 'ann', serverId: 'srv'),
+          VideoMessageBubble(attachment: _video('next'), senderId: 'ann', serverId: 'srv'),
         ]));
     await press(tester, c, 'slow');
     await press(tester, c, 'next', at: find.byType(VideoMessageBubble).last);
@@ -158,7 +158,7 @@ void main() {
 
   testWidgets('a voice note started meanwhile is not played over', (tester) async {
     final c = await pump(tester,
-        Center(child: VideoMessageBubble(attachment: _video('slow'), senderId: 'ann')));
+        Center(child: VideoMessageBubble(attachment: _video('slow'), senderId: 'ann', serverId: 'srv')));
     await press(tester, c, 'slow');
     // As the audio bubble takes the slot.
     c.read(currentlyPlayingAudioProvider.notifier).state = 'voice';
@@ -179,7 +179,7 @@ void main() {
     final c = await pump(
         tester,
         ListView(controller: scroll, children: [
-          VideoMessageBubble(attachment: _video('slow'), senderId: 'ann'),
+          VideoMessageBubble(attachment: _video('slow'), senderId: 'ann', serverId: 'srv'),
           const SizedBox(height: 3000),
         ]));
     // What shows is reported half a second after the frame that moved it.
@@ -208,7 +208,7 @@ void main() {
 
   testWidgets('what happens while the player opens counts too', (tester) async {
     final c = await pump(tester,
-        Center(child: VideoMessageBubble(attachment: _video('slow'), senderId: 'ann')));
+        Center(child: VideoMessageBubble(attachment: _video('slow'), senderId: 'ann', serverId: 'srv')));
     await press(tester, c, 'slow');
     opening = Completer<void>();
     await land(tester, c, 'slow');
@@ -223,7 +223,7 @@ void main() {
 
   testWidgets('a double click on Stop stops', (tester) async {
     final c = await pump(tester,
-        Center(child: VideoMessageBubble(attachment: _video('slow'), senderId: 'ann')));
+        Center(child: VideoMessageBubble(attachment: _video('slow'), senderId: 'ann', serverId: 'srv')));
     await press(tester, c, 'slow');
     final at = tester.getCenter(find.text('Stop'));
     await tester.tapAt(at);
@@ -242,7 +242,7 @@ void main() {
   testWidgets('progress on its way when Stop is pressed brings nothing back',
       (tester) async {
     final c = await pump(tester,
-        Center(child: VideoMessageBubble(attachment: _video('slow'), senderId: 'ann')));
+        Center(child: VideoMessageBubble(attachment: _video('slow'), senderId: 'ann', serverId: 'srv')));
     final vault = c.read(vaultStatusProvider.notifier);
     await press(tester, c, 'slow');
     await tester.tap(find.text('Stop'));
@@ -261,7 +261,7 @@ void main() {
   testWidgets('controls over a video read under the pointer on a light theme',
       (tester) async {
     final c = await pump(tester,
-        Center(child: VideoMessageBubble(attachment: _video('slow'), senderId: 'ann')),
+        Center(child: VideoMessageBubble(attachment: _video('slow'), senderId: 'ann', serverId: 'srv')),
         light: true);
     final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
     await mouse.addPointer(location: Offset.zero);

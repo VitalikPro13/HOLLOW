@@ -6,6 +6,7 @@ import 'package:lucide_icons_flutter/lucide_icons.dart';
 
 import '../../core/message_tokens.dart';
 import '../../core/providers/emote_provider.dart';
+import '../../theme/hollow_spacing.dart';
 import '../../theme/hollow_theme.dart';
 
 /// The token grammar moved to core so non-UI previews can read it; re-exported
@@ -129,7 +130,7 @@ typedef ChatAsset = ({String kind, String hash, int w, int h});
 BorderRadius stickerRunRadius({
   required bool tileTop,
   required bool tileBottom,
-  double radius = 8,
+  double radius = HollowRadius.md,
 }) {
   Radius r(bool on) => Radius.circular(on ? radius : 0);
   return BorderRadius.only(
@@ -169,8 +170,16 @@ class ChatAssetBlock extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final hollow = HollowTheme.of(context);
     final box = assetChatBox(asset.kind, asset.w, asset.h);
-    final radius = stickerRunRadius(tileTop: tileTop, tileBottom: tileBottom);
+    // A GIF is a picture in chat; a sticker keeps its own look.
+    final radius = stickerRunRadius(
+      tileTop: tileTop,
+      tileBottom: tileBottom,
+      radius: asset.kind == 'g'
+          ? hollow.pictureRadius(hollow.radiusMd, shortest: box.shortestSide)
+          : hollow.radiusMd,
+    );
 
     Widget image(double height) => ChatAssetImage(
           kind: asset.kind,

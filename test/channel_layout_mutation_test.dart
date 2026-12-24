@@ -217,6 +217,27 @@ void main() {
       });
     }
 
+    test('and it says whether trying again can help', () {
+      Matcher says(String text) => throwsA(
+          isA<FriendlyException>().having((e) => e.message, 'message', text));
+      final c = container();
+      final notifier = c.read(channelLayoutProvider.notifier);
+      final list = c.read(channelListProvider.notifier);
+      // On its way: the read failed or has not ended.
+      list.clear();
+      list.loadForServer('srv');
+      expect(() => notifier.mutate('srv', (l) => l), says(kChannelsNotLoaded));
+      // Another server was opened under the dialog, or a direct message.
+      list.setChannels(channels(), serverId: 'other');
+      expect(() => notifier.mutate('srv', (l) => l), says(kChannelListGone));
+      list.setChannels(channels(), serverId: 'srv');
+      notifier.setLayout(town, serverId: 'other');
+      expect(() => notifier.mutate('srv', (l) => l), says(kChannelListGone));
+      notifier.clear();
+      list.clear();
+      expect(() => notifier.mutate('srv', (l) => l), says(kChannelListGone));
+    });
+
     test('a layout that could not be read is not an empty one', () async {
       final c = container();
       final notifier = c.read(channelLayoutProvider.notifier);

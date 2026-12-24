@@ -58,10 +58,10 @@ Widget _cardContainer({
     constraints: const BoxConstraints(maxWidth: 400),
     child: HollowPressable(
       onTap: onTap,
-      borderRadius: BorderRadius.circular(hollow.radiusLg),
+      borderRadius: BorderRadius.circular(hollow.pictureRadius(hollow.radiusLg)),
       padding: EdgeInsets.zero,
       child: ClipRRect(
-        borderRadius: BorderRadius.circular(hollow.radiusLg),
+        borderRadius: BorderRadius.circular(hollow.pictureRadius(hollow.radiusLg)),
         child: Container(
           color: hollow.elevated,
           padding: const EdgeInsets.all(HollowSpacing.md),

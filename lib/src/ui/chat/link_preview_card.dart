@@ -183,10 +183,10 @@ class _LinkPreviewCardState extends ConsumerState<LinkPreviewCard> {
         onTap: _videoState == _CardVideoState.poster && _canOpen
             ? _handleTap
             : null,
-        borderRadius: BorderRadius.circular(hollow.radiusLg),
+        borderRadius: BorderRadius.circular(hollow.pictureRadius(hollow.radiusLg)),
         padding: EdgeInsets.zero,
         child: ClipRRect(
-          borderRadius: BorderRadius.circular(hollow.radiusLg),
+          borderRadius: BorderRadius.circular(hollow.pictureRadius(hollow.radiusLg)),
           child: ColoredBox(
             color: hollow.elevated,
             child: _isLarge ? _buildLarge(hollow) : _buildCompact(hollow),
@@ -345,7 +345,8 @@ class _LinkPreviewCardState extends ConsumerState<LinkPreviewCard> {
           ),
           child: Center(
             child: ClipRRect(
-              borderRadius: BorderRadius.circular(hollow.radiusMd),
+              borderRadius: BorderRadius.circular(
+                  hollow.pictureInnerRadius(hollow.radiusMd)),
               child: SizedBox(width: width, child: media),
             ),
           ),
@@ -474,7 +475,8 @@ class _LinkPreviewCardState extends ConsumerState<LinkPreviewCard> {
     final bytes = _thumbBytes();
     if (bytes == null) return const SizedBox.shrink();
     return ClipRRect(
-      borderRadius: BorderRadius.circular(hollow.radiusMd),
+      borderRadius:
+          BorderRadius.circular(hollow.pictureInnerRadius(hollow.radiusMd)),
       child: Image.memory(
         bytes,
         width: 80,

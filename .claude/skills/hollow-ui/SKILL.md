@@ -138,8 +138,14 @@ smaller stop.
 - xs: badges, chips, keycaps. md:
   buttons, inputs, menus, popovers, tooltips, hoverable rows. lg: cards,
   dialogs, panels. xl: sheets and mobile dialogs.
-- `pill` is for avatars, status dots and the unread jump pill. **A primary
-  button is never a pill.**
+- `pill` is for status dots and the unread jump pill. **A primary button is
+  never a pill.**
+- **Avatars, server tiles and chat pictures or cards take the shape the person
+  picked** (#186): `hollow.avatarRadius(size)` (a ring around one:
+  `ring: width`, a dot on its corner: `avatarDotInset(size)`, a glyph standing
+  in for a face: `avatarDisc(size, colour)`), `hollow.pictureRadius(soft)` and
+  `pictureInnerRadius(soft)` for a picture inside a card. Never a raw stop
+  there (guarded), and judge them on Square and Circle too.
 - Read radii from the theme (`hollow.radiusMd`). Do not add new `HollowRadius.*`
   uses in `lib/src/ui`.
 

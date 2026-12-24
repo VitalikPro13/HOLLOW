@@ -60,7 +60,7 @@ class HollowAvatar extends ConsumerWidget {
       height: size,
       decoration: BoxDecoration(
         color: colorFromId(peerId),
-        borderRadius: BorderRadius.circular(hollow.radiusMd),
+        borderRadius: BorderRadius.circular(hollow.avatarRadius(size)),
       ),
       alignment: Alignment.center,
       child: Text(
@@ -141,7 +141,7 @@ class HollowAvatar extends ConsumerWidget {
       }
 
       visual = ClipRRect(
-        borderRadius: BorderRadius.circular(hollow.radiusMd),
+        borderRadius: BorderRadius.circular(hollow.avatarRadius(size)),
         child: image,
       );
     } else {
@@ -158,7 +158,7 @@ class HollowAvatar extends ConsumerWidget {
         visual = AvatarFrame(
           id: id,
           size: size,
-          radius: hollow.radiusMd,
+          radius: hollow.avatarRadius(size),
           peerHint: peerId,
           animate: animate,
           child: visual,

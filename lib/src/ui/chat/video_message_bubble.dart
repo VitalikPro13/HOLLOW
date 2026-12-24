@@ -15,7 +15,6 @@ import 'package:hollow/src/core/models/file_attachment.dart';
 import 'package:hollow/src/core/providers/audio_playback_provider.dart';
 import 'package:hollow/src/core/providers/file_transfer_provider.dart';
 import 'package:hollow/src/core/services/at_rest.dart';
-import 'package:hollow/src/core/providers/server_provider.dart';
 import 'package:hollow/src/core/providers/vault_status_provider.dart';
 import 'package:hollow/src/core/providers/video_playback_provider.dart';
 import 'package:hollow/src/core/services/video_thumbnail_service.dart';
@@ -69,6 +68,13 @@ class VideoMessageBubble extends ConsumerStatefulWidget {
   /// which owns playback, instead of playing inline in a tile.
   final Size? tileSize;
 
+  /// The message's own server, whose vault holds the video; null for a direct
+  /// message. Never the selected one: a split shows two.
+  final String? serverId;
+
+  /// The tile's corners inside its album.
+  final BorderRadius? tileCorners;
+
   const VideoMessageBubble({
     super.key,
     required this.attachment,
@@ -79,6 +85,8 @@ class VideoMessageBubble extends ConsumerStatefulWidget {
     this.timestampMs,
     this.isMine = false,
     this.tileSize,
+    this.serverId,
+    this.tileCorners,
   });
 
   @override
@@ -344,7 +352,7 @@ class _VideoMessageBubbleState extends ConsumerState<VideoMessageBubble> {
   /// did not come, with [_failure] saying why.
   Future<String?> _resolveVaultVideoPath(
       network_api.VideoThumbRef vthumb, int fetch) async {
-    final serverId = ref.read(selectedServerProvider);
+    final serverId = widget.serverId;
     if (serverId == null) return null;
     final container = ProviderScope.containerOf(context, listen: false);
     String? error;
@@ -371,7 +379,7 @@ class _VideoMessageBubbleState extends ConsumerState<VideoMessageBubble> {
   /// for the video.
   void _stopFetching() {
     _fetch++;
-    final serverId = ref.read(selectedServerProvider);
+    final serverId = widget.serverId;
     if (serverId != null) {
       ref
           .read(vaultStatusProvider.notifier)
@@ -503,7 +511,7 @@ class _VideoMessageBubbleState extends ConsumerState<VideoMessageBubble> {
       onVisibilityChanged: _onVisibilityChanged,
       child: RepaintBoundary(
         child: ClipRRect(
-          borderRadius: BorderRadius.circular(hollow.radiusMd),
+          borderRadius: _corners(hollow),
           child: SizedBox(
             width: size.width,
             height: size.height,
@@ -517,6 +525,11 @@ class _VideoMessageBubbleState extends ConsumerState<VideoMessageBubble> {
       ),
     );
   }
+
+  BorderRadius _corners(HollowTheme hollow) =>
+      widget.tileCorners ??
+      BorderRadius.circular(hollow.pictureRadius(hollow.radiusMd,
+          shortest: _resolveDisplaySize().shortestSide));
 
   /// The bubble's display dimensions, from the FileHeader's pixel dimensions so
   /// image and video bubbles share one source of truth.
@@ -620,7 +633,7 @@ class _VideoMessageBubbleState extends ConsumerState<VideoMessageBubble> {
     return HollowFocusRing(
       enabled: tapAction != null,
       onActivate: tapAction,
-      borderRadius: BorderRadius.circular(hollow.radiusMd),
+      borderRadius: _corners(hollow),
       child: MouseRegion(
       cursor: tapAction != null ? SystemMouseCursors.click : MouseCursor.defer,
       child: GestureDetector(
@@ -776,7 +789,7 @@ class _VideoMessageBubbleState extends ConsumerState<VideoMessageBubble> {
   Widget _buildPreparing() {
     final thumbPath = _resolveThumbnailImagePath();
     final vthumb = _vthumb;
-    final serverId = ref.watch(selectedServerProvider);
+    final serverId = widget.serverId;
     // Null while nobody is asked for a piece: the video is here or opening.
     final percent = ref.watch(vaultStatusProvider.select((all) {
       final status = all[serverId]?.activeDownloads[vthumb?.cid];

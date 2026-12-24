@@ -65,8 +65,9 @@ class CallPersonTile extends ConsumerWidget {
     final link = linkSource == null ? null : ref.watch(linkSource);
     final weak = link != null && link.health != LinkHealth.healthy;
 
-    final radius =
-        size == CallTileSize.compact ? hollow.radiusMd : hollow.radiusLg;
+    final radius = size == CallTileSize.compact
+        ? hollow.avatarRadius(CallMetrics.compactAvatar)
+        : hollow.radiusLg;
     final face = switch (size) {
       CallTileSize.compact => _compact(hollow),
       _ => _framed(context, hollow, weak ? link : null, radius, nameField),

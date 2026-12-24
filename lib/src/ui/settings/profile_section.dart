@@ -85,8 +85,9 @@ class ProfilePreviewCard extends ConsumerWidget {
                         children: [
                           DecoratedBox(
                             decoration: BoxDecoration(
-                              borderRadius:
-                                  BorderRadius.circular(hollow.radiusLg),
+                              borderRadius: BorderRadius.circular(
+                                  hollow.avatarRadius(56,
+                                      ring: HollowSpacing.xs)),
                               border: Border.all(
                                   color: hollow.elevated,
                                   width: HollowSpacing.xs),

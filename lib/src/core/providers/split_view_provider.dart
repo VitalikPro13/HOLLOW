@@ -68,6 +68,10 @@ final splitViewProvider =
     NotifierProvider<SplitViewNotifier, SplitViewState>(
         SplitViewNotifier.new);
 
+/// Whether the reader is in the right pane, which overrides it in its own scope.
+/// Selection providers read from in there are that scope's, not the app's.
+final inRightPaneProvider = Provider<bool>((_) => false);
+
 class SplitViewNotifier extends Notifier<SplitViewState> {
   @override
   SplitViewState build() => const SplitViewState();

@@ -5,7 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/providers/app_lock_provider.dart';
 import 'package:hollow/src/core/providers/annotation_mode_provider.dart';
-import 'package:hollow/src/core/providers/custom_themes_provider.dart';
+import 'package:hollow/src/core/providers/corner_shape_provider.dart';
 import 'package:hollow/src/core/providers/display_scale_provider.dart';
 import 'package:hollow/src/core/providers/identity_provider.dart';
 import 'package:hollow/src/core/providers/window_chrome_provider.dart';
@@ -30,8 +30,7 @@ class HollowApp extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final themeData =
-        ref.watch(themeInUseProvider.select((theme) => theme.data));
+    final themeData = ref.watch(appThemeProvider);
     // A wallpaper's see-through theme is applied by `WallpaperBackdrop`, only
     // to the pages the picture sits behind.
 

@@ -160,7 +160,18 @@ Padding: inside a control 4 to 8, inside a container 12 to 16, above and below a
 | `radiusMd` 8 | Buttons, inputs, menus, popovers, tooltips, list rows with a hover fill. |
 | `radiusLg` 12 | Cards, dialogs, panels. |
 | `radiusXl` 16 | Sheets and mobile dialogs. |
-| `pill` | Avatars, status dots, the unread jump pill. Nothing else. |
+| `pill` | Status dots, the unread jump pill. Nothing else. |
+
+**Avatars and chat pictures have no fixed stop: the person picks their shape** (#186, Settings > Appearance > Chat shapes, on this device only). Soft is the default and draws the stops above.
+
+| Read | Square | Soft | Rounder | Circle |
+|---|---|---|---|---|
+| `hollow.avatarRadius(size)`: people, servers, the tiles of the dock and the strip | 0 | 8, or the surface's own `soft:` (tiles 12) | 34% of the size, never under Soft | half the size |
+| `hollow.pictureRadius(soft)`: pictures, videos, GIFs, voice, files and cards in chat | 0 | 8, cards 12 | 16, at most a quarter of the shorter side (`shortest:`) | not offered |
+| `hollow.pictureInnerRadius(soft)`: a picture inside a card, the seams of an album | 0 | 8 | 8 | not offered |
+
+- What runs around an avatar follows it: a speaking ring takes `avatarRadius(size)`, a lifted outline `avatarRadius(size, ring: width)`, a dot on its corner moves in by `avatarDotInset(size)`, a glyph standing in for a face is filled with `avatarDisc(size, colour)`.
+- Never `BorderRadius.circular(hollow.radiusMd)` on an avatar, its outline or a chat card (guarded). Stickers, emotes, code, reply thumbnails, buttons, dialogs and the stream overlay keep their fixed stops.
 
 **A primary button is never a pill.** A pill radius on a rectangular control is a tell.
 

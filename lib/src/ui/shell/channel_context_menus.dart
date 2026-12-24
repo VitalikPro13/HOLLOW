@@ -2,7 +2,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/ui/server_settings/nsfw_channel.dart';
 import 'package:hollow/src/core/fold_text.dart';
-import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/label_channels.dart';
 import 'package:hollow/src/core/models/channel_info.dart';
 import 'package:hollow/src/core/models/channel_layout.dart';
@@ -30,18 +29,6 @@ import 'package:lucide_icons_flutter/lucide_icons.dart';
 /// The drag-and-drop editor in `channels_tab.dart` stays the surface for
 /// reordering and bulk layout work; these menus only make the single-item edits
 /// you want mid-conversation.
-
-/// Applies a layout edit through the ONE mutation path.
-///
-/// [ChannelLayoutNotifier.mutate] owns normalisation, the optimistic publish
-/// and the pending-write guard that stops a server event from reloading the
-/// pre-write layout on top of it. Nothing here reimplements any of that. It
-/// throws a [FriendlyException] when [serverId]'s channels are not the loaded
-/// ones, so call it where a dialog shows the failure.
-void _mutateLayout(WidgetRef ref, String serverId,
-    List<LayoutItem> Function(List<LayoutItem>) mutator) {
-  ref.read(channelLayoutProvider.notifier).mutate(serverId, mutator);
-}
 
 /// Index of the item AFTER the last one in the category at [categoryIndex],
 /// which is where "create channel here" inserts.
@@ -433,6 +420,8 @@ void showCategoryMenu({
   required VoidCallback onToggleCollapse,
   required Offset anchor,
 }) {
+  // Taken now: a dialog can outlive the pane whose [ref] this is.
+  final list = ref.read(channelLayoutProvider.notifier);
   showHollowMenu(
     context: context,
     anchor: anchor,
@@ -449,14 +438,14 @@ void showCategoryMenu({
         HollowMenuItem(
           icon: LucideIcons.plus,
           label: 'Create channel here',
-          onTap: () =>
-              _createChannelInCategory(context, ref, serverId, categoryIndex),
+          onTap: () => _createChannelInCategory(
+              context, list, serverId, categoryIndex, categoryName),
         ),
         HollowMenuItem(
           icon: LucideIcons.pencil,
           label: 'Rename category',
           onTap: () => _renameCategory(
-              context, ref, serverId, categoryIndex, categoryName),
+              context, list, serverId, categoryIndex, categoryName),
         ),
         HollowMenuItem(
           icon: LucideIcons.eye,
@@ -470,7 +459,7 @@ void showCategoryMenu({
           label: 'Delete category',
           isDanger: true,
           onTap: () => _confirmDeleteCategory(
-              context, ref, serverId, categoryIndex, categoryName),
+              context, list, serverId, categoryIndex, categoryName),
         ),
       ],
     ],
@@ -479,31 +468,26 @@ void showCategoryMenu({
 
 /// Creates a channel and PLACES it in the category, rather than leaving it
 /// unsorted at the bottom the way the sidebar's "+" does.
-void _createChannelInCategory(BuildContext context, WidgetRef ref,
-    String serverId, int categoryIndex) {
+void _createChannelInCategory(BuildContext context, ChannelLayoutNotifier list,
+    String serverId, int categoryIndex, String categoryName) {
   final host = Overlay.maybeOf(context, rootOverlay: true);
   showCreateChannelDialog(
     context,
     serverId,
     onCreated: (channelId) {
       try {
-        _mutateLayout(ref, serverId, (layout) {
-          if (categoryIndex >= layout.length ||
-              layout[categoryIndex] is! CategoryItem) {
-            return layout; // Category moved or vanished; leave it where it fell.
-          }
+        list.mutate(serverId, (layout) {
           // The new channel is already appended to the normalised layout as an
           // unplaced one, so MOVE it rather than adding a second reference to the
           // same id.
           layout.removeWhere(
               (item) => item is ChannelItem && item.channelId == channelId);
-          layout.insert(_categoryEnd(layout, categoryIndex),
-              ChannelItem(channelId));
+          final at = categoryIndexOf(layout, categoryIndex, categoryName);
+          layout.insert(_categoryEnd(layout, at), ChannelItem(channelId));
           return layout;
         });
       } catch (_) {
-        // The channel exists; only its place is missing. Refused, or the split
-        // closed under the dialog and took [ref] along.
+        // The channel exists; only its place is missing.
         if (host != null && host.mounted) {
           HollowToast.show(host.context,
               'The channel was created outside that category. Drag it there in '
@@ -515,8 +499,8 @@ void _createChannelInCategory(BuildContext context, WidgetRef ref,
   );
 }
 
-void _renameCategory(BuildContext context, WidgetRef ref, String serverId,
-    int categoryIndex, String currentName) {
+void _renameCategory(BuildContext context, ChannelLayoutNotifier list,
+    String serverId, int categoryIndex, String currentName) {
   promptForName(
     context: context,
     title: 'Rename category',
@@ -528,11 +512,9 @@ void _renameCategory(BuildContext context, WidgetRef ref, String serverId,
         FoldText.nameFits(name) ? null : foldTooLong('That name'),
     onSubmit: (name) async {
       if (name == currentName) return;
-      _mutateLayout(ref, serverId, (layout) {
-        if (categoryIndex < layout.length &&
-            layout[categoryIndex] is CategoryItem) {
-          layout[categoryIndex] = CategoryItem(name);
-        }
+      list.mutate(serverId, (layout) {
+        layout[categoryIndexOf(layout, categoryIndex, currentName)] =
+            CategoryItem(name);
         return layout;
       });
     },
@@ -567,8 +549,12 @@ Future<void> _bulkCategoryAccess(BuildContext context, WidgetRef ref,
   );
 }
 
-Future<void> _confirmDeleteCategory(BuildContext context, WidgetRef ref,
-    String serverId, int categoryIndex, String categoryName) async {
+Future<void> _confirmDeleteCategory(
+    BuildContext context,
+    ChannelLayoutNotifier list,
+    String serverId,
+    int categoryIndex,
+    String categoryName) async {
   await showHollowConfirm(
     context: context,
     title: 'Delete $categoryName?',
@@ -576,11 +562,8 @@ Future<void> _confirmDeleteCategory(BuildContext context, WidgetRef ref,
         'become uncategorised.',
     confirmLabel: 'Delete',
     destructive: true,
-    onConfirm: () async => _mutateLayout(ref, serverId, (layout) {
-      if (categoryIndex < layout.length &&
-          layout[categoryIndex] is CategoryItem) {
-        layout.removeAt(categoryIndex);
-      }
+    onConfirm: () async => list.mutate(serverId, (layout) {
+      layout.removeAt(categoryIndexOf(layout, categoryIndex, categoryName));
       return layout;
     }),
   );
@@ -596,6 +579,8 @@ void showChannelSidebarMenu({
   required VoidCallback onInvite,
   required Offset anchor,
 }) {
+  // Taken now, as in [showCategoryMenu].
+  final list = ref.read(channelLayoutProvider.notifier);
   showHollowMenu(
     context: context,
     anchor: anchor,
@@ -616,7 +601,7 @@ void showChannelSidebarMenu({
         HollowMenuItem(
           icon: LucideIcons.folderPlus,
           label: 'Create category',
-          onTap: () => _createCategory(context, ref, serverId),
+          onTap: () => _createCategory(context, list, serverId),
         ),
       ],
       const HollowMenuDivider(),
@@ -635,7 +620,8 @@ void showChannelSidebarMenu({
 }
 
 
-void _createCategory(BuildContext context, WidgetRef ref, String serverId) {
+void _createCategory(
+    BuildContext context, ChannelLayoutNotifier list, String serverId) {
   promptForName(
     context: context,
     title: 'Create category',
@@ -648,7 +634,7 @@ void _createCategory(BuildContext context, WidgetRef ref, String serverId) {
     onSubmit: (name) async {
       // Appended AFTER every channel, so a new category starts empty at the
       // bottom instead of appearing to swallow everything below it.
-      _mutateLayout(ref, serverId, (layout) => layout..add(CategoryItem(name)));
+      list.mutate(serverId, (layout) => layout..add(CategoryItem(name)));
     },
   );
 }

@@ -1,5 +1,6 @@
 ﻿import 'dart:async';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -17,6 +18,7 @@ import 'package:hollow/src/core/providers/overlay_settings_provider.dart';
 import 'package:hollow/src/core/app_relaunch.dart'
     show beforeAppExit, relaunchApp;
 import 'package:hollow/src/core/earlier_engine.dart';
+import 'package:hollow/src/core/providers/corner_shape_provider.dart';
 import 'package:hollow/src/core/providers/call_provider.dart'
     show hangUpBeforeExit;
 import 'package:hollow/src/ui/dialogs/relay_denied_dialog.dart';
@@ -1291,6 +1293,7 @@ class _HollowShellState extends ConsumerState<HollowShell>
     if (welcomeResult?.action == 'link_device') {
       await storage_api.markLinkThrowaway().catchError((_) {});
     }
+    await loadCornerShapes(ref);
     await _settleStoredPicks();
     // The throwaway is never the person's: every way out of the first-run
     // link relaunches, so no shell is built for it. A load that failed shows
@@ -1335,6 +1338,7 @@ class _HollowShellState extends ConsumerState<HollowShell>
   Future<void> _afterRepair(String relay) async {
     await ref.read(identityProvider.notifier).load();
     if (ref.read(identityProvider).error != null || !mounted) return;
+    await loadCornerShapes(ref);
     await _settleStoredPicks();
     _openShell();
     if (relay != kDefaultRelayDomain) {
@@ -2654,6 +2658,11 @@ class _MemberPanelWithSeam extends ConsumerWidget {
   }
 }
 
+const _kSplitDividerWidth = 6.0;
+
+/// The right pane's channel list. The left one is the person's to size.
+const _kRightListWidth = 200.0;
+
 /// Two chat panes side by side with a draggable divider.
 class _SplitChatArea extends ConsumerStatefulWidget {
   final HollowTheme hollow;
@@ -2684,27 +2693,21 @@ class _SplitChatAreaState extends ConsumerState<_SplitChatArea> {
 
     final leftFlex = (dividerPos * 1000).round();
     final rightFlex = ((1 - dividerPos) * 1000).round();
+    final onScreen = ref.watch(channelsOnScreenProvider);
+    final fixed = _kSplitDividerWidth +
+        (rightPane.serverId == null ? 0 : _kRightListWidth);
 
-    // One scope for the whole right section, sidebar and chat.
-    return ProviderScope(
-      key: ValueKey('split-${rightPane.serverId}:${rightPane.channelId}:${rightPane.peerId}'),
-      overrides: [
-        selectedServerProvider
-            .overrideWith((ref) => rightPane.serverId),
-        selectedChannelProvider
-            .overrideWith((ref) => rightPane.channelId),
-        selectedPeerProvider
-            .overrideWith((ref) => rightPane.peerId),
-        // One answer for the window, over both panes: read from in here it would
-        // hang on the overridden selection, which Riverpod refuses (debug builds).
-        channelsOnScreenProvider
-            .overrideWithValue(ref.watch(channelsOnScreenProvider)),
-      ],
-      child: Row(
+    return LayoutBuilder(
+      builder: (_, box) => Row(
         children: [
-          // The left pane uses the global providers.
-          Flexible(
-            flex: leftFlex,
+          // The left pane uses the global providers, so it stays out of the scope
+          // on the right, which starts over with every channel picked there. Its
+          // width is worked out because the right list is in that scope: the
+          // divider shares what the fixed parts leave.
+          SizedBox(
+            width: math.max(0, box.maxWidth - fixed) *
+                leftFlex /
+                (leftFlex + rightFlex),
             child: GestureDetector(
               onTap: () =>
                   ref.read(splitViewProvider.notifier).setFocus(0),
@@ -2751,33 +2754,53 @@ class _SplitChatAreaState extends ConsumerState<_SplitChatArea> {
             },
           ),
 
-          if (rightPane.serverId case final serverId?)
-            ForeignServerSettingsScope(
-                serverId: serverId, child: const _RightPaneSidebar()),
-
-          Flexible(
-            flex: rightFlex,
-            child: GestureDetector(
-              onTap: () =>
-                  ref.read(splitViewProvider.notifier).setFocus(1),
-              child: AnimatedContainer(
-                duration: HollowDurations.fast,
-                decoration: BoxDecoration(
-                  border: Border(
-                    top: BorderSide(
-                      color: focusedPane == 1
-                          ? hollow.accent
-                          : hollow.accent.withValues(alpha: 0),
-                      width: 2,
+          // One scope for the whole right section, sidebar and chat.
+          Expanded(
+            child: ProviderScope(
+              key: ValueKey('split-${rightPane.serverId}:${rightPane.channelId}:${rightPane.peerId}'),
+              overrides: [
+                selectedServerProvider
+                    .overrideWith((ref) => rightPane.serverId),
+                selectedChannelProvider
+                    .overrideWith((ref) => rightPane.channelId),
+                selectedPeerProvider
+                    .overrideWith((ref) => rightPane.peerId),
+                // One answer for the window: read from in here it would hang on
+                // the overridden selection, which Riverpod refuses (debug builds).
+                channelsOnScreenProvider.overrideWithValue(onScreen),
+                inRightPaneProvider.overrideWithValue(true),
+              ],
+              child: Row(
+                children: [
+                  if (rightPane.serverId case final serverId?)
+                    ForeignServerSettingsScope(
+                        serverId: serverId, child: const _RightPaneSidebar()),
+                  Flexible(
+                    child: GestureDetector(
+                      onTap: () =>
+                          ref.read(splitViewProvider.notifier).setFocus(1),
+                      child: AnimatedContainer(
+                        duration: HollowDurations.fast,
+                        decoration: BoxDecoration(
+                          border: Border(
+                            top: BorderSide(
+                              color: focusedPane == 1
+                                  ? hollow.accent
+                                  : hollow.accent.withValues(alpha: 0),
+                              width: 2,
+                            ),
+                          ),
+                        ),
+                        child: RepaintBoundary(
+                          child: AmbientBackground(
+                            color1: hollow.accent,
+                            child: _RightPaneChatContent(hollow: hollow),
+                          ),
+                        ),
+                      ),
                     ),
                   ),
-                ),
-                child: RepaintBoundary(
-                  child: AmbientBackground(
-                    color1: hollow.accent,
-                    child: _RightPaneChatContent(hollow: hollow),
-                  ),
-                ),
+                ],
               ),
             ),
           ),
@@ -2870,7 +2893,7 @@ class _RightPaneSidebar extends ConsumerWidget {
                           (perms & Permission.manageChannels) != 0) ??
               false),
       channelLayoutJson: ref.watch(channelLayoutProvider),
-      width: 200,
+      width: _kRightListWidth,
       dockMode: true,
       showUserBar: false,
     );
@@ -3020,7 +3043,7 @@ class _SplitDividerState extends State<_SplitDivider> {
         onHorizontalDragEnd: (_) => setState(() => _dragging = false),
         child: AnimatedContainer(
           duration: HollowDurations.fast,
-          width: 6,
+          width: _kSplitDividerWidth,
           color: hollow.accent.withValues(alpha: isActive ? 0.3 : 0),
           child: Center(
             child: AnimatedContainer(

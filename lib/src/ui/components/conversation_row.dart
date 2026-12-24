@@ -194,6 +194,7 @@ class PresenceAvatar extends StatelessWidget {
   Widget build(BuildContext context) {
     final hollow = HollowTheme.of(context);
     final dot = size >= 44 ? 10.0 : (size >= 36 ? 8.0 : 7.0);
+    final inset = hollow.avatarDotInset(size) - HollowSpacing.xxs;
     return SizedBox(
       width: size,
       height: size,
@@ -202,8 +203,8 @@ class PresenceAvatar extends StatelessWidget {
         children: [
           HollowAvatar(peerId: peerId, size: size),
           Positioned(
-            right: -HollowSpacing.xxs,
-            bottom: -HollowSpacing.xxs,
+            right: inset,
+            bottom: inset,
             child: Container(
               padding: const EdgeInsets.all(HollowSpacing.xxs),
               decoration: BoxDecoration(color: ring, shape: BoxShape.circle),

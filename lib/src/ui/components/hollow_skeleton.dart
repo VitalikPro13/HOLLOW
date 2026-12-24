@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:hollow/src/theme/corner_shape.dart';
 import 'package:hollow/src/theme/hollow_theme.dart';
 
 /// A placeholder that holds the shape of the thing still loading.
@@ -19,18 +20,21 @@ class HollowSkeleton extends StatelessWidget {
   /// avatar rather than computing a radius here.
   final double? radius;
 
+  final bool _avatar;
+
   const HollowSkeleton({
     super.key,
     required this.height,
     this.width,
     this.radius,
-  });
+  }) : _avatar = false;
 
-  /// An avatar or a status glyph.
+  /// An avatar: a disc, or the shape picked for avatars once that is not Soft.
   const HollowSkeleton.circle(double diameter, {super.key})
       : width = diameter,
         height = diameter,
-        radius = diameter;
+        radius = diameter,
+        _avatar = true;
 
   @override
   Widget build(BuildContext context) {
@@ -41,7 +45,10 @@ class HollowSkeleton extends StatelessWidget {
       height: height,
       decoration: BoxDecoration(
         color: hollow.elevated,
-        borderRadius: BorderRadius.circular(radius ?? hollow.radiusXs),
+        borderRadius: BorderRadius.circular(
+            _avatar && hollow.avatarShape != AvatarShape.soft
+                ? hollow.avatarRadius(height)
+                : radius ?? hollow.radiusXs),
       ),
     );
   }

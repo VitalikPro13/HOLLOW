@@ -270,7 +270,8 @@ class _ImportedFilePreview extends ConsumerWidget {
           height: height,
           decoration: BoxDecoration(
             color: hollow.elevated,
-            borderRadius: BorderRadius.circular(hollow.radiusMd),
+            borderRadius: BorderRadius.circular(
+                isBanner ? hollow.radiusMd : hollow.avatarRadius(height)),
           ),
           alignment: Alignment.center,
           child: child,

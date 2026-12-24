@@ -178,7 +178,7 @@ class ShopFrameArt extends ConsumerWidget {
             height: face,
             decoration: BoxDecoration(
               color: hollow.hover,
-              borderRadius: BorderRadius.circular(hollow.radiusMd),
+              borderRadius: BorderRadius.circular(hollow.avatarRadius(face)),
             ),
             alignment: Alignment.bottomCenter,
             clipBehavior: Clip.antiAlias,
@@ -190,7 +190,7 @@ class ShopFrameArt extends ConsumerWidget {
               : AvatarFrame(
                   id: frameId,
                   size: face,
-                  radius: hollow.radiusMd,
+                  radius: hollow.avatarRadius(face),
                   animate: anim,
                   child: plain,
                 );
@@ -314,7 +314,8 @@ class ShopTryOnCard extends ConsumerWidget {
                   padding: const EdgeInsets.all(ring),
                   decoration: BoxDecoration(
                     color: hollow.elevated,
-                    borderRadius: BorderRadius.circular(hollow.radiusLg),
+                    borderRadius: BorderRadius.circular(
+                        hollow.avatarRadius(avatarSize, ring: ring)),
                   ),
                   child: HollowAvatar(
                     peerId: me,
@@ -333,7 +334,7 @@ class ShopTryOnCard extends ConsumerWidget {
   }
 }
 
-/// An artist's face from the shop, a [size] square with the card's corner. A
+/// An artist's face from the shop, [size] px in the shape of any avatar. A
 /// plain tile stands in while it loads, when it fails and when there is none.
 class ShopArtistFace extends ConsumerWidget {
   final String hash;
@@ -347,7 +348,7 @@ class ShopArtistFace extends ConsumerWidget {
     final bytes =
         hash.isEmpty ? null : ref.watch(shop.shopArtProvider(hash)).valueOrNull;
     return ClipRRect(
-      borderRadius: BorderRadius.circular(hollow.radiusMd),
+      borderRadius: BorderRadius.circular(hollow.avatarRadius(size)),
       child: SizedBox.square(
         dimension: size,
         child: bytes == null || bytes.isEmpty

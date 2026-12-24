@@ -99,13 +99,13 @@ void main() {
         theme: HollowThemeData.dark(),
         home: Scaffold(
           body: Center(
-              child: VideoMessageBubble(attachment: poster, senderId: 'ann')),
+              child: VideoMessageBubble(attachment: poster, senderId: 'ann', serverId: 'srv')),
         ),
       ),
     ));
     final c = ProviderScope.containerOf(
         tester.element(find.byType(VideoMessageBubble)));
-    c.read(selectedServerProvider.notifier).state = 'srv';
+    c.read(selectedServerProvider.notifier).state = 'elsewhere';
     await tester.pump(const Duration(seconds: 1));
     return c;
   }

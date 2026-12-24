@@ -369,7 +369,13 @@ class ChannelLayoutDraftNotifier
         effectiveLayout(savedJson, channels));
   }
 
-  void stage(List<LayoutItem> layout) => state = List.unmodifiable(layout);
+  /// Stages [layout], an edit of what [saved] holds. Refused like a write until
+  /// this server's channels are read: a list staged without them has them all
+  /// under its last category once they arrive, and Save would write that.
+  void stage(List<LayoutItem> layout, ChannelLayoutNotifier saved) {
+    saved.requireLoaded(arg);
+    state = List.unmodifiable(layout);
+  }
 
   void discard() => state = null;
 

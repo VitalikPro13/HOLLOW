@@ -394,6 +394,8 @@ class _FriendAvatar extends StatelessWidget {
   const _FriendAvatar(
       {required this.peerId, required this.online, required this.restFill});
 
+  static const double _size = 24;
+
   @override
   Widget build(BuildContext context) {
     final hollow = HollowTheme.of(context);
@@ -406,13 +408,14 @@ class _FriendAvatar extends StatelessWidget {
         : hovered
             ? hollow.elevated
             : hollow.opaqueSurface;
+    final inset = hollow.avatarDotInset(_size) - HollowSpacing.xxs;
     return Stack(
       clipBehavior: Clip.none,
       children: [
-        HollowAvatar(peerId: peerId, size: 24),
+        HollowAvatar(peerId: peerId, size: _size),
         Positioned(
-          right: -HollowSpacing.xxs,
-          bottom: -HollowSpacing.xxs,
+          right: inset,
+          bottom: inset,
           child: AnimatedContainer(
             duration: HollowDurations.fast,
             width: 11,

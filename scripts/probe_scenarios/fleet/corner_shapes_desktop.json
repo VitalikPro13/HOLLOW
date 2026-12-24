@@ -1,0 +1,1431 @@
+{
+ "_": [
+  "Chat shapes (#186) on desktop: every choice in the chat, the dock and its folder, a DM with its panel,",
+  "the profile card and the settings page, dark and light. Leaves Circle and Rounder for corner_shapes_restart.",
+  "Fixtures: bash scripts/make_corner_fixtures.sh first. Two throwaway peers, onboarded fresh.",
+  "run: FLEET_BACKEND=macos pwsh -NoProfile -File scripts/fleet.ps1 -Scenario corner_shapes_desktop -Peers a=s,b=t"
+ ],
+ "peers": [
+  "a",
+  "b"
+ ],
+ "steps": [
+  {
+   "peer": "all",
+   "op": "wait_for",
+   "provider": "connection",
+   "equals": "connected",
+   "timeout_ms": 120000
+  },
+  {
+   "peer": "a",
+   "op": "capture",
+   "from": "provider",
+   "key": "peerId",
+   "as": "PEER_A"
+  },
+  {
+   "peer": "a",
+   "op": "seed_avatar"
+  },
+  {
+   "peer": "b",
+   "op": "seed_avatar"
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "semantics:Add friend",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "type:_FriendsManager > text:Add friend",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "enter_text",
+   "target": "hint:Paste an ID, or type a nickname",
+   "value": "${PEER_A}"
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "text:Send request",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Add friend",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:Requests",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "semantics:Accept friend request",
+   "timeout_ms": 60000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Accept friend request",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "text:probe-b",
+   "timeout_ms": 60000
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "text:probe-a",
+   "timeout_ms": 60000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "type:_FriendsManager > semantics:Close",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "gone": "type:_FriendsManager",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "type:_FriendsManager > semantics:Close",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "gone": "type:_FriendsManager",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "a",
+   "op": "seed_server",
+   "name": "Quay ${RUN}",
+   "as": "I1"
+  },
+  {
+   "peer": "a",
+   "op": "seed_server",
+   "name": "Pier ${RUN}",
+   "as": "I2"
+  },
+  {
+   "peer": "a",
+   "op": "seed_server",
+   "name": "harbour-${RUN}",
+   "as": "INVITE"
+  },
+  {
+   "peer": "a",
+   "op": "seed_folder",
+   "name": "Clubs",
+   "servers": [
+    "Quay ${RUN}",
+    "Pier ${RUN}"
+   ]
+  },
+  {
+   "peer": "b",
+   "op": "seed_join",
+   "invite": "${INVITE}"
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "server:harbour-${RUN}",
+   "timeout_ms": 90000
+  },
+  {
+   "peer": "a",
+   "op": "open_server",
+   "name": "harbour-${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "channel:general",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "a",
+   "op": "open_channel",
+   "name": "general"
+  },
+  {
+   "peer": "b",
+   "op": "open_server",
+   "name": "harbour-${RUN}"
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "channel:general",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "b",
+   "op": "open_channel",
+   "name": "general"
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 4000,
+   "why": "The join and both profiles settle; no single count marks it."
+  },
+  {
+   "peer": "b",
+   "op": "seed_channel",
+   "server": "harbour-${RUN}",
+   "channel": "general",
+   "text": "Morning light over the bay"
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 500
+  },
+  {
+   "peer": "a",
+   "op": "attach_file",
+   "paths": [
+    "${REPO}/build/corner_fixtures/sunset.png"
+   ]
+  },
+  {
+   "peer": "a",
+   "op": "enter_text",
+   "target": "field",
+   "value": "one picture"
+  },
+  {
+   "peer": "a",
+   "op": "key",
+   "value": "enter"
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "text:one picture",
+   "timeout_ms": 90000
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 2500,
+   "why": "The send reloads its row after the file is stored."
+  },
+  {
+   "peer": "a",
+   "op": "attach_file",
+   "paths": [
+    "${REPO}/build/corner_fixtures/sunset.png",
+    "${REPO}/build/corner_fixtures/harbour.png",
+    "${REPO}/build/corner_fixtures/dunes.png"
+   ]
+  },
+  {
+   "peer": "a",
+   "op": "enter_text",
+   "target": "field",
+   "value": "an album"
+  },
+  {
+   "peer": "a",
+   "op": "key",
+   "value": "enter"
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "text:an album",
+   "timeout_ms": 90000
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 2500,
+   "why": "The send reloads its row after the file is stored."
+  },
+  {
+   "peer": "a",
+   "op": "attach_file",
+   "paths": [
+    "${REPO}/build/corner_fixtures/strip.png"
+   ]
+  },
+  {
+   "peer": "a",
+   "op": "enter_text",
+   "target": "field",
+   "value": "a wide strip"
+  },
+  {
+   "peer": "a",
+   "op": "key",
+   "value": "enter"
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "text:a wide strip",
+   "timeout_ms": 90000
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 2500,
+   "why": "The send reloads its row after the file is stored."
+  },
+  {
+   "peer": "b",
+   "op": "seed_channel",
+   "server": "harbour-${RUN}",
+   "channel": "general",
+   "text": "Is that the ferry pier?"
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 500
+  },
+  {
+   "peer": "a",
+   "op": "attach_file",
+   "paths": [
+    "${REPO}/build/corner_fixtures/ferry.mp4"
+   ]
+  },
+  {
+   "peer": "a",
+   "op": "enter_text",
+   "target": "field",
+   "value": "the ferry"
+  },
+  {
+   "peer": "a",
+   "op": "key",
+   "value": "enter"
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "text:the ferry",
+   "timeout_ms": 90000
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 2500,
+   "why": "The send reloads its row after the file is stored."
+  },
+  {
+   "peer": "a",
+   "op": "attach_file",
+   "paths": [
+    "${REPO}/build/corner_fixtures/Voice message.ogg"
+   ]
+  },
+  {
+   "peer": "a",
+   "op": "enter_text",
+   "target": "field",
+   "value": "a voice note"
+  },
+  {
+   "peer": "a",
+   "op": "key",
+   "value": "enter"
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "text:a voice note",
+   "timeout_ms": 90000
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 2500,
+   "why": "The send reloads its row after the file is stored."
+  },
+  {
+   "peer": "a",
+   "op": "attach_file",
+   "paths": [
+    "${REPO}/build/corner_fixtures/timetable.pdf"
+   ]
+  },
+  {
+   "peer": "a",
+   "op": "enter_text",
+   "target": "field",
+   "value": "the timetable"
+  },
+  {
+   "peer": "a",
+   "op": "key",
+   "value": "enter"
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "text:the timetable",
+   "timeout_ms": 90000
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 2500,
+   "why": "The send reloads its row after the file is stored."
+  },
+  {
+   "peer": "a",
+   "op": "seed_channel",
+   "server": "harbour-${RUN}",
+   "channel": "general",
+   "text": "${I1}"
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 500
+  },
+  {
+   "peer": "b",
+   "op": "seed_channel",
+   "server": "harbour-${RUN}",
+   "channel": "general",
+   "text": "They put the new one up"
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 500
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "text:the timetable",
+   "timeout_ms": 90000
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 4000,
+   "why": "Files finish arriving on b before the pictures."
+  },
+  {
+   "peer": "a",
+   "op": "log",
+   "message": "avatars Soft, pictures Soft"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Settings",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "type:SettingsPlace",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:Appearance",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 900
+  },
+  {
+   "peer": "a",
+   "op": "reveal",
+   "target": "text:Pictures and cards"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:Soft",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 500
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:Soft",
+   "index": 1
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 700
+  },
+  {
+   "peer": "a",
+   "op": "hover_at",
+   "x": 5,
+   "y": 400
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "c-soft-settings"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Close settings",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "gone": "type:SettingsPlace",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "a",
+   "op": "open_server",
+   "name": "harbour-${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "open_channel",
+   "name": "general"
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 1200
+  },
+  {
+   "peer": "a",
+   "op": "hover_at",
+   "x": 5,
+   "y": 400
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "c-soft-chat"
+  },
+  {
+   "peer": "a",
+   "op": "scroll",
+   "target": "text:a voice note",
+   "dy": 520
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 600
+  },
+  {
+   "peer": "a",
+   "op": "scroll",
+   "target": "text:Is that the ferry pier?",
+   "dy": 300
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 900
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "c-soft-chat-up"
+  },
+  {
+   "peer": "a",
+   "op": "theme",
+   "value": "light"
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 800
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "c-soft-light-chat-up"
+  },
+  {
+   "peer": "a",
+   "op": "theme",
+   "value": "dark"
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 600
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:probe-b",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 1500
+  },
+  {
+   "peer": "a",
+   "op": "hover_at",
+   "x": 5,
+   "y": 400
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "c-soft-dm"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "type:DockIdentity",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 1000
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "c-soft-profile"
+  },
+  {
+   "peer": "a",
+   "op": "key",
+   "value": "escape"
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 600
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Clubs",
+   "index": 0,
+   "soft": true
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 800
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "c-soft-folder",
+   "soft": true
+  },
+  {
+   "peer": "a",
+   "op": "key",
+   "value": "escape"
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 600
+  },
+  {
+   "peer": "a",
+   "op": "log",
+   "message": "avatars Square, pictures Square"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Settings",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "type:SettingsPlace",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:Appearance",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 900
+  },
+  {
+   "peer": "a",
+   "op": "reveal",
+   "target": "text:Pictures and cards"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:Square",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 500
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:Square",
+   "index": 1
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 700
+  },
+  {
+   "peer": "a",
+   "op": "hover_at",
+   "x": 5,
+   "y": 400
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "c-square-settings"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Close settings",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "gone": "type:SettingsPlace",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "a",
+   "op": "open_server",
+   "name": "harbour-${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "open_channel",
+   "name": "general"
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 1200
+  },
+  {
+   "peer": "a",
+   "op": "hover_at",
+   "x": 5,
+   "y": 400
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "c-square-chat"
+  },
+  {
+   "peer": "a",
+   "op": "scroll",
+   "target": "text:a voice note",
+   "dy": 520
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 600
+  },
+  {
+   "peer": "a",
+   "op": "scroll",
+   "target": "text:Is that the ferry pier?",
+   "dy": 300
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 900
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "c-square-chat-up"
+  },
+  {
+   "peer": "a",
+   "op": "theme",
+   "value": "light"
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 800
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "c-square-light-chat-up"
+  },
+  {
+   "peer": "a",
+   "op": "theme",
+   "value": "dark"
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 600
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:probe-b",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 1500
+  },
+  {
+   "peer": "a",
+   "op": "hover_at",
+   "x": 5,
+   "y": 400
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "c-square-dm"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "type:DockIdentity",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 1000
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "c-square-profile"
+  },
+  {
+   "peer": "a",
+   "op": "key",
+   "value": "escape"
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 600
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Clubs",
+   "index": 0,
+   "soft": true
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 800
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "c-square-folder",
+   "soft": true
+  },
+  {
+   "peer": "a",
+   "op": "key",
+   "value": "escape"
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 600
+  },
+  {
+   "peer": "a",
+   "op": "log",
+   "message": "avatars Circle, pictures Rounder"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Settings",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "type:SettingsPlace",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:Appearance",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 900
+  },
+  {
+   "peer": "a",
+   "op": "reveal",
+   "target": "text:Pictures and cards"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:Circle",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 500
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:Rounder",
+   "index": 1
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 700
+  },
+  {
+   "peer": "a",
+   "op": "hover_at",
+   "x": 5,
+   "y": 400
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "c-circle-settings"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Close settings",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "gone": "type:SettingsPlace",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "a",
+   "op": "open_server",
+   "name": "harbour-${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "open_channel",
+   "name": "general"
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 1200
+  },
+  {
+   "peer": "a",
+   "op": "hover_at",
+   "x": 5,
+   "y": 400
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "c-circle-chat"
+  },
+  {
+   "peer": "a",
+   "op": "scroll",
+   "target": "text:a voice note",
+   "dy": 520
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 600
+  },
+  {
+   "peer": "a",
+   "op": "scroll",
+   "target": "text:Is that the ferry pier?",
+   "dy": 300
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 900
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "c-circle-chat-up"
+  },
+  {
+   "peer": "a",
+   "op": "theme",
+   "value": "light"
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 800
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "c-circle-light-chat-up"
+  },
+  {
+   "peer": "a",
+   "op": "theme",
+   "value": "dark"
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 600
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:probe-b",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 1500
+  },
+  {
+   "peer": "a",
+   "op": "hover_at",
+   "x": 5,
+   "y": 400
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "c-circle-dm"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "type:DockIdentity",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 1000
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "c-circle-profile"
+  },
+  {
+   "peer": "a",
+   "op": "key",
+   "value": "escape"
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 600
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Clubs",
+   "index": 0,
+   "soft": true
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 800
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "c-circle-folder",
+   "soft": true
+  },
+  {
+   "peer": "a",
+   "op": "key",
+   "value": "escape"
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 600
+  },
+  {
+   "peer": "a",
+   "op": "log",
+   "message": "avatars Rounder, pictures Rounder"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Settings",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "type:SettingsPlace",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:Appearance",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 900
+  },
+  {
+   "peer": "a",
+   "op": "reveal",
+   "target": "text:Pictures and cards"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:Rounder",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 500
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:Rounder",
+   "index": 1
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 700
+  },
+  {
+   "peer": "a",
+   "op": "hover_at",
+   "x": 5,
+   "y": 400
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "c-rounder-settings"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Close settings",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "gone": "type:SettingsPlace",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "a",
+   "op": "open_server",
+   "name": "harbour-${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "open_channel",
+   "name": "general"
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 1200
+  },
+  {
+   "peer": "a",
+   "op": "hover_at",
+   "x": 5,
+   "y": 400
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "c-rounder-chat"
+  },
+  {
+   "peer": "a",
+   "op": "scroll",
+   "target": "text:a voice note",
+   "dy": 520
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 600
+  },
+  {
+   "peer": "a",
+   "op": "scroll",
+   "target": "text:Is that the ferry pier?",
+   "dy": 300
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 900
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "c-rounder-chat-up"
+  },
+  {
+   "peer": "a",
+   "op": "theme",
+   "value": "light"
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 800
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "c-rounder-light-chat-up"
+  },
+  {
+   "peer": "a",
+   "op": "theme",
+   "value": "dark"
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 600
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:probe-b",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 1500
+  },
+  {
+   "peer": "a",
+   "op": "hover_at",
+   "x": 5,
+   "y": 400
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "c-rounder-dm"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "type:DockIdentity",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 1000
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "c-rounder-profile"
+  },
+  {
+   "peer": "a",
+   "op": "key",
+   "value": "escape"
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 600
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Clubs",
+   "index": 0,
+   "soft": true
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 800
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "c-rounder-folder",
+   "soft": true
+  },
+  {
+   "peer": "a",
+   "op": "key",
+   "value": "escape"
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 600
+  },
+  {
+   "peer": "b",
+   "op": "log",
+   "message": "b still draws Soft: a's choice reached nobody"
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 500
+  },
+  {
+   "peer": "b",
+   "op": "shot",
+   "name": "c-peer-b-unchanged"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Settings",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "type:SettingsPlace",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:Appearance",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 900
+  },
+  {
+   "peer": "a",
+   "op": "reveal",
+   "target": "text:Pictures and cards"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:Circle",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 500
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:Rounder",
+   "index": 1
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 700
+  }
+ ]
+}

@@ -812,7 +812,7 @@ class _ServerIconWithIndicatorState
   }
 }
 
-/// A single icon in the server strip, animating to a pill on hover or select.
+/// A single icon in the server strip, a step rounder on hover or select.
 class _ServerIcon extends StatefulWidget {
   final Widget child;
   final Color backgroundColor;
@@ -848,14 +848,19 @@ class _ServerIcon extends StatefulWidget {
 }
 
 class _ServerIconState extends State<_ServerIcon> {
+  static const double _size = 48;
+
   bool _hovering = false;
 
   @override
   Widget build(BuildContext context) {
     final hollow = HollowTheme.of(context);
 
-    final radius =
-        (_hovering || widget.isSelected) ? 16.0 : hollow.radiusLg;
+    // Only Soft has a rounder shape to move to; the others stay as they are.
+    final radius = hollow.avatarRadius(_size,
+        soft: (_hovering || widget.isSelected)
+            ? hollow.radiusXl
+            : hollow.radiusLg);
 
     final effectiveBg = _hovering && !widget.isSelected
         ? Color.lerp(widget.backgroundColor, hollow.accent, 0.15)!
@@ -872,12 +877,14 @@ class _ServerIconState extends State<_ServerIcon> {
         onActivate: widget.onTap,
         borderRadius: BorderRadius.circular(radius),
         child: GestureDetector(
+          // The whole tile, as the hover: a round one leaves its corners out.
+          behavior: HitTestBehavior.opaque,
           onTap: widget.onTap,
           child: AnimatedContainer(
             duration: HollowDurations.fast,
             curve: Curves.easeOutCubic,
-            width: 48,
-            height: 48,
+            width: _size,
+            height: _size,
             clipBehavior: Clip.antiAlias,
             decoration: BoxDecoration(
               color: effectiveBg,

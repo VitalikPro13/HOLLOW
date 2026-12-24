@@ -9,7 +9,8 @@ class SpeakingRing extends StatelessWidget {
   final bool speaking;
   final Color color;
 
-  /// The child's corner radius; the ring runs concentric to it.
+  /// The child's corner radius; the ring runs concentric to it, and square
+  /// around a square one.
   final double radius;
   final double stroke;
   final double gap;
@@ -73,7 +74,7 @@ class SpeakingRing extends StatelessWidget {
               duration: HollowDurations.fast,
               curve: HollowCurves.subtle,
               decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(radius + out),
+                borderRadius: BorderRadius.circular(radius > 0 ? radius + out : 0),
                 border: Border.all(
                   color: speaking ? color : color.withValues(alpha: 0),
                   width: stroke,

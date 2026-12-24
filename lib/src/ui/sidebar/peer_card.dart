@@ -68,8 +68,8 @@ class PeerCard extends ConsumerWidget {
                 children: [
                   HollowAvatar(peerId: peerId, size: 36),
                   Positioned(
-                    right: 0,
-                    bottom: 0,
+                    right: hollow.avatarDotInset(36),
+                    bottom: hollow.avatarDotInset(36),
                     child: Container(
                       decoration: BoxDecoration(
                         color: hollow.surface,

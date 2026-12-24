@@ -14,7 +14,8 @@ import 'package:hollow/src/core/providers/unread_provider.dart';
 /// is a person's own action, so the composer takes the keyboard (#105).
 void openDmConversation(WidgetRef ref, String peerId) {
   final split = ref.read(splitViewProvider);
-  if (split.isSplit && split.focusedPane == 1) {
+  if (split.isSplit &&
+      (split.focusedPane == 1 || ref.read(inRightPaneProvider))) {
     ref.read(splitViewProvider.notifier).navigateRightToPeer(peerId);
   } else {
     setShellTab(ref.read, null);

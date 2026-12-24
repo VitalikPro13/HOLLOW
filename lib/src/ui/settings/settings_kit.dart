@@ -533,6 +533,9 @@ class SettingsChoiceRow<T> extends StatelessWidget {
   /// As on [SettingsRow].
   final String? info;
 
+  /// As on [SettingsRow].
+  final bool stackWhenNarrow;
+
   const SettingsChoiceRow({
     super.key,
     required this.title,
@@ -542,6 +545,7 @@ class SettingsChoiceRow<T> extends StatelessWidget {
     required this.options,
     required this.onChanged,
     this.titleTrailing,
+    this.stackWhenNarrow = false,
   });
 
   @override
@@ -551,6 +555,7 @@ class SettingsChoiceRow<T> extends StatelessWidget {
       info: info,
       subtitle: subtitle,
       wideTrailing: true,
+      stackWhenNarrow: stackWhenNarrow,
       enabled: onChanged != null,
       titleTrailing: titleTrailing,
       trailing: Wrap(

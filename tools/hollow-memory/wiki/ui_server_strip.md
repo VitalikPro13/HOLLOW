@@ -78,7 +78,7 @@ For each `ServerStripItem` at a given `index`:
 
 1. Watches `serverListProvider[serverId]` for the server name. A layout entry the list does not hold draws NOTHING (the layout is reconciled only at `loadLayout`, so a server that left the list mid-session kept a nameless, empty "ghost" tile); an empty name's tooltip reads "Unnamed server" (`serverNameShown`, the one fallback the leave and delete dialogs share). The dock's `_buildServer` does the same. A server our own fold no longer counts us in stays listed under its name (`ServerInfo.heldOut`, wiki `providers_server`). `test/widget/held_out_server_test.dart` "the rail".
 2. Checks `notificationSettingsProvider.notifier.isServerMuted(serverId)`. If muted, `serverUnreads = 0`. Otherwise reads `unreadProvider.notifier.serverUnreadCount(serverId)`.
-3. Watches `serverAvatarProvider[serverId]`. If non-null, renders `Image.memory` (44x44, `BoxFit.cover`, 8px border radius). Otherwise renders initials text (white, 18px, w600).
+3. Watches `serverAvatarProvider[serverId]`. If non-null, renders `Image.memory` (44x44, `BoxFit.cover`, `avatarRadius(44)`, 8 on Soft). Otherwise renders initials text (white, 18px, w600).
 4. Wraps in `DragTarget<_StripDragData>`:
    - `onWillAcceptWithDetails`: accepts only if dragged data has a `serverId` that differs from this icon's `serverId` (folder creation target).
    - `onAcceptWithDetails`: calls `serverStripLayoutProvider.notifier.createFolder(data.serverId!, serverId)`.
@@ -203,7 +203,7 @@ ONE `NavSelectionMark` (`components/nav_selection_mark.dart`: a 2 x 20 accent ba
 
 `_ServerList` is a `ConsumerStatefulWidget` over `serverStripLayoutProvider`, rendered as an `EdgeScrollRow(shrinkWrap: true, height: kDockHeight)`: the scroll viewport is the dock's full height, so badges and the mark are never clipped, and it hugs its tiles so Add follows the last one. Interleaved with `_ReorderGap`s (one before each item plus one at the end).
 
-- Tile: `_DockTile`, 40 px, radius `lg`, filled with `colorFromId(serverId)` and showing `ServerAvatar(size: 40, animate: active)`. Hover lays a luminance lift (`textPrimary` at 10% alpha) over it.
+- Tile: `_DockTile`, 40 px, radius `lg` on Soft (`_tileRadius`, #186), filled with `colorFromId(serverId)` and showing `ServerAvatar(size: 40, animate: active)`. Hover lays a luminance lift (`textPrimary` at 10% alpha) over it.
 - Badges: `HollowCountBadge` top-right (`right: -sm, top: -xs`, ring `opaqueSurface`): mentions (`@N`, error) when any, else unread (accent). Muted servers pass 0. `AwaitingSetupBadge` top-LEFT. `VoiceHereBadge` (`components/voice_here_badge.dart`, a `success` disc with `volume2`) bottom-right on the server holding your voice room (`_voiceServerProvider`).
 - `LongPressDraggable` (300 ms) with `_setDragging` in `onDragStarted` / `onDragEnd` / `onDraggableCanceled`; drag feedback and `childWhenDragging` use a `plain` face (no badges, no tooltip).
 - When a server is dragged onto it (`isMergeTarget`), the tile scales to 1.08x (`AnimatedScale`), with no glow.
@@ -241,7 +241,7 @@ File: `lib/src/ui/shell/server_strip.dart`
 
 Private `StatefulWidget`. 48x48 rounded square. Tracks hover state.
 
-- **Border radius animation:** `radiusLg` (default/square-ish) transitions to 16.0 (pill-ish) on hover or when selected. Uses `AnimatedContainer` with `HollowDurations.fast` and `Curves.easeOutCubic`.
+- **Border radius animation:** on Soft (#186) `radiusLg` goes to `radiusXl` on hover or when selected; Square, Rounder and Circle keep one shape, so nothing jumps. Uses `AnimatedContainer` with `HollowDurations.fast` and `Curves.easeOutCubic`.
 - **Hover color:** `Color.lerp(backgroundColor, hollow.accent, 0.15)` when hovering and not selected.
 - **Selection border:** 2px `hollow.accent` at 60% alpha, only when `isSelected && showBorder`.
 - **Clip:** `Clip.antiAlias` for smooth rounded corners on avatar images.
@@ -280,7 +280,7 @@ Tracks `_hovering` via `MouseRegion` for the indicator height animation.
 
 File: `lib/src/ui/shell/bottom_bar.dart`
 
-Private `StatelessWidget`: a 40 px square (Home, a server, a folder, Add, a parked join) with radius `lg`, built from `HollowPressable` > `_TileFace`. Takes `fill`, optional `hoverFill`, `tooltip`, `semanticLabel`, `menuLabel`, `onTap`, `onContextMenu`, `unreadCount`, `mentionCount`, `awaitingSetup`, `voiceHere`.
+Private `StatelessWidget`: a 40 px tile (Home, a server, a folder, Add, a parked join) in the avatar shape (`_tileRadius`, `lg` on Soft), built from `HollowPressable` > `_TileFace`. Takes `fill`, optional `hoverFill`, `tooltip`, `semanticLabel`, `menuLabel`, `onTap`, `onContextMenu`, `unreadCount`, `mentionCount`, `awaitingSetup`, `voiceHere`.
 
 - **Hover:** with a `hoverFill` the fill steps up one surface; without one (identity colour or image) a `textPrimary` lift at 10% alpha fades in over it (same colour at both ends, so it never lerps via black). No bar, no accent, no radius change, no selection border.
 - **Selection:** not drawn by the tile. The ONE `NavSelectionMark` on the dock's top edge (via `_DockSlot`) shows the active item.
@@ -508,7 +508,7 @@ File: `lib/src/ui/components/server_folder_popup.dart`
 Uses `LayoutBuilder` to handle cases where parent border eats into available space. Computes `actualCellSize = (actualSize - 8) / 2` (8px accounts for 2px padding all sides + 2px gap).
 
 Each cell (`adaptiveCell(i)`):
-- If index < folder server count: `ClipRRect` with 20% of cell size as border radius. If avatar exists, `Image.memory` cover fit. Otherwise `Container` with `_colorFromId()` background and initials text (38% of cell size font, white, w600).
+- If index < folder server count: `ClipRRect` at `avatarRadius(cellSize, soft: radiusXs)`; on Rounder and Circle the cells shrink (0.92, 0.84) so the tile's own corners do not cut them (#186). If avatar exists, `Image.memory` cover fit. Otherwise `Container` with `_colorFromId()` background and initials text (38% of cell size font, white, w600).
 - If index >= folder server count (fewer than 4 servers): placeholder `Container` with `hollow.border` at 30% alpha, same border radius.
 
 The grid is: `Column(Row(cell0, gap, cell1), gap, Row(cell2, gap, cell3))` with 2px gaps.

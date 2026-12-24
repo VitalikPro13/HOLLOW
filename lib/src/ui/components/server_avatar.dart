@@ -25,7 +25,7 @@ class ServerAvatar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final hollow = HollowTheme.of(context);
-    final radius = BorderRadius.circular(hollow.radiusMd);
+    final radius = BorderRadius.circular(hollow.avatarRadius(size));
     return Container(
       width: size,
       height: size,

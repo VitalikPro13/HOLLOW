@@ -113,7 +113,12 @@ One row for every page, desktop and phone:
   `ThemeSample` is drawn by real widgets under a `Theme` override and takes no text scaling (it is a
   picture). Tests `test/widget/custom_themes_test.dart`, shots `custom_themes_screenshot_test.dart`,
   fleet `custom_themes_desktop.json`, `custom_themes_restart.json`, `custom_themes_mobile.json`.
-- **Appearance** (desktop): Theme, Layout, then **Places** (#141, 0.14.1,
+- **Appearance > Chat shapes** (#186): two chip rows, on computers and phones. **Avatars** (Square, Soft,
+  Rounder, Circle; `avatarShapeProvider`, key `avatar_shape`) shapes people and servers everywhere;
+  **Pictures and cards** (Square, Soft, Rounder; `pictureShapeProvider`, key `picture_shape`) shapes what
+  sits in chat. Saved on the press, on this device only; Soft is the default and an unknown saved value
+  reads as Soft. How the shapes reach the widgets: `rules_ui_flutter` "Shell, window, scale, theme".
+- **Appearance** (desktop): Theme, Layout, Chat shapes, then **Places** (#141, 0.14.1,
   `SidebarItemsSection`): the subtitle says Home always shows (no switch), then one `SettingsSwitchRow` per available
   place (no Shop row on store builds) writing `hiddenSidebarItemsProvider` (setting key
   `sidebar_hidden_items`, newline-joined `SidebarItem.key`s, local to the device, loaded in

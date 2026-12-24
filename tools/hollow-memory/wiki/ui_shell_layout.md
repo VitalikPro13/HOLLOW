@@ -239,24 +239,25 @@ Split view is dock-mode only. Activated by `Ctrl+Shift+\` or programmatically vi
 - `PaneContext` has: `serverId`, `channelId`, `peerId`, `settingsOpen`.
 - `isSplit` is true when `rightPane != null`.
 
-**ProviderScope isolation:** The entire right section (sidebar + chat) is wrapped in a `ProviderScope` with overrides for `selectedServerProvider`, `selectedChannelProvider`, and `selectedPeerProvider`. This lets the right pane have completely independent navigation state. The `ProviderScope` key includes `rightPane.serverId:channelId:peerId` so it rebuilds when navigation changes.
+**ProviderScope isolation:** The right section (sidebar + chat), and ONLY it, is wrapped in one `ProviderScope` with overrides for `selectedServerProvider`, `selectedChannelProvider`, and `selectedPeerProvider`. This lets the right pane have completely independent navigation state. The `ProviderScope` key includes `rightPane.serverId:channelId:peerId`, so everything in it starts over when navigation changes (a picked channel drops the right composer's staged files, as in one window; typed text is kept by `ComposerDraftKeeper`). The left pane stays OUT of it: until 0.15.2 it sat inside, so it read the right selection (a vaulted video asked the wrong server, Mention typed into the other pane) and lost its scroll place, staged files and playing video with every channel picked on the right.
 
 **Visual layout:**
 ```
-Row
-  ├── Flexible(leftFlex): Left pane chat (uses global providers)
+LayoutBuilder → Row
+  ├── SizedBox(worked-out width): Left pane chat (uses global providers)
   │   └── GestureDetector(onTap: setFocus(0)) → AnimatedContainer(border) → RepaintBoundary → AmbientBackground → Container(keyed) → content
   ├── _SplitDivider (6px, draggable)
-  ├── _RightPaneSidebar (200px fixed, if server selected)
-  └── Flexible(rightFlex): Right pane chat (uses overridden providers)
-      └── GestureDetector(onTap: setFocus(1)) → AnimatedContainer(border) → RepaintBoundary → AmbientBackground → content
+  └── Expanded → ProviderScope(right selection) → Row
+      ├── _RightPaneSidebar (200px fixed, if server selected)
+      └── Flexible: Right pane chat (uses overridden providers)
+          └── GestureDetector(onTap: setFocus(1)) → AnimatedContainer(border) → RepaintBoundary → AmbientBackground → content
 ```
 
 **Focus indicator:** The focused pane gets a 2px accent-colored top border. The unfocused pane's border is `accent` at alpha 0, never `Colors.transparent` (which lerps through black in the `AnimatedContainer`); the divider's rest colour follows the same rule.
 
-**Divider position:** Stored as a 0.0-1.0 ratio, clamped to 0.3-0.7. Converted to flex values by multiplying by 1000 and rounding. Dragging uses delta-based computation (`details.delta.dx / totalWidth`) to avoid snap-to-center behavior.
+**Divider position:** Stored as a 0.0-1.0 ratio, clamped to 0.3-0.7. Converted to two shares by multiplying by 1000 and rounding; they divide the width that the divider and the right list leave. The left width is that sum, not a flex: the right list is inside the scope, so in one flat Row it could not leave the flex sum first (`split_view_server_test` pins every part's place). Dragging uses delta-based computation (`details.delta.dx / totalWidth`) to avoid snap-to-center behavior.
 
-**Right pane sidebar:** `_RightPaneSidebar` sits in its own `ForeignServerSettingsScope`, inside the scope above: `channelListProvider` and `channelLayoutProvider` there are copies loaded for the right server, kept live, so its menus never edit the left server (`ui_channel_sidebar`, "Whose layout an edit writes"). The scope covers the sidebar ONLY: the scope above holds BOTH panes, and an override there would hand the left chat the right server's list. The right chat asks `channelInfoProvider((serverId, channelId))` for slow mode, media only, who may post and the header's NSFW badge. Width is 200px (narrower than the left sidebar's 240px).
+**Right pane sidebar:** `_RightPaneSidebar` sits in its own `ForeignServerSettingsScope`, inside the scope above: `channelListProvider` and `channelLayoutProvider` there are copies loaded for the right server, kept live, so its menus never edit the left server (`ui_channel_sidebar`, "Whose layout an edit writes"). The scope covers the sidebar ONLY; the right chat asks `channelInfoProvider((serverId, channelId))` for slow mode, media only, who may post and the header's NSFW badge. Width is 200px (narrower than the left sidebar's 240px).
 
 **Right pane chat content:** `_RightPaneChatContent` reads from the overridden providers. For channel chats, it delegates to `_RightChannelChat` which loads the channel name from FFI and caches it. It draws no chat of a channel this device hides as NSFW (the voice room we sit in excepted), which covers the moment before the sidebar's list has heard of the mark.
 

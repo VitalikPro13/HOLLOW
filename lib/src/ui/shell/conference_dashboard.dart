@@ -1119,7 +1119,7 @@ class _ParticipantRow extends ConsumerWidget {
                 isSelf: isSelf,
                 master: master,
                 field: ref.watch(shownNameColorProvider(master))),
-            radius: hollow.radiusMd,
+            radius: hollow.avatarRadius(_avatar),
             child: HollowAvatar(
               peerId: master,
               size: _avatar,

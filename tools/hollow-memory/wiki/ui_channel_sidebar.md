@@ -340,7 +340,7 @@ Every one of them is opened through **`ContextMenuTarget`** (`hollow_menu.dart`)
 
 ### Whose layout an edit writes
 A layout op replaces the whole layout for every member, and Rust cannot tell a wrong one from a right one, so the menus must edit the server they were opened on:
-- The menus take the caller's `ref`, and the two list providers resolve in ITS scope. A sidebar for a server that is not the selected one goes inside `ForeignServerSettingsScope`.
+- The menus take the caller's `ref`, and the two list providers resolve in ITS scope. A category dialog can outlive its pane (the split view shortcut works under it), so the layout notifier is taken when the menu opens: with the pane gone it refuses with `kChannelListGone` instead of a used-after-dispose error. A sidebar for a server that is not the selected one goes inside `ForeignServerSettingsScope`.
 - `ChannelLayoutNotifier.mutate` refuses a write whose loaded list or layout is another server's, or not read yet; the dialog stays open and says so.
 - A category's index is its place in the effective layout over ALL channels (`shownLayout(base, allChannels, shown)`; `ChannelSidebar.allChannels`), because that is what `mutate` edits. Counting only the listed rows made staff who cannot see one channel edit the wrong category.
 - Tests: `test/widget/split_view_server_test.dart` (the real shell, two servers), `test/channel_layout_mutation_test.dart`.
