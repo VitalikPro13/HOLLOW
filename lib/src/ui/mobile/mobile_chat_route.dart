@@ -516,14 +516,17 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
       ? (ref.read(chatProvider)[widget.peerId!]?.length ?? 0)
       : (ref.read(channelChatProvider)[_channelKey]?.length ?? 0);
 
-  void _markSeen() {
+  /// Not [late] where the person only saw the bottom ([UnreadNotifier.markDmSeen]).
+  void _markSeen({bool late = true}) {
     // Away is not reading: what lands now stays unread until the person is
     // back, as on desktop with an unfocused window.
     if (ref.read(appLifecycleProvider).isBackground) return;
     if (widget.isDm) {
       final msgs = ref.read(chatProvider)[widget.peerId!];
       final latestId = msgs != null && msgs.isNotEmpty ? msgs.last.messageId : null;
-      ref.read(unreadProvider.notifier).markDmSeen(widget.peerId!, latestId);
+      ref
+          .read(unreadProvider.notifier)
+          .markDmSeen(widget.peerId!, latestId, late: late);
     } else {
       final latestId = ref
           .read(channelChatProvider.notifier)
@@ -826,10 +829,8 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
                     Container(
                       width: 26,
                       height: 26,
-                      decoration: BoxDecoration(
-                        color: hollow.accent.withValues(alpha: 0.2),
-                        shape: BoxShape.circle,
-                      ),
+                      decoration: hollow.avatarDisc(
+                          26, hollow.accent.withValues(alpha: 0.2)),
                       child: Icon(LucideIcons.atSign,
                           size: 15, color: hollow.accent),
                     ),
@@ -1112,7 +1113,7 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
     // races the auto-scroll and the input bar collapsing after clear(), which
     // is the iOS "jump for a second" after sending.
     _jumpToBottom();
-    _markSeen();
+    _markSeen(late: false);
   }
 
   /// Media-only channel gate: false, and toasts, unless the staged send is an
@@ -1834,7 +1835,7 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
   void _onLifecycleChanged(AppLifecycleState? prev, AppLifecycleState next) {
     if (!mounted || _routeDeactivated) return;
     if (next.isBackground || !(prev?.isBackground ?? false)) return;
-    if (_isInAutoScrollZone && _frozenLen == null) _markSeen();
+    if (_isInAutoScrollZone && _frozenLen == null) _markSeen(late: false);
   }
 
   void _onVisibleChannelsChanged(
@@ -2037,7 +2038,13 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
       right: 0,
       child: Center(
         child: UnreadJumpFade(
-          count: _isInAutoScrollZone ? 0 : unreadCount,
+          // A window far back holds what arrives apart from its rows.
+          count: _isInAutoScrollZone
+              ? 0
+              : _window.detached
+                  ? unreadCount
+                  : unreadBelow(unreadCount,
+                      rows: _conversationLength(), frozen: _frozenLen),
           onTap: _scrollToBottom,
         ),
       ),
@@ -2469,14 +2476,14 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
       _frozenLen = frozenLenAfterBy(before, after, _frozenLen, idOf);
       return;
     }
-    if (after.length <= before.length) return;
+    if (!endsInNewRow(before, after, idOf)) return;
     if (!_isInAutoScrollZone) {
       _frozenLen = frozenLenAfterBy(before, after, before.length, idOf);
       return;
     }
-    // Not the bare jump: this also marks the arrival seen, which is right
-    // because the user is following at the bottom.
-    _scrollToBottom();
+    // Following at the bottom, so what came in is seen.
+    _jumpToBottom();
+    _markSeen(late: false);
   }
 
   /// Sticker-run tiling candidates. The two message types carry the same fields

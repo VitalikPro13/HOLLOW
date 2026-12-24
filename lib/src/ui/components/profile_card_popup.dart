@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/providers/layout_prefs_provider.dart';
+import 'package:hollow/src/core/providers/split_view_provider.dart';
 import 'package:hollow/src/rust/api/crdt.dart' as crdt_api;
 import 'package:hollow/src/theme/hollow_shadows.dart';
 import 'package:hollow/src/theme/hollow_theme.dart';
@@ -43,6 +44,7 @@ void showProfileCardPopup({
     return;
   }
 
+  final pane = SplitPane.of(context);
   // A route, not a raw OverlayEntry: a host above the routes would paint over
   // its own More menu and every dialog it opens.
   showGeneralDialog<void>(
@@ -51,14 +53,17 @@ void showProfileCardPopup({
     barrierLabel: 'Close profile',
     barrierColor: Colors.transparent,
     transitionDuration: HollowDurations.fast,
-    pageBuilder: (_, _, _) => _ProfileCardOverlay(
-      peerId: peerId,
-      nickname: nickname,
-      role: role,
-      labels: labels,
-      serverId: serverId,
-      anchorOf: anchorOf,
-      anchorBottom: anchorBottom,
+    pageBuilder: (_, _, _) => SplitPane(
+      index: pane,
+      child: _ProfileCardOverlay(
+        peerId: peerId,
+        nickname: nickname,
+        role: role,
+        labels: labels,
+        serverId: serverId,
+        anchorOf: anchorOf,
+        anchorBottom: anchorBottom,
+      ),
     ),
   );
 }
@@ -156,6 +161,7 @@ class _ProfileCardOverlayState extends ConsumerState<_ProfileCardOverlay> {
   /// Close the popup instantly and open the full profile dialog.
   void _expand() {
     final navContext = Navigator.of(context, rootNavigator: true).context;
+    final pane = SplitPane.of(context);
     _dismiss();
     showProfileDialog(
       navContext,
@@ -164,6 +170,7 @@ class _ProfileCardOverlayState extends ConsumerState<_ProfileCardOverlay> {
       role: widget.role,
       labels: widget.labels,
       serverId: widget.serverId,
+      pane: pane,
     );
   }
 

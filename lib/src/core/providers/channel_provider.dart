@@ -15,19 +15,38 @@ import 'package:hollow/src/rust/api/crdt.dart' as crdt_api;
 class ChannelListNotifier extends Notifier<Map<String, ChannelInfo>> {
   String? _serverId;
   String? _wantedId;
+  String? _failedId;
 
   /// The server whose channels these are, null until some are loaded. Not the
   /// selected one: a load can be on its way, or have failed.
   String? get serverId => _serverId;
 
-  /// Reads the list again if it is [serverId]'s whose read failed.
-  void retry(String serverId) {
-    if (_wantedId == serverId && _serverId != serverId) loadForServer(serverId);
+  /// Whether [serverId]'s list was asked for and could not be read: no more is on
+  /// its way. A list already held stays, whatever a later read does.
+  bool failed(String serverId) =>
+      _failedId == serverId && _serverId != serverId;
+
+  void _setFailed(String? serverId) {
+    if (_failedId == serverId) return;
+    _failedId = serverId;
+    // The channels are the same; what [failed] answers is not.
+    state = Map.of(state);
+  }
+
+  /// Reads the list again if it is [serverId]'s whose read failed. False when
+  /// it is not [serverId]'s list that is open.
+  bool retry(String serverId) {
+    if (_wantedId != serverId) return false;
+    if (_serverId != serverId) {
+      _setFailed(null);
+      loadForServer(serverId);
+    }
+    return true;
   }
 
   @override
   Map<String, ChannelInfo> build() {
-    _serverId = _wantedId = null;
+    _serverId = _wantedId = _failedId = null;
     return {};
   }
 
@@ -38,9 +57,13 @@ class ChannelListNotifier extends Notifier<Map<String, ChannelInfo>> {
       // Another server was opened during the read, and its list stays.
       if (_wantedId != serverId) return;
       _serverId = serverId;
+      _failedId = null;
       state = channels;
     } catch (e) {
       debugPrint('[HOLLOW] Failed to load channels: $e');
+      if (_wantedId == serverId && _serverId != serverId) {
+        _setFailed(serverId);
+      }
     }
   }
 
@@ -76,6 +99,7 @@ class ChannelListNotifier extends Notifier<Map<String, ChannelInfo>> {
   void setChannels(Map<String, ChannelInfo> channels,
       {required String serverId}) {
     _serverId = _wantedId = serverId;
+    _failedId = null;
     state = channels;
   }
 
@@ -128,7 +152,7 @@ class ChannelListNotifier extends Notifier<Map<String, ChannelInfo>> {
   }
 
   void clear() {
-    _serverId = _wantedId = null;
+    _serverId = _wantedId = _failedId = null;
     state = {};
   }
 }
@@ -376,15 +400,40 @@ final lastChannelPerServerProvider =
 const kChannelsNotLoaded =
     "This server's channels haven't loaded yet. Try again.";
 
+/// The same, for an edit whose channel list went away under its dialog, where
+/// trying again can't help.
+const kChannelListGone =
+    'The channel list changed while this was open. Close this and try again.';
+
+/// Where the category [name] is that a dialog was opened on at [index]. Someone
+/// else's change can move it while the dialog is open. Throws when it is gone, or
+/// when another of the same name makes it a guess.
+int categoryIndexOf(List<LayoutItem> layout, int index, String name) {
+  bool named(LayoutItem item) => item is CategoryItem && item.name == name;
+  if (index < layout.length && named(layout[index])) return index;
+  final at = layout.indexWhere(named);
+  if (at < 0 || layout.lastIndexWhere(named) != at) {
+    throw const FriendlyException(kChannelListGone);
+  }
+  return at;
+}
+
 /// Channel layout JSON for the currently selected server.
 class ChannelLayoutNotifier extends Notifier<String> {
   @override
   String build() {
     _disposed = false;
-    _serverId = _wantedId = null;
+    _serverId = _wantedId = _pendingServerId = null;
     ref.onDispose(() => _disposed = true);
     return '[]';
   }
+
+  /// The layout held, as JSON.
+  String get saved => state;
+
+  /// [layout] with every channel of the list placed.
+  List<LayoutItem> placed(List<LayoutItem> layout) =>
+      effectiveLayoutFrom(layout, ref.read(channelListProvider));
 
   /// The server whose layout [state] is, null until one is read: '[]' after a
   /// failed read is not a layout to edit.
@@ -396,20 +445,38 @@ class ChannelLayoutNotifier extends Notifier<String> {
   int _writeGen = 0;
   bool _disposed = false;
 
+  /// A layout read the guard held back, made up when it ends ([_endGuard]).
+  bool _heldBack = false;
+
+  /// What the guarded writes replaced, as [layoutToJson] writes it.
+  final _replaced = <String>{};
+
   /// How long a local write shields itself from a DB reload (one CRDT op round trip).
   static const _pendingWindow = Duration(milliseconds: 1500);
+
+  /// How many windows a held back read waits for the node to save our write.
+  static const _guardWindows = 5;
+
+  /// Whether a read for [serverId] must wait for a local write; notes that one did.
+  bool _guarded(String serverId) {
+    if (_pendingServerId != serverId) return false;
+    return _heldBack = true;
+  }
 
   Future<void> loadForServer(String serverId) async {
     _wantedId = serverId;
     // A local write for THIS server is still settling: `update_channel_layout`
     // only queues a CRDT op, so a reload here would stomp it with the older DB.
-    if (_pendingServerId == serverId) return;
+    if (_guarded(serverId)) return;
+    final gen = _writeGen;
     // The await gives a local write a chance to start, or another server to open.
     bool stale() =>
-        _disposed || _pendingServerId == serverId || _wantedId != serverId;
+        _disposed || _guarded(serverId) || _wantedId != serverId;
     try {
       final json = await fetchLayout(serverId);
       if (stale()) return;
+      // A write started and settled meanwhile: this answer may predate it.
+      if (_writeGen != gen) return await loadForServer(serverId);
       _pendingServerId = null;
       _serverId = serverId;
       state = json;
@@ -431,16 +498,30 @@ class ChannelLayoutNotifier extends Notifier<String> {
   /// construction and would undo the edit.
   void setLayout(String json, {required String serverId}) {
     _wantedId = serverId;
-    if (_pendingServerId == serverId) return;
+    if (_guarded(serverId)) return;
     _pendingServerId = null;
     _serverId = serverId;
     state = json;
   }
 
-  /// THE way to change a channel layout. A write goes to every member, so it is
-  /// refused (a [FriendlyException], for the person to read) unless the channel
-  /// list and the layout it would edit are both [serverId]'s: the loaded ones can
-  /// be another server's, or not read yet.
+  /// Refuses an edit of [serverId]'s channels (a [FriendlyException], for the
+  /// person to read) unless the channel list and the layout held are both its own:
+  /// the loaded ones can be another server's, or not read yet.
+  void requireLoaded(String serverId) {
+    if (_disposed) throw const FriendlyException(kChannelListGone);
+    final listed = ref.read(channelListProvider.notifier).serverId;
+    if (_serverId == serverId && listed == serverId) return;
+    debugPrint('[HOLLOW-LAYOUT] refused an edit for $serverId: '
+        'the list is $listed, the layout $_serverId');
+    // What the message asks for must be able to work.
+    final open = ref.read(channelListProvider.notifier).retry(serverId) &&
+        _wantedId == serverId;
+    if (open && _serverId != serverId) loadForServer(serverId);
+    throw FriendlyException(open ? kChannelsNotLoaded : kChannelListGone);
+  }
+
+  /// THE way to change a channel layout. A write goes to every member, so
+  /// [requireLoaded] judges it first.
   ///
   /// Three more things must not drift apart.
   ///
@@ -449,26 +530,21 @@ class ChannelLayoutNotifier extends Notifier<String> {
   ///    new category appended to `[]` named a category and no channels.
   /// 2. **Optimistic state.** The new JSON is published BEFORE the FFI call,
   ///    because the write only queues an op and a read-back returns the old value.
-  /// 3. **A pending guard.** [loadForServer] is suppressed until the op lands.
+  /// 3. **A pending guard.** [loadForServer] waits until the op lands.
   void mutate(
     String serverId,
     List<LayoutItem> Function(List<LayoutItem> layout) mutator,
   ) {
-    final listed = ref.read(channelListProvider.notifier).serverId;
-    if (_serverId != serverId || listed != serverId) {
-      debugPrint('[HOLLOW-LAYOUT] refused a write for $serverId: '
-          'the list is $listed, the layout $_serverId');
-      // What the message asks for must be able to work.
-      ref.read(channelListProvider.notifier).retry(serverId);
-      if (_wantedId == serverId && _serverId != serverId) {
-        loadForServer(serverId);
-      }
-      throw const FriendlyException(kChannelsNotLoaded);
-    }
+    requireLoaded(serverId);
     final effective = effectiveLayout(state, ref.read(channelListProvider));
     final json = layoutToJson(mutator(effective));
 
     final gen = ++_writeGen;
+    if (_pendingServerId != serverId) {
+      _heldBack = false;
+      _replaced.clear();
+    }
+    _replaced.add(layoutToJson(parseLayoutJson(state)));
     _pendingServerId = serverId;
     state = json;
 
@@ -480,13 +556,47 @@ class ChannelLayoutNotifier extends Notifier<String> {
           .catchError((_) {});
     } catch (_) {}
 
-    // Release the guard once the queued op has had time to persist, unless a
-    // newer write superseded this one. Deliberately NO re-read: the DB can only
-    // be equal to or behind what we just wrote.
-    Future<void>.delayed(_pendingWindow, () {
-      if (_disposed || _writeGen != gen) return;
-      if (_pendingServerId == serverId) _pendingServerId = null;
-    });
+    _endGuard(serverId, gen);
+  }
+
+  /// Ends the guard of write [gen] once its op has had time to persist, unless a
+  /// newer write took over.
+  ///
+  /// With nothing held back there is no re-read: the DB can only be equal to or
+  /// behind what we wrote. A held back read may carry someone else's edit, which
+  /// our next write would undo for everyone, so it is made up here. No answer, or
+  /// one we already wrote over (the op is still queued), waits another window. After
+  /// [_guardWindows] the store is believed: someone may have put that layout back.
+  Future<void> _endGuard(String serverId, int gen,
+      {int windows = _guardWindows}) async {
+    bool over() =>
+        _disposed || _writeGen != gen || _pendingServerId != serverId;
+    await Future<void>.delayed(_pendingWindow);
+    if (over()) return;
+    if (_heldBack && _wantedId == serverId) {
+      _heldBack = false;
+      String? json;
+      try {
+        json = await fetchLayout(serverId).timeout(_pendingWindow);
+      } catch (_) {
+        // Failed or too slow: the layout we hold stays.
+      }
+      if (over()) return;
+      if (_wantedId == serverId) {
+        final read =
+            json == null ? null : layoutToJson(parseLayoutJson(json));
+        final behind =
+            read == null || (read != state && _replaced.contains(read));
+        if (behind && windows > 1) {
+          _heldBack = true;
+          return _endGuard(serverId, gen, windows: windows - 1);
+        }
+        if (json != null) state = json;
+      }
+    }
+    _pendingServerId = null;
+    // One more came in during the read above, which may have missed its edit.
+    if (_heldBack && _wantedId == serverId) loadForServer(serverId);
   }
 
   void clear() {

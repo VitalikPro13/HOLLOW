@@ -144,7 +144,7 @@ class UserBar extends ConsumerWidget {
               height: 32,
               decoration: BoxDecoration(
                 color: hollow.elevated,
-                borderRadius: BorderRadius.circular(hollow.radiusMd),
+                borderRadius: BorderRadius.circular(hollow.avatarRadius(32)),
               ),
             ),
 

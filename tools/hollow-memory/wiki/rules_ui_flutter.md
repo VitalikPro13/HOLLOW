@@ -143,6 +143,17 @@ guard catches the breakage, this page says why. Mobile-only UI rules are in
 
 ## Shell, window, scale, theme
 
+- Avatar and chat picture corners are the person's choice (#186): read `hollow.avatarRadius(size)`,
+  `pictureRadius(soft)`, `pictureInnerRadius(soft)`, `avatarDotInset(size)` and `avatarDisc(size, colour)`,
+  never a raw stop (guard "corners follow the shape settings" in `design_language_guard_test`). The two
+  choices are fields of `HollowTheme`, filled ONLY by `appThemeProvider`, which `app.dart` draws, so a
+  dialog or sheet on the root navigator follows with no provider of its own. `themeInUseProvider` and
+  `mediaThemeProvider` stay without them on purpose: a theme code, the theme samples and the stream overlay
+  must not carry one viewer's shapes, and a new `HollowTheme` there would republish the overlay. A widget
+  that builds its own `Theme` from `HollowThemeData` draws Soft. A new surface joins `test/helpers/corner_scene.dart`;
+  `corner_shape_surfaces_test` pins Soft to what was drawn before the setting. Two shapes are capped on
+  purpose: a picture of unknown size keeps Soft on Rounder (it may be a 20 px icon), and a folder tile's
+  cells shrink on Rounder and Circle or the tile cuts their corners.
 - Navigation shell: `layoutModeProvider` (a sync Notifier from `_bootstrap`, NEVER an
   AsyncNotifier-in-build, #58): Dock (default, `bottom_bar.dart`) / Classic (4-panel,
   never inherits Dock surfaces). Centre tabs = ONE via `setShellTab()` (CI-guarded);
@@ -279,8 +290,11 @@ guard catches the breakage, this page says why. Mobile-only UI rules are in
   channels too. Never reintroduce a topic filter (`couplings_gotchas`).
 - Server switching batches the 4 selection providers atomically in ONE synchronous
   block; canonical `server_strip.dart:_selectServer`. Wiki `couplings_gotchas`.
-- Split view's right pane overrides `selectedServer/Channel/PeerProvider` in a nested
-  `ProviderScope`. A root-only provider read there (one shared state for both panes, like
+- Split view's right pane (its list and chat, never the left pane) overrides
+  `selectedServer/Channel/PeerProvider` in a nested `ProviderScope`. A widget inside a message
+  goes by the message's own server, passed down, never a selection (still open:
+  `video_message_bubble.dart` reads the selection for a vaulted video, right in both panes only
+  because each reads its own). A root-only provider read there (one shared state for both panes, like
   `unreadMarkerProvider`) must never `ref.watch`/`ref.listen` those three: Riverpod asserts in
   DEBUG. Subscribe on `ref.container` and close in `ref.onDispose`; `dependencies:` would
   split it into one instance per pane. Test: `unread_marker_test.dart` split scope group.
@@ -289,6 +303,10 @@ guard catches the breakage, this page says why. Mobile-only UI rules are in
   `effectiveLayoutFrom`, never the stored layout, and a list that leaves channels out and
   offers edits goes through `shownLayout` (places in the FULL layout). Both CI-guarded.
   `feedback_one_mutation_path_per_state`.
+- A route (dialog, card, menu) is built ABOVE a split's panes: its `ref` reads the app's
+  selection and it does not know its pane. One that can open a conversation carries a
+  `SplitPane` from the context it was opened at; from the right pane, what must reach the
+  app's own selection goes through `splitViewProvider.notifier`. Wiki `ui_shell_layout`.
 - `channelListProvider` / `channelLayoutProvider` are the server ON SCREEN's, never "this
   `serverId`'s". Code that is handed a `serverId` reads `serverChannelsProvider(id)` or
   `channelInfoProvider`, or sits in `ForeignServerSettingsScope` (which carries `visibleChannelsProvider` too: a provider

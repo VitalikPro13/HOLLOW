@@ -8,16 +8,14 @@ import 'package:hollow/src/core/providers/download_manager_provider.dart';
 import 'package:hollow/src/core/providers/file_transfer_provider.dart';
 import 'package:hollow/src/core/providers/vault_status_provider.dart';
 import 'package:hollow/src/core/services/attachment_export.dart';
-import 'package:hollow/src/rust/api/crdt.dart' as crdt_api;
 import 'package:hollow/src/rust/api/network.dart' as network_api;
 import 'package:hollow/src/rust/api/storage.dart' as storage_api;
+import 'package:hollow/src/ui/chat/vault_fetch.dart';
 import 'package:hollow/src/ui/components/hollow_toast.dart';
 import 'package:hollow/src/ui/media/fullscreen_media_chrome.dart'
     show isMobileMediaPlatform;
 
 const kGettingVideo = 'Getting the video from other members...';
-const kVaultFetchFailed =
-    "Couldn't get the file from other members. Try again later.";
 
 bool _saving = false;
 
@@ -136,15 +134,15 @@ Future<FileAttachment?> _videoBehind(
 ) async {
   final overlay = Overlay.of(context);
   try {
+    final info = await storage_api.getFileMetadata(fileId: poster.fileId);
     if (serverId == null) {
-      final info = await storage_api.getFileMetadata(fileId: poster.fileId);
       if (info?.contextType != 'channel') return poster;
       serverId = info!.contextId.split(':').first;
     }
     if (!context.mounted) return null;
     final video = poster.videoThumb!;
     final path = await fetchVaultFile(context, ref,
-        serverId: serverId, contentId: video.cid);
+        serverId: serverId, contentId: video.cid, author: info?.senderId);
     if (path == null) return null;
     return FileAttachment(
       fileId: poster.fileId,
@@ -165,9 +163,9 @@ Future<FileAttachment?> _videoBehind(
   }
 }
 
-/// Rebuilds the vaulted file [contentId] into the local cache and returns its
-/// path. Null when its holders cannot be had or say nothing for a minute, which
-/// is toasted here.
+/// The path of the vaulted file [contentId] on this device, fetched when it is
+/// not here. Null when it cannot be had, which is toasted here with the reason:
+/// [author] (a master id) sent it.
 ///
 /// With [fileId] its card shows the request, and "Stop waiting" ends this
 /// without a word. Without one a toast says what is going on.
@@ -180,6 +178,7 @@ Future<String?> fetchVaultFile(
   WidgetRef ref, {
   required String serverId,
   required String contentId,
+  String? author,
   String? fileId,
   bool pulling = false,
   VaultFileStatus? pullingSince,
@@ -196,35 +195,30 @@ Future<String?> fetchVaultFile(
     transfers.onFileAvailability(fileId, FileAvailabilityState.requesting, '');
   }
   final shown = asking();
-  VaultFileStatus? status() =>
-      container.read(vaultStatusProvider)[serverId]?.activeDownloads[contentId];
-  // An earlier try's failure stays in the map, so only a new one counts.
-  final before = pulling ? pullingSince : status();
   try {
-    if (!pulling) {
-      final cached = await crdt_api.vaultDownloadFile(
-        serverId: serverId,
-        contentId: contentId,
-      );
-      if (cached.isNotEmpty) return cached;
+    final fetch = await fetchFromVault(
+      container,
+      serverId: serverId,
+      contentId: contentId,
+      asked: !pulling,
+      before: pullingSince,
+      onWaiting: () {
+        if (fileId == null) _toast(overlay, kGettingVideo, HollowToastType.info);
+      },
+      wanted: () => overlay.mounted && !(shown && !asking()),
+    );
+    final error = fetch.error;
+    if (fetch.path == null && error == null) {
+      container
+          .read(vaultStatusProvider.notifier)
+          .onDownloadStopped(serverId, contentId);
     }
-    if (fileId == null) _toast(overlay, kGettingVideo, HollowToastType.info);
-
-    for (var i = 0; i < 120; i++) {
-      await Future<void>.delayed(const Duration(milliseconds: 500));
-      if (!overlay.mounted) return null;
-      for (final t in container.read(fileTransferProvider).values) {
-        final path = t.diskPath;
-        if (t.contentId == contentId && path != null && path.isNotEmpty) {
-          return path;
-        }
-      }
-      if (shown && !asking()) return null;
-      final now = status();
-      if (now?.phase == 'failed' && !identical(now, before)) break;
+    if (error != null) {
+      _toast(overlay, vaultFailureLineFor(container, error, author),
+          HollowToastType.error,
+          duration: const Duration(seconds: 6));
     }
-    _toast(overlay, kVaultFetchFailed, HollowToastType.error);
-    return null;
+    return fetch.path;
   } finally {
     if (overlay.mounted && asking()) transfers.clearAvailability(fileId!);
   }

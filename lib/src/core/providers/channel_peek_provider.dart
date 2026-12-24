@@ -306,7 +306,9 @@ class ChannelPeekNotifier extends Notifier<Map<String, ChannelPeek>> {
     final savedIds = {for (final m in saved) if (m.messageId != null) m.messageId!};
     // Belt: inside the stretch asked, whatever the node let through.
     final cursor = open.cursor;
-    final oldestSaved = saved.isEmpty ? null : _keyOfRow(saved.first);
+    final oldestSaved = _keyOfRow(ref
+        .read(channelChatProvider.notifier)
+        .oldestPostOf(page.serverId, page.channelId));
     bool inside((int, String) k) => page.newer
         ? (cursor == null || _cmp(k, cursor) > 0) && (oldestSaved == null || _cmp(k, oldestSaved) < 0)
         : (cursor == null || _cmp(k, cursor) < 0);

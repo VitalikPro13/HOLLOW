@@ -1395,6 +1395,7 @@ async fn run_event_loop(
     // Prevents the same channel from being sync-requested multiple times in quick succession.
     let mut channel_sync_sent: HashMap<String, std::time::Instant> = HashMap::new();
     let mut slow_mode_clock = message_ops::SlowModeClock::default();
+    let mut own_albums = super::slow_mode::OwnAlbums::default();
 
     // SECURITY: the per-sender inbound bucket against floods; what it drops is asked
     // for again once the sender stops. It also paces our bulk to a device back from away.
@@ -1615,19 +1616,26 @@ async fn run_event_loop(
                 lock_keeper.watch(&room, &owner, &ws_cmd_tx);
             }
         }
-        // Join asks held until we knew what we missed, judged like any other ask, and
-        // profiles whose first-sight roster waited for the relay's copy.
+        // Join asks held until we knew what we missed, judged like any other ask, profiles
+        // whose first-sight roster waited for the relay's copy, and file asks there was no
+        // room for.
         let replays = super::roster_check::take_replays();
-        if join_hold.holds_any() || !replays.is_empty() {
+        vault_shard_asks.files.take_back(&device_peer_id);
+        if join_hold.holds_any() || !replays.is_empty() || !vault_shard_asks.files.is_empty() {
             let started = std::time::Instant::now();
-            let mut due: Vec<(bool, String, HavenMessage, i64)> = if join_hold.holds_any() {
+            let mut due: std::collections::VecDeque<(bool, String, HavenMessage, i64)> = if join_hold.holds_any() {
                 let visible = |sid: &str| super::join_hold::visible_members(sid, &server_states, &ws_room_peers);
                 join_hold.due(&visible, &server_states).into_iter().map(|a| (a.old_link, a.from, a.msg, a.frame_ts)).collect()
             } else {
-                Vec::new()
+                Default::default()
             };
             due.extend(replays.into_iter().map(|(from, msg, frame_ts)| (false, from, msg, frame_ts)));
-            for (old_link, from, msg, frame_ts) in due {
+            let mut answers = 0..super::file_serves::ANSWERS_PER_TURN;
+            while let Some((old_link, from, msg, frame_ts)) = due.pop_front().or_else(|| {
+                answers.next()?;
+                let (from, file_id) = vault_shard_asks.files.next(&device_peer_id, &ws_room_peers, &webrtc_peers, &pending_webrtc_sends)?;
+                Some((false, from, HavenMessage::FileRequest { file_id, chunks: Vec::new(), offset: 0 }, 0))
+            }) {
                 #[cfg(all(feature = "forwarder", not(any(target_os = "android", target_os = "ios"))))]
                 let fwd_bridge: FwdBridge = (&mut embedded_fwd, &cmd_tx);
                 #[cfg(not(all(feature = "forwarder", not(any(target_os = "android", target_os = "ios")))))]
@@ -3177,7 +3185,7 @@ async fn run_event_loop(
                             &mut olm, &crypto_store, &mut mls,
                             &ws_cmd_tx, &ws_room_peers, &webrtc_peers, &mut pending_webrtc_sends,
                             &peer_auto_dl,
-                            &mut gossip_overlays,
+                            &mut gossip_overlays, &mut own_albums,
                             &db_path, &db_passphrase,
                         ).await;
                     }
@@ -3229,6 +3237,7 @@ async fn run_event_loop(
                         // but the rowless path below never reaches the table, so stamp here.
                         requested_file_receipts.insert(file_id.clone(), std::time::Instant::now());
                         declined_file_ids.lift(&file_id);
+                        file_handler::note_asked_by_hand(&mut pending_file_streams, &file_id);
                         file_handler::handle_request_file(
                             file_id, peer_id_str, chunks,
                             &ws_cmd_tx, &ws_room_peers,
@@ -3244,13 +3253,18 @@ async fn run_event_loop(
                     NodeCommand::CancelFileRequest { file_id } => {
                         // Stop waiting: the queued ask and its explicit-pull receipt go together, so an
                         // answer already on its way faces the size cap and the auto-download gate as
-                        // the unsolicited push it now is.
+                        // the unsolicited push it now is. One whose header came is not asked for again
+                        // when its stream dies.
                         hollow_log!("[HOLLOW-FILE] Cancelling the pending ask for {file_id}");
                         file_asks::cancel(
                             &mut pending_file_asks,
                             &mut requested_file_receipts,
                             &file_id,
                         );
+                        if let Some(p) = pending_file_streams.get_mut(&file_id) {
+                            p.stopped = true;
+                        }
+                        vault_ops::stop_download(&mut vault_shard_asks, &mut pending_vault_downloads, &file_id, &db_path, &db_passphrase);
                     }
 
                     // -- WebRTC commands --
@@ -3312,6 +3326,7 @@ async fn run_event_loop(
                         );
                     }
                     NodeCommand::WebRtcTransferProgress { transfer_id, sender_peer_id, bytes_received, total_bytes } => {
+                        vault_ops::note_stream_bytes(&mut vault_shard_asks, &transfer_id, bytes_received);
                         let file_id = file_handler::stream_file_label(
                             &transfer_id, &sender_peer_id, &device_peer_id,
                             &pending_file_streams, &pending_file_asks,
@@ -3329,7 +3344,7 @@ async fn run_event_loop(
                             transfer_id, peer_id, error, &device_peer_id,
                             &mut webrtc_peers, &mut pending_webrtc_sends,
                             &pending_file_streams, &mut early_file_streams,
-                            &ws_cmd_tx, &ws_room_peers, &event_tx,
+                            &ws_cmd_tx, &ws_room_peers, &event_tx, &mut vault_shard_asks.files,
                         ).await;
                     }
 
@@ -7214,6 +7229,7 @@ async fn run_event_loop(
                 // A vault holder that stays silent or lacks its shard costs one short wait.
                 if !pending_vault_downloads.is_empty() {
                     vault_ops::settle_streams(&mut vault_shard_asks, &pending_shard_streams);
+                    vault_ops::stop_waiting_for_the_gone(&mut vault_shard_asks, &ws_room_peers);
                     for (server_id, content_id) in vault_ops::quiet_pulls(&mut vault_shard_asks, &pending_vault_downloads) {
                         Box::pin(vault_ops::walk_on_pending_download(
                             &server_states, &mut pending_vault_downloads, &mut vault_shard_asks,
@@ -7225,6 +7241,13 @@ async fn run_event_loop(
                         )).await;
                     }
                 }
+                file_handler::drop_outlived_sends(&mut pending_webrtc_sends);
+                // Members who asked us for shards of our own files, made again off the loop.
+                Box::pin(vault_ops::serve_remade(
+                    &server_states, &mut vault_shard_asks, &mut olm, &crypto_store,
+                    &event_tx, &ws_cmd_tx, &ws_room_peers, &webrtc_peers, &mut pending_webrtc_sends,
+                    &local_peer_str, &device_peer_id, &db_path, &db_passphrase,
+                )).await;
                 // Snapshot progress under lock, then emit events outside lock.
                 let snapshot: Vec<(String, Option<String>, u64, u64)> = {
                     let Ok(map) = super::ws_stream_transfer::stream_progress().lock() else { continue };
@@ -7232,6 +7255,15 @@ async fn run_event_loop(
                         (id.clone(), p.file_id.clone(), p.bytes_received.load(std::sync::atomic::Ordering::Relaxed), p.total_bytes)
                     }).collect()
                 };
+                for (stream_id, _, received, _) in &snapshot {
+                    vault_ops::note_stream_bytes(&mut vault_shard_asks, stream_id, *received);
+                }
+                for (server_id, content_id, progress) in vault_ops::downloads_under_way(&vault_shard_asks, &pending_vault_downloads) {
+                    let _ = event_tx.send(NetworkEvent::VaultDownloadProgress {
+                        server_id, content_id, phase: vault_ops::FETCHING.into(), progress,
+                    }).await;
+                }
+                vault_ops::release_opened(&mut vault_shard_asks, &pending_vault_downloads, &server_states, &local_peer_str, &db_path, &db_passphrase);
                 for (stream_id, file_id, received, total) in snapshot {
                     if received == 0 { continue; }
                     // Link snapshot ids carry a "link_" prefix so they emit real-byte
@@ -7311,10 +7343,19 @@ async fn run_event_loop(
                                     if let Some(path) = disk_path {
                                         let _ = crate::node::at_rest::remove(std::path::Path::new(path));
                                     }
+                                    if let Some(video) = cs.take_kept_video(file_id).and_then(|name| crate::storage::messages::kept_video_path(&name)) {
+                                        let _ = crate::node::at_rest::remove(&video);
+                                    }
                                     let _ = cs.mark_file_expired(file_id, now_ts);
                                 }
                             }
                         }
+                    }
+
+                    // Videos whose post never went out, and shards our downloads left behind.
+                    vault_ops::sweep_unposted_videos(&cs, &server_states, &local_peer_str, now_ts, &db_path, &db_passphrase);
+                    for server_id in server_states.keys() {
+                        vault_ops::release_pulled(&cs, &server_states, &local_peer_str, server_id, &pending_vault_downloads, now_ts);
                     }
 
                     // 2b'. Handed manifests go with their card, server and retention.
@@ -7686,8 +7727,8 @@ async fn run_event_loop(
                 for (sender, back) in judged {
                     file_senders_back.remove(&sender);
                     file_handler::reask_dead_file_streams(
-                        |s| s.sender == sender && s.last_frame_at < back, Some(&sender), &webrtc_peers,
-                        &mut pending_ws_transfers, &pending_file_streams,
+                        |s| s.sender == sender && s.last_frame_at < back, Some((&sender, back)), &webrtc_peers,
+                        &mut pending_ws_transfers, &mut pending_file_streams,
                         &ws_cmd_tx, &ws_room_peers, &server_states, &event_tx,
                         &mut pending_file_asks, &mut requested_file_receipts, &mut declined_file_ids,
                         &local_peer_str, &device_peer_id, &db_path, &db_passphrase,
@@ -7695,7 +7736,7 @@ async fn run_event_loop(
                 }
                 file_handler::reask_dead_file_streams(
                             |s| s.last_frame_at.elapsed() >= super::ws_stream_transfer::dead_file_stream_idle(), None, &webrtc_peers,
-                            &mut pending_ws_transfers, &pending_file_streams,
+                            &mut pending_ws_transfers, &mut pending_file_streams,
                             &ws_cmd_tx, &ws_room_peers, &server_states, &event_tx,
                             &mut pending_file_asks, &mut requested_file_receipts, &mut declined_file_ids,
                             &local_peer_str, &device_peer_id, &db_path, &db_passphrase,
@@ -11975,7 +12016,7 @@ async fn handle_incoming_request_inner(
                     };
                     // A channel push lands only in the channel on screen.
                     let auto_ok = explicitly_requested
-                        || pending_file_streams.contains_key(&fid)
+                        || file_handler::stream_let_in(pending_file_streams.get(&fid))
                         || if sid_str.is_empty() {
                             file_handler::auto_download_allows(size, &name, &ext, &auto_dl_key, voice)
                         } else {
@@ -12147,6 +12188,7 @@ async fn handle_incoming_request_inner(
                         let carried_retry = pending_file_streams.get(&fid)
                             .map(|p| p.retry_count)
                             .unwrap_or(0);
+                        let (stopped, reasks) = pending_file_streams.get(&fid).map_or((false, 0), |p| (p.stopped, p.reasks));
                         let pushed = file_handler::header_is_push(explicitly_requested, pending_file_streams.get(&fid));
                         // Only this header's own lift marks; a later header starts clean,
                         // which costs at most one re-request.
@@ -12170,6 +12212,9 @@ async fn handle_incoming_request_inner(
                             size,
                             pushed,
                             stale_push,
+                            stopped,
+                            reasks,
+                            since: std::time::Instant::now(),
                         });
                         hollow_log!("[HOLLOW-FILE] Registered pending stream for {fid} (streamed transfer)");
 
@@ -12236,7 +12281,7 @@ async fn handle_incoming_request_inner(
                     };
                     let incoming = (shard_bytes.len() as u64).max(1);
                     let refusal = vault_ops::shard_write_refused(
-                        server_states, &content_store, peer_str, &sid, &cid, si, local_peer_str, incoming, false,
+                        server_states, &content_store, peer_str, &sid, &cid, si, local_peer_str, incoming, false, false,
                     );
                     let result = match refusal {
                         Some("that shard is already held") => Ok(()),
@@ -12327,51 +12372,13 @@ async fn handle_incoming_request_inner(
 
                 Ok(MessageEnvelope::ShardRequest { sid, cid, si, sk, .. }) => {
                     hollow_log!("[HOLLOW-VAULT] ShardRequest: cid={cid} si={si} from {peer_str}");
-                    let vault_dir = crate::identity::data_dir().unwrap_or_default().join("vault");
-                    let Ok(cs) = crate::vault::content_store::ContentStore::open(db_path, db_passphrase, &vault_dir) else { return };
-                    if let Some(reason) = vault_ops::shard_serve_refused(server_states, &cs, peer_str, &sid, &cid) {
-                        hollow_log!("[HOLLOW-SECURITY] REJECTED ShardRequest for {cid} from {peer_str}: {reason}");
-                        return;
-                    }
-                    // The key names the file we read, so it must be this shard's own.
-                    let shard = if sk == crate::vault::content_store::shard_key(&cid, si) {
-                        cs.read_shard_unchecked(&sid, &sk).ok()
-                    } else {
-                        None
-                    };
-                    // One relay stream per asker and shard, as for files: a repeat while
-                    // it runs would queue the shard again.
-                    if let Some(bytes) = &shard {
-                        let stream_id = vault_ops::shard_stream_id(&cid, si, device_peer_id, peer_str);
-                        let admit = super::ws_stream_transfer::relay_stream_admits(
-                            device_peer_id, peer_str, &stream_id, super::ws_stream_transfer::RelayRank::Member, bytes.len() as u64,
-                        );
-                        if file_handler::rides_relay(webrtc_peers, pending_webrtc_sends, peer_str, &stream_id)
-                            && admit != super::ws_stream_transfer::RelayAdmit::Start
-                        {
-                            hollow_log!("[HOLLOW-VAULT] ShardRequest for {cid} si={si} from {peer_str} left for a later ask ({admit:?})");
-                            return;
-                        }
-                    }
-                    let resp = MessageEnvelope::ShardResponse {
-                        sid: sid.clone(), cid: cid.clone(), si,
-                        data: String::new(), chunks: 0, found: shard.is_some(),
-                        target: None,
-                    };
-                    let json = serde_json::to_string(&resp).unwrap_or_default();
-                    send_encrypted_message(
-                        olm, crypto_store, &peer_str, &json, event_tx,
-                        ws_cmd_tx, ws_room_peers,
-                    ).await;
-                    if let Some(shard_data) = shard {
-                        vault_ops::stream_shard(
-                            ws_cmd_tx, ws_room_peers,
-                            webrtc_peers, pending_webrtc_sends, event_tx,
-                            device_peer_id, peer_str, &cid, si, &shard_data,
-                            super::ws_stream_transfer::RelayRank::Member,
-                        ).await;
-                        hollow_log!("[HOLLOW-VAULT] Streaming shard response si={si} ({} bytes) to {peer_str}", shard_data.len());
-                    }
+                    Box::pin(vault_ops::handle_shard_request(
+                        server_states, vault_shard_asks, olm, crypto_store, event_tx, ws_cmd_tx, ws_room_peers,
+                        webrtc_peers, pending_webrtc_sends, local_peer_str, device_peer_id,
+                        vault_ops::ShardWanted { asker: peer_str.to_string(), sid, cid, si }, &sk,
+                        db_path, db_passphrase,
+                    ))
+                    .await;
                 }
 
                 Ok(MessageEnvelope::ShardResponse { sid, cid, si, data, chunks, found, .. }) => {
@@ -12398,7 +12405,7 @@ async fn handle_incoming_request_inner(
                     // answer we asked for then waits beside it for a rebuild to decide.
                     let staged = vault_ops::slot_contested(&cs, &cid, si);
                     if let Some(reason) = vault_ops::shard_write_refused(
-                        server_states, &cs, peer_str, &sid, &cid, si, local_peer_str, incoming, staged,
+                        server_states, &cs, peer_str, &sid, &cid, si, local_peer_str, incoming, staged, vault_ops::downloading(vault_shard_asks, &cid),
                     ) {
                         hollow_log!("[HOLLOW-VAULT] Shard response {si} of {cid} from {peer_str} not taken: {reason}");
                         return;
@@ -12417,7 +12424,7 @@ async fn handle_incoming_request_inner(
                             asked: true,
                             recovery: false,
                         });
-                        vault_ops::note_shard_streaming(vault_shard_asks, &cid, si, peer_str);
+                        vault_ops::note_shard_streaming(vault_shard_asks, &cid, si, peer_str, device_peer_id);
                         hollow_log!("[HOLLOW-VAULT] Registered pending shard stream for response: {key}");
                     } else if let Some(reason) = vault_ops::shard_bytes_refused(&cs, &cid, si, &shard_bytes, false) {
                         hollow_log!("[HOLLOW-SECURITY] REJECTED shard answer {si} of {cid} from {peer_str}: {reason}");
@@ -12449,7 +12456,7 @@ async fn handle_incoming_request_inner(
                     let Ok(cs) = crate::vault::content_store::ContentStore::open(db_path, db_passphrase, &vault_dir) else { return };
                     let Ok(shard_bytes) = base64::engine::general_purpose::STANDARD.decode(&data) else { return };
                     match vault_ops::shard_write_refused(
-                        server_states, &cs, peer_str, &sid, &cid, si, local_peer_str, shard_bytes.len() as u64, false,
+                        server_states, &cs, peer_str, &sid, &cid, si, local_peer_str, shard_bytes.len() as u64, false, false,
                     )
                     .or_else(|| vault_ops::shard_bytes_refused(
                         &cs, &cid, si, &shard_bytes, vault_ops::pull_waiting(vault_shard_asks, &cid),
@@ -12458,7 +12465,7 @@ async fn handle_incoming_request_inner(
                         Some(reason) => hollow_log!("[HOLLOW-VAULT] Migrated shard {si} of {cid} from {peer_str} not taken: {reason}"),
                         None => {
                             let tier = crate::vault::content_store::StorageTier::Standard;
-                            let _ = cs.store_shard(&sid, &cid, si, 0, 0, 0, tier, &shard_bytes);
+                            let _ = cs.store_shard(&sid, &cid, si, 0, 0, vault_ops::HELD_FOR_OTHERS, tier, &shard_bytes);
                             hollow_log!("[HOLLOW-VAULT] Migrated shard stored: cid={cid} si={si}");
                         }
                     }
@@ -16183,19 +16190,19 @@ async fn handle_incoming_request_inner(
                             answer_unavailable(reason);
                             return;
                         }
-                        // One relay stream per asker and file at a time, and a bounded
-                        // number in all: each ask re-encrypts the file under a fresh key, so
-                        // a repeat while its stream runs would only queue the file again.
+                        // Every answer stands in files/ until its lane has taken it, so each
+                        // asker has a bounded share and a file past it waits here. One relay
+                        // stream per asker and file at a time: each ask re-encrypts the file
+                        // under a fresh key, so a repeat would only queue the file again.
                         let stream_id = file_handler::file_stream_id(&file_id, device_peer_id, peer_str);
                         let relay_rank = super::ws_stream_transfer::RelayRank::Member;
-                        if file_handler::rides_relay(webrtc_peers, pending_webrtc_sends, peer_str, &stream_id) {
-                            let admit = super::ws_stream_transfer::relay_stream_admits(
-                                device_peer_id, peer_str, &stream_id, relay_rank, file_meta.size_bytes.saturating_add(16),
-                            );
-                            if admit != super::ws_stream_transfer::RelayAdmit::Start {
-                                hollow_log!("[HOLLOW-FILE] FileRequest from {peer_str} for {file_id} left for a later ask ({admit:?})");
-                                return;
-                            }
+                        let admit = vault_shard_asks.files.judge(
+                            device_peer_id, peer_str, &file_id, &stream_id, file_meta.size_bytes.saturating_add(16),
+                            webrtc_peers, pending_webrtc_sends,
+                        );
+                        if admit != super::file_serves::FileAdmit::Start {
+                            hollow_log!("[HOLLOW-FILE] FileRequest from {peer_str} for {file_id} not answered yet ({admit:?})");
+                            return;
                         }
                         // The bytes are judged again as read: the file can change after the check above.
                         let served = file_meta.disk_path.as_ref().map_or(Err("gone"), |p| {
@@ -16287,7 +16294,7 @@ async fn handle_incoming_request_inner(
                                         ws_cmd_tx, device_peer_id, ws_room_peers,
                                         webrtc_peers, pending_webrtc_sends, event_tx,
                                         &peer_str, &super::ws_stream_transfer::StreamKind::File,
-                                        &stream_id, &temp_path, enc.ciphertext.len() as u64, relay_rank,
+                                        &stream_id, &temp_path, enc.ciphertext.len() as u64, relay_rank, Some(&file_id),
                                     ).await;
                                     hollow_log!("[HOLLOW-FILE] Streamed file {} to {peer_str}", file_id);
                                     let _ = tokio::fs::remove_file(&temp_path).await;

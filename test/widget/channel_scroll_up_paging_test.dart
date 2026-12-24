@@ -21,6 +21,7 @@ import 'package:hollow/src/core/providers/connection_status_provider.dart';
 import 'package:hollow/src/core/providers/device_link_provider.dart';
 import 'package:hollow/src/core/providers/server_provider.dart';
 import 'package:hollow/src/core/providers/sync_progress_provider.dart';
+import 'package:hollow/src/core/providers/unread_provider.dart';
 import 'package:hollow/src/rust/api/crdt.dart' as crdt_api;
 import 'package:hollow/src/rust/api/storage.dart' as storage_api;
 import 'package:hollow/src/rust/frb_generated.dart';
@@ -56,6 +57,9 @@ class _Db implements RustLibApi {
   final files = <int>{};
   int fileReads = 0;
 
+  /// The album a row is a file of.
+  final albums = <int, String>{};
+
   /// While set, every page read waits for it (a read in flight).
   Completer<void>? gate;
 
@@ -86,6 +90,7 @@ class _Db implements RustLibApi {
         timestamp: _t0 + i * 1000,
         messageId: 'mid$i',
         fileId: files.contains(i) ? 'file$i' : null,
+        albumId: albums[i],
       );
 
   int _at(String? mid) => rows.indexWhere((r) => r.messageId == mid);
@@ -328,6 +333,7 @@ void main() {
     _db.pages = 0;
     _db.mine.clear();
     _db.files.clear();
+    _db.albums.clear();
     _db.fileReads = 0;
     _db.gate = null;
     _db.olderAsks = 0;
@@ -354,6 +360,22 @@ void main() {
     });
     test('no freeze stays none', () {
       expect(frozenLenAfter(base, base, null), isNull);
+    });
+    test('only a new last row came in at the bottom', () {
+      bool cameIn(List<ChannelChatMessage> next) =>
+          endsInNewRow(base, next, (r) => r.messageId);
+      // As many rows as before, the oldest let go for the one that landed.
+      expect(cameIn([...base.skip(1), m(99)]), isTrue);
+      expect(cameIn([m(1), ...base]), isFalse);
+      expect(cameIn(base.sublist(0, 9)), isFalse, reason: 'the newest deleted');
+      expect(cameIn(const []), isFalse);
+      final notice = ChannelChatMessage(senderId: 'p', text: '!', isMe: true);
+      expect(cameIn([...base, notice]), isTrue);
+      expect(endsInNewRow([...base, notice], [m(1), ...base, notice],
+          (r) => r.messageId), isFalse);
+      final another = ChannelChatMessage(senderId: 'p', text: '!', isMe: true);
+      expect(endsInNewRow([...base, notice], [...base, notice, another],
+          (r) => r.messageId), isTrue);
     });
   });
 
@@ -474,6 +496,30 @@ void main() {
         expect(rows[i].timestamp.isAfter(rows[i - 1].timestamp), isTrue,
             reason: 'rows out of order at $i');
       }
+    });
+
+    testWidgets('$where: the pill counts only what lies below', (tester) async {
+      _db.fill(3000);
+      final c = await _pump(tester, phone: phone);
+      final chats = c.read(channelChatProvider.notifier);
+      final unread = c.read(unreadProvider.notifier);
+      await tester.drag(_list, const Offset(0, 1500));
+      await _settle(tester);
+      unread.onChannelMessage(kServerId1, kChannelId1, 'late', false,
+          above: true);
+      await _settle(tester);
+      expect(find.byType(UnreadJumpPill), findsNothing,
+          reason: 'it leads down, away from the late one');
+      chats.receiveMessage(kServerId1, kChannelId1, 'peer1', 'live',
+          _t0 + 9000 * 1000, 'live', '');
+      unread.onChannelMessage(kServerId1, kChannelId1, 'live', false);
+      await _settle(tester);
+      expect(find.text('1 new message'), findsOneWidget);
+      // Far back the newest rows are let go: all that came lies below.
+      final rows = _rows(c).length;
+      chats.trim(kServerId1, kChannelId1, 0, rows - 1);
+      await _settle(tester);
+      expect(find.text('2 new messages'), findsOneWidget);
     });
 
     testWidgets('$where: 250 arrivals while reading far back each show once',
@@ -826,6 +872,30 @@ void main() {
           reason: 'the own post let go no longer counts');
     });
 
+    testWidgets('$where: slow mode counts an own album from its first file',
+        (tester) async {
+      for (var i = 2990; i < 2994; i++) {
+        _db.mine.add(i);
+        _db.albums[i] = 'album';
+      }
+      _db.fill(3000);
+      final c = await _pump(tester, phone: phone);
+      final chats = c.read(channelChatProvider.notifier);
+      final began = DateTime.fromMillisecondsSinceEpoch(_t0 + 2990 * 1000);
+      expect(chats.newestOwnAt(kServerId1, kChannelId1), began);
+      // The window's bottom ends up between the album's files.
+      final rows = _rows(c);
+      chats.trim(kServerId1, kChannelId1, 0,
+          rows.indexWhere((m) => m.messageId == 'mid2992'));
+      expect(_window(c).detached, isTrue);
+      expect(chats.newestOwnAt(kServerId1, kChannelId1), began,
+          reason: 'an album split by the bottom of the window');
+      chats.trim(kServerId1, kChannelId1, 0, 10);
+      expect(_rows(c).any((m) => m.isMe), isFalse);
+      expect(chats.newestOwnAt(kServerId1, kChannelId1), began,
+          reason: 'an album let go');
+    });
+
     testWidgets('$where: a merge mid-read never undoes a trim or a reset',
         (tester) async {
       _db.fill(700);
@@ -861,7 +931,8 @@ void main() {
         (tester) async {
       _db.fill(3000);
       final c = await _pump(tester, phone: phone);
-      // Arrives at the live end, but its time puts it among older rows.
+      // Arrives at the live end, but its time puts it among the first rows loaded,
+      // which the window still holds once the trim lets the newest go.
       const late = storage_api.StoredChannelMessage(
         id: 30000,
         serverId: kServerId1,
@@ -869,10 +940,10 @@ void main() {
         senderId: 'peer1',
         text: 'late',
         isMine: false,
-        timestamp: _t0 + 2300 * 1000 + 500,
+        timestamp: _t0 + 2805 * 1000 + 500,
         messageId: 'late',
       );
-      _db.rows.insert(2301, late);
+      _db.rows.insert(2806, late);
       c.read(channelChatProvider.notifier).receiveMessage(kServerId1, kChannelId1,
           late.senderId, late.text, late.timestamp, 'late', '');
       await _settle(tester);
@@ -1039,12 +1110,12 @@ void main() {
         '${r.text} again', r.timestamp + 5, r.messageId!, '');
     await tester.pump();
     expect(_rows(c).length, 200);
-    // A late copy of an older post lands live, then its page comes from the DB.
+    // A late copy of a post older than every row loaded: only its page adds it.
     final old = _db.rows[10];
     chats.receiveMessage(kServerId1, kChannelId1, old.senderId, old.text,
         old.timestamp, old.messageId!, '');
     await tester.pump();
-    expect(_rows(c).length, 201);
+    expect(_rows(c).length, 200);
     await chats.loadOlder(kServerId1, kChannelId1);
     await tester.pump();
     expect(_rows(c).length, 250);

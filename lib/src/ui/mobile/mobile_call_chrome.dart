@@ -575,12 +575,12 @@ class MobileCallFace extends ConsumerWidget {
         ? SpeakingRing.large(
             speaking: speaking,
             color: ringColor,
-            radius: hollow.radiusMd,
+            radius: hollow.avatarRadius(size),
             child: avatar)
         : SpeakingRing(
             speaking: speaking,
             color: ringColor,
-            radius: hollow.radiusMd,
+            radius: hollow.avatarRadius(size),
             child: avatar);
     final marks = [
       if (person.muted) 'muted',

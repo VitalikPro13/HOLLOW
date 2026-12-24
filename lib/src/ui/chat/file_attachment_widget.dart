@@ -1,6 +1,7 @@
 ﻿import 'dart:async' show unawaited;
 import 'dart:convert' show base64Decode;
 import 'dart:io';
+import 'dart:math' show min;
 import 'dart:typed_data' show Uint8List;
 import 'dart:ui' show ImageFilter;
 
@@ -60,6 +61,12 @@ class FileAttachmentWidget extends ConsumerWidget {
   /// sizing to their own aspect. Null everywhere else.
   final Size? tileSize;
 
+  /// The message's own server, for a file its vault holds.
+  final String? serverId;
+
+  /// The tile's corners inside its album. Null everywhere else.
+  final BorderRadius? tileCorners;
+
   const FileAttachmentWidget({
     super.key,
     required this.attachment,
@@ -68,7 +75,22 @@ class FileAttachmentWidget extends ConsumerWidget {
     this.timestampMs,
     this.isMine = false,
     this.tileSize,
+    this.serverId,
+    this.tileCorners,
   });
+
+  bool get _knownSize =>
+      tileSize != null ||
+      ((attachment.width ?? 0) > 0 && (attachment.height ?? 0) > 0);
+
+  /// The picture's corners in every state. One of unknown size may be tiny, so
+  /// it never takes more than Soft.
+  BorderRadius _corners(HollowTheme hollow) {
+    final box = _displayBoxSize();
+    return tileCorners ??
+        BorderRadius.circular(hollow.pictureRadius(hollow.radiusMd,
+            shortest: _knownSize ? min(box.w, box.h) : 0));
+  }
 
   MediaItem _mediaItem() => MediaItem(
         attachment: attachment,
@@ -117,7 +139,6 @@ class FileAttachmentWidget extends ConsumerWidget {
     final diskPath =
         gone ? null : attachment.diskPath ?? transfer?.diskPath;
     final isDownloading = !isComplete && (transfer?.isDownloading ?? false);
-    final vaultPhase = transfer?.vaultPhase;
     final progress = (transfer != null && transfer.progress > 0)
         ? transfer.progress
         : attachment.progress;
@@ -163,6 +184,8 @@ class FileAttachmentWidget extends ConsumerWidget {
         timestampMs: timestampMs,
         isMine: isMine,
         tileSize: tileSize,
+        serverId: serverId,
+        tileCorners: tileCorners,
       );
     }
 
@@ -190,13 +213,13 @@ class FileAttachmentWidget extends ConsumerWidget {
     }
 
     if (attachment.isImage) {
-      return _buildImagePreview(context, hollow, isComplete, diskPath, isDownloading, progress, bytesReceived, vaultPhase, status, onDownload, notSent ? null : transfer?.error);
+      return _buildImagePreview(context, hollow, isComplete, diskPath, isDownloading, progress, bytesReceived, status, onDownload, notSent ? null : transfer?.error);
     }
     final onSave = isComplete && diskPath != null
         ? () => unawaited(saveAttachment(context, ref, attachment,
             sourcePath: diskPath))
         : null;
-    return _buildFileCard(hollow, isComplete, isDownloading, progress, bytesReceived, vaultPhase, status, onDownload, onSave);
+    return _buildFileCard(hollow, isComplete, isDownloading, progress, bytesReceived, status, onDownload, onSave);
   }
 
   /// True for a vault video, or for a direct P2P video by extension.
@@ -219,7 +242,8 @@ class FileAttachmentWidget extends ConsumerWidget {
       clipBehavior: Clip.antiAlias,
       decoration: BoxDecoration(
         color: hollow.elevated,
-        borderRadius: BorderRadius.circular(HollowSpacing.sm),
+        borderRadius:
+            BorderRadius.circular(hollow.pictureRadius(hollow.radiusMd)),
       ),
       child: Padding(
         padding: const EdgeInsets.all(HollowSpacing.md),
@@ -293,18 +317,19 @@ class FileAttachmentWidget extends ConsumerWidget {
   }
 
   Widget _buildImagePreview(
-      BuildContext context, HollowTheme hollow, bool isComplete, String? diskPath, bool isDownloading, double progress, int bytesReceived, String? vaultPhase, FileCardStatus status, VoidCallback onDownload, String? sendError) {
+      BuildContext context, HollowTheme hollow, bool isComplete, String? diskPath, bool isDownloading, double progress, int bytesReceived, FileCardStatus status, VoidCallback onDownload, String? sendError) {
     const maxWidth = _previewMaxWidth;
     const maxHeight = _previewMaxHeight;
     final box = _displayBoxSize();
     final displayWidth = box.w;
     final displayHeight = box.h;
+    final corners = _corners(hollow);
 
     // A photo Rust would not send (AR-28: receivers could not show it) says so on
     // the sender's own row, instead of looking sent.
     if (sendError != null && sendError.isNotEmpty && sendError != 'auto_download_off') {
       return ClipRRect(
-        borderRadius: BorderRadius.circular(hollow.radiusMd),
+        borderRadius: corners,
         child: CantShowImage(
             width: displayWidth, height: displayHeight, caption: sendError),
       );
@@ -312,8 +337,6 @@ class FileAttachmentWidget extends ConsumerWidget {
 
     if (isComplete && diskPath != null && File(diskPath).existsSync()) {
       final isGif = attachment.fileExt.toLowerCase() == 'gif';
-      final knownSize = tileSize != null ||
-          ((attachment.width ?? 0) > 0 && (attachment.height ?? 0) > 0);
       // The stored row may not carry the disk path yet, so the item opens on
       // the path this bubble resolved.
       void open() => unawaited(openMediaViewer(
@@ -324,7 +347,7 @@ class FileAttachmentWidget extends ConsumerWidget {
       return HollowFocusRing(
         enabled: true,
         onActivate: open,
-        borderRadius: BorderRadius.circular(hollow.radiusMd),
+        borderRadius: corners,
         child: GestureDetector(
           onTap: open,
           child: MouseRegion(
@@ -337,15 +360,15 @@ class FileAttachmentWidget extends ConsumerWidget {
                       maxHeight: maxHeight,
                     ),
               child: ClipRRect(
-                borderRadius: BorderRadius.circular(hollow.radiusMd),
+                borderRadius: corners,
                 child: AttachmentImage(
                   path: diskPath,
                   animated: isGif,
                   // The final size from the first frame when the dimensions
                   // are known, so a decode never grows the row under the
                   // reader.
-                  width: knownSize ? displayWidth : null,
-                  height: knownSize ? displayHeight : null,
+                  width: _knownSize ? displayWidth : null,
+                  height: _knownSize ? displayHeight : null,
                   fit: tileSize != null ? BoxFit.cover : BoxFit.contain,
                   // Decode at bubble size: a 12 MP camera image decoded on
                   // first paint is a visible beat on phones. ResizeImage never
@@ -365,14 +388,15 @@ class FileAttachmentWidget extends ConsumerWidget {
       );
     }
 
-    return _buildPlaceholder(hollow, displayWidth, displayHeight, isDownloading, progress, bytesReceived, vaultPhase, status, onDownload: onDownload);
+    return _buildPlaceholder(hollow, displayWidth, displayHeight, isDownloading, progress, bytesReceived, status, onDownload: onDownload);
   }
 
   Widget _buildPlaceholder(
-      HollowTheme hollow, double width, double height, bool isDownloading, double progress, int bytesReceived, String? vaultPhase, FileCardStatus status, {VoidCallback? onDownload}) {
+      HollowTheme hollow, double width, double height, bool isDownloading, double progress, int bytesReceived, FileCardStatus status, {VoidCallback? onDownload}) {
     // A header thumbnail (issue #41) renders BLURRED under the content behind a
     // scrim, so the download button and progress labels keep their contrast.
     final thumbBytes = _thumbBytes();
+    final corners = _corners(hollow);
     // An album cell can be smaller than the button and its caption.
     Widget fit(Widget child) => tileSize == null
         ? child
@@ -385,7 +409,7 @@ class FileAttachmentWidget extends ConsumerWidget {
           clipBehavior: Clip.antiAlias,
           decoration: BoxDecoration(
             color: hollow.elevated,
-            borderRadius: BorderRadius.circular(hollow.radiusMd),
+            borderRadius: corners,
           ),
           child: thumbBytes == null
               ? child
@@ -477,7 +501,7 @@ class FileAttachmentWidget extends ConsumerWidget {
       return HollowPressable(
         onTap: onDownload,
         semanticLabel: 'Download ${attachment.fileName}',
-        borderRadius: BorderRadius.circular(hollow.radiusMd),
+        borderRadius: corners,
         child: body,
       );
     }
@@ -491,10 +515,9 @@ class FileAttachmentWidget extends ConsumerWidget {
             ),
             const SizedBox(height: HollowSpacing.sm),
             Text(
-              vaultPhase ??
-                  (progress > 0
-                      ? '${_formatSize(bytesReceived)} / ${attachment.formattedSize}'
-                      : 'Downloading...'),
+              progress > 0
+                  ? '${_formatSize(bytesReceived)} / ${attachment.formattedSize}'
+                  : 'Downloading...',
               style: HollowTypography.micro.copyWith(color: hollow.textSecondary),
             ),
           ] else if (progress > 0 && progress < 1) ...[
@@ -532,8 +555,8 @@ class FileAttachmentWidget extends ConsumerWidget {
     return '${(b / (1024 * 1024 * 1024)).toStringAsFixed(1)} GB';
   }
 
-  Widget _buildFileCard(HollowTheme hollow, bool isComplete, bool isDownloading, double progress, int bytesReceived, String? vaultPhase, FileCardStatus status, VoidCallback onDownload, VoidCallback? onSave) {
-    final idle = !isComplete && !isDownloading && vaultPhase == null;
+  Widget _buildFileCard(HollowTheme hollow, bool isComplete, bool isDownloading, double progress, int bytesReceived, FileCardStatus status, VoidCallback onDownload, VoidCallback? onSave) {
+    final idle = !isComplete && !isDownloading;
     final showDownload = idle && status.control == FileCardControl.download;
     // Same footprint, a spinner and no tap target, so a second press cannot
     // queue a second ask.
@@ -559,7 +582,8 @@ class FileAttachmentWidget extends ConsumerWidget {
       clipBehavior: Clip.antiAlias,
       decoration: BoxDecoration(
         color: hollow.elevated,
-        borderRadius: BorderRadius.circular(hollow.radiusLg),
+        borderRadius:
+            BorderRadius.circular(hollow.pictureRadius(hollow.radiusLg)),
       ),
       child: Column(
         mainAxisSize: MainAxisSize.min,
@@ -597,8 +621,6 @@ class FileAttachmentWidget extends ConsumerWidget {
                         Text(
                           showCaption
                               ? status.caption!
-                              : vaultPhase != null
-                              ? '$vaultPhase  ${attachment.formattedSize}'
                               : isDownloading && progress > 0
                                   ? '${_formatSize(bytesReceived)} / ${attachment.formattedSize}'
                                   : isDownloading
@@ -725,10 +747,9 @@ Future<void> saveOrDownloadAttachment(
 /// Starts a manual download, from the card or from a message's own actions.
 ///
 /// A FileRequest to the file's holder (the DM peer, or a channel file's
-/// sender), except for a file the server's vault holds. Nobody keeps a whole
-/// copy of that one, its sender included, so asking a person only ever answers
-/// "no longer has this file": it is rebuilt from its shards and saved at once.
-/// A vaulted picture has both: a holder fills the bubble, [fromVault] saves it.
+/// sender), except for a file the server's vault holds: that one is rebuilt from
+/// its shards and saved at once, and where too few members hold them the node
+/// asks its sender for the rest. A vaulted picture has both: a holder fills the bubble, [fromVault] saves it.
 Future<void> startManualAttachmentDownload(
     BuildContext context, WidgetRef ref, FileAttachment attachment,
     {bool fromVault = false}) async {
@@ -783,6 +804,7 @@ Future<void> startManualAttachmentDownload(
         final path = await fetchVaultFile(context, ref,
             serverId: serverId,
             contentId: contentId,
+            author: info?.senderId,
             fileId: attachment.fileId,
             pulling: pulling,
             pullingSince: since?[contentId]);

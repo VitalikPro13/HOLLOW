@@ -1,4 +1,6 @@
+import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:hollow/src/core/providers/selected_peer_provider.dart';
 
 /// Context for a single pane in split view.
 class PaneContext {
@@ -68,6 +70,21 @@ final splitViewProvider =
     NotifierProvider<SplitViewNotifier, SplitViewState>(
         SplitViewNotifier.new);
 
+/// Which pane a widget sits in: 0 left, 1 right, null outside both or with no
+/// split. A route is built above the panes, so whatever opens a person's profile
+/// from one puts a [SplitPane] of its own around it.
+class SplitPane extends InheritedWidget {
+  final int? index;
+
+  const SplitPane({super.key, required this.index, required super.child});
+
+  static int? of(BuildContext context) =>
+      context.getInheritedWidgetOfExactType<SplitPane>()?.index;
+
+  @override
+  bool updateShouldNotify(SplitPane oldWidget) => index != oldWidget.index;
+}
+
 class SplitViewNotifier extends Notifier<SplitViewState> {
   @override
   SplitViewState build() => const SplitViewState();
@@ -96,6 +113,14 @@ class SplitViewNotifier extends Notifier<SplitViewState> {
     } else {
       state = const SplitViewState();
     }
+  }
+
+  /// Closes [peerId]'s conversation in whichever panes show it. A widget in the
+  /// right pane cannot: the selection it reads is that pane's, not the app's.
+  void leavePeer(String peerId) {
+    final selected = ref.read(selectedPeerProvider.notifier);
+    if (selected.state == peerId) selected.state = null;
+    if (state.rightPane?.peerId == peerId) closeSplit();
   }
 
   /// Clear the pending migration after the shell has applied it.

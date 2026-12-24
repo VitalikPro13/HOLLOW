@@ -354,8 +354,14 @@ final serverSettingsDraftProvider = NotifierProvider.family<
 /// is staged. Keyed by server so a page switch keeps it.
 class ChannelLayoutDraftNotifier
     extends FamilyNotifier<List<LayoutItem>?, String> {
+  /// The saved layout the draft began on. Null when nothing is staged.
+  List<LayoutItem>? _begunOn;
+
   @override
-  List<LayoutItem>? build(String serverId) => null;
+  List<LayoutItem>? build(String serverId) {
+    _begunOn = null;
+    return null;
+  }
 
   /// The staged layout, or the saved one, with every channel placed.
   List<LayoutItem> shown(Map<String, ChannelInfo> channels, String savedJson) =>
@@ -369,18 +375,53 @@ class ChannelLayoutDraftNotifier
         effectiveLayout(savedJson, channels));
   }
 
-  void stage(List<LayoutItem> layout) => state = List.unmodifiable(layout);
+  /// Stages [layout], an edit of what [saved] holds. Refused like a write until
+  /// this server's channels are read: a list staged without them has them all
+  /// under its last category once they arrive, and Save would write that.
+  ///
+  /// Edited back to where it began, it is no draft any more: a kept one would
+  /// hide what others save from then on.
+  void stage(List<LayoutItem> layout, ChannelLayoutNotifier saved) {
+    saved.requireLoaded(arg);
+    final begunOn = _begunOn ??= parseLayoutJson(saved.saved);
+    if (sameLayout(saved.placed(layout), saved.placed(begunOn))) {
+      return discard();
+    }
+    state = List.unmodifiable(layout);
+  }
 
-  void discard() => state = null;
+  void discard() => state = _begunOn = null;
+
+  /// The person has seen that [savedJson] is saved now and keeps the draft.
+  void keepOver(String savedJson) => _begunOn = parseLayoutJson(savedJson);
 
   /// Writes the staged layout through [layout], the one layout write path.
   /// It is the caller's `channelLayoutProvider`, which a split's right pane
   /// scopes to its own server. A refused write throws and stays staged.
-  void save(Map<String, ChannelInfo> channels, ChannelLayoutNotifier layout) {
+  ///
+  /// False, with nothing written, when the saved layout is no longer the one the
+  /// draft began on: a write replaces the whole list for everyone, so the person
+  /// picks [keepOver] or [discard] first. Both are compared with every channel
+  /// placed, so one that was only created or deleted since is no change. A saved
+  /// one the list does not hold yet is: placing it would lose where it stands.
+  bool save(Map<String, ChannelInfo> channels, ChannelLayoutNotifier layout) {
     final staged = state;
-    if (staged == null) return;
+    final begunOn = _begunOn;
+    if (staged == null || begunOn == null) return true;
+    layout.requireLoaded(arg);
+    final saved = parseLayoutJson(layout.saved);
+    final known = {
+      ...channels.keys,
+      for (final i in begunOn.whereType<ChannelItem>()) i.channelId,
+    };
+    if (saved.any((i) => i is ChannelItem && !known.contains(i.channelId)) ||
+        !sameLayout(effectiveLayoutFrom(begunOn, channels),
+            effectiveLayoutFrom(saved, channels))) {
+      return false;
+    }
     layout.mutate(arg, (_) => effectiveLayoutFrom(staged, channels));
-    state = null;
+    discard();
+    return true;
   }
 }
 

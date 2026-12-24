@@ -1668,7 +1668,7 @@ class _VoiceParticipantRow extends ConsumerWidget {
                   isSelf: isSelf,
                   master: master,
                   field: ref.watch(shownNameColorProvider(master))),
-              radius: hollow.radiusMd,
+              radius: hollow.avatarRadius(kVoiceParticipantAvatarSize),
               child: HollowAvatar(
                   peerId: master, size: kVoiceParticipantAvatarSize),
             ),

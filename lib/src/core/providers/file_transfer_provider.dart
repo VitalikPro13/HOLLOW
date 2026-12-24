@@ -75,8 +75,6 @@ class FileTransferState {
   /// Vault content ID (set when vault_upload_file is called for 6+ member servers).
   final String? contentId;
 
-  /// Vault download phase ("Collecting shards...", "Reconstructing...", "Decrypting...").
-  final String? vaultPhase;
   final String? error;
   final String? diskPath;
   final bool isImage;
@@ -106,7 +104,6 @@ class FileTransferState {
     this.isSending = false,
     this.isDownloading = false,
     this.contentId,
-    this.vaultPhase,
     this.error,
     this.diskPath,
     this.isImage = false,
@@ -127,7 +124,6 @@ class FileTransferState {
     bool? isComplete,
     bool? isDownloading,
     String? contentId,
-    String? vaultPhase,
     String? error,
     String? diskPath,
     network_api.VideoThumbRef? videoThumb,
@@ -145,7 +141,6 @@ class FileTransferState {
       isSending: isSending,
       isDownloading: isDownloading ?? this.isDownloading,
       contentId: contentId ?? this.contentId,
-      vaultPhase: vaultPhase ?? this.vaultPhase,
       error: error ?? this.error,
       diskPath: diskPath ?? this.diskPath,
       isImage: isImage,
@@ -335,8 +330,8 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
       // 6+ member servers (non-video) also trigger a vault upload: P2P streaming
       // delivers to online peers now, the vault lets offline peers reconstruct
       // later. Videos are skipped because _sendVaultVideo does its own. The post
-      // is out by now, so until the vault has a file Rust keeps it whole here,
-      // where members ask for it.
+      // is out by now; Rust keeps the file whole here, where members ask for what
+      // the vault cannot give.
       if (isVaultMode) {
         try {
           final contentId = await crdt_api.vaultUploadFile(
@@ -714,24 +709,6 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
 
   /// Handle vault download progress — update phase text on file transfer.
   /// contentId is matched against transfers that have contentId set.
-  void onVaultDownloadProgress(
-    String contentId,
-    String phase,
-    double progress,
-  ) {
-    final updated = Map<String, FileTransferState>.from(state);
-    for (final entry in updated.entries) {
-      if (entry.value.contentId == contentId) {
-        updated[entry.key] = entry.value.copyWith(
-          vaultPhase: phase,
-          isDownloading: true,
-        );
-        break;
-      }
-    }
-    state = updated;
-  }
-
   void onVaultDownloadComplete(String contentId, String diskPath) {
     final updated = Map<String, FileTransferState>.from(state);
     bool found = false;
@@ -741,7 +718,6 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
           isComplete: true,
           isDownloading: false,
           diskPath: diskPath,
-          vaultPhase: null,
         );
         found = true;
         break;

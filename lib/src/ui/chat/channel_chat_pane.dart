@@ -753,10 +753,8 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
                           Container(
                             width: 24,
                             height: 24,
-                            decoration: BoxDecoration(
-                              color: hollow.accent.withValues(alpha: 0.2),
-                              shape: BoxShape.circle,
-                            ),
+                            decoration: hollow.avatarDisc(
+                                24, hollow.accent.withValues(alpha: 0.2)),
                             child: Icon(LucideIcons.atSign,
                                 size: 14, color: hollow.accent),
                           ),
@@ -2348,7 +2346,13 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
       right: 0,
       child: Center(
         child: UnreadJumpFade(
-          count: _showScrollPill ? unreadCount : 0,
+          // A window far back holds what arrives apart from its rows.
+          count: !_showScrollPill
+              ? 0
+              : _window.detached
+                  ? unreadCount
+                  : unreadBelow(unreadCount,
+                      rows: allMessages.length, frozen: _frozenLen),
           onTap: () {
             _scrollToBottom();
             // The display list may be frozen or far back, so mark seen against
@@ -2754,7 +2758,9 @@ class _VaultHealthIndicator extends ConsumerWidget {
     final activeUploads = status?.activeUploads.values
         .where((u) => u.phase != 'complete' && u.phase != 'failed')
         .length ?? 0;
-    final activeDownloads = status?.activeDownloads.length ?? 0;
+    final activeDownloads = status?.activeDownloads.values
+        .where((d) => d.phase != 'failed')
+        .length ?? 0;
     final totalActive = activeUploads + activeDownloads;
     if (totalActive == 0) return const SizedBox.shrink();
 

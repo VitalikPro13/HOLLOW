@@ -331,7 +331,7 @@ class _OwnedThumb extends ConsumerWidget {
       height: _kThumb,
       decoration: BoxDecoration(
         color: hollow.elevated,
-        borderRadius: BorderRadius.circular(hollow.radiusMd),
+        borderRadius: BorderRadius.circular(hollow.avatarRadius(_kThumb)),
       ),
     );
 

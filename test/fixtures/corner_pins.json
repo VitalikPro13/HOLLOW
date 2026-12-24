@@ -1,0 +1,365 @@
+{
+  "avatar, picture, 20 px": [
+    "clip 20 r8"
+  ],
+  "avatar, picture, 36 px": [
+    "clip 36 r8"
+  ],
+  "avatar, initials, 72 px": [
+    "box 72 r8"
+  ],
+  "avatar, built-in frame, 40 px": [
+    "frame 40 r8",
+    "clip 40 r8"
+  ],
+  "server avatar, 32 px": [
+    "box 32 r8",
+    "clip 32 r8"
+  ],
+  "server icon, 44 px": [
+    "clip 44 r8"
+  ],
+  "saved messages, 32 px": [
+    "box 32 disc"
+  ],
+  "loading avatar, 36 px": [
+    "box 36 r36"
+  ],
+  "presence avatar, 20 px": [
+    "clip 20 r8",
+    "box 11 disc",
+    "dot 7 in 0,0",
+    "box 7 disc"
+  ],
+  "presence avatar, 32 px": [
+    "clip 32 r8",
+    "box 11 disc",
+    "dot 7 in 0,0",
+    "box 7 disc"
+  ],
+  "presence avatar, 48 px": [
+    "clip 48 r8",
+    "box 14 disc",
+    "dot 10 in 0,0",
+    "box 10 disc"
+  ],
+  "presence avatar, 72 px": [
+    "clip 72 r8",
+    "box 14 disc",
+    "dot 10 in 0,0",
+    "box 10 disc"
+  ],
+  "presence avatar, 96 px": [
+    "clip 96 r8",
+    "box 14 disc",
+    "dot 10 in 0,0",
+    "box 10 disc"
+  ],
+  "call avatar, speaking": [
+    "clip 32 r8",
+    "box 40 r12"
+  ],
+  "phone call avatar, speaking": [
+    "clip 96 r8",
+    "box 104 r12"
+  ],
+  "phone call avatar, wide ring": [
+    "clip 96 r8",
+    "box 108 r14"
+  ],
+  "profile card": [
+    "box 70 r11",
+    "clip 64 r8",
+    "box 8 disc",
+    "focus r8",
+    "box r8",
+    "focus 32 r8",
+    "box 32 r8",
+    "focus 32 r8",
+    "box 32 r8"
+  ],
+  "DM panel": [
+    "box r4",
+    "box 80.8 r12",
+    "clip 72.8 r8",
+    "box 16 disc",
+    "dot 12 in 2,2",
+    "box 12 disc",
+    "focus 32 r8",
+    "box 32 r8",
+    "focus 32 r8",
+    "box 32 r8",
+    "focus 32 r8",
+    "box 32 r8",
+    "focus r8",
+    "box r8",
+    "focus r8",
+    "box r8"
+  ],
+  "dock": [
+    "focus r8",
+    "box r8",
+    "box 28 r8",
+    "box 11 disc",
+    "dot 7 in 0,0",
+    "box 7 disc",
+    "focus 40 r12",
+    "box 40 r12",
+    "box 40 r12",
+    "box r4",
+    "focus 40 r12",
+    "box 40 r12",
+    "box 40 r12",
+    "box 40 r12",
+    "box 40 r8",
+    "box r4",
+    "box r4",
+    "focus 40 r12",
+    "box 40 r12",
+    "box 40 r12",
+    "box 40 r12",
+    "box 40 r8",
+    "clip 40 r8",
+    "box r4",
+    "focus 40 r12",
+    "box 40 r12",
+    "box 40 r12",
+    "clip 16 r4",
+    "clip 16 r4",
+    "clip 16 r4",
+    "clip 16 r4",
+    "box r4",
+    "focus 40 r12",
+    "box 40 r12",
+    "box 40 r12",
+    "focus 32 r8",
+    "box 32 r8",
+    "focus 32 r8",
+    "box 32 r8",
+    "focus 32 r8",
+    "box 32 r8",
+    "focus 32 r8",
+    "box 32 r8",
+    "focus 32 r8",
+    "box 32 r8"
+  ],
+  "server strip": [
+    "box r0/4/0/4",
+    "focus 48 r12",
+    "box 48 r12",
+    "box r0/4/0/4",
+    "focus 48 r12",
+    "box 48 r12",
+    "box r0/4/0/4",
+    "focus 48 r12",
+    "box 48 r12",
+    "box r4",
+    "box r4",
+    "box r0/4/0/4",
+    "focus 48 r16",
+    "box 48 r16",
+    "box r4",
+    "box r0/4/0/4",
+    "focus 48 r12",
+    "box 48 r12",
+    "clip 44 r8",
+    "box r4",
+    "box r0/4/0/4",
+    "focus 48 r12",
+    "box 48 r12",
+    "clip 20 r4",
+    "clip 20 r4",
+    "clip 20 r4",
+    "clip 20 r4",
+    "box r4",
+    "focus 48 r12",
+    "box 48 r12",
+    "focus 48 r12",
+    "box 48 r12"
+  ],
+  "friends bar": [
+    "focus 32 r8",
+    "box 32 r8",
+    "box 20 r16",
+    "focus r8",
+    "box r8",
+    "clip 24 r8",
+    "box 11 disc",
+    "dot 7 in 0,0",
+    "box 7 disc",
+    "focus r8",
+    "box r8",
+    "box 24 r8",
+    "box 11 disc",
+    "dot 7 in 0,0",
+    "box 7 disc"
+  ],
+  "peer card": [
+    "focus r8",
+    "box r8",
+    "clip 36 r8",
+    "box 12 disc",
+    "dot 8 in 2,2",
+    "box 8 disc"
+  ],
+  "shop artist": [
+    "clip 40 r8"
+  ],
+  "picture": [
+    "focus r8",
+    "clip r8"
+  ],
+  "picture, wide and low": [
+    "focus r8",
+    "clip r8"
+  ],
+  "picture, size unknown": [
+    "focus 96 r8",
+    "clip 96 r8"
+  ],
+  "picture, not here": [
+    "focus r8",
+    "box r8",
+    "box r8",
+    "box 44 disc"
+  ],
+  "picture, expired": [
+    "box r8"
+  ],
+  "file": [
+    "box r12",
+    "focus 26 r8",
+    "box 26 r8"
+  ],
+  "video": [
+    "clip r8",
+    "focus r8",
+    "box 64 disc",
+    "box r4",
+    "box r4"
+  ],
+  "voice": [
+    "box r8",
+    "focus 36 r999",
+    "box 36 r999",
+    "box 36 disc"
+  ],
+  "sticker pack": [
+    "box r12",
+    "focus r8",
+    "box r8"
+  ],
+  "album of 2": [
+    "focus 159 r8",
+    "clip 159 r8",
+    "focus 159 r8",
+    "clip 159 r8"
+  ],
+  "album of 3": [
+    "focus r8",
+    "clip r8",
+    "focus r8",
+    "clip r8",
+    "focus r8",
+    "clip r8"
+  ],
+  "album of 4": [
+    "focus r8",
+    "clip r8",
+    "focus r8",
+    "clip r8",
+    "focus r8",
+    "clip r8",
+    "focus r8",
+    "clip r8"
+  ],
+  "album of 5": [
+    "focus r8",
+    "clip r8",
+    "focus r8",
+    "clip r8",
+    "focus 105.3 r8",
+    "clip 105.3 r8",
+    "focus 105.3 r8",
+    "clip 105.3 r8",
+    "focus 105.3 r8",
+    "clip 105.3 r8"
+  ],
+  "album of 6": [
+    "focus 105.3 r8",
+    "clip 105.3 r8",
+    "focus 105.3 r8",
+    "clip 105.3 r8",
+    "focus 105.3 r8",
+    "clip 105.3 r8",
+    "focus 105.3 r8",
+    "clip 105.3 r8",
+    "focus 105.3 r8",
+    "clip 105.3 r8",
+    "focus 105.3 r8",
+    "clip 105.3 r8"
+  ],
+  "album of 9": [
+    "focus 105.3 r8",
+    "clip 105.3 r8",
+    "focus 105.3 r8",
+    "clip 105.3 r8",
+    "focus 105.3 r8",
+    "clip 105.3 r8",
+    "focus 105.3 r8",
+    "clip 105.3 r8",
+    "focus 105.3 r8",
+    "clip 105.3 r8",
+    "focus 105.3 r8",
+    "clip 105.3 r8",
+    "clip 105.3 r8"
+  ],
+  "album with a video": [
+    "clip 159 r8",
+    "focus 159 r8",
+    "box 64 disc",
+    "focus 159 r8",
+    "clip 159 r8"
+  ],
+  "link card": [
+    "focus r12",
+    "box r12",
+    "clip r12",
+    "clip 80 r8"
+  ],
+  "link card, post": [
+    "focus r12",
+    "box r12",
+    "clip r12",
+    "clip r8"
+  ],
+  "Hollow link card": [
+    "focus r12",
+    "box r12",
+    "clip r12",
+    "focus r8",
+    "box r8"
+  ],
+  "staged link card": [
+    "box 48 r8",
+    "focus 24 r0"
+  ],
+  "staged files, 1": [
+    "clip 48 r8",
+    "focus 24 r0"
+  ],
+  "staged files, 2": [
+    "clip 64 r8",
+    "focus 18 r8",
+    "box 18 r8",
+    "box 64 r8",
+    "focus 18 r8",
+    "box 18 r8"
+  ],
+  "GIF": [
+    "clip r8"
+  ],
+  "sticker": [
+    "clip 160 r8"
+  ]
+}

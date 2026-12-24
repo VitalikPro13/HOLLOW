@@ -239,7 +239,8 @@ class _ProfileIdentityColumnState extends ConsumerState<ProfileIdentityColumn> {
               child: Container(
                 decoration: BoxDecoration(
                   color: hollow.overlay,
-                  borderRadius: BorderRadius.circular(hollow.radiusMd + _ring),
+                  borderRadius: BorderRadius.circular(
+                      hollow.avatarRadius(_avatarSize, ring: _ring)),
                   border: Border.all(color: hollow.overlay, width: _ring),
                 ),
                 child: HollowAvatar(

@@ -2030,6 +2030,10 @@ pub fn vault_download_file(server_id: String, content_id: String) -> Result<Stri
     let passphrase = super::storage::derive_db_key_public()?;
     let vault_dir = hollow_dir.join("vault");
 
+    // What we sent plays from the copy we keep.
+    if let Some(path) = own_file_kept(&content_id) {
+        return Ok(path.to_string_lossy().to_string());
+    }
     if let Ok(cs) = crate::vault::content_store::ContentStore::open(&db_path, &passphrase, &vault_dir) {
         if let Ok(Some(manifest)) = cs.load_manifest(&content_id) {
             let ext = crate::vault::pipeline::ext_from_filename(&manifest.file_name);
@@ -2059,6 +2063,13 @@ pub fn vault_download_file(server_id: String, content_id: String) -> Result<Stri
     .map_err(|e| format!("Failed to send command: {e}"))?;
 
     Ok(String::new()) // Async — Dart watches VaultDownloadComplete event
+}
+
+fn own_file_kept(content_id: &str) -> Option<std::path::PathBuf> {
+    let us = super::network::get_local_peer_id()?;
+    let store = super::storage::get_store();
+    let guard = store.lock().ok()?;
+    crate::node::vault_ops::own_whole_file(guard.as_ref()?, content_id, &us)
 }
 
 fn cache_stands(content_id: &str, path: &std::path::Path) -> bool {

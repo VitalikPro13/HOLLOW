@@ -309,6 +309,8 @@ Holds the channel map for the currently selected server. State is `Map<String, C
 
 **`serverId`** — whose channels the state is, null until some are loaded. NOT the selected server: a load can be on its way or have failed. `ChannelLayoutNotifier` keeps the same for the layout.
 
+**`failed(serverId)`** — tells those two apart: the last read asked for ended in an error and no list of that server is held. It turning true or false publishes the same channels again, so a watcher rebuilds. `retry(serverId)` clears it and reads again. A list already held outlives a failed re-read.
+
 **`fetchChannels(serverId)`** — static method, callable without a notifier instance. Calls `crdt_api.getServerChannels(serverId:)`, maps each `ChannelFfi` to `ChannelInfo`. Channel type is determined by string comparison: `"voice"` -> `ChannelType.voice`, anything else -> `ChannelType.text`. Returns the map without updating state. This enables batched provider updates (caller can fetch channels and set them atomically with other provider writes).
 
 **`setChannels(channels, serverId:)`** — direct state setter for batched updates. Used by the server-switching code to avoid async gaps between provider writes.
@@ -343,24 +345,28 @@ A JSON array string. Each element has a `"type"` field. Known types include `"ch
 
 ### Methods
 
-**`mutate(serverId, mutator)`** — **the ONLY way to change a layout** (issue #61). It edits the layout and channel list it finds loaded, so it first checks that BOTH are `serverId`'s and else throws a `FriendlyException` (`kChannelsNotLoaded`) and writes nothing: a layout write reaches every member, and from 0.10.1 to 0.15.2 the split view's right pane wrote the LEFT server's layout into the right server (`ui_channel_sidebar`, "Whose layout an edit writes"). Call it where a dialog shows the failure. Everything that edits the layout goes through it: the sidebar's category context menu and the Channels settings editor both call it. It owns three things that must happen together, each of which was a live bug when it was left to call sites:
+**`mutate(serverId, mutator)`** — **the ONLY way to change a layout** (issue #61). It edits the layout and channel list it finds loaded, so it first checks that BOTH are `serverId`'s (`requireLoaded`) and else throws a `FriendlyException` (`kChannelsNotLoaded`, or `kChannelListGone` when the list was closed under the dialog, where trying again can't help) and writes nothing: a layout write reaches every member, and from 0.10.1 to 0.15.2 the split view's right pane wrote the LEFT server's layout into the right server (`ui_channel_sidebar`, "Whose layout an edit writes"). Call it where a dialog shows the failure. A dialog that names a category finds it again with `categoryIndexOf(layout, index, name)`: the list can move under the dialog, and the bare index would hit another category. Everything that edits the layout goes through it: the sidebar's category context menu and the Channels settings editor both call it. It owns three things that must happen together, each of which was a live bug when it was left to call sites:
 
 1. **Normalisation.** `mutator` receives an EFFECTIVE layout (`effectiveLayoutFrom`): the stored layout plus every channel not yet in it, appended in the order the sidebar renders unplaced channels (alphabetical by name), with references to deleted channels dropped. A server that never had an explicit layout has `"[]"`, so without this, appending a category wrote "one category and no channels" — the sidebar drew an empty category while the settings editor, which normalises on read, drew every channel nested under it.
 2. **Optimistic publish, before the FFI.** `updateChannelLayout` only QUEUES a CRDT op, so a read-back returns the previous value.
 3. **A pending-write guard** (`_pendingServerId` + generation). See below.
 
-**`loadForServer(serverId)`** — calls `fetchLayout(serverId)` and sets state. On error it shows `"[]"`, which counts as NOT loaded (no edit may build on it), or keeps the layout already held for the same server. **Suppressed while that server has a pending local write**, because server events fire this constantly and the DB still holds the pre-write layout.
+**`loadForServer(serverId)`** — calls `fetchLayout(serverId)` and sets state. On error it shows `"[]"`, which counts as NOT loaded (no edit may build on it), or keeps the layout already held for the same server. **Held back while that server has a pending local write**, because server events fire this constantly and the DB still holds the pre-write layout; the guard's end makes it up.
 
 **`fetchLayout(serverId)`** — static method. Calls `crdt_api.getChannelLayout(serverId:)`. Returns the raw JSON string.
 
-**`setLayout(json, serverId:)`** — direct state setter for batched updates, with the server it was read for. Every caller is a "navigate to server X" flow that just read the DB, so a read for the server mid-write is stale by construction and is ignored; a read for any other server applies and ends the guard (we are leaving). Leaving `serverId` out is what once made a category created in the sidebar jump back to the top and re-swallow every channel after a server switch.
+**`setLayout(json, serverId:)`** — direct state setter for batched updates, with the server it was read for. Every caller is a "navigate to server X" flow that just read the DB, so a read for the server mid-write is stale by construction and is held back; a read for any other server applies and ends the guard (we are leaving). Leaving `serverId` out is what once made a category created in the sidebar jump back to the top and re-swallow every channel after a server switch.
 
 **`clear()`** — resets to `"[]"`.
 
 ### The pending-write guard
-A local write holds the guard for ~1.5s, then RELEASES it without re-reading. There is deliberately **no timer reconcile**: the published state IS what was written, so the DB can only be equal to it or behind it — a reconcile read can never improve the value and can easily make it worse. Remote changes still arrive normally once the guard clears.
+A local write holds the guard for ~1.5s (`_endGuard`). Two cases when it ends:
+- **No read was held back:** no re-read. The published state IS what was written, so the DB can only be equal to it or behind it.
+- **A read was held back:** it is made up now, because it may carry another manager's edit. Until 0.15.2 it was dropped: their edit stayed hidden, and our next edit wrote the old layout over theirs for everyone. A read that answers a layout our guarded writes already replaced (`_replaced`) means the op is still queued in the node; that, a failed read and one that never answers keep ours for another window, five in all (`_guardWindows`), then the DB is believed (someone may have put that layout back). A slow read that started before a write is read again, never applied (`_writeGen`). A read that came in during that last read runs once more. Nothing is read for a server no longer wanted, nor after `clear()`, a rebuild or a dispose.
 
-Contract tests: `test/channel_layout_mutation_test.dart` (9 tests, run with NO FFI so the write throws and the reload fails — the hostile case the guards exist for).
+**Still open:** a second edit of ours INSIDE the guard is built on what we hold, so an edit of theirs from that time is written over; each edit restarts the 1.5s, so someone editing without a pause does not see theirs until they stop. A layout is one last-writer-wins value, so two edits made at the same moment always end as the later one.
+
+Contract tests: `test/channel_layout_mutation_test.dart` (NO FFI, so the write throws and the reload fails — the hostile case the guards exist for) and `test/channel_layout_held_back_test.dart` (what the guard's end reads, app-wide and scoped).
 
 ### Batching
 Like `channelListProvider`, this provider has a static `fetchLayout` and a `setLayout` to support the atomic server-switching pattern. The server-switching code prefetches both channels and layout, then writes all four providers in one synchronous block.
@@ -700,6 +706,7 @@ Takes a map of `serverId -> List<channelId>` and a list of DM peer IDs. For each
 
 **`markDmSeen(peerId, latestMessageId)`**:
 - Same pattern: update `dmLastSeen`, clear `dmUnreadCounts`, persist.
+- `late: false` (a send, an arrival or a sync at the bottom, the app or window coming back in front, the self-heal, a file that failed) moves the marker and leaves the count of late posts, which stand above the rows on screen (wiki `providers_chat`).
 - **A null `latestMessageId` is a NO-OP**, exactly as in `markChannelSeen`. That is why
   `openDmConversation`'s trailing `markDmSeen(peerId, null)` has never actually cleared anything, and why
   anything that only knows a PEER has to resolve a watermark first (below).

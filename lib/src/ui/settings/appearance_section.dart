@@ -7,6 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/providers/accent_color_provider.dart';
 import 'package:hollow/src/core/providers/background_provider.dart';
+import 'package:hollow/src/core/providers/corner_shape_provider.dart';
 import 'package:hollow/src/core/providers/custom_themes_provider.dart';
 import 'package:hollow/src/core/providers/layout_prefs_provider.dart';
 import 'package:hollow/src/core/providers/layout_provider.dart';
@@ -14,6 +15,7 @@ import 'package:hollow/src/core/providers/settings_provider.dart';
 import 'package:hollow/src/core/providers/sidebar_items_provider.dart';
 import 'package:hollow/src/core/providers/split_view_provider.dart';
 import 'package:hollow/src/core/shop_availability.dart';
+import 'package:hollow/src/theme/corner_shape.dart';
 import 'package:hollow/src/theme/hollow_spacing.dart';
 import 'package:hollow/src/theme/hollow_theme.dart';
 import 'package:hollow/src/ui/components/hollow_button.dart';
@@ -90,6 +92,27 @@ class AppearanceSettingsView extends ConsumerWidget {
                 },
               ),
             const MessageDisplayPicker(),
+          ],
+        ),
+        SettingsSection(
+          title: 'Chat shapes',
+          children: [
+            SettingsChoiceRow<AvatarShape>(
+              title: 'Avatars',
+              subtitle: 'People and servers, everywhere in Hollow',
+              stackWhenNarrow: true,
+              value: ref.watch(avatarShapeProvider),
+              options: [for (final s in AvatarShape.values) (s, s.label)],
+              onChanged: ref.read(avatarShapeProvider.notifier).set,
+            ),
+            SettingsChoiceRow<PictureShape>(
+              title: 'Pictures and cards',
+              subtitle: 'Pictures, videos, files and link cards in chat',
+              stackWhenNarrow: true,
+              value: ref.watch(pictureShapeProvider),
+              options: [for (final s in PictureShape.values) (s, s.label)],
+              onChanged: ref.read(pictureShapeProvider.notifier).set,
+            ),
           ],
         ),
         if (isDesktop) const SidebarItemsSection(),

@@ -970,14 +970,7 @@ async fn channel_send_gate_error(
         // Standalone text is rejected; captions ride the file send path.
         return Some("This is a media-only channel. Attach an image, GIF, or video".to_string());
     }
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as i64;
-    slow_mode_wait_error(
-        server, local_peer_str, server_id, channel_id,
-        now_ms, db_path, db_passphrase,
-    ).await
+    super::slow_mode::send_refusal(server, local_peer_str, server_id, channel_id, None, db_path, db_passphrase).await
 }
 
 /// Send-side mute and closed-chat gate, the send twin of `live_channel_change_refusal`:
@@ -997,54 +990,6 @@ pub(crate) fn change_send_error(server: &ServerState, local_peer_str: &str, chan
         return Some("Text chat is off in this voice room".to_string());
     }
     None
-}
-
-/// Slow-mode half of the send gates: an error when our own latest message in the
-/// channel is still inside the window. The Mod+ exemption short-circuits BEFORE
-/// any store access; the open and query hop onto the blocking pool.
-async fn slow_mode_wait_error(
-    server: &ServerState,
-    local_peer_str: &str,
-    server_id: &str,
-    channel_id: &str,
-    now_ms: i64,
-    db_path: &str,
-    db_passphrase: &str,
-) -> Option<String> {
-    let slow = server.channel_slow_mode(channel_id);
-    if slow == 0 || server.bypasses_slow_mode(local_peer_str) {
-        return None;
-    }
-    let last_ts = latest_own_channel_ts_blocking(server_id, channel_id, db_path, db_passphrase).await?;
-    let next_allowed = last_ts + (slow as i64) * 1000;
-    if now_ms < next_allowed {
-        let wait_s = ((next_allowed - now_ms) + 999) / 1000;
-        return Some(format!("Slow mode is on. Wait {wait_s}s before sending again"));
-    }
-    None
-}
-
-/// Our own latest message ts in a channel, read on the blocking pool with owned
-/// captures: the store is created and dropped inside the closure, because a
-/// rusqlite `Connection` is !Sync and must never be held across an await. A
-/// store-open failure returns `None`, so the gate allows.
-pub(crate) async fn latest_own_channel_ts_blocking(
-    server_id: &str,
-    channel_id: &str,
-    db_path: &str,
-    db_passphrase: &str,
-) -> Option<i64> {
-    let sid = server_id.to_string();
-    let cid = channel_id.to_string();
-    let path = db_path.to_string();
-    let pass = db_passphrase.to_string();
-    tokio::task::spawn_blocking(move || {
-        let store = crate::storage::MessageStore::lease(&path, &pass).ok()?;
-        store.latest_own_channel_ts(&sid, &cid)
-    })
-    .await
-    .ok()
-    .flatten()
 }
 
 /// A channel post's wire bytes for the offline 0x09 copies, with the MLS save they
@@ -2723,7 +2668,7 @@ pub(crate) async fn handle_envelope_channel_message(
     // channel's rules — see `live_channel_moderation_drop`.
     if live_channel_moderation_drop(
         state, slow_mode_clock, &sender_peer_id, &sid, &cid, mid.as_deref(),
-        file_id.is_some(), ts, db_path, db_passphrase,
+        file_id.as_deref(), album.as_deref(), ts, db_path, db_passphrase,
     ).await {
         return;
     }
@@ -2864,19 +2809,7 @@ pub(crate) fn live_channel_change_refusal(
     }
 }
 
-/// When each sender's last FRESH post in a slow-mode channel reached us, by our
-/// own clock, keyed (server, channel, sender master), with its message id so a
-/// second copy of the same post is not a violation. A post dated inside the
-/// window is fresh; an older one is a replay (relay ring, reconnect) and is judged
-/// by its signed `ts` against stored history instead.
-#[derive(Default)]
-pub(crate) struct SlowModeClock(HashMap<(String, String, String), (std::time::Instant, Option<String>)>);
-
-/// The slow-mode window in ms that `sender` is held to in `cid`, if any.
-pub(crate) fn slow_mode_window_ms(state: &ServerState, sender: &str, cid: &str) -> Option<i64> {
-    let slow = state.channel_slow_mode(cid);
-    (slow > 0 && !state.bypasses_slow_mode(sender)).then_some(slow as i64 * 1000)
-}
+pub(crate) use super::slow_mode::SlowModeClock;
 
 /// Receive-side gate for one LIVE channel message: true = drop. Async: the
 /// slow-mode check reads the store off-loop.
@@ -2888,7 +2821,8 @@ async fn live_channel_moderation_drop(
     sid: &str,
     cid: &str,
     mid: Option<&str>,
-    has_file: bool,
+    file_id: Option<&str>,
+    album: Option<&str>,
     ts: i64,
     db_path: &str,
     db_passphrase: &str,
@@ -2902,37 +2836,16 @@ async fn live_channel_moderation_drop(
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64;
-    if let Some(reason) = live_channel_post_refusal(state, sender_peer_id, cid, has_file, now_ms) {
+    if let Some(reason) = live_channel_post_refusal(state, sender_peer_id, cid, file_id.is_some(), now_ms) {
         hollow_log!("[HOLLOW-MOD] DROPPED channel message from {sender_peer_id} in {sid}/{cid}: {reason}");
         return true;
     }
-    if let Some(window_ms) = slow_mode_window_ms(state, sender_peer_id, cid) {
-        let key = (sid.to_string(), cid.to_string(), sender_peer_id.to_string());
-        let fresh = ts >= now_ms as i64 - window_ms;
-        let window = std::time::Duration::from_millis(window_ms as u64);
-        if fresh && slow_mode_clock.0.get(&key).is_some_and(|(at, last_mid)| {
-            at.elapsed() < window && (mid.is_none() || last_mid.as_deref() != mid)
-        }) {
-            hollow_log!("[HOLLOW-MOD] DROPPED slow-mode violation from {sender_peer_id} in {cid} (by our clock)");
-            return true;
-        }
-        // Open and query on the blocking pool with owned captures: the store lives
-        // entirely inside the closure. Open failure = allow, as before.
-        let (sid_o, cid_o) = (sid.to_string(), cid.to_string());
-        let sender = sender_peer_id.to_string();
-        let (path, pass) = (db_path.to_string(), db_passphrase.to_string());
-        let violation = tokio::task::spawn_blocking(move || {
-            crate::storage::MessageStore::lease(&path, &pass)
-                .map(|store| store.channel_sender_has_msg_in_range(&sid_o, &cid_o, &sender, ts - window_ms, ts))
-                .unwrap_or(false)
-        }).await.unwrap_or(false);
-        if violation {
-            hollow_log!("[HOLLOW-MOD] DROPPED slow-mode violation from {sender_peer_id} in {cid}");
-            return true;
-        }
-        if fresh {
-            slow_mode_clock.0.insert(key, (std::time::Instant::now(), mid.map(str::to_owned)));
-        }
+    let post = super::slow_mode::Post { mid, ts, album: super::slow_mode::album_of(file_id, album) };
+    if let Some(reason) = super::slow_mode::live_refusal(
+        state, slow_mode_clock, sender_peer_id, sid, cid, &post, now_ms as i64, db_path, db_passphrase,
+    ).await {
+        hollow_log!("[HOLLOW-MOD] DROPPED {reason} from {sender_peer_id} in {cid}");
+        return true;
     }
     false
 }
@@ -5728,12 +5641,12 @@ mod hs286_tests {
         super::super::settled_out::with_kept_leaves(async {
             let mut clock = SlowModeClock::default();
             assert!(
-                !live_channel_moderation_drop(&state, &mut clock, &owner, sid, &cid, Some("m1"), false, ts, &path, &pass).await,
+                !live_channel_moderation_drop(&state, &mut clock, &owner, sid, &cid, Some("m1"), None, None, ts, &path, &pass).await,
                 "precondition: the owner may post",
             );
             assert!(super::super::settled_out::Desk::default().keep_leave(&store, sid));
             assert!(
-                live_channel_moderation_drop(&state, &mut clock, &owner, sid, &cid, Some("m2"), false, ts, &path, &pass).await,
+                live_channel_moderation_drop(&state, &mut clock, &owner, sid, &cid, Some("m2"), None, None, ts, &path, &pass).await,
                 "a kept leave's server took a live post",
             );
         })

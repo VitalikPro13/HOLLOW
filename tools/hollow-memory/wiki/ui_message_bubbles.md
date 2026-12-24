@@ -114,7 +114,7 @@ When downloading or not-yet-complete with progress > 0: a 3px `LinearProgressInd
 
 ### Container Styling
 
-`maxWidth: 280`, clipped with `Clip.antiAlias`, surface background, `radiusMd` corners, border.
+`maxWidth: 280`, clipped with `Clip.antiAlias`, surface background, `pictureRadius` corners (#186), border.
 
 ### _PlayButton Widget
 
@@ -314,16 +314,18 @@ For our own message (`isMine`) whose id is in `unsentFilesProvider`, `build` put
 ### Expired Card
 
 `_buildExpiredCard(hollow)`:
-- `maxWidth: 280`, surface background, border, `radiusMd` corners.
+- `maxWidth: 280`, surface background, border, `pictureRadius` corners (#186).
 - Row: `clock` icon (24px, secondary) + Column: fileName (secondary 13px, ellipsized) + "File expired . {formattedSize}" (italic caption).
 
 ### Manual Download (issue #41)
 
 `startManualAttachmentDownload(context, ref, attachment, {fromVault})` is the ONE manual download: the card and the album chip call it, the channel pane's hover bar and menu and the phone's message sheet through `saveOrDownloadAttachment`, which saves instead when the file is here or is a vaulted video (`test/attachment_download_test.dart` guards the last two). It resolves the conversation from the file's own metadata row (`getFileMetadata`), calls `clearDeclined` first, then routes:
-- a channel file with a vault content id (`getContentIdForFile`) that is not a picture → `fetchVaultFile` + `saveAttachment` (`ui/chat/attachment_actions.dart`). Nobody holds such a file whole, its SENDER included once it is uploaded (`use_vault_only`, six members and up), so a FileRequest for it is always answered "gone". Until 0.15.2 the card and the phone sheet asked anyway: the button vanished behind "no longer has this file", and a phone had no way to the file at all. A vaulted picture is held whole too, so it is asked of a holder, which fills the bubble; `fromVault: true` (the desktop hover bar and menu) takes its shards and saves;
+- a channel file with a vault content id (`getContentIdForFile`) that is not a picture → `fetchVaultFile` + `saveAttachment` (`ui/chat/attachment_actions.dart`). The node pulls its shards, the last ones from the member who sent it (0.15.3, wiki `rust_vault`); a failure is toasted with the reason (`vaultFailureLine`: the sender is offline, or no longer has it). A sender up to 0.15.2 keeps no whole copy, so a FileRequest for its file is answered "gone". Until 0.15.2 the card and the phone sheet asked anyway: the button vanished behind "no longer has this file", and a phone had no way to the file at all. A vaulted picture is held whole too, so it is asked of a holder, which fills the bubble; `fromVault: true` (the desktop hover bar and menu) takes its shards and saves;
 - otherwise → `requestFileFromPeer` (DM: contextId master; channel: senderId — Rust reroutes to another holder when offline).
 
-While shards are fetched the card reads `Requesting...` (`onFileAvailability`), and "Stop waiting for this file" ends the fetch. A rebuilt file lives in the vault cache, never in the message row, so its card keeps Download: the next press is instant.
+While shards are fetched the card reads `Requesting...` (`onFileAvailability`), and "Stop waiting for this file" ends the fetch, in the node too. A rebuilt file lives in the vault cache, never in the message row, so its card keeps Download: the next press is instant.
+
+A vault VIDEO is fetched by its bubble (`VideoMessageBubble._resolveVaultVideoPath`) through the same `fetchFromVault`: percent and Stop over the poster once pieces are on their way, and the failure line under the play button until the next tap (0.15.3; before, it gave up after 2 minutes without a word). A video that lands plays only if this press still holds the slot: `currentlyPlayingVideoProvider` is this bubble, no clip took `currentlyPlayingAudioProvider` since the press (that provider is NEVER given back, so compare with its value at the press, never with null), and as much of the bubble shows as at the press or half of it. Asked again once the player has opened; otherwise the poster is back and the next tap is instant. Presses within 400 ms of Stop are its double click. `VaultStatusNotifier` ignores progress of a stopped download until someone asks for it again. Controls over media set `hoverColor` themselves: the theme's hover surface is as light as their label on light.
 
 ### Image Preview
 
@@ -342,10 +344,10 @@ While shards are fetched the card reads `Requesting...` (`onFileAvailability`), 
 ### Generic File Card
 
 `_buildFileCard(...)`:
-- `maxWidth: 280`, surface background, border, `radiusMd` corners.
+- `maxWidth: 280`, surface background, border, `pictureRadius` corners (#186).
 - Row: file-type icon (28px, accent) + Column: fileName (body 13px w500, ellipsized) + status text (caption 11px, secondary) + one trailing icon button (18px `HollowPressable`): `download` when not complete/downloading (issue #41), `fileDown` labelled `Save <name>` once the bytes are here (#206, `saveAttachment`). On a phone the button is a 44 px target that takes the extra from the card's own padding, so card and glyph stay where they are on a desktop.
 - **Why the card itself carries Save (#206):** a landed file is ciphertext under `files/{file_id}.{ext}`, so it cannot be found on disk by name, and the Downloads list names only files SAVED out of Hollow. With Save only in the hover bar and the long-press sheet, a pressed Download ended in a bare card and read as a lost file.
-- Status text priority: vault phase > downloading with bytes > downloading > `"{formattedSize} · .{ext}"` (extension repeated because the name column ellipsizes).
+- Status text priority: downloading with bytes > downloading > `"{formattedSize} · .{ext}"` (extension repeated because the name column ellipsizes).
 - 3px `LinearProgressIndicator` at bottom when downloading or partial progress.
 
 ### File Icon Mapping

@@ -78,6 +78,10 @@ class MessageRow extends ConsumerWidget {
   final FileAttachment? fileAttachment;
   final network_api.LinkPreviewRef? linkPreview;
   final String? serverId;
+
+  /// The server a file belongs to in a channel message not drawn as a channel
+  /// row; [serverId] otherwise.
+  final String? fileServerId;
   final bool showHeader;
   final String? replyToSenderId;
   final String? replyToSenderName;
@@ -112,6 +116,7 @@ class MessageRow extends ConsumerWidget {
     required this.linkPreview,
     required this.showHeader,
     this.serverId,
+    this.fileServerId,
     this.replyToSenderId,
     this.replyToSenderName,
     this.replyToText,
@@ -193,7 +198,8 @@ class MessageRow extends ConsumerWidget {
         _attached(LinkPreviewCard(preview: linkPreview!, messageId: messageId)),
       for (final link in hollowLinks.take(3)) _attached(HollowLinkCard(link: link)),
       if (albumItems != null)
-        _attached(AlbumBubble(items: albumItems))
+        _attached(AlbumBubble(
+            items: albumItems, serverId: fileServerId ?? serverId))
       else if (fileAttachment != null)
         _attached(FileAttachmentWidget(
           attachment: fileAttachment!,
@@ -201,6 +207,7 @@ class MessageRow extends ConsumerWidget {
           senderId: sender,
           timestampMs: timestamp.millisecondsSinceEpoch,
           isMine: isMe,
+          serverId: fileServerId ?? serverId,
         )),
       if (reactions.isNotEmpty)
         ReactionBar(

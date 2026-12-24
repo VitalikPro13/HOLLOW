@@ -569,7 +569,8 @@ class EventStreamNotifier extends Notifier<bool> {
         // on the MASTER identity. Belt-and-braces (the main receive path already
         // resolves), protecting the pill from a device-keyed entry markDmSeen misses.
         final dmMaster = ref.read(deviceLinkProvider).identityOf(fromPeer);
-        ref.read(chatProvider.notifier).receiveMessage(
+        // False: a late one that only scrolling up finds, so nobody has seen it.
+        final shown = ref.read(chatProvider.notifier).receiveMessage(
               fromPeer, text, timestamp, messageId, replyToMid,
               linkPreview: linkPreview,
               signature: signature,
@@ -582,8 +583,12 @@ class EventStreamNotifier extends Notifier<bool> {
         if (isOwn) {
           // We just participated from another device, so clear typing and mark read.
           ref.read(typingProvider.notifier).clearTyping(dmMaster, dmMaster);
-          ref.read(unreadProvider.notifier).markDmSeen(
-              dmMaster, messageId.isNotEmpty ? messageId : null);
+          // A late one says nothing of what lies below it.
+          if (shown) {
+            ref.read(unreadProvider.notifier).markDmSeen(
+                dmMaster, messageId.isNotEmpty ? messageId : null,
+                late: false);
+          }
           break;
         }
         ref.read(typingProvider.notifier).clearTyping(fromPeer, fromPeer);
@@ -596,9 +601,9 @@ class EventStreamNotifier extends Notifier<bool> {
         // active check a backgrounded open chat suppressed its OS notification.
         final windowVisible = ref.read(windowVisibleProvider);
         final appActive = _appActive;
-        final isViewingDm = _isViewingDm(dmMaster);
+        final isViewingDm = shown && _isViewingDm(dmMaster);
         // Landed in front of the person (scrolled up or not): never "new".
-        if (windowVisible && appActive) {
+        if (shown && windowVisible && appActive) {
           ref
               .read(unreadMarkerProvider.notifier)
               .noteLive(dmMarkerKey(dmMaster), messageId);
@@ -608,7 +613,8 @@ class EventStreamNotifier extends Notifier<bool> {
             .isDmEnabled(dmMaster);
         if (!isDmMuted) {
           ref.read(unreadProvider.notifier).onDmMessage(
-              dmMaster, messageId, isViewingDm);
+              dmMaster, messageId, isViewingDm,
+              above: !shown);
         }
         if (!isViewingDm && !isDmMuted) {
           _albumNotifications.offer(
@@ -619,7 +625,8 @@ class EventStreamNotifier extends Notifier<bool> {
               for (final m in ref.read(chatProvider)[fromPeer] ?? const [])
                 if (m.albumId == albumId) m.fileAttachment,
             ]),
-            fire: (body) => _notifyDm(dmMaster, body, replyToMid, messageId),
+            fire: (body) => _notifyDm(dmMaster, body, replyToMid, messageId,
+                shown: shown),
           );
         } else if (isViewingDm && !Platform.isAndroid && !Platform.isIOS) {
           // The one path that produces NO notification and NO log downstream. If this
@@ -631,7 +638,8 @@ class EventStreamNotifier extends Notifier<bool> {
 
       case NetworkEvent_ChannelMessageReceived(
             :final serverId, :final channelId, :final fromPeer, :final text, :final timestamp, :final messageId, :final replyToMid, :final linkPreview, :final signature, :final publicKey, :final mentionsMe, :final duplicate, :final isOwn, :final albumId):
-        ref.read(channelChatProvider.notifier).receiveMessage(
+        // See the DM arm above.
+        final shown = ref.read(channelChatProvider.notifier).receiveMessage(
               serverId, channelId, fromPeer, text, timestamp, messageId, replyToMid,
               linkPreview: linkPreview,
               signature: signature,
@@ -644,8 +652,10 @@ class EventStreamNotifier extends Notifier<bool> {
         // channel, so it must never count unread, notify, or feed the hint path.
         if (isOwn) {
           if (messageId.isNotEmpty) _processedChannelMessageIds.add(messageId);
-          ref.read(unreadProvider.notifier).markChannelSeen(
-              serverId, channelId, messageId.isNotEmpty ? messageId : null);
+          if (shown) {
+            ref.read(unreadProvider.notifier).markChannelSeen(
+                serverId, channelId, messageId.isNotEmpty ? messageId : null);
+          }
           break;
         }
         // Duplicate delivery (row already in DB via a sync batch): the append keeps
@@ -662,13 +672,14 @@ class EventStreamNotifier extends Notifier<bool> {
         final chAppActive = (Platform.isAndroid || Platform.isIOS)
             ? !ref.read(appLifecycleProvider).isBackground
             : ref.read(windowFocusedProvider);
-        final isViewingChannel = ref.read(windowVisibleProvider) &&
+        final isViewingChannel = shown &&
+            ref.read(windowVisibleProvider) &&
             chAppActive &&
             ref.read(selectedServerProvider) == serverId &&
             ref.read(selectedChannelProvider) == channelId &&
             ref.read(chatAtBottomProvider);
         // Landed in front of the person (scrolled up or not): never "new".
-        if (ref.read(windowVisibleProvider) && chAppActive) {
+        if (shown && ref.read(windowVisibleProvider) && chAppActive) {
           ref
               .read(unreadMarkerProvider.notifier)
               .noteLive(channelMarkerKey(serverId, channelId), messageId);
@@ -704,7 +715,7 @@ class EventStreamNotifier extends Notifier<bool> {
           if (!hintCounted) {
             ref.read(unreadProvider.notifier).onChannelMessage(
                 serverId, channelId, messageId, isViewingChannel,
-                isMention: mentionsMe);
+                isMention: mentionsMe, above: !shown);
           }
           // The hint carries no text, so a live post records the preview even
           // when its hint already counted it.
@@ -1538,8 +1549,6 @@ class EventStreamNotifier extends Notifier<bool> {
             :final contentId, :final phase, :final progress):
         ref.read(vaultStatusProvider.notifier).onDownloadProgress(
               serverId, contentId, phase, progress);
-        ref.read(fileTransferProvider.notifier).onVaultDownloadProgress(
-              contentId, phase, progress);
       case NetworkEvent_VaultDownloadComplete(:final serverId,
             :final contentId, :final diskPath):
         ref.read(vaultStatusProvider.notifier).onDownloadComplete(
@@ -2154,13 +2163,22 @@ class EventStreamNotifier extends Notifier<bool> {
       final fileInfo = await storage_api.getFileMetadata(fileId: fileId);
       if (fileInfo == null) return;
       if (fileInfo.contextType == 'dm') {
-        await ref.read(chatProvider.notifier).loadHistory(fileInfo.contextId);
+        final chats = ref.read(chatProvider.notifier);
+        await chats.loadHistory(fileInfo.contextId);
+        final mid = fileInfo.messageId;
+        if (mid != null) {
+          await chats.refreshFile(fileInfo.contextId, mid, fileId);
+        }
       } else if (fileInfo.contextType == 'channel') {
         // contextId is "serverId:channelId"
         final parts = fileInfo.contextId.split(':');
         if (parts.length == 2) {
-          await ref.read(channelChatProvider.notifier)
-              .loadHistory(parts[0], parts[1]);
+          final chats = ref.read(channelChatProvider.notifier);
+          await chats.loadHistory(parts[0], parts[1]);
+          final mid = fileInfo.messageId;
+          if (mid != null) {
+            await chats.refreshFile(parts[0], parts[1], mid, fileId);
+          }
         }
       }
     } catch (e) {
@@ -2184,8 +2202,9 @@ class EventStreamNotifier extends Notifier<bool> {
 
   /// Notify a DM. Banners of one person keep the order of their messages, because the
   /// last one is what a collapsed banner shows.
+  /// Not [shown]: having the chat open is no reason to stay silent.
   Future<void> _notifyDm(String peerId, String body, String replyToMid,
-      String messageId) async {
+      String messageId, {required bool shown}) async {
     final before = _dmBannerWords[peerId];
     if (before != null || _loneFileId(body) != null) {
       final words = Future.wait([?before, _bannerWords(body)])
@@ -2196,7 +2215,7 @@ class EventStreamNotifier extends Notifier<bool> {
         _dmBannerWords.remove(peerId);
       }
       // Opened while the card was read.
-      if (_isViewingDm(peerId)) return;
+      if (shown && _isViewingDm(peerId)) return;
     }
     await ref.read(systemNotificationProvider.notifier).notifyDm(
           fromPeerId: peerId,

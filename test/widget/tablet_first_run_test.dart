@@ -69,6 +69,11 @@ class _BootApi implements RustLibApi {
   @override
   Future<SetAsideWelcome?> crateApiRecoverySetAsideWelcome() async => null;
 
+  // The shapes are read before the shell opens.
+  @override
+  Future<String?> crateApiStorageLoadSetting({required String key}) =>
+      key.endsWith('_shape') ? Future.value() : Completer<Never>().future;
+
   // Anything else the launch asks waits forever: nothing past Welcome runs.
   @override
   dynamic noSuchMethod(Invocation invocation) {

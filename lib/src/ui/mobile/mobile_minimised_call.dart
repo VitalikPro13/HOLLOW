@@ -309,7 +309,7 @@ class _DmCallBar extends ConsumerWidget {
             isSelf: false,
             master: master,
             field: ref.watch(shownNameColorProvider(master))),
-        radius: hollow.radiusMd,
+        radius: hollow.avatarRadius(MobileCallMetrics.barAvatar),
         child: HollowAvatar(
             peerId: master, size: MobileCallMetrics.barAvatar, frameId: ''),
       ),

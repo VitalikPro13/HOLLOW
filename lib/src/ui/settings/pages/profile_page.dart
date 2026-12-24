@@ -451,7 +451,7 @@ class _FramePlaceholder extends StatelessWidget {
       size: const Size.square(_kThumb),
       painter: _DashedRectPainter(
         color: hollow.border,
-        radius: hollow.radiusMd,
+        radius: hollow.avatarRadius(_kThumb),
       ),
     );
   }

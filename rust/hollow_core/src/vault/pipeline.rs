@@ -324,6 +324,21 @@ pub fn decrypt_content(manifest: &VaultManifest, ciphertext: &[u8]) -> Result<Ve
     aes_decrypt(ciphertext, &key, &nonce)
 }
 
+/// The ciphertext of `manifest`'s content, from its `plaintext`. The key and nonce are used
+/// a second time, which is safe over the same bytes only: any other plaintext gives nothing.
+pub fn encrypt_again(manifest: &VaultManifest, plaintext: &[u8]) -> Result<Vec<u8>, &'static str> {
+    let sized = |hex_text: &str| hex::decode(hex_text).map_err(|_| "its record is damaged");
+    let key: [u8; 32] = sized(&manifest.encryption_key)?.try_into().map_err(|_| "its record is damaged")?;
+    let nonce: [u8; 12] = sized(&manifest.nonce)?.try_into().map_err(|_| "its record is damaged")?;
+    let ciphertext = Aes256Gcm::new(&Key::<Aes256Gcm>::from(key))
+        .encrypt(&Nonce::from(nonce), plaintext)
+        .map_err(|_| "it cannot be encrypted")?;
+    if content_id(&ciphertext) != manifest.content_id {
+        return Err("our copy is not the file we uploaded");
+    }
+    Ok(ciphertext)
+}
+
 // ── Vault cache ──────────────────────────────────────────────
 
 use std::collections::HashSet;
@@ -387,7 +402,8 @@ pub fn write_to_cache(content_id: &str, ext: &str, data: &[u8]) -> Result<PathBu
 /// Files in `exempt_paths` are skipped (e.g. currently playing video).
 /// Returns `(deleted_absolute_paths, bytes_freed)`. Does nothing if already
 /// under limit. Dir-agnostic core shared by the vault cache and the
-/// downloaded-files cache (Storage Manager).
+/// downloaded-files cache (Storage Manager). A transfer's temp neither counts nor goes:
+/// what peers ask of us would else push our own files out.
 pub fn evict_dir_if_needed(
     dir: &std::path::Path,
     max_bytes: u64,
@@ -400,7 +416,7 @@ pub fn evict_dir_if_needed(
 
     for entry in entries.flatten() {
         if let Ok(meta) = entry.metadata() {
-            if meta.is_file() {
+            if meta.is_file() && !crate::node::file_transfer::is_transfer_temp(&entry.file_name().to_string_lossy()) {
                 let size = meta.len();
                 let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
                 files.push((entry.path(), size, modified));
@@ -946,6 +962,21 @@ mod tests {
         assert!(!dir.path().join("old").exists());
         assert!(!dir.path().join("mid").exists());
         assert!(dir.path().join("new").exists(), "newest file is kept");
+    }
+
+    /// A transfer's temps are not files we keep: they push nothing out and never go themselves.
+    #[test]
+    fn evict_dir_passes_transfer_temps_by() {
+        let dir = crate::test_tmp::tempdir().unwrap();
+        let ours = dir.path().join("a-photo.webp");
+        std::fs::write(&ours, vec![0u8; 1000]).unwrap();
+        let temps = [".stream_shard_ab.tmp", ".stream_send_cd.tmp", ".ws_recv_ef.0.tmp"].map(|name| dir.path().join(name));
+        for temp in &temps {
+            std::fs::write(temp, vec![0u8; 1000]).unwrap();
+        }
+        assert_eq!(evict_dir_if_needed(dir.path(), 1500, &HashSet::new()).unwrap(), (Vec::new(), 0), "transfers in flight cost us our own file");
+        assert_eq!(evict_dir_if_needed(dir.path(), 500, &HashSet::new()).unwrap().1, 1000);
+        assert!(!ours.exists() && temps.iter().all(|temp| temp.exists()), "a transfer lost its temp");
     }
 
     #[test]

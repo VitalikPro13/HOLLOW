@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/models/showcase_board.dart';
 import 'package:hollow/src/core/providers/profile_provider.dart';
+import 'package:hollow/src/core/providers/split_view_provider.dart';
 import 'package:hollow/src/rust/api/crdt.dart' as crdt_api;
 import 'package:hollow/src/theme/hollow_spacing.dart';
 import 'package:hollow/src/ui/components/hollow_dialog.dart';
@@ -15,7 +16,8 @@ import 'package:hollow/src/ui/mobile/mobile_profile_sheet.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
 /// Opens the FULL profile view for [peerId]: on desktop the profile column
-/// beside its showcase pane, on a phone the bottom sheet.
+/// beside its showcase pane, on a phone the bottom sheet. [pane] is the split
+/// pane it was asked from, for a [context] that is above both.
 Future<void> showProfileDialog(
   BuildContext context, {
   required String peerId,
@@ -23,6 +25,7 @@ Future<void> showProfileDialog(
   String? role,
   List<crdt_api.LabelFfi>? labels,
   String? serverId,
+  int? pane,
 }) {
   if (Platform.isAndroid || Platform.isIOS) {
     showMobileProfileSheet(
@@ -34,14 +37,18 @@ Future<void> showProfileDialog(
     );
     return Future.value();
   }
+  final from = pane ?? SplitPane.of(context);
   return showHollowDialog(
     context: context,
-    builder: (_) => ProfileDialog(
-      peerId: peerId,
-      nickname: nickname,
-      role: role,
-      labels: labels,
-      serverId: serverId,
+    builder: (_) => SplitPane(
+      index: from,
+      child: ProfileDialog(
+        peerId: peerId,
+        nickname: nickname,
+        role: role,
+        labels: labels,
+        serverId: serverId,
+      ),
     ),
   );
 }

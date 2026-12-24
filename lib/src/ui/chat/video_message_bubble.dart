@@ -1,6 +1,7 @@
 ﻿import 'dart:async';
 import 'dart:convert' show base64Decode;
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -13,16 +14,16 @@ import 'package:hollow/src/ui/animations/hollow_curves.dart';
 import 'package:hollow/src/core/models/file_attachment.dart';
 import 'package:hollow/src/core/providers/audio_playback_provider.dart';
 import 'package:hollow/src/core/providers/file_transfer_provider.dart';
-import 'package:hollow/src/core/providers/server_provider.dart';
+import 'package:hollow/src/core/providers/vault_status_provider.dart';
 import 'package:hollow/src/core/providers/video_playback_provider.dart';
 import 'package:hollow/src/core/services/video_thumbnail_service.dart';
-import 'package:hollow/src/rust/api/crdt.dart' as crdt_api;
 import 'package:hollow/src/rust/api/network.dart' as network_api;
 import 'package:hollow/src/theme/hollow_colors.dart';
 import 'package:hollow/src/theme/hollow_spacing.dart';
 import 'package:hollow/src/theme/hollow_theme.dart';
 import 'package:hollow/src/theme/hollow_typography.dart';
 import 'package:hollow/src/ui/chat/file_card_status.dart';
+import 'package:hollow/src/ui/chat/vault_fetch.dart';
 import 'package:hollow/src/ui/components/hollow_focus_ring.dart';
 import 'package:hollow/src/ui/components/hollow_pressable.dart';
 import 'package:hollow/src/ui/components/attachment_image.dart';
@@ -66,6 +67,13 @@ class VideoMessageBubble extends ConsumerStatefulWidget {
   /// which owns playback, instead of playing inline in a tile.
   final Size? tileSize;
 
+  /// The message's own server, whose vault holds the video; null for a direct
+  /// message. Never the selected one: a split shows two.
+  final String? serverId;
+
+  /// The tile's corners inside its album.
+  final BorderRadius? tileCorners;
+
   const VideoMessageBubble({
     super.key,
     required this.attachment,
@@ -76,11 +84,16 @@ class VideoMessageBubble extends ConsumerStatefulWidget {
     this.timestampMs,
     this.isMine = false,
     this.tileSize,
+    this.serverId,
+    this.tileCorners,
   });
 
   @override
   ConsumerState<VideoMessageBubble> createState() => _VideoMessageBubbleState();
 }
+
+/// The hover fill of a control over media, in both themes.
+final Color _kMediaHover = HollowColors.onMedia.withValues(alpha: 0.15);
 
 enum _PlaybackState {
   thumbnail,
@@ -91,8 +104,21 @@ enum _PlaybackState {
 class _VideoMessageBubbleState extends ConsumerState<VideoMessageBubble> {
   _PlaybackState _state = _PlaybackState.thumbnail;
   MediaPlaybackSession? _session;
-  ProviderSubscription<Map<String, FileTransferState>>? _vaultListener;
-  bool _isVisible = true;
+
+  /// The press that fetches a vault video; Stop or a newer one ends the wait.
+  int _fetch = 0;
+
+  /// Why the last press brought no video, until the next one.
+  String? _failure;
+
+  /// Swallows the second half of a double click on Stop, which would land on
+  /// the poster and ask for the video again.
+  Timer? _justStopped;
+
+  /// How much of the bubble shows, 0 to 1. The list keeps it mounted a while
+  /// after it scrolled away.
+  double _shown = 1;
+  bool get _isVisible => _shown >= 0.5;
 
   /// Local thumbnail cache path for direct P2P videos. Null until extraction
   /// completes, and for a vault thumbnail, which is already an image on disk.
@@ -168,7 +194,7 @@ class _VideoMessageBubbleState extends ConsumerState<VideoMessageBubble> {
 
   @override
   void dispose() {
-    _vaultListener?.close();
+    _justStopped?.cancel();
     _releaseSession();
     super.dispose();
   }
@@ -248,17 +274,32 @@ class _VideoMessageBubbleState extends ConsumerState<VideoMessageBubble> {
   }
 
   Future<void> _onPlayTapped({bool fullscreen = false}) async {
-    if (!_canPlay()) return;
+    if (!_canPlay() || (_justStopped?.isActive ?? false)) return;
     _markOpened();
     ref.read(currentlyPlayingVideoProvider.notifier).state = _playKey;
+    // The audio slot keeps the last clip's key after it ended, so only a clip
+    // that took it since the press counts.
+    final audio = ref.read(currentlyPlayingAudioProvider);
+    final shown = math.min(0.5, _shown);
+    // A video can take minutes to come, and the person does other things
+    // meanwhile.
+    bool stillWanted() =>
+        ref.read(currentlyPlayingVideoProvider) == _playKey &&
+        ref.read(currentlyPlayingAudioProvider) == audio &&
+        _shown >= shown;
 
     final vthumb = _vthumb;
     String? videoPath;
     if (vthumb != null) {
-      setState(() => _state = _PlaybackState.preparing);
-      videoPath = await _resolveVaultVideoPath(vthumb);
-      if (videoPath == null) {
-        if (mounted) setState(() => _state = _PlaybackState.thumbnail);
+      final fetch = ++_fetch;
+      setState(() {
+        _state = _PlaybackState.preparing;
+        _failure = null;
+      });
+      videoPath = await _resolveVaultVideoPath(vthumb, fetch);
+      if (!mounted || fetch != _fetch) return;
+      if (videoPath == null || !stillWanted()) {
+        setState(() => _state = _PlaybackState.thumbnail);
         return;
       }
     } else {
@@ -267,61 +308,62 @@ class _VideoMessageBubbleState extends ConsumerState<VideoMessageBubble> {
 
     if (videoPath == null) return;
 
-    final session = await _ensureSession(videoPath);
+    final session = await _ensureSession(videoPath, stillWanted);
     if (session == null || !mounted) return;
     if (fullscreen) _openFullscreen(session);
   }
 
-  /// The disk path of the vault video, fetching it when the cache is cold.
-  /// Waits on the file transfer event stream, and returns null on failure.
-  Future<String?> _resolveVaultVideoPath(network_api.VideoThumbRef vthumb) async {
-    final serverId = ref.read(selectedServerProvider);
+  /// The disk path of the vault video, fetched when it is not here; null when it
+  /// did not come, with [_failure] saying why.
+  Future<String?> _resolveVaultVideoPath(
+      network_api.VideoThumbRef vthumb, int fetch) async {
+    final serverId = widget.serverId;
     if (serverId == null) return null;
-
-    String diskPath;
+    final container = ProviderScope.containerOf(context, listen: false);
+    String? error;
     try {
-      diskPath = await crdt_api.vaultDownloadFile(
+      final got = await fetchFromVault(
+        container,
         serverId: serverId,
         contentId: vthumb.cid,
+        wanted: () => mounted && fetch == _fetch,
       );
+      if (got.path != null) return got.path;
+      error = got.error;
     } catch (e) {
-      debugPrint('[VideoBubble] vault_download_file failed: $e');
-      return null;
+      debugPrint('[VideoBubble] vault download failed: $e');
+      error = '';
     }
-    if (diskPath.isNotEmpty) return diskPath;
+    if (error != null && mounted && fetch == _fetch) {
+      _failure = vaultFailureLineFor(container, error, widget.senderId);
+    }
+    return null;
+  }
 
-    final completer = Completer<String?>();
-    _vaultListener?.close();
-    final completeKey = 'vault:${vthumb.cid}';
-    _vaultListener = ref.listenManual<Map<String, FileTransferState>>(
-      fileTransferProvider,
-      (prev, next) {
-        FileTransferState? match = next[completeKey];
-        if (match == null) {
-          for (final s in next.values) {
-            if (s.contentId == vthumb.cid && s.isComplete) {
-              match = s;
-              break;
-            }
-          }
-        }
-        if (match != null && match.isComplete && match.diskPath != null) {
-          if (!completer.isCompleted) {
-            completer.complete(match.diskPath);
-          }
-        }
-      },
-    );
-    final result = await completer.future
-        .timeout(const Duration(minutes: 2), onTimeout: () => null);
-    _vaultListener?.close();
-    _vaultListener = null;
-    return result;
+  /// Ends the fetch here and in the node, which would else go on asking members
+  /// for the video.
+  void _stopFetching() {
+    _fetch++;
+    final serverId = widget.serverId;
+    if (serverId != null) {
+      ref
+          .read(vaultStatusProvider.notifier)
+          .onDownloadStopped(serverId, _vthumb!.cid);
+    }
+    _justStopped = Timer(const Duration(milliseconds: 400), () {});
+    setState(() => _state = _PlaybackState.thumbnail);
+    network_api
+        .cancelFileRequest(fileId: widget.attachment.fileId)
+        .catchError((Object e) {
+      debugPrint('[VideoBubble] could not stop the download: $e');
+    });
   }
 
   /// The session for [videoPath], reusing the live one so that opening the
-  /// fullscreen view never restarts playback from zero.
-  Future<MediaPlaybackSession?> _ensureSession(String videoPath) async {
+  /// fullscreen view never restarts playback from zero. Null, back at the
+  /// poster, once it is no longer [wanted].
+  Future<MediaPlaybackSession?> _ensureSession(
+      String videoPath, bool Function() wanted) async {
     final existing = _session;
     if (existing != null &&
         !existing.isReleased &&
@@ -336,8 +378,9 @@ class _VideoMessageBubbleState extends ConsumerState<VideoMessageBubble> {
     try {
       final session = await MediaPlaybackSession.open(videoPath);
       session.retain(this);
-      if (!mounted) {
+      if (!mounted || !wanted()) {
         session.release(this).catchError((Object _) {});
+        if (mounted) setState(() => _state = _PlaybackState.thumbnail);
         return null;
       }
       _releaseSession();
@@ -355,7 +398,7 @@ class _VideoMessageBubbleState extends ConsumerState<VideoMessageBubble> {
 
   void _onVisibilityChanged(VisibilityInfo info) {
     final wasVisible = _isVisible;
-    _isVisible = info.visibleFraction >= 0.5;
+    _shown = info.visibleFraction;
     // The fullscreen view covers the bubble, so scrolling out from under it is
     // not a reason to pause what the user is watching.
     if (_session?.viewerHolds == true) return;
@@ -393,13 +436,13 @@ class _VideoMessageBubbleState extends ConsumerState<VideoMessageBubble> {
       onVisibilityChanged: _onVisibilityChanged,
       child: RepaintBoundary(
         child: ClipRRect(
-          borderRadius: BorderRadius.circular(hollow.radiusMd),
+          borderRadius: _corners(hollow),
           child: SizedBox(
             width: size.width,
             height: size.height,
             child: switch (_state) {
               _PlaybackState.thumbnail => _buildThumbnail(hollow),
-              _PlaybackState.preparing => _buildPreparing(hollow),
+              _PlaybackState.preparing => _buildPreparing(),
               _PlaybackState.playing => _buildPlaying(hollow),
             },
           ),
@@ -407,6 +450,11 @@ class _VideoMessageBubbleState extends ConsumerState<VideoMessageBubble> {
       ),
     );
   }
+
+  BorderRadius _corners(HollowTheme hollow) =>
+      widget.tileCorners ??
+      BorderRadius.circular(hollow.pictureRadius(hollow.radiusMd,
+          shortest: _resolveDisplaySize().shortestSide));
 
   /// The bubble's display dimensions, from the FileHeader's pixel dimensions so
   /// image and video bubbles share one source of truth.
@@ -495,19 +543,22 @@ class _VideoMessageBubbleState extends ConsumerState<VideoMessageBubble> {
         control == FileCardControl.download;
 
     final isTile = widget.tileSize != null;
+    // Its line needs the whole bubble, the badges' corners too.
+    final failure = _failure != null && !isTile;
     final tapAction = canPlay
         ? (isTile ? _openInViewer : _onPlayTapped)
         : (showDownload ? () => widget.onDownload!() : null);
     // A surface that takes no taps must not be announced as a button, nor offer
     // "Download" to a screen reader.
+    final name = _vthumb?.name ?? widget.attachment.fileName;
     final semanticLabel = canPlay
-        ? 'Play ${widget.attachment.fileName}'
-        : (showDownload ? 'Download ${widget.attachment.fileName}' : null);
+        ? 'Play $name'
+        : (showDownload ? 'Download $name' : null);
 
     return HollowFocusRing(
       enabled: tapAction != null,
       onActivate: tapAction,
-      borderRadius: BorderRadius.circular(hollow.radiusMd),
+      borderRadius: _corners(hollow),
       child: MouseRegion(
       cursor: tapAction != null ? SystemMouseCursors.click : MouseCursor.defer,
       child: GestureDetector(
@@ -553,6 +604,37 @@ class _VideoMessageBubbleState extends ConsumerState<VideoMessageBubble> {
                     value: progress > 0 ? progress.clamp(0.0, 1.0) : null,
                     color: HollowColors.onMedia,
                   ),
+                ),
+              )
+            else if (failure)
+              Container(
+                color: HollowColors.mediaBlack.withValues(alpha: 0.65),
+                padding: const EdgeInsets.all(HollowSpacing.md),
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    const Icon(LucideIcons.play,
+                        color: HollowColors.onMedia, size: 28),
+                    const SizedBox(height: HollowSpacing.sm),
+                    // At a large text size a narrow bubble has no room for the
+                    // whole line, which shrinks rather than losing its end.
+                    Flexible(
+                      child: LayoutBuilder(
+                        builder: (context, box) => FittedBox(
+                          fit: BoxFit.scaleDown,
+                          child: SizedBox(
+                            width: box.maxWidth,
+                            child: Text(
+                              _failure!,
+                              textAlign: TextAlign.center,
+                              style: HollowTypography.bodySmall
+                                  .copyWith(color: HollowColors.onMedia),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
               )
             else
@@ -602,13 +684,13 @@ class _VideoMessageBubbleState extends ConsumerState<VideoMessageBubble> {
                   hollow: hollow,
                 ),
               )
-            else if (_vthumb != null && _vthumb!.durMs > 0)
+            else if (_vthumb != null && _vthumb!.durMs > 0 && !failure)
               Positioned(
                 left: HollowSpacing.sm,
                 bottom: HollowSpacing.sm,
                 child: _Badge(text: _formatDuration(_vthumb!.durMs), hollow: hollow),
               ),
-            if (!isTile)
+            if (!isTile && !failure)
             Positioned(
               right: HollowSpacing.sm,
               bottom: HollowSpacing.sm,
@@ -629,38 +711,69 @@ class _VideoMessageBubbleState extends ConsumerState<VideoMessageBubble> {
     );
   }
 
-  Widget _buildPreparing(HollowTheme hollow) {
+  Widget _buildPreparing() {
     final thumbPath = _resolveThumbnailImagePath();
-
-    // Watch ONLY the derived phase string, so a per-chunk map replacement in
-    // fileTransferProvider no-ops unless the text itself changes.
     final vthumb = _vthumb;
-    final phase = ref.watch(fileTransferProvider.select((t) {
-      if (vthumb == null) return 'Loading...';
-      for (final s in t.values) {
-        if (s.contentId == vthumb.cid) {
-          return s.vaultPhase ?? 'Preparing video...';
-        }
-      }
-      return 'Preparing video...';
+    final serverId = widget.serverId;
+    // Null while nobody is asked for a piece: the video is here or opening.
+    final percent = ref.watch(vaultStatusProvider.select((all) {
+      final status = all[serverId]?.activeDownloads[vthumb?.cid];
+      return status == null || status.phase == 'failed'
+          ? null
+          : (status.progress * 100).floor().clamp(0, 99);
     }));
+    final label = percent == null
+        ? 'Opening the video...'
+        : percent == 0
+            ? 'Getting the video...'
+            : 'Getting the video, $percent%';
 
     return Stack(
       fit: StackFit.expand,
       children: [
         _posterLayer(thumbPath),
-        Container(color: HollowColors.mediaBlack.withValues(alpha: 0.5)),
+        Container(color: HollowColors.mediaBlack.withValues(alpha: 0.65)),
         Column(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
-            const HollowSpinner.large(color: HollowColors.onMedia),
-            const SizedBox(height: HollowSpacing.md),
-            Text(
-              phase,
-              style: HollowTypography.bodySmall
-                  .copyWith(color: HollowColors.onMedia),
-              textAlign: TextAlign.center,
+            HollowSpinner.large(
+              value: percent == null || percent == 0 ? null : percent / 100,
+              color: HollowColors.onMedia,
             ),
+            const SizedBox(height: HollowSpacing.sm),
+            Flexible(
+              child: Text(
+                label,
+                style: HollowTypography.bodySmall
+                    .copyWith(color: HollowColors.onMedia),
+                textAlign: TextAlign.center,
+              ),
+            ),
+            if (percent != null) ...[
+              const SizedBox(height: HollowSpacing.md),
+              HollowPressable(
+                onTap: _stopFetching,
+                semanticLabel: 'Stop getting this video',
+                borderRadius: BorderRadius.circular(
+                    HollowTheme.of(context).radiusMd),
+                border: Border.all(
+                    color: HollowColors.onMedia.withValues(alpha: 0.85)),
+                // The theme's own hover surface is as light as the label.
+                hoverColor: _kMediaHover,
+                // A finger needs 44 px.
+                padding: EdgeInsets.symmetric(
+                  horizontal: HollowSpacing.md,
+                  vertical: isMobileMediaPlatform
+                      ? HollowSpacing.md
+                      : HollowSpacing.xs,
+                ),
+                child: Text(
+                  'Stop',
+                  style: HollowTypography.label
+                      .copyWith(color: HollowColors.onMedia),
+                ),
+              ),
+            ],
           ],
         ),
       ],
@@ -992,6 +1105,7 @@ class _IconBtn extends StatelessWidget {
       semanticLabel: label,
       borderRadius: BorderRadius.circular(HollowTheme.of(context).radiusXs),
       padding: const EdgeInsets.all(HollowSpacing.sm),
+      hoverColor: _kMediaHover,
       child: Icon(icon, color: HollowColors.onMedia, size: 16),
     );
   }

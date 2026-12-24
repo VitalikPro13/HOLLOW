@@ -108,7 +108,18 @@ Ids are minted in Rust (HOL-SEC-300): `NetworkService.mintDmMessageId(peerId)` /
 
 ### _addMessage(peerId, message)
 
-Private helper. Inserts `message` into the list for `peerId` **keeping it ordered by timestamp** — fast O(1) append for the newest-message common case; an out-of-order arrival (e.g. a multi-device sibling backfill replaying an OLDER message, Step 5) walks back to find its slot. Without this it was a plain append, so an older backfilled message landed at the END and rendered in the wrong position. If the list exceeds `_maxMessages` (200), trims from the front (oldest messages dropped). Creates a shallow copy of the state map and the list to trigger Riverpod rebuild. (`channel_chat_provider._addMessage` mirrors the same timestamp-ordered insert.)
+Private helper. Plain append in ARRIVAL order (never sorted by the sender's clock; `loadHistory` puts rows in order). Past `_maxMessages` (200; `hardCap` once a scroll-up read rows) the OLDEST rows by time go, not the first ones in the list (`withoutOldest`, `trimOlder` and the channel's trims too): a late arrival would outlive its neighbours and become the row scrolling up reads from.
+
+**CRITICAL: the rows in memory are one unbroken range of what is stored, as of the last read (DMs and channels).** Scrolling up reads on from the oldest post in memory, so a stored row that lies between two rows in memory and is not among them is skipped for good. Rows land anywhere in the database: a post a day late (a text or a photo queued offline), a gap fill, a catch-up of more than 2,000 rows, which lands the newest hundred first and then what is missing from there down (`dm_history.rs`, `turn_to_newest`; each landing is told by `DmSyncCompleted`, a fill's in batches of 3 s, 5 s on a phone). Between a landing and the reload it brings, memory can lack the rows; after the reload it never does. "The oldest row held is still there" proves nothing about what landed in between, so:
+- **Every reload takes the newest page and lets the rows above it go** (`_readHistory`). Only for a reader among those rows does it read the stretch again, down to the oldest row held or to `hardCap` (`_reachesHeld`, `_readAbove`, pages of 500; rows in memory stand for themselves, only what landed is hydrated). A reader = an open pane whose newest row is off screen (`DmPager` registers itself: `paneOpened`/`paneClosed`); with no pane, a chat that was paged. It is asked again when the rows are put in place (`_rowsToLetGo`): a chat closed during the read keeps the newest page only. Channels do the same by range in `mergeFromDb`.
+- **One reload at a time** (`_loads`): a call during one makes it read once more, and is answered by the first read begun after it, never by the last one of a burst (the pane's own jump to the bottom and read mark wait for its answer: files landing faster than one read threw the reader back down). So a caller may go on while a later read still runs. A page read (`_loadingOlder`) during which rows may have landed is read again. Two reads side by side would join rows of different moments.
+- **A late post above everything loaded is refused** while the database holds rows between: `receiveMessage` returns false (`_isAbove`; DM `_toOldest[peer]` = whether the last read reached the first row there is, absent = never read; channel `_moreAbove`, set by `loadHistory`, `jumpTo`, a trim and each merge). Scrolling up finds it in its place. A channel read that may reach above the rows in memory is made again after a refusal (`_changedSince`); a merge ends at the top row, so a refusal only sets `_moreAbove` there (it used to void the merge, which gives up after three).
+- **A card of a file of ours without a post is never the row to read on from**, nor the edge of a range: no store holds it, and its time may lie far above the rows around it. There are TWO kinds (`hasNoPost`, `unsent_files_provider.dart`): a file that was not sent (`unsentFilesProvider`), and one still on its way, named by its message (`isOnItsWay`: `fileAttachment.fileId == messageId`) and known to memory alone. `_oldestPost` / `_newestPost` skip both, the peek's joint too (`oldestPostOf`); with nothing but cards in memory a page up reads the newest rows (`_topOf` null). A reload, a merge and a trim of the oldest rows KEEP a card on its way: nothing would bring it back before its post is stored. A card not sent comes back with the page its time belongs to. `refreshFile` leaves a card above the range as it is (with the file's own id it would count as a post there); the page that reads its post replaces it.
+A new path that puts rows into `state` keeps this. Tests: `test/late_dm_test.dart`.
+
+**A refused post is still news.** The event arm treats the chat as not viewed, so it counts and alerts though the conversation is on screen, and it never becomes `dmLatestId` or the read marker (`onDmMessage(above: true)`). The read marker goes by time, so `UnreadNotifier._lateDms` keeps its id apart until the person opens the chat, comes back to its bottom by scrolling or marks it read; a message that comes or goes at the bottom, our answer, the app or window coming back in front with the chat at its bottom, and the self-heal in `loadHistory`, move the marker and leave it (`markDmSeen(late: false)`). Deleting it takes its count along (`lateDmGone`). RAM only: a restart forgets it. Our own late post from another device marks nothing read. The unread pill leads down, so it counts only what lies below the rows on screen (`unreadBelow`).
+
+**A card outside the newest 200 rows** is not refreshed by `loadHistory`: `_reloadChatForFile` calls `refreshFile` for it after every file event.
 
 **CRITICAL — message_id dedup:** Before appending, `_addMessage` skips when a non-null `message_id` already exists in the list. Messages without a message_id (system / send-failure notices) always append. Without this, a message persisted to SQLCipher by the FCM background push-fetch node (then loaded by `loadHistory`) is shown TWICE when the full node re-delivers it as a live `DirectMessage` event. The DB layer is already dedup-correct (`dm_message_exists`); this guards the in-memory list. See memory `feedback_ui_dedup_by_message_id.md`.
 
@@ -201,7 +212,7 @@ Creates a local-only system message with text `[Failed to send: $error]` and `is
 2. Collects all non-null `messageId` values and calls `storage_api.loadReactions(messageIds)` to bulk-load reactions. Builds a `reactionsMap: Map<String, Map<String, List<String>>>` (messageId -> emoji -> [peerIds]).
 3. Collects unique `fileId` values and calls `storage_api.getFileMetadata(fileId)` for each to build a `fileMap: Map<String, FileAttachment>`.
 4. Maps stored records to `ChatMessage` objects, attaching reactions and file attachments by ID lookup.
-5. **Merge with in-memory state:** Preserves any in-memory messages (by messageId) that are NOT in the DB snapshot. This covers two races: (a) a message arrives mid-load, and (b) optimistic in-flight sends that haven't round-tripped through Rust yet.
+5. **Merge with in-memory state:** the range rule above decides which older rows stay. In-memory messages from the oldest row read on that are NOT in the DB snapshot stay too: (a) a message that arrived mid-load, and (b) optimistic in-flight sends that haven't round-tripped through Rust yet. One deleted meanwhile does not come back.
 6. Sorts merged list by timestamp (ascending — oldest first).
 7. On failure, prints debug message but does not throw.
 
@@ -211,7 +222,7 @@ Used by the home dashboard to show DM conversation previews.
 1. Iterates `peerIds`, skipping any peer already in state (already has messages loaded).
 2. For each, calls `storageService.loadMessages(peerId, limit: 1)` to load just the last message.
 3. Creates a single-element list with a minimal `ChatMessage` (text, isMe, timestamp, messageId only — no reactions, no file attachments).
-4. Batch-updates state once at the end if any new previews were loaded.
+4. Updates state once at the end, only for peers still absent: a chat opened during the reads keeps its rows.
 
 ### clearPeerCache(peerId)
 
@@ -260,7 +271,7 @@ bottom on it; a page or merge in flight for an older generation lands nowhere). 
 ONE notifier-wide counter that only rises for the life of the process, so a window dropped by
 `clearServerCache` and started again never reuses an old number. `topReached` (how often
 scrolling reached the local top). While detached, `liveEndId` (the newest row let go, for
-mark-as-read) and `ownPastEndMs` (the newest own post let go, for slow mode). Kept in its own
+mark-as-read) and `ownPastEndMs` (when the newest own post let go began, for slow mode). Kept in its own
 provider so panes listen without rebuilding per row.
 
 ### Reading "the newest" while detached
@@ -268,14 +279,15 @@ provider so panes listen without rebuilding per row.
 The bottom of a detached list is a row far back. Anything that means "the newest message"
 asks the notifier, never `list.last`: `latestIdOf(sid, cid)` (every mark-as-read: the channel
 and server menus, the phone channel actions, channel selection, both panes; the newest held
-arrival, else `liveEndId`) and `newestOwnAt(sid, cid)` (both panes' slow-mode countdown).
+arrival, else `liveEndId`) and `newestOwnAt(sid, cid)` (both panes' slow-mode countdown; an
+album is one post there, counted from its first file by `newestPostStart`, as Rust judges it).
 Up-to-edit (#103) on desktop first resets to the newest rows, then picks the post. A source
 scan in `channel_scroll_up_paging_test` checks every `markChannelSeen` in `lib/src/ui`.
 
 ### Scroll-up paging (local only; nothing on the wire)
 
 - `loadOlder(sid, cid)`: FFI `load_channel_messages_before(sid, cid, ts, mid, 100)` from the
-  oldest row in memory (keyset on the first load's ORDER, `storage/messages.rs`
+  oldest post in memory, never a card without one (keyset on the first load's ORDER, `storage/messages.rs`
   `load_channel_messages_page`), deduped by message id (an id-less row by sender, time and
   text), put on top. A short page (or one adding nothing) sets `olderDone` and calls
   `onLocalHistoryTop` ONCE.
@@ -325,7 +337,9 @@ Returns `'$serverId:$channelId'` — the composite key for state lookup.
 ### _addMessage(serverId, channelId, message, {persisted})
 
 Plain append in ARRIVAL order (never sorted by the sender's clock), deduped by message id
-first, trimmed past `hardCap` (open pane) or `firstLoad` (no pane). While the window is
+first (`receiveMessage` refuses a late post above the rows an open pane read, `_isAbove` and
+`_moreAbove`, as the DM does; it counts and alerts all the same), trimmed past `hardCap`
+(open pane) or `firstLoad` (no pane), oldest by time first. While the window is
 `detached` nothing is appended (it would sit after a gap): the row is held (`_hold`,
 `heldCap`; rows the node already stored, `persisted`, are dropped first; an own unsent post
 never), and an own post (`persisted: false`) resets the window to the newest so the sender
@@ -417,9 +431,10 @@ Merges by RANGE, never by count (T2's hole fills land INSIDE a reader's window, 
 1. From the row a pane has on screen (`reader`; else the bottom), reads up to the window's oldest row (pages of 500, at most `hardCap / 2`) and down to its bottom (the live end, or a detached window's bottom row), at most `hardCap` in all.
 2. Only rows not already in memory are hydrated (files, reply targets); one batched reactions read covers the range; rows in memory take the DB's text, edit, signature, link card and reactions, and stay the same object when nothing moved.
 3. Live-only rows (in memory, not in the read, not deleted) stay. Past `hardCap` the far ends are let go: the top re-arms scrolling up, the bottom detaches the window (own posts let go are held for the live end).
-4. Stable sort by timestamp. Rows a sync landed above the window's top are not read: `olderDone` clears, so scrolling up finds them.
+4. Stable sort by timestamp. Rows a sync landed above the window's top are not read: `olderDone` clears (but see 6), so scrolling up finds them. One row above the top is asked for, only to know whether there are any (`_moreAbove`).
 5. Written against the window as it is AFTER the reads: a reset drops the merge, a trim, a page on top or a detach reads again (bounded), so `resetSeq` never goes back and a trim is never undone.
-With a list empty it reads the newest `firstLoad` rows. The panes keep the top row on screen in place across it (`ChannelPager.holdPlace`).
+6. More landed below than the window holds (over 1,000 to 1,800 posts at once): the live end was not reached, so what arrives next must not be appended after the gap. Someone at the newest row is taken to the newest there is (`loadHistory(reopen: true)`); someone further up keeps their place in a detached window. The newest row = no pane, or a reader on the newest post or the last row of the list. A row on screen that memory does not hold is a peeked one: its reader stands above the top, so the merge reads from the top row down, and `olderDone` stays set while nothing landed above (the peeked rows show only then), with `onLocalHistoryTop` called for the re-arm.
+With no post in memory it reads the newest `firstLoad` rows. The panes keep the top row on screen in place across it (`ChannelPager.holdPlace`).
 
 **When to use `mergeFromDb()` vs `loadHistory()`:**
 - `loadHistory()` — initial channel open. Fires sync request.

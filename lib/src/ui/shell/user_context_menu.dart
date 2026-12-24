@@ -24,7 +24,6 @@ import 'package:hollow/src/theme/hollow_theme.dart';
 import 'package:hollow/src/theme/hollow_typography.dart';
 import 'package:hollow/src/ui/call/call_actions.dart';
 import 'package:hollow/src/ui/chat/channel_chat_pane.dart';
-import 'package:hollow/src/ui/chat/chat_pane.dart';
 import 'package:hollow/src/ui/components/hollow_menu.dart';
 import 'package:hollow/src/ui/components/hollow_toast.dart';
 import 'package:hollow/src/ui/components/profile_card_popup.dart';
@@ -106,13 +105,12 @@ void showUserContextMenu({
 /// The channel whose composer a menu opened at [context] types into.
 ///
 /// Read when the menu opens, never from the menu's own ref: that one sits above
-/// a split and knows only the left pane. The chat pane around [context] decides
-/// first, because the left pane lives inside the right one's scope.
+/// a split and knows only the left pane. The chat around [context] decides first:
+/// a meeting's is open with no channel selected.
 ({String serverId, String channelId})? openChannelAt(
     BuildContext context, WidgetRef ref) {
   final chat = context.findAncestorWidgetOfExactType<ChannelChatPane>();
   if (chat != null) return (serverId: chat.serverId, channelId: chat.channelId);
-  if (context.findAncestorWidgetOfExactType<ChatPane>() != null) return null;
   final serverId = ref.read(selectedServerProvider);
   final channelId = ref.read(selectedChannelProvider);
   if (serverId == null || channelId == null) return null;

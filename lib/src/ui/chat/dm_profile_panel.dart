@@ -314,13 +314,14 @@ class _RingedAvatar extends ConsumerWidget {
           padding: const EdgeInsets.all(_kAvatarRing),
           decoration: BoxDecoration(
             color: hollow.surface,
-            borderRadius: BorderRadius.circular(hollow.radiusLg),
+            borderRadius: BorderRadius.circular(
+                hollow.avatarRadius(size, ring: _kAvatarRing)),
           ),
           child: HollowAvatar(peerId: peerId, size: size, animate: true),
         ),
         Positioned(
-          right: 0,
-          bottom: 0,
+          right: hollow.avatarDotInset(size),
+          bottom: hollow.avatarDotInset(size),
           child: Container(
             padding: const EdgeInsets.all(HollowSpacing.xxs),
             decoration:

@@ -1,5 +1,6 @@
 ﻿import 'dart:async';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -17,6 +18,7 @@ import 'package:hollow/src/core/providers/overlay_settings_provider.dart';
 import 'package:hollow/src/core/app_relaunch.dart'
     show beforeAppExit, relaunchApp;
 import 'package:hollow/src/core/earlier_engine.dart';
+import 'package:hollow/src/core/providers/corner_shape_provider.dart';
 import 'package:hollow/src/core/providers/call_provider.dart'
     show hangUpBeforeExit;
 import 'package:hollow/src/ui/dialogs/relay_denied_dialog.dart';
@@ -1291,6 +1293,7 @@ class _HollowShellState extends ConsumerState<HollowShell>
     if (welcomeResult?.action == 'link_device') {
       await storage_api.markLinkThrowaway().catchError((_) {});
     }
+    await loadCornerShapes(ref);
     await _settleStoredPicks();
     // The throwaway is never the person's: every way out of the first-run
     // link relaunches, so no shell is built for it. A load that failed shows
@@ -1335,6 +1338,7 @@ class _HollowShellState extends ConsumerState<HollowShell>
   Future<void> _afterRepair(String relay) async {
     await ref.read(identityProvider.notifier).load();
     if (ref.read(identityProvider).error != null || !mounted) return;
+    await loadCornerShapes(ref);
     await _settleStoredPicks();
     _openShell();
     if (relay != kDefaultRelayDomain) {
@@ -2029,18 +2033,13 @@ class _HollowShellState extends ConsumerState<HollowShell>
         // Voice channels get a dedicated pane with lounge + screen sharing.
         if (channel.channelType == ChannelType.voice) {
           return VoiceChannelPane(
-            key: ValueKey('vc:$selectedChannelId'),
+            key: ValueKey(('vc', serverId, selectedChannelId)),
             serverId: serverId,
             channelId: selectedChannelId,
             channelName: channel.name,
           );
         }
-        return ChannelChatPane(
-          key: ValueKey('ch:$selectedChannelId'),
-          serverId: serverId,
-          channelId: selectedChannelId,
-          channelName: channel.name,
-        );
+        return _channelChat(serverId, channel);
       }
       return _buildChannelPlaceholder(hollow, channel);
     }
@@ -2055,11 +2054,45 @@ class _HollowShellState extends ConsumerState<HollowShell>
               title: 'Select a peer to start chatting',
             );
     }
-    return ChatPane(
-      key: ValueKey(selectedPeerId),
-      peerId: selectedPeerId,
+    return _dmChat(selectedPeerId);
+  }
+
+  /// What the left pane of a split shows.
+  Widget _buildLeftChatOrEmpty({
+    required String? selectedPeerId,
+    required String? selectedChannelId,
+    required Map<String, ChannelInfo> channels,
+  }) {
+    final serverId = ref.read(selectedServerProvider);
+    final channel = channels[selectedChannelId];
+    if (serverId != null && channel != null) {
+      return _channelChat(serverId, channel, splitPaneIndex: 0);
+    }
+    if (selectedPeerId != null) return _dmChat(selectedPeerId, splitPaneIndex: 0);
+    return const HollowEmptyState(
+      glyph: LucideIcons.messageSquare,
+      title: 'Select a conversation',
     );
   }
+
+  // One key per conversation, split or not, so it lives on as a split opens and
+  // closes around it. The server is in it: two can hold a channel of the same id.
+
+  Widget _channelChat(String serverId, ChannelInfo channel,
+          {int? splitPaneIndex}) =>
+      ChannelChatPane(
+        key: ValueKey(('ch', serverId, channel.channelId)),
+        serverId: serverId,
+        channelId: channel.channelId,
+        channelName: channel.name,
+        splitPaneIndex: splitPaneIndex,
+      );
+
+  Widget _dmChat(String peerId, {int? splitPaneIndex}) => ChatPane(
+        key: ValueKey(peerId),
+        peerId: peerId,
+        splitPaneIndex: splitPaneIndex,
+      );
 
   /// The server settings place when open, scoped to its own server when that
   /// is not the selected one (opened from a split's right pane).
@@ -2329,6 +2362,7 @@ class _HollowShellState extends ConsumerState<HollowShell>
                     // pane's state per conversation.
                     child: Container(
                       key: ValueKey(_mainPaneKey(
+                          selectedServerId: selectedServerId,
                           selectedChannelId: selectedChannelId,
                           selectedPeerId: selectedPeerId)),
                       color: hollow.background,
@@ -2360,15 +2394,20 @@ class _HollowShellState extends ConsumerState<HollowShell>
     );
   }
 
-  /// Identifies what the main pane shows, so its state resets on a switch.
-  String _mainPaneKey({
+  /// Identifies what the main pane shows, so its state resets on a switch. No
+  /// centre tab shows in a [split].
+  Object _mainPaneKey({
+    required String? selectedServerId,
     required String? selectedChannelId,
     required String? selectedPeerId,
+    bool split = false,
   }) {
-    if (ref.watch(archiveTabOpenProvider)) return 'archive';
-    if (ref.watch(conferenceTabOpenProvider)) return 'conference';
-    if (ref.watch(shopTabOpenProvider)) return 'shop';
-    return selectedChannelId ?? selectedPeerId ?? 'empty';
+    if (!split) {
+      if (ref.watch(archiveTabOpenProvider)) return 'archive';
+      if (ref.watch(conferenceTabOpenProvider)) return 'conference';
+      if (ref.watch(shopTabOpenProvider)) return 'shop';
+    }
+    return (selectedServerId, selectedChannelId, selectedPeerId);
   }
 
   /// Moves off a selected channel we can no longer see, to the next visible text
@@ -2429,30 +2468,37 @@ class _HollowShellState extends ConsumerState<HollowShell>
       WidgetsBinding.instance.addPostFrameCallback((_) async {
         final migration = ref.read(splitViewProvider).pendingMigration;
         if (migration == null) return;
-        if (migration.serverId != null) {
-          // Fetch first, then batch the writes, so there are no intermediate
-          // rebuilds.
-          final channels = await ChannelListNotifier.fetchChannels(
-              migration.serverId!);
-          final layout = await ChannelLayoutNotifier.fetchLayout(
-              migration.serverId!);
-          ref.read(selectedPeerProvider.notifier).state = null;
-          ref
-              .read(channelListProvider.notifier)
-              .setChannels(channels, serverId: migration.serverId!);
-          ref.read(channelLayoutProvider.notifier)
-              .setLayout(layout, serverId: migration.serverId!);
-          ref.read(selectedServerProvider.notifier).state =
-              migration.serverId;
-          ref.read(selectedChannelProvider.notifier).state =
-              migration.channelId;
-        } else if (migration.peerId != null) {
-          ref.read(selectedPeerProvider.notifier).state =
-              migration.peerId;
-          ref.read(selectedServerProvider.notifier).state = null;
-          ref.read(selectedChannelProvider.notifier).state = null;
+        // Cleared even when the server cannot be read: kept, every rebuild would
+        // try again and one day pull the person away from what they opened since.
+        try {
+          if (migration.serverId != null) {
+            // Fetch first, then batch the writes, so there are no intermediate
+            // rebuilds.
+            final channels = await ChannelListNotifier.fetchChannels(
+                migration.serverId!);
+            final layout = await ChannelLayoutNotifier.fetchLayout(
+                migration.serverId!);
+            ref.read(selectedPeerProvider.notifier).state = null;
+            ref
+                .read(channelListProvider.notifier)
+                .setChannels(channels, serverId: migration.serverId!);
+            ref.read(channelLayoutProvider.notifier)
+                .setLayout(layout, serverId: migration.serverId!);
+            ref.read(selectedServerProvider.notifier).state =
+                migration.serverId;
+            ref.read(selectedChannelProvider.notifier).state =
+                migration.channelId;
+          } else if (migration.peerId != null) {
+            ref.read(selectedPeerProvider.notifier).state =
+                migration.peerId;
+            ref.read(selectedServerProvider.notifier).state = null;
+            ref.read(selectedChannelProvider.notifier).state = null;
+          }
+        } catch (e) {
+          debugPrint('[HOLLOW] Split: the right pane could not move over: $e');
+        } finally {
+          ref.read(splitViewProvider.notifier).clearPendingMigration();
         }
-        ref.read(splitViewProvider.notifier).clearPendingMigration();
       });
     }
 
@@ -2460,7 +2506,6 @@ class _HollowShellState extends ConsumerState<HollowShell>
         ? splitState.rightPane?.serverId
         : selectedServerId;
 
-    final singleKey = selectedChannelId ?? selectedPeerId ?? 'empty';
     final settingsPlace = ref.watch(settingsTabOpenProvider)
         ? const SettingsPlace()
         : _serverSettingsPlace(settingsOpen);
@@ -2507,36 +2552,30 @@ class _HollowShellState extends ConsumerState<HollowShell>
               // Switching conversations is instant; the keys reset the pane's
               // state per conversation while the ambient layer stays put.
               Expanded(
-                child: splitState.isSplit
-                    ? _SplitChatArea(
-                        key: const ValueKey('split'),
-                        hollow: hollow,
-                        selectedPeerId: selectedPeerId,
+                child: _DockChatArea(
+                  hollow: hollow,
+                  main: Container(
+                    key: ValueKey(_mainPaneKey(
+                        selectedServerId: selectedServerId,
                         selectedChannelId: selectedChannelId,
-                        channels: channels,
-                      )
-                    : RepaintBoundary(
-                        key: const ValueKey('single'),
-                        child: AmbientBackground(
-                          color1: hollow.accent,
-                          child: Container(
-                            key: ValueKey((
-                              singleKey,
-                              _mainPaneKey(
-                                  selectedChannelId: selectedChannelId,
-                                  selectedPeerId: selectedPeerId),
-                            )),
-                            color: hollow.background,
-                            child: _buildChatOrEmpty(
-                              hollow: hollow,
-                              selectedPeerId: selectedPeerId,
-                              peers: peers,
-                              selectedChannelId: selectedChannelId,
-                              channels: channels,
-                            ),
+                        selectedPeerId: selectedPeerId,
+                        split: splitState.isSplit)),
+                    color: hollow.background,
+                    child: splitState.isSplit
+                        ? _buildLeftChatOrEmpty(
+                            selectedPeerId: selectedPeerId,
+                            selectedChannelId: selectedChannelId,
+                            channels: channels,
+                          )
+                        : _buildChatOrEmpty(
+                            hollow: hollow,
+                            selectedPeerId: selectedPeerId,
+                            peers: peers,
+                            selectedChannelId: selectedChannelId,
+                            channels: channels,
                           ),
-                        ),
-                      ),
+                  ),
+                ),
               ),
 
               // Hidden during split view and VC screen share. Width is not
@@ -2654,162 +2693,165 @@ class _MemberPanelWithSeam extends ConsumerWidget {
   }
 }
 
-/// Two chat panes side by side with a draggable divider.
-class _SplitChatArea extends ConsumerStatefulWidget {
-  final HollowTheme hollow;
-  final String? selectedPeerId;
-  final String? selectedChannelId;
-  final Map<String, ChannelInfo> channels;
+const _kSplitDividerWidth = 6.0;
 
-  const _SplitChatArea({
-    super.key,
-    required this.hollow,
-    required this.selectedPeerId,
-    required this.selectedChannelId,
-    required this.channels,
-  });
+/// The line over a split's panes, in the accent on the focused one.
+const _kPaneFocusStrip = 2.0;
+
+/// The right pane's channel list. The left one is the person's to size.
+const _kRightListWidth = 200.0;
+
+/// The dock's centre: [main], and in a split a draggable divider and the right
+/// section beside it. [main] keeps its place in the tree either way, or its
+/// conversation would start over as the split opens and closes.
+class _DockChatArea extends ConsumerStatefulWidget {
+  final HollowTheme hollow;
+  final Widget main;
+
+  const _DockChatArea({required this.hollow, required this.main});
 
   @override
-  ConsumerState<_SplitChatArea> createState() => _SplitChatAreaState();
+  ConsumerState<_DockChatArea> createState() => _DockChatAreaState();
 }
 
-class _SplitChatAreaState extends ConsumerState<_SplitChatArea> {
+class _DockChatAreaState extends ConsumerState<_DockChatArea> {
   @override
   Widget build(BuildContext context) {
+    // The left message box lives on as a split opens, but the new pane has the
+    // focus: what is typed next must not land on the left.
+    ref.listen(splitViewProvider.select((s) => s.isSplit), (_, split) {
+      if (split) FocusManager.instance.primaryFocus?.unfocus();
+    });
     final hollow = widget.hollow;
     final splitState = ref.watch(splitViewProvider);
+    final isSplit = splitState.isSplit;
     final rightPane = splitState.rightPane ?? const PaneContext();
     final dividerPos = splitState.dividerPosition;
     final focusedPane = splitState.focusedPane;
 
     final leftFlex = (dividerPos * 1000).round();
     final rightFlex = ((1 - dividerPos) * 1000).round();
+    final onScreen = ref.watch(channelsOnScreenProvider);
+    final fixed = _kSplitDividerWidth +
+        (rightPane.serverId == null ? 0 : _kRightListWidth);
 
-    // One scope for the whole right section, sidebar and chat.
-    return ProviderScope(
-      key: ValueKey('split-${rightPane.serverId}:${rightPane.channelId}:${rightPane.peerId}'),
-      overrides: [
-        selectedServerProvider
-            .overrideWith((ref) => rightPane.serverId),
-        selectedChannelProvider
-            .overrideWith((ref) => rightPane.channelId),
-        selectedPeerProvider
-            .overrideWith((ref) => rightPane.peerId),
-        // One answer for the window, over both panes: read from in here it would
-        // hang on the overridden selection, which Riverpod refuses (debug builds).
-        channelsOnScreenProvider
-            .overrideWithValue(ref.watch(channelsOnScreenProvider)),
-      ],
-      child: Row(
+    return LayoutBuilder(
+      builder: (_, box) => Row(
         children: [
-          // The left pane uses the global providers.
-          Flexible(
-            flex: leftFlex,
+          // The left pane uses the global providers, so it stays out of the scope
+          // on the right, which starts over with every channel picked there. Its
+          // width is worked out because the right list is in that scope: the
+          // divider shares what the fixed parts leave.
+          SizedBox(
+            width: isSplit
+                ? math.max(0, box.maxWidth - fixed) *
+                    leftFlex /
+                    (leftFlex + rightFlex)
+                : box.maxWidth,
             child: GestureDetector(
-              onTap: () =>
-                  ref.read(splitViewProvider.notifier).setFocus(0),
-              child: AnimatedContainer(
-                duration: HollowDurations.fast,
-                decoration: BoxDecoration(
-                  border: Border(
-                    top: BorderSide(
+              onTap: isSplit
+                  ? () => ref.read(splitViewProvider.notifier).setFocus(0)
+                  : null,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  // A strip of its own, not a border: one that comes and goes
+                  // would slide the chat by its width.
+                  if (isSplit)
+                    AnimatedContainer(
+                      duration: HollowDurations.fast,
+                      height: _kPaneFocusStrip,
                       color: focusedPane == 0
                           ? hollow.accent
                           : hollow.accent.withValues(alpha: 0),
-                      width: 2,
+                    ),
+                  Expanded(
+                    child: SplitPane(
+                      index: isSplit ? 0 : null,
+                      child: RepaintBoundary(
+                        child: AmbientBackground(
+                          color1: hollow.accent,
+                          child: widget.main,
+                        ),
+                      ),
                     ),
                   ),
-                ),
-                child: RepaintBoundary(
-                  child: AmbientBackground(
-                    color1: hollow.accent,
-                    child: Container(
-                      key: ValueKey(widget.selectedChannelId ??
-                          widget.selectedPeerId ??
-                          'empty-left'),
-                      color: hollow.background,
-                      child: _buildLeftChatOrEmpty(hollow),
-                    ),
-                  ),
-                ),
+                ],
               ),
             ),
           ),
 
-          _SplitDivider(
-            onDrag: (details) {
-              // Delta-based, or the divider snaps to centre.
-              final renderBox = context.findRenderObject() as RenderBox;
-              final totalWidth = renderBox.size.width;
-              if (totalWidth > 0) {
-                final delta = details.delta.dx / totalWidth;
-                final current = ref.read(splitViewProvider).dividerPosition;
-                ref
-                    .read(splitViewProvider.notifier)
-                    .setDividerPosition(current + delta);
-              }
-            },
-          ),
+          if (isSplit) ...[
+            _SplitDivider(
+              onDrag: (details) {
+                // Delta-based, or the divider snaps to centre.
+                final renderBox = context.findRenderObject() as RenderBox;
+                final totalWidth = renderBox.size.width;
+                if (totalWidth > 0) {
+                  final delta = details.delta.dx / totalWidth;
+                  final current = ref.read(splitViewProvider).dividerPosition;
+                  ref
+                      .read(splitViewProvider.notifier)
+                      .setDividerPosition(current + delta);
+                }
+              },
+            ),
 
-          if (rightPane.serverId case final serverId?)
-            ForeignServerSettingsScope(
-                serverId: serverId, child: const _RightPaneSidebar()),
-
-          Flexible(
-            flex: rightFlex,
-            child: GestureDetector(
-              onTap: () =>
-                  ref.read(splitViewProvider.notifier).setFocus(1),
-              child: AnimatedContainer(
-                duration: HollowDurations.fast,
-                decoration: BoxDecoration(
-                  border: Border(
-                    top: BorderSide(
-                      color: focusedPane == 1
-                          ? hollow.accent
-                          : hollow.accent.withValues(alpha: 0),
-                      width: 2,
-                    ),
-                  ),
-                ),
-                child: RepaintBoundary(
-                  child: AmbientBackground(
-                    color1: hollow.accent,
-                    child: _RightPaneChatContent(hollow: hollow),
+            // One scope for the whole right section, sidebar and chat.
+            Expanded(
+              child: SplitPane(
+                index: 1,
+                child: ProviderScope(
+                  key: ValueKey('split-${rightPane.serverId}:${rightPane.channelId}:${rightPane.peerId}'),
+                  overrides: [
+                    selectedServerProvider
+                        .overrideWith((ref) => rightPane.serverId),
+                    selectedChannelProvider
+                        .overrideWith((ref) => rightPane.channelId),
+                    selectedPeerProvider
+                        .overrideWith((ref) => rightPane.peerId),
+                    // One answer for the window: read from in here it would hang on
+                    // the overridden selection, which Riverpod refuses (debug builds).
+                    channelsOnScreenProvider.overrideWithValue(onScreen),
+                  ],
+                  child: Row(
+                    children: [
+                      if (rightPane.serverId case final serverId?)
+                        ForeignServerSettingsScope(
+                            serverId: serverId, child: const _RightPaneSidebar()),
+                      Flexible(
+                        child: GestureDetector(
+                          onTap: () =>
+                              ref.read(splitViewProvider.notifier).setFocus(1),
+                          child: AnimatedContainer(
+                            duration: HollowDurations.fast,
+                            decoration: BoxDecoration(
+                              border: Border(
+                                top: BorderSide(
+                                  color: focusedPane == 1
+                                      ? hollow.accent
+                                      : hollow.accent.withValues(alpha: 0),
+                                  width: _kPaneFocusStrip,
+                                ),
+                              ),
+                            ),
+                            child: RepaintBoundary(
+                              child: AmbientBackground(
+                                color1: hollow.accent,
+                                child: _RightPaneChatContent(hollow: hollow),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
                   ),
                 ),
               ),
             ),
-          ),
+          ],
         ],
       ),
-    );
-  }
-
-  Widget _buildLeftChatOrEmpty(HollowTheme hollow) {
-    if (widget.selectedChannelId != null) {
-      final channel = widget.channels[widget.selectedChannelId];
-      final serverId = ref.read(selectedServerProvider);
-      if (serverId != null && channel != null) {
-        return ChannelChatPane(
-          key: ValueKey('ch:${widget.selectedChannelId}'),
-          serverId: serverId,
-          channelId: widget.selectedChannelId!,
-          channelName: channel.name,
-          splitPaneIndex: 0,
-        );
-      }
-    }
-    if (widget.selectedPeerId != null) {
-      return ChatPane(
-        key: ValueKey(widget.selectedPeerId),
-        peerId: widget.selectedPeerId!,
-        splitPaneIndex: 0,
-      );
-    }
-    return const HollowEmptyState(
-      glyph: LucideIcons.messageSquare,
-      title: 'Select a conversation',
     );
   }
 }
@@ -2870,7 +2912,7 @@ class _RightPaneSidebar extends ConsumerWidget {
                           (perms & Permission.manageChannels) != 0) ??
               false),
       channelLayoutJson: ref.watch(channelLayoutProvider),
-      width: 200,
+      width: _kRightListWidth,
       dockMode: true,
       showUserBar: false,
     );
@@ -3020,7 +3062,7 @@ class _SplitDividerState extends State<_SplitDivider> {
         onHorizontalDragEnd: (_) => setState(() => _dragging = false),
         child: AnimatedContainer(
           duration: HollowDurations.fast,
-          width: 6,
+          width: _kSplitDividerWidth,
           color: hollow.accent.withValues(alpha: isActive ? 0.3 : 0),
           child: Center(
             child: AnimatedContainer(
