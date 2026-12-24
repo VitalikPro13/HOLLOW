@@ -73,8 +73,16 @@ pub(crate) type FileReceipts = HashMap<String, FileReceipt>;
 /// How long a receipt lets an answer past the size cap and the auto-download gate.
 pub(crate) const RECEIPT_FRESH: Duration = Duration::from_secs(300);
 
+/// TEST-ONLY: every receipt counts as stale, as after a wait longer than [`RECEIPT_FRESH`].
+#[cfg(test)]
+pub(crate) static RECEIPTS_STALE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// The live receipt for `file_id`, if one was stamped within [`RECEIPT_FRESH`].
 pub(crate) fn fresh_receipt(receipts: &FileReceipts, file_id: &str) -> Option<FileReceipt> {
+    #[cfg(test)]
+    if RECEIPTS_STALE.load(std::sync::atomic::Ordering::SeqCst) {
+        return None;
+    }
     receipts.get(file_id).copied().filter(|r| r.at.elapsed() < RECEIPT_FRESH)
 }
 

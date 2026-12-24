@@ -1647,19 +1647,26 @@ async fn run_event_loop(
                 lock_keeper.watch(&room, &owner, &ws_cmd_tx);
             }
         }
-        // Join asks held until we knew what we missed, judged like any other ask, and
-        // profiles whose first-sight roster waited for the relay's copy.
+        // Join asks held until we knew what we missed, judged like any other ask, profiles
+        // whose first-sight roster waited for the relay's copy, and file asks there was no
+        // room for.
         let replays = super::roster_check::take_replays();
-        if join_hold.holds_any() || !replays.is_empty() {
+        vault_shard_asks.files.take_back(&device_peer_id);
+        if join_hold.holds_any() || !replays.is_empty() || !vault_shard_asks.files.is_empty() {
             let started = std::time::Instant::now();
-            let mut due: Vec<(bool, String, HavenMessage, i64)> = if join_hold.holds_any() {
+            let mut due: std::collections::VecDeque<(bool, String, HavenMessage, i64)> = if join_hold.holds_any() {
                 let visible = |sid: &str| super::join_hold::visible_members(sid, &server_states, &ws_room_peers);
                 join_hold.due(&visible, &server_states).into_iter().map(|a| (a.old_link, a.from, a.msg, a.frame_ts)).collect()
             } else {
-                Vec::new()
+                Default::default()
             };
             due.extend(replays.into_iter().map(|(from, msg, frame_ts)| (false, from, msg, frame_ts)));
-            for (old_link, from, msg, frame_ts) in due {
+            let mut answers = 0..super::file_serves::ANSWERS_PER_TURN;
+            while let Some((old_link, from, msg, frame_ts)) = due.pop_front().or_else(|| {
+                answers.next()?;
+                let (from, file_id) = vault_shard_asks.files.next(&device_peer_id, &ws_room_peers, &webrtc_peers, &pending_webrtc_sends)?;
+                Some((false, from, HavenMessage::FileRequest { file_id, chunks: Vec::new(), offset: 0 }, 0))
+            }) {
                 #[cfg(all(feature = "forwarder", not(any(target_os = "android", target_os = "ios"))))]
                 let fwd_bridge: FwdBridge = (&mut embedded_fwd, &cmd_tx);
                 #[cfg(not(all(feature = "forwarder", not(any(target_os = "android", target_os = "ios")))))]
@@ -3289,6 +3296,7 @@ async fn run_event_loop(
                         // but the rowless path below never reaches the table, so stamp here.
                         requested_file_receipts.insert(file_id.clone(), file_asks::FileReceipt::now(tapped));
                         declined_file_ids.lift(&file_id);
+                        file_handler::note_asked_by_hand(&mut pending_file_streams, &file_id, tapped);
                         file_handler::handle_request_file(
                             file_id, peer_id_str, chunks,
                             &ws_cmd_tx, &ws_room_peers,
@@ -3298,7 +3306,7 @@ async fn run_event_loop(
                             &mut declined_file_ids,
                             &local_peer_str, &device_peer_id,
                             &db_path, &db_passphrase,
-                            tapped, Some(&cmd_tx),
+                            tapped, &cmd_tx,
                         ).await;
                     }
 
@@ -3314,18 +3322,21 @@ async fn run_event_loop(
                     NodeCommand::CancelFileRequest { file_id } => {
                         // Stop waiting: the queued ask and its explicit-pull receipt go together, so an
                         // answer already on its way faces the size cap and the auto-download gate as
-                        // the unsolicited push it now is.
+                        // the unsolicited push it now is. One whose header came is not asked for again
+                        // when its stream dies.
                         hollow_log!("[HOLLOW-FILE] Cancelling the pending ask for {file_id}");
                         file_asks::cancel(
                             &mut pending_file_asks,
                             &mut requested_file_receipts,
                             &file_id,
                         );
+                        file_handler::note_stopped(&mut pending_file_streams, Some(std::slice::from_ref(&file_id)));
                         vault_ops::stop_download(&mut vault_shard_asks, &mut pending_vault_downloads, &file_id, &db_path, &db_passphrase);
                     }
 
                     NodeCommand::ForgetFileAsks { file_ids } => {
                         file_asks::forget(&mut pending_file_asks, &mut requested_file_receipts, file_ids.as_deref());
+                        file_handler::note_stopped(&mut pending_file_streams, file_ids.as_deref());
                     }
 
                     NodeCommand::MediaBudgetChanged => {
@@ -3423,7 +3434,7 @@ async fn run_event_loop(
                             transfer_id, peer_id, error, &device_peer_id,
                             &mut webrtc_peers, &mut pending_webrtc_sends,
                             &pending_file_streams, &mut early_file_streams,
-                            &ws_cmd_tx, &ws_room_peers, &event_tx,
+                            &ws_cmd_tx, &ws_room_peers, &event_tx, &mut vault_shard_asks.files,
                         ).await;
                     }
 
@@ -7797,6 +7808,7 @@ async fn run_event_loop(
                 // The file-ask twin: a holder that never answered (an old
                 // client, a dropped frame) is a silent miss, so rotate it and,
                 // when nobody is left, say which dead end it is.
+                file_handler::fills_give_way(&pending_ws_transfers, &pending_file_streams, &device_peer_id);
                 let window = super::ws_stream_transfer::file_stream_return_window();
                 let judged: Vec<(String, std::time::Instant)> = file_senders_back
                     .iter()
@@ -7806,19 +7818,19 @@ async fn run_event_loop(
                 for (sender, back) in judged {
                     file_senders_back.remove(&sender);
                     file_handler::reask_dead_file_streams(
-                        |s| s.sender == sender && s.last_frame_at < back, Some(&sender), &webrtc_peers,
-                        &mut pending_ws_transfers, &pending_file_streams,
+                        |s| s.sender == sender && s.last_frame_at < back, Some((&sender, back)), &webrtc_peers,
+                        &mut pending_ws_transfers, &mut pending_file_streams,
                         &ws_cmd_tx, &ws_room_peers, &server_states, &event_tx,
                         &mut pending_file_asks, &mut requested_file_receipts, &mut declined_file_ids,
-                        &local_peer_str, &device_peer_id, &db_path, &db_passphrase,
+                        &local_peer_str, &device_peer_id, &db_path, &db_passphrase, &cmd_tx,
                     ).await;
                 }
                 file_handler::reask_dead_file_streams(
                             |s| s.last_frame_at.elapsed() >= super::ws_stream_transfer::dead_file_stream_idle(), None, &webrtc_peers,
-                            &mut pending_ws_transfers, &pending_file_streams,
+                            &mut pending_ws_transfers, &mut pending_file_streams,
                             &ws_cmd_tx, &ws_room_peers, &server_states, &event_tx,
                             &mut pending_file_asks, &mut requested_file_receipts, &mut declined_file_ids,
-                            &local_peer_str, &device_peer_id, &db_path, &db_passphrase,
+                            &local_peer_str, &device_peer_id, &db_path, &db_passphrase, &cmd_tx,
                         ).await;
                 file_asks::retry_stale_asks(
                     &ws_cmd_tx, &ws_room_peers, &server_states, &event_tx,
@@ -12001,8 +12013,11 @@ async fn handle_incoming_request_inner(
                     // refused answer leaves the ask in flight for the sweep to move on.
                     let receipt = file_asks::fresh_receipt(requested_file_receipts, &fid);
                     let explicitly_requested = receipt.is_some();
+                    // A tap whose ask still waits stands for an answer its holder queued past
+                    // the receipt's time; one the person withdrew left the table.
+                    let tap_waits = pending_file_asks.get(&fid).is_some_and(|a| a.tapped);
                     let refill_refused = file_handler::evicted_refill_refused(
-                        &store, &fid, receipt, file_handler::tap_admitted(pending_file_streams, &fid),
+                        &store, &fid, receipt, tap_waits || file_handler::tap_admitted(pending_file_streams, &fid),
                     );
                     drop(store);
                     // The stream this header's bytes ride from its sender to us.
@@ -12141,7 +12156,7 @@ async fn handle_incoming_request_inner(
                     // A channel push lands only in the channel on screen.
                     let auto_ok = !refill_refused
                         && (explicitly_requested
-                            || pending_file_streams.contains_key(&fid)
+                            || file_handler::stream_let_in(pending_file_streams.get(&fid))
                             || if sid_str.is_empty() {
                                 file_handler::auto_download_allows(size, &name, &ext, &auto_dl_key, voice)
                             } else {
@@ -12316,8 +12331,9 @@ async fn handle_incoming_request_inner(
                         let carried_retry = pending_file_streams.get(&fid)
                             .map(|p| p.retry_count)
                             .unwrap_or(0);
+                        let (stopped, reasks) = pending_file_streams.get(&fid).map_or((false, 0), |p| (p.stopped, p.reasks));
                         let pushed = file_handler::header_is_push(explicitly_requested, pending_file_streams.get(&fid));
-                        let tapped = file_handler::header_is_tap(receipt, pending_file_streams.get(&fid));
+                        let tapped = tap_waits || file_handler::header_is_tap(receipt, pending_file_streams.get(&fid));
                         // Only this header's own lift marks; a later header starts clean,
                         // which costs at most one re-request.
                         let stale_push = declined_file_ids
@@ -12341,8 +12357,16 @@ async fn handle_incoming_request_inner(
                             pushed,
                             tapped,
                             stale_push,
+                            stopped,
+                            reasks,
+                            since: std::time::Instant::now(),
                         });
                         hollow_log!("[HOLLOW-FILE] Registered pending stream for {fid} (streamed transfer)");
+                        // Bytes on a data channel show here only once they are whole, and a
+                        // channel that dies says so; the relay's are watched (`fills_give_way`).
+                        if webrtc_peers.contains(peer_str) {
+                            super::blob_fill::give_way(device_peer_id, &fid);
+                        }
 
                         // Check if WebRTC bytes already arrived before this FileHeader (race condition).
                         if let Some(EarlyStream { temp_path, size: file_size, sender, .. }) = early_file_streams.remove(&stream_id) {
@@ -16376,19 +16400,19 @@ async fn handle_incoming_request_inner(
                             answer_unavailable(reason);
                             return;
                         }
-                        // One relay stream per asker and file at a time, and a bounded
-                        // number in all: each ask re-encrypts the file under a fresh key, so
-                        // a repeat while its stream runs would only queue the file again.
+                        // Every answer stands in files/ until its lane has taken it, so each
+                        // asker has a bounded share and a file past it waits here. One relay
+                        // stream per asker and file at a time: each ask re-encrypts the file
+                        // under a fresh key, so a repeat would only queue the file again.
                         let stream_id = file_handler::file_stream_id(&file_id, device_peer_id, peer_str);
                         let relay_rank = super::ws_stream_transfer::RelayRank::Member;
-                        if file_handler::rides_relay(webrtc_peers, pending_webrtc_sends, peer_str, &stream_id) {
-                            let admit = super::ws_stream_transfer::relay_stream_admits(
-                                device_peer_id, peer_str, &stream_id, relay_rank, file_meta.size_bytes.saturating_add(16),
-                            );
-                            if admit != super::ws_stream_transfer::RelayAdmit::Start {
-                                hollow_log!("[HOLLOW-FILE] FileRequest from {peer_str} for {file_id} left for a later ask ({admit:?})");
-                                return;
-                            }
+                        let admit = vault_shard_asks.files.judge(
+                            device_peer_id, peer_str, &file_id, &stream_id, file_meta.size_bytes.saturating_add(16),
+                            webrtc_peers, pending_webrtc_sends,
+                        );
+                        if admit != super::file_serves::FileAdmit::Start {
+                            hollow_log!("[HOLLOW-FILE] FileRequest from {peer_str} for {file_id} not answered yet ({admit:?})");
+                            return;
                         }
                         // The bytes are judged again as read: the file can change after the check above.
                         let served = file_meta.disk_path.as_ref().map_or(Err("gone"), |p| {
@@ -16482,7 +16506,7 @@ async fn handle_incoming_request_inner(
                                         ws_cmd_tx, device_peer_id, ws_room_peers,
                                         webrtc_peers, pending_webrtc_sends, event_tx,
                                         &peer_str, &super::ws_stream_transfer::StreamKind::File,
-                                        &stream_id, &temp_path, enc.ciphertext.len() as u64, relay_rank,
+                                        &stream_id, &temp_path, enc.ciphertext.len() as u64, relay_rank, Some(&file_id),
                                     ).await;
                                     hollow_log!("[HOLLOW-FILE] Streamed file {} to {peer_str}", file_id);
                                     let _ = tokio::fs::remove_file(&temp_path).await;

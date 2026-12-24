@@ -79,6 +79,7 @@ Gates and tests: `security_write_gates.md` section 105. Traps:
 - A partial whose ref no longer binds (prune, clear, strip, re-pin) is unlinked at the fill's next window (`Halt::Unbound`); a block or withdrawn offer (`Halt::Paused`) keeps it. A file that lands any other way moves its live stream to the final file (`blob_stream::file_landed`, from `to_ffi_event` and the fill's own re-checks), so a player mid-file goes on.
 - A fill's `NodeFillEnded` applies only while its leg is `Running` with the same fill generation (`NodeAsk.fill_gen`, from `blob_fill::start_fill`): a cancelled fill learns of the cancel only at its next window (up to 16 MiB later), and its late end must not decide the new tap's leg, even when the new tap's own fill already runs. Its guard frees only its own generation's slot. Clear downloads sends `ForgetFileAsks` so neither a peer retry nor a node leg brings a cleared file back.
 - Our own post on a node this identity has not set (a phrase restore) reads `own_node_unset`: "Connect your storage node to download this file.", and a tap on the card opens Settings > Storage node. Only when that is the cause (`blob_ref::wants_own_node`: ours, pinned, no node set) and no peer can help (over the send limit, or a peer said it has no copy). `NodeAsk.unset` holds our node's generation. Any statement about our node moves it, a removal too, so the retry tick (`file_asks::rearm_node_legs`, the one place that acts on it) reads `own_node` before it clears the mark, asks again and corrects the card. Whatever clears it must leave a new state on the card: with both fill slots busy the leg only queues, which says nothing by itself, so the tick says `requesting`.
+- A peer may answer an ask after minutes (its queue, wiki `security_write_gates` §117), when the node already fills the file: the fill gives way to its BYTES (`fills_give_way`), never to a header on the relay, and never while played. A new path that brings a file's bytes from a peer calls `blob_fill::give_way`; one that asks a peer by itself checks `blob_fill::fills` first. The re-ask of a cut stream goes to the node first, so a friend who left half way costs nothing.
 - While a node leg runs, no peer is asked (one holder at a time); with no free fill slot the peers go first. Only a TAP (`RequestFileTapped`, Dart `explicit: true`) may start a fill above the auto-download size or reset a backed-off leg. A tap that found no ref counts later too: when the ref lands (a DM catch-up), the retry tick starts that ask's leg; one only a sweep asked for waits for the next sweep.
 - A leg's failed tries live in `NodeAsk.tries` while its fill runs (the leg itself is `Running` then): drop that and a dead node is retried at the first backoff step forever, never reaching `node_unreachable`. A NEW offer (`node_offer::ingest_offer`) or a change of our own node (`ingest_own`) calls `blob_fill::note_node_changed`, which moves the author's generation (re-arming `Changed` legs) and clears its breaker.
 - The harness block `// e16-s6` drives the ladder end to end against a scripted TLS node (`S6Node`: evict, down, tamper, key swap, hold a window); a ref the author never posted is planted with `s6_plant`. `blob_stream::FillStream::url` may start the loopback, which blocks on the runtime: call it off a tokio worker (`node_stream_url` is an async frb fn and runs it in `spawn_blocking`). The fill marks each chunk present inside its sink right after the write (tests use 2-chunk windows, production 16, which hid a per-window delay).
@@ -247,6 +248,17 @@ Gates and tests: `security_write_gates.md` section 103 (connect, health reads), 
   The media budget neither counts nor removes a transfer temp:
   what others ask of us must never push our files out.
   `feedback_stream_send_temp_cleanup`.
+- A new send that answers a PEER'S ask passes a share before it writes: whole files
+  `WaitingFileAsks::judge` (past it the ask waits here, since nobody asks us twice), shards
+  `shard_admits` (past it silence, the reader walks on). Rank Member = an answer, counted;
+  rank Own = our own send, never. Pass `stream_to_peer` the asked file: an answer cut short
+  (its channel died, its relay stream was displaced) must wait again, since its asker holds
+  our header and asks nobody else. Wiki `security_write_gates` §117.
+- A held file header (`PendingFileStream`) carries `stopped` and `reasks`: every place that
+  registers one again keeps them from the header it replaces, else "Stop waiting" ends with
+  the next header and a file that never gets through is sent for ever. Only a person's ask
+  (`note_asked_by_hand`) clears them. Whatever ends a wait goes through `note_stopped`, which
+  also withdraws the tap, else a late header refills a file the media budget took.
 - Storage Manager: `enforce_storage_caps` on `FileCompleted` enforces the emotes and GIFs cap
   only; server media has the media budget (below). `project_storage_manager`.
 - **Media budget (0.16, track S10, `node/media_budget.rs`, wiki `security_write_gates` §106):** the

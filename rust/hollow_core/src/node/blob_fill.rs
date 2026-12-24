@@ -392,6 +392,19 @@ pub(crate) fn has_slot(device: &str, playing: bool) -> bool {
     running_count(device) < FILLS_PER_DEVICE + if playing { PLAY_SLOTS } else { 0 }
 }
 
+/// Whether a fill of `fid` runs here that nobody stopped.
+pub(crate) fn fills(device: &str, fid: &str) -> bool {
+    with(|b| b.running.get(&(device.to_string(), fid.to_string())).is_some_and(|(_, stop)| !stop.load(Ordering::SeqCst)))
+}
+
+/// A peer sends `fid` now: its fill stops, unless somebody plays from it.
+pub(crate) fn give_way(device: &str, fid: &str) {
+    if fills(device, fid) && !super::blob_stream::find(device, fid).is_some_and(|s| s.playing()) {
+        hollow_log!("[HOLLOW-NODE] The fill of {fid} stops: a peer sends the file");
+        cancel(device, fid);
+    }
+}
+
 /// Stop a running fill; its partial stays for a resume.
 pub(crate) fn cancel(device: &str, fid: &str) {
     if let Some((_, flag)) = with(|b| b.running.get(&(device.to_string(), fid.to_string())).cloned()) {

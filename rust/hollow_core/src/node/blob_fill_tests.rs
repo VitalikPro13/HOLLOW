@@ -1635,7 +1635,7 @@ impl Fix {
         crate::node::file_handler::handle_request_file(
             self.fid.clone(), self.friend.master(), Vec::new(), &t.ws_tx, &t.peers, &t.servers, &self.ctx.event_tx, &mut t.pending,
             &mut t.receipts, &mut t.declined, &self.ctx.local_master, &self.ctx.device, &self.ctx.db_path, &self.ctx.db_passphrase,
-            explicit, Some(&self.ctx.cmd_tx),
+            explicit, &self.ctx.cmd_tx,
         )
         .await;
     }
@@ -1909,4 +1909,93 @@ async fn p2_a_landed_ref_starts_only_what_can_run() {
     f.set_own_node(false);
     t.retries(&f).await;
     assert_eq!(f.ended().await, Outcome::Complete, "the node is set and the ref is here");
+}
+
+// ── e16-merge2: a peer's stream beside the node's fill ──────────────────────
+
+fn held_header(size: u64, tapped: bool) -> crate::node::types::PendingFileStream {
+    crate::node::types::PendingFileStream {
+        aes_key: String::new(), aes_nonce: String::new(), file_name: "a.bin".into(), ext: "bin".into(), sender: FRIEND_DEV.into(),
+        server_id: String::new(), channel_id: String::new(), message_id: String::new(), is_image: false, width: None, height: None,
+        retry_count: 0, size, pushed: false, tapped, stale_push: None, stopped: false, reasks: 0, since: Instant::now() - Duration::from_secs(1),
+    }
+}
+
+type Held = HashMap<String, crate::node::types::PendingFileStream>;
+
+impl Table {
+    /// The friend came back after its stream to us was cut.
+    async fn friend_returned(&mut self, f: &Fix, held: &mut Held) {
+        crate::node::file_handler::reask_dead_file_streams(
+            |_| false, Some((FRIEND_DEV, Instant::now())), &HashSet::new(), &mut HashMap::new(), held,
+            &self.ws_tx, &self.peers, &self.servers, &f.ctx.event_tx, &mut self.pending, &mut self.receipts, &mut self.declined,
+            &f.ctx.local_master, &f.ctx.device, &f.ctx.db_path, &f.ctx.db_passphrase, &f.ctx.cmd_tx,
+        )
+        .await;
+    }
+}
+
+/// A file cut on its way from a friend is asked of its storage node first, and while the
+/// node fills it no friend is asked, however often one returns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e16mg2_a_cut_stream_is_asked_of_the_node_and_of_nobody_beside_it() {
+    let f = Fix::new(Opts { mode: Evil::StallHead, ..Opts::default() }).await;
+    let mut t = Table::new(&f);
+    let mut held = Held::from([(f.fid.clone(), held_header(5 * MIB + 1234, true))]);
+    t.friend_returned(&f, &mut held).await;
+    assert_eq!((t.leg(&f), t.peer_asked(&f), held[&f.fid].reasks), (NodeLeg::Running, false, 1), "leg, friend asked, re-asks");
+    for ask_left in [true, false] {
+        if !ask_left {
+            t.pending.clear();
+        }
+        held.get_mut(&f.fid).unwrap().since = Instant::now() - Duration::from_secs(1);
+        t.friend_returned(&f, &mut held).await;
+        assert!(!t.peer_asked(&f) && held[&f.fid].reasks == 1, "asked again beside the node, ask left: {ask_left}");
+    }
+}
+
+/// The node leg of such an ask keeps the size rule: past the auto-download size only a file
+/// somebody tapped for (R-SN-22).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e16mg2_a_cut_stream_starts_a_node_fill_by_the_pulls_own_rule() {
+    for tapped in [false, true] {
+        let f = Fix::new(Opts { mode: Evil::StallHead, ..Opts::default() }).await;
+        let mut t = Table::new(&f);
+        crate::node::file_handler::set_auto_download_conf(0, Default::default());
+        let mut held = Held::from([(f.fid.clone(), held_header(5 * MIB + 1234, tapped))]);
+        t.friend_returned(&f, &mut held).await;
+        crate::node::file_handler::set_auto_download_conf(169, Default::default());
+        assert_eq!((t.leg(&f) == NodeLeg::Running, t.peer_asked(&f)), (tapped, !tapped), "tapped {tapped}: the node fills it, the friend is asked");
+    }
+}
+
+/// A fill gives way to a peer's bytes, never to its header alone, and never while played.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e16mg2_a_fill_gives_way_only_to_bytes_and_never_while_played() {
+    use crate::node::ws_stream_transfer::{StreamKind, WsTransferState, STREAM_TAKEOVER_IDLE};
+    let f = Fix::new(Opts::default()).await;
+    let held = Held::from([(f.fid.clone(), held_header(5 * MIB + 1234, true))]);
+    let id = crate::node::file_handler::file_stream_id(&f.fid, FRIEND_DEV, &f.ctx.device);
+    let temp = f.w._tmp.path().join("arriving.tmp");
+    let stream = |sender: &str, quiet: Duration| {
+        HashMap::from([(id.clone(), WsTransferState {
+            kind: StreamKind::File, id: id.clone(), total_size: 10, bytes_received: 1, temp_file: std::fs::File::create(&temp).unwrap(),
+            temp_path: temp.clone(), progress: None, sender: sender.into(), last_frame_at: Instant::now() - quiet,
+        })])
+    };
+    let stops = |streams: &HashMap<String, WsTransferState>| {
+        let flag = occupy_slot_for_test(&f.ctx.device, &f.fid);
+        crate::node::file_handler::fills_give_way(streams, &held, &f.ctx.device);
+        assert_eq!(fills(&f.ctx.device, &f.fid), !flag.load(Ordering::SeqCst));
+        flag.load(Ordering::SeqCst)
+    };
+    assert!(!stops(&HashMap::new()), "a header alone stopped the fill");
+    assert!(!stops(&stream("another device", Duration::ZERO)), "another device's stream stopped it");
+    assert!(!stops(&stream(FRIEND_DEV, STREAM_TAKEOVER_IDLE)), "a stream that stalled stopped it");
+    assert!(stops(&stream(FRIEND_DEV, Duration::ZERO)), "the file comes twice at once");
+    let (ext, size, partial) = play_shape(&f.w.store, &f.ctx.local_master, &f.fid).expect("node-backed");
+    let s = super::super::blob_stream::open(&f.ctx.device, &f.fid, &ext, size, &partial).expect("stream");
+    s.touch();
+    assert!(s.playing(), "SETUP somebody plays it");
+    assert!(!stops(&stream(FRIEND_DEV, Duration::ZERO)), "a file being played lost its fill");
 }

@@ -21,6 +21,9 @@ use super::ws_stream_transfer;
 /// surfacing FileFailed to the UI. A transient truncation race clears on the first
 /// or second retry; a genuinely corrupt source will not, so it is capped.
 const FILE_DECRYPT_MAX_RETRIES: u32 = 3;
+/// How often a file whose stream was lost is asked for again by itself, until somebody asks
+/// for it anew: each time its holder sends the whole of it once more.
+pub(crate) const FILE_STREAM_REASKS: u8 = 5;
 
 // ── Auto-download configuration (issue #41) ─────────────────────────────────
 //
@@ -264,6 +267,53 @@ impl DeclinedFiles {
 /// channel is on screen.
 pub(crate) fn pushed_stream_may_reask(p: &PendingFileStream) -> bool {
     p.pushed && (p.server_id.is_empty() || super::on_screen::channel_on_screen(&p.server_id, Some(&p.channel_id)))
+}
+
+/// Whether the cut stream of a header we hold is asked for again on our own.
+fn cut_stream_may_reask(p: &PendingFileStream, asked: bool) -> bool {
+    !p.stopped && p.reasks < FILE_STREAM_REASKS && (asked || !p.pushed || pushed_stream_may_reask(p))
+}
+
+/// Whether a header's transfer is one we already let in, which the auto-download gate does
+/// not judge again.
+pub(crate) fn stream_let_in(held: Option<&PendingFileStream>) -> bool {
+    held.is_some_and(|p| !p.stopped)
+}
+
+/// Why a file whose stream was lost is not asked for again although its row is incomplete:
+/// it is expired or deleted here, in a channel we may no longer read or do not show, its
+/// bytes were taken by the media budget and nobody `tapped` for them, or only a storage node
+/// brings them.
+fn reask_refused(
+    store: &crate::storage::MessageStore,
+    server_states: &HashMap<String, ServerState>,
+    local_peer: &str,
+    meta: &crate::storage::messages::StoredFile,
+    tapped: bool,
+) -> Option<&'static str> {
+    use super::age_gate::{allowed_here, channel_hidden, hidden_when_closed, Platform};
+    if meta.expired_at.is_some() {
+        return Some("expired");
+    }
+    if meta.evicted_at.is_some() && !tapped {
+        return Some("the media budget took it and nobody tapped for it");
+    }
+    if super::blob_ref::node_only(store, &meta.file_id) {
+        return Some("only a storage node brings it");
+    }
+    if meta.message_id.as_ref().is_some_and(|mid| !store.deleted_message_ids(std::slice::from_ref(mid)).is_ok_and(|gone| gone.is_empty())) {
+        return Some("its message is deleted");
+    }
+    if meta.context_type != "channel" {
+        return None;
+    }
+    let state = meta.context_id.split_once(':').and_then(|(sid, cid)| Some((server_states.get(sid)?, sid, cid)));
+    let Some((state, sid, cid)) = state.filter(|(s, _, cid)| super::crypto_handler::channel_readable_by(s, local_peer, cid)) else {
+        return Some("not ours to read any more");
+    };
+    let platform = Platform::current();
+    let hidden = channel_hidden(store, platform, state, cid) || (!allowed_here(store, platform) && hidden_when_closed(store, sid, state));
+    hidden.then_some("not shown on this device")
 }
 
 /// Advertise our auto-download preference to one peer DEVICE. Counterparty devices
@@ -2372,7 +2422,7 @@ async fn stream_dm_file_live(
                 webrtc_peers, pending_webrtc_sends, event_tx,
                 peer_str, &ws_stream_transfer::StreamKind::File,
                 &file_stream_id(msg.file_id, msg.device_peer_id, peer_str),
-                &temp_path, enc.ciphertext.len() as u64, ws_stream_transfer::RelayRank::Own,
+                &temp_path, enc.ciphertext.len() as u64, ws_stream_transfer::RelayRank::Own, None,
             ).await;
             hollow_log!("[HOLLOW-FILE] Streaming {} ({} bytes) to DM {peer_str}", msg.file_id, enc.ciphertext.len());
             let _ = tokio::fs::remove_file(&temp_path).await;
@@ -2825,28 +2875,68 @@ async fn replicate_channel_file_full(
                 webrtc_peers, pending_webrtc_sends, event_tx,
                 &dev, &ws_stream_transfer::StreamKind::File,
                 &file_stream_id(file_id, device_peer_id, &dev), temp_path, ct_size,
-                ws_stream_transfer::RelayRank::Own,
+                ws_stream_transfer::RelayRank::Own, None,
             ).await;
         }
     }
     let _ = tokio::fs::remove_file(temp_path).await;
 }
 
+/// One holder at a time: a storage-node fill stops for a file whose bytes a peer is sending
+/// us over the relay, since a holder may answer long after the ask moved on to the node. Its
+/// header alone stops nothing: the bytes may never come.
+pub(crate) fn fills_give_way(
+    pending_ws_transfers: &HashMap<String, ws_stream_transfer::WsTransferState>,
+    pending_file_streams: &HashMap<String, PendingFileStream>,
+    us: &str,
+) {
+    if pending_ws_transfers.is_empty() {
+        return;
+    }
+    for (fid, p) in pending_file_streams {
+        let arriving = pending_ws_transfers
+            .get(&file_stream_id(fid, &p.sender, us))
+            .is_some_and(|s| s.sender == p.sender && s.last_frame_at.elapsed() < ws_stream_transfer::STREAM_TAKEOVER_IDLE);
+        if arriving {
+            super::blob_fill::give_way(us, fid);
+        }
+    }
+}
+
+/// The files whose header `device` sent before it came back at `back` and whose bytes have
+/// not begun. One asked for or answered since is on its way: a second ask would have the
+/// whole of it sent twice.
+fn headers_left_without_bytes<T>(
+    pending_file_streams: &HashMap<String, PendingFileStream>,
+    streams: &HashMap<String, T>,
+    device: &str,
+    back: std::time::Instant,
+    us: &str,
+) -> Vec<String> {
+    pending_file_streams
+        .iter()
+        .filter(|(fid, p)| p.sender == device && p.since < back && !streams.contains_key(&file_stream_id(fid, device, us)))
+        .map(|(fid, _)| fid.clone())
+        .collect()
+}
+
 /// File streams that can no longer finish (no frame since their sender came back from
 /// a gap in its session, or quiet past its stall cutoff): the partial bytes go and each
 /// file is asked for again, as a Download press would, so it completes once a holder
-/// answers. With `returned`, so is every file whose header that device sent and whose
-/// bytes have not begun, unless they ride its live data channel. Only a file still
-/// wanted is asked for: one with a live ask, or a push the auto-download gate let in
-/// ("Stop waiting" and a declined push stay so). A file we hold no row for, or hold
-/// whole, is left alone.
+/// answers, its storage node before any peer. With `returned` (a device and when it came
+/// back), so is every file in
+/// [`headers_left_without_bytes`], unless they ride its live data channel. Only a file still
+/// wanted is asked for: one somebody asked for, or a push the auto-download gate let in
+/// ("Stop waiting" and a declined push stay so), and only [`FILE_STREAM_REASKS`] times.
+/// A file we hold no row for, hold whole or have no more use for ([`reask_refused`]) is
+/// left alone, and so is one a storage node is filling.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn reask_dead_file_streams(
     dead: impl Fn(&ws_stream_transfer::WsTransferState) -> bool,
-    returned: Option<&str>,
+    returned: Option<(&str, std::time::Instant)>,
     webrtc_peers: &std::collections::HashSet<String>,
     pending_ws_transfers: &mut HashMap<String, ws_stream_transfer::WsTransferState>,
-    pending_file_streams: &HashMap<String, PendingFileStream>,
+    pending_file_streams: &mut HashMap<String, PendingFileStream>,
     ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
     ws_room_peers: &HashMap<String, std::collections::HashSet<String>>,
     server_states: &HashMap<String, ServerState>,
@@ -2858,15 +2948,13 @@ pub(crate) async fn reask_dead_file_streams(
     device_peer_id: &str,
     db_path: &str,
     db_passphrase: &str,
+    cmd_tx: &tokio::sync::mpsc::Sender<crate::node::NodeCommand>,
 ) {
     let dropped = ws_stream_transfer::drop_file_streams(pending_ws_transfers, dead);
     let mut again: Vec<(String, String)> = Vec::new();
-    if let Some(device) = returned.filter(|d| !webrtc_peers.contains(*d)) {
-        for (fid, _) in pending_file_streams.iter().filter(|(_, p)| p.sender == device) {
-            if !pending_ws_transfers.contains_key(&file_stream_id(fid, device, device_peer_id)) {
-                again.push((fid.clone(), device.to_string()));
-            }
-        }
+    if let Some((device, back)) = returned.filter(|(d, _)| !webrtc_peers.contains(*d)) {
+        let left = headers_left_without_bytes(pending_file_streams, pending_ws_transfers, device, back, device_peer_id);
+        again.extend(left.into_iter().map(|fid| (fid, device.to_string())));
     }
     for (id, from) in dropped {
         let Some(fid) = stream_file_label(
@@ -2879,27 +2967,45 @@ pub(crate) async fn reask_dead_file_streams(
         }
     }
     again.retain(|(fid, _)| {
-        pending_file_asks.contains_key(fid)
-            || pending_file_streams.get(fid).is_some_and(pushed_stream_may_reask)
+        let asked = pending_file_asks.contains_key(fid);
+        pending_file_streams.get(fid).map_or(asked, |p| cut_stream_may_reask(p, asked))
+            && !super::blob_fill::fills(device_peer_id, fid)
     });
+    let tapped = |fid: &str| {
+        tap_admitted(pending_file_streams, fid) || pending_file_asks.get(fid).is_some_and(|a| a.tapped)
+    };
     if again.is_empty() {
         return;
     }
     let held: Vec<(String, String)> = match crate::storage::MessageStore::lease(db_path, db_passphrase) {
         Ok(store) => again
             .into_iter()
-            .filter(|(fid, _)| store.get_file_metadata(fid).ok().flatten().is_some_and(|m| m.completed_at.is_none()))
+            .filter(|(fid, _)| {
+                store.get_file_metadata(fid).ok().flatten().is_some_and(|m| {
+                    let refused = reask_refused(&store, server_states, local_peer, &m, tapped(fid));
+                    if let Some(why) = refused {
+                        hollow_log!("[HOLLOW-FILE] The stream of {fid} was cut; not asked for again: {why}");
+                    }
+                    m.completed_at.is_none() && refused.is_none()
+                })
+            })
             .collect(),
         Err(_) => return,
     };
     for (fid, from) in held {
         hollow_log!("[HOLLOW-FILE] The stream of {fid} from {from} was cut; asking for it again");
+        // The tap goes on with the stream it let in, else what it asked for is refused.
+        let tapped = tap_admitted(pending_file_streams, &fid);
+        if let Some(p) = pending_file_streams.get_mut(&fid) {
+            p.reasks += 1;
+            p.since = std::time::Instant::now();
+        }
         Box::pin(handle_request_file(
             fid, from, Vec::new(),
             ws_cmd_tx, ws_room_peers, server_states, event_tx,
             pending_file_asks, requested_file_receipts, declined_file_ids,
             local_peer, device_peer_id, db_path, db_passphrase,
-            false, None,
+            tapped, cmd_tx,
         ))
         .await;
     }
@@ -2966,8 +3072,7 @@ pub(crate) fn handle_request_file<'a>(
     db_path: &'a str,
     db_passphrase: &'a str,
     explicit: bool,
-    // `None` for a re-ask of a cut peer stream: it starts no node leg.
-    cmd_tx: Option<&'a tokio::sync::mpsc::Sender<crate::node::NodeCommand>>,
+    cmd_tx: &'a tokio::sync::mpsc::Sender<crate::node::NodeCommand>,
 ) -> super::swarm::BoxedStep<'a> {
     Box::pin(request_file_inner(
         file_id, peer_id_str, chunks, ws_cmd_tx, ws_room_peers, server_states, event_tx, pending_file_asks,
@@ -2992,7 +3097,7 @@ async fn request_file_inner(
     db_path: &str,
     db_passphrase: &str,
     explicit: bool,
-    cmd_tx: Option<&tokio::sync::mpsc::Sender<crate::node::NodeCommand>>,
+    cmd_tx: &tokio::sync::mpsc::Sender<crate::node::NodeCommand>,
 ) {
     // Where may this file be pulled from? Read off OUR row, ONE store open on
     // this path (the same inline-open pattern the FileRequest responder uses),
@@ -3016,7 +3121,7 @@ async fn request_file_inner(
         })
         .unwrap_or_default();
     // A node-only card takes no peer bytes on any path: only its node leg fills it.
-    let node_pull = meta.as_ref().filter(|m| m.context_type == "dm").zip(cmd_tx).map(|(m, cmd_tx)| {
+    let node_pull = meta.as_ref().filter(|m| m.context_type == "dm").map(|m| {
         let author = super::resolver::resolve(&m.sender_id);
         super::file_asks::NodePull {
             leg: (has_ref || node_only)
@@ -3202,8 +3307,8 @@ fn remove_send_temp(path: &std::path::Path) {
 }
 
 /// How long a data-channel send may stand with no word of its end: Dart waits as long as a
-/// channel takes nothing. A device that asked for a shard gave up on it long before; a send we
-/// started may rightly wait its turn behind others.
+/// channel takes nothing. A device that asked for a shard gave up on it long before; a file,
+/// or a send we started, may rightly wait its turn behind others on a slow link.
 const ASKED_SHARD_SEND_KEPT: std::time::Duration = std::time::Duration::from_secs(600);
 const WEBRTC_SEND_KEPT: std::time::Duration = std::time::Duration::from_secs(3600);
 
@@ -3211,7 +3316,7 @@ const WEBRTC_SEND_KEPT: std::time::Duration = std::time::Duration::from_secs(360
 /// counts against its asker's share for as long as it stands.
 pub(crate) fn drop_outlived_sends(pending_webrtc_sends: &mut WebrtcSends) {
     pending_webrtc_sends.retain(|id, send| {
-        let kept = if send.answers_shard_ask() { ASKED_SHARD_SEND_KEPT } else { WEBRTC_SEND_KEPT };
+        let kept = if send.answers_ask() && send.is_shard() { ASKED_SHARD_SEND_KEPT } else { WEBRTC_SEND_KEPT };
         let stands = send.since.elapsed() < kept;
         if !stands {
             hollow_log!("[HOLLOW-WEBRTC] No end of {id} to {} was ever reported: dropped", send.target);
@@ -3235,18 +3340,28 @@ pub(crate) async fn handle_webrtc_transfer_failed(
     ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
     ws_room_peers: &HashMap<String, std::collections::HashSet<String>>,
     event_tx: &mpsc::Sender<NetworkEvent>,
+    waiting: &mut super::file_serves::WaitingFileAsks,
 ) {
     hollow_log!("[HOLLOW-WEBRTC] Transfer failed: {transfer_id} to/from {peer_id}: {error}");
     webrtc_peers.remove(&peer_id);
     // Sender-side retry: the same transfer over the relay, from its own temp.
-    if let Some(WebrtcSend { target, kind, path, total_size, rank, .. }) = pending_webrtc_sends.remove(&transfer_id) {
-        hollow_log!("[HOLLOW-WEBRTC] Sender fallback: retrying {transfer_id} via WSS relay");
+    if let Some(WebrtcSend { target, kind, path, total_size, rank, asked_file, .. }) = pending_webrtc_sends.remove(&transfer_id) {
         webrtc_peers.remove(&target);
-        stream_to_peer(
-            ws_cmd_tx, us, ws_room_peers,
-            webrtc_peers, pending_webrtc_sends, event_tx,
-            &target, &kind, &transfer_id, &path, total_size, rank,
-        ).await;
+        // A channel dies with every file on it, more than the relay takes at once, and often
+        // with its peer's relay session. The asker holds this one's header and turns to nobody
+        // else, so its ask waits here for a fresh answer when it cannot go on now.
+        let goes = asked_file.as_ref().is_none_or(|file_id| {
+            let here = super::crypto_handler::send_room_for_peer(ws_room_peers, &target).is_some();
+            waiting.dropped(us, &target, file_id, &transfer_id, total_size, here, webrtc_peers, pending_webrtc_sends)
+        });
+        hollow_log!("[HOLLOW-WEBRTC] Sender fallback: {transfer_id} {} via WSS relay", if goes { "goes on" } else { "waits" });
+        if goes {
+            stream_to_peer(
+                ws_cmd_tx, us, ws_room_peers,
+                webrtc_peers, pending_webrtc_sends, event_tx,
+                &target, &kind, &transfer_id, &path, total_size, rank, asked_file.as_deref(),
+            ).await;
+        }
         let _ = tokio::fs::remove_file(&path).await;
     }
     // Receiver-side retry: ask the sender again for the file its header named.
@@ -4119,26 +4234,37 @@ pub(crate) struct WebrtcSend {
     pub(crate) total_size: u64,
     pub(crate) rank: ws_stream_transfer::RelayRank,
     pub(crate) since: std::time::Instant,
+    /// The file its target asked us for (`FileRequest`), `None` for a shard or our own send.
+    pub(crate) asked_file: Option<String>,
 }
 
 impl WebrtcSend {
-    /// Whether it carries a shard its target asked us for.
-    pub(crate) fn answers_shard_ask(&self) -> bool {
-        self.rank == ws_stream_transfer::RelayRank::Member && matches!(self.kind, ws_stream_transfer::StreamKind::Shard { .. })
+    /// Whether its target asked us for what it carries.
+    pub(crate) fn answers_ask(&self) -> bool {
+        self.rank == ws_stream_transfer::RelayRank::Member
+    }
+
+    pub(crate) fn is_shard(&self) -> bool {
+        matches!(self.kind, ws_stream_transfer::StreamKind::Shard { .. })
     }
 }
 
 /// Data-channel sends in flight, by transfer id.
 pub(crate) type WebrtcSends = HashMap<String, WebrtcSend>;
 
-/// Whether a send of transfer `id` to `peer` rides the relay rather than its data channel.
+/// Whether a send of transfer `id`, `len` bytes, to `peer` rides the relay rather than its
+/// data channel.
 pub(crate) fn rides_relay(
+    us: &str,
     webrtc_peers: &std::collections::HashSet<String>,
     pending_webrtc_sends: &WebrtcSends,
     peer: &str,
     id: &str,
+    rank: ws_stream_transfer::RelayRank,
+    len: u64,
 ) -> bool {
     debug_files_relay_only() || !webrtc_peers.contains(peer) || pending_webrtc_sends.contains_key(id)
+        || super::file_serves::channels_full(us, peer, rank, len, pending_webrtc_sends)
 }
 
 /// Debug builds only: `<data dir>/debug_files_relay_only` sends every file over the
@@ -4156,7 +4282,8 @@ fn debug_files_relay_only() -> bool {
 /// Stream file or shard data from `us` to a peer under the transfer's wire id. Prefers
 /// WebRTC data channel if available, falls back to WS binary frames via relay, where
 /// `rank` places it among this device's relay streams. `source_path` stays the caller's:
-/// either way the send streams from a staged copy of its own.
+/// either way the send streams from a staged copy of its own. `asked`: the file, when the
+/// peer asked for it, so an answer cut short goes back to waiting.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn stream_to_peer(
     ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
@@ -4171,10 +4298,11 @@ pub(crate) async fn stream_to_peer(
     source_path: &std::path::Path,
     total_size: u64,
     rank: ws_stream_transfer::RelayRank,
+    asked: Option<&str>,
 ) {
     // A data-channel send owns its temp until it ends, so a repeat of a transfer still
     // running there rides the relay.
-    let staged = if !rides_relay(webrtc_peers, pending_webrtc_sends, peer_str, id) {
+    let staged = if !rides_relay(us, webrtc_peers, pending_webrtc_sends, peer_str, id, rank, total_size) {
         stage_send_temp(source_path, id).await
     } else {
         None
@@ -4191,7 +4319,7 @@ pub(crate) async fn stream_to_peer(
         };
         pending_webrtc_sends.insert(id.to_string(), WebrtcSend {
             target: peer_str.to_string(), kind: kind.clone(), path: staged.clone(), total_size, rank,
-            since: std::time::Instant::now(),
+            since: std::time::Instant::now(), asked_file: asked.map(str::to_string),
         });
         let _ = event_tx.send(NetworkEvent::WebRtcSendFile {
             peer_id: peer_str.to_string(),
@@ -4207,7 +4335,7 @@ pub(crate) async fn stream_to_peer(
     // Fallback: WSS relay binary streaming.
     if let Some(room) = super::crypto_handler::send_room_for_peer(ws_room_peers, peer_str) {
         ws_stream_transfer::ws_stream_send(
-            ws_cmd_tx, us, &room, peer_str, kind, id, source_path, total_size, rank,
+            ws_cmd_tx, us, &room, peer_str, kind, id, source_path, total_size, rank, asked,
         ).await;
     } else {
         hollow_log!("[HOLLOW-STREAM] Peer {peer_str} unreachable via WS — cannot stream {id}");
@@ -4233,7 +4361,7 @@ pub(crate) async fn stream_to_peer_bytes(
 ) {
     // A data-channel send owns its temp until it ends, so a repeat of a transfer still
     // running there rides the relay.
-    if !rides_relay(webrtc_peers, pending_webrtc_sends, peer_str, id) {
+    if !rides_relay(us, webrtc_peers, pending_webrtc_sends, peer_str, id, rank, data.len() as u64) {
         // WebRTC: Dart reads from file path — must write temp file.
         // Vault shard bytes are already AES ciphertext and the WS fallback streams
         // this file raw, so it is staged as-is.
@@ -4251,7 +4379,7 @@ pub(crate) async fn stream_to_peer_bytes(
         };
         pending_webrtc_sends.insert(id.to_string(), WebrtcSend {
             target: peer_str.to_string(), kind: kind.clone(), path: temp_path.to_path_buf(), total_size, rank,
-            since: std::time::Instant::now(),
+            since: std::time::Instant::now(), asked_file: None,
         });
         let _ = event_tx.send(NetworkEvent::WebRtcSendFile {
             peer_id: peer_str.to_string(),
@@ -4413,7 +4541,7 @@ pub(crate) async fn handle_envelope_file_header(
     // A push lands only in the channel on screen (`channel_push_allows`).
     let auto_ok = !refill_refused
         && (explicitly_requested
-            || pending_file_streams.contains_key(&fid)
+            || stream_let_in(pending_file_streams.get(&fid))
             || channel_push_allows(
                 size, &name, &ext, sid.as_deref().unwrap_or(server_id), cid.as_deref(), voice,
             ));
@@ -4561,9 +4689,26 @@ fn mls_file_header_dropped(
 }
 
 /// Whether a header registers as a push: not the answer to an ask of ours, and not
-/// a re-send of a header that was one.
+/// a re-send of a header that was one. A cut push we asked for again ourselves stays one.
 pub(crate) fn header_is_push(explicitly_requested: bool, earlier: Option<&PendingFileStream>) -> bool {
-    !explicitly_requested && earlier.is_none_or(|p| p.pushed)
+    earlier.is_none_or(|p| p.pushed) && (!explicitly_requested || earlier.is_some_and(|p| p.reasks > 0))
+}
+
+/// Somebody asks for `file_id` by hand (`tapped`, or the app for them): a header of it we
+/// hold is asked for from now on, with all its re-asks.
+pub(crate) fn note_asked_by_hand(pending_file_streams: &mut HashMap<String, PendingFileStream>, file_id: &str, tapped: bool) {
+    if let Some(p) = pending_file_streams.get_mut(file_id) {
+        (p.pushed, p.stopped, p.reasks, p.since) = (false, false, 0, std::time::Instant::now());
+        p.tapped |= tapped;
+    }
+}
+
+/// The person stopped waiting for `file_ids`, or cleared them (`None` = every file): no
+/// header of them we hold is asked for again, and the tap that let one in is withdrawn.
+pub(crate) fn note_stopped(pending_file_streams: &mut HashMap<String, PendingFileStream>, file_ids: Option<&[String]>) {
+    for (_, p) in pending_file_streams.iter_mut().filter(|(fid, _)| file_ids.is_none_or(|ids| ids.contains(fid))) {
+        (p.stopped, p.tapped) = (true, false);
+    }
 }
 
 /// Whether a header's stream is a tap's: its receipt was tapped, or it re-sends the
@@ -4604,6 +4749,7 @@ async fn register_pending_file_stream_and_reprocess(
     db_path: &str,
     db_passphrase: &str,
 ) {
+    let (stopped, reasks) = pending_file_streams.get(fid).map_or((false, 0), |p| (p.stopped, p.reasks));
     pending_file_streams.insert(fid.to_string(), PendingFileStream {
         aes_key: ak,
         aes_nonce: an,
@@ -4623,6 +4769,9 @@ async fn register_pending_file_stream_and_reprocess(
         // Only the Olm answer to our ask names a declined push's bytes: a push header
         // drops the mark, which costs at worst one extra re-request.
         stale_push: None,
+        stopped,
+        reasks,
+        since: std::time::Instant::now(),
     });
     hollow_log!("[HOLLOW-FILE] Registered pending stream for {fid} (MLS streamed transfer)");
 
@@ -4847,6 +4996,42 @@ mod tests {
         assert!(!pending.contains_key("big1"), "an asked-for header over the limit registered a stream");
         deliver_header_sized(&states, &mut pending, &mut early, &bob, "small1", limit, &path, &pass).await;
         assert!(pending.contains_key("small1"), "a header within the limit was refused, so the refusal proves nothing");
+    }
+
+    /// The MLS header arm keeps what the held header says of its file, and a copy of one the
+    /// person stopped waiting for is a push, which lands nowhere off screen.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // the resolver guard is process-global
+    async fn an_mls_header_keeps_a_stopped_file_stopped() {
+        let _g = super::super::resolver::test_lock();
+        let _screen = super::super::on_screen::OnScreenReset;
+        super::super::on_screen::set_channels_on_screen([]);
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let path = tmp.path().join("stop.db").to_string_lossy().into_owned();
+        let pass = "ab".repeat(32);
+        drop(crate::storage::MessageStore::open(&path, &pass).unwrap());
+        let (state, owner) = crate::crdt::testkeys::owned_state("srv", "S", 1);
+        let states = HashMap::from([("srv".to_string(), state)]);
+        for (stopped, asked, lands) in [(false, false, true), (true, false, false), (true, true, true)] {
+            let held = PendingFileStream { stopped, reasks: 2, pushed: false, ..pending_header(&owner, 10) };
+            let mut pending = HashMap::from([("f1".to_string(), held)]);
+            let (tx, _rx) = mpsc::channel(64);
+            let (ws_tx, _ws_rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut receipts: HashMap<_, _> = asked.then(|| ("f1".to_string(), super::super::file_asks::FileReceipt::now(false))).into_iter().collect();
+            handle_envelope_file_header(
+                &states, &mut pending, &mut HashMap::new(), &mut HashMap::new(),
+                &crate::identity::native_identity::NativeKeypair::from_secret_bytes(&[9; 32]), &tx,
+                "srv", owner.clone(),
+                "f1".into(), "a.png".into(), "png".into(), "image/png".into(), 10, 0, true, None, None,
+                Some("m1".into()), Some("srv".into()), Some("srv-general".into()), 1,
+                Some("11".repeat(32)), Some("22".repeat(12)), None, None, false, None, None, None,
+                &mut receipts, &mut DeclinedFiles::default(), &ws_tx, &HashMap::new(),
+                "us", &path, &pass,
+            ).await;
+            let now = &pending["f1"];
+            assert_eq!(now.aes_key == "11".repeat(32), lands, "stopped {stopped}, asked {asked}: whether the new header took its place");
+            assert_eq!((now.stopped, now.reasks), (stopped, 2), "stopped {stopped}, asked {asked}: forgotten with the new header");
+        }
     }
 
     /// A push the card gate refuses past the cut leaves the pull's receipt and its
@@ -5173,6 +5358,7 @@ mod tests {
             aes_key: String::new(), aes_nonce: String::new(), file_name: "a.bin".into(), ext: "bin".into(),
             sender: sender.into(), server_id: String::new(), channel_id: String::new(), message_id: String::new(),
             is_image: false, width: None, height: None, retry_count: 0, size, pushed: true, tapped: false, stale_push: None,
+            stopped: false, reasks: 0, since: std::time::Instant::now(),
         }
     }
 
@@ -5261,6 +5447,137 @@ mod tests {
         assert!(!header_is_push(false, Some(&earlier)), "a re-sent answer turned into a push");
     }
 
+    /// A cut stream is asked for again a few times: one somebody asked for whatever is on
+    /// screen, a push by its own rule also after we asked for it again ourselves. "Stop
+    /// waiting" ends that, and pressing Download starts it anew.
+    #[test]
+    fn a_cut_stream_is_asked_for_again_by_what_it_is() {
+        let _screen = super::super::on_screen::OnScreenReset;
+        super::super::on_screen::set_channels_on_screen([]);
+        let mut held = HashMap::from([("f".to_string(), PendingFileStream { server_id: "srv".into(), channel_id: "general".into(), ..pending_header("alice", 1) })]);
+        assert!(!cut_stream_may_reask(&held["f"], false), "a push for a channel off screen");
+        assert!(cut_stream_may_reask(&held["f"], true), "a push somebody asked for since");
+        held.get_mut("f").unwrap().reasks = 1;
+        assert!(header_is_push(true, held.get("f")), "asked for again by ourselves, a push past the gate became an ask");
+
+        note_asked_by_hand(&mut held, "f", false);
+        assert!(cut_stream_may_reask(&held["f"], false) && !header_is_push(true, held.get("f")), "an asked file is not asked for again");
+        held.get_mut("f").unwrap().reasks = FILE_STREAM_REASKS - 1;
+        assert!(cut_stream_may_reask(&held["f"], false));
+        held.get_mut("f").unwrap().reasks += 1;
+        assert!(!cut_stream_may_reask(&held["f"], true), "asked for without end");
+
+        note_asked_by_hand(&mut held, "f", false);
+        assert!(cut_stream_may_reask(&held["f"], false) && stream_let_in(held.get("f")), "a press counts for nothing");
+        held.get_mut("f").unwrap().stopped = true;
+        assert!(!cut_stream_may_reask(&held["f"], true) && !stream_let_in(held.get("f")), "a stopped file goes on");
+        note_asked_by_hand(&mut held, "f", false);
+        assert!(stream_let_in(held.get("f")) && !stream_let_in(None), "a stopped file cannot be asked for");
+    }
+
+    /// A sender that came back is asked again for the files it had announced and not begun,
+    /// never for one that was announced or asked for since: that one is on its way.
+    #[test]
+    fn only_what_was_announced_before_a_return_is_asked_for_again() {
+        let back = std::time::Instant::now();
+        let earlier = back - std::time::Duration::from_secs(1);
+        let header = |sender: &str, since| PendingFileStream { since, ..pending_header(sender, 1) };
+        let mut held = HashMap::from([
+            ("left".to_string(), header("alice", earlier)),
+            ("begun".to_string(), header("alice", earlier)),
+            ("fresh".to_string(), header("alice", back)),
+            ("other".to_string(), header("bob", earlier)),
+        ]);
+        let streams = HashMap::from([(file_stream_id("begun", "alice", "us"), ())]);
+        assert_eq!(headers_left_without_bytes(&held, &streams, "alice", back, "us"), ["left"]);
+        note_asked_by_hand(&mut held, "left", false);
+        assert!(headers_left_without_bytes(&held, &streams, "alice", back, "us").is_empty(), "asked for by hand a moment ago");
+    }
+
+    /// A file that is expired or deleted here, or in a channel this device may not read or
+    /// does not show, is not asked for again when its stream dies.
+    #[test]
+    fn a_file_we_have_no_use_for_is_not_asked_for_again() {
+        use super::super::age_gate::{phone_process_for_test, Platform};
+        let _g = super::super::resolver::test_lock();
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let store = crate::storage::MessageStore::open(&tmp.path().join("r.db").to_string_lossy(), &"ab".repeat(32)).unwrap();
+        let mut state = ServerState::new("srv".into(), "S".into(), "owner".into());
+        let general = state.channels.keys().next().expect("a new server has a channel").clone();
+        let on = crate::crdt::admin_lww::AdminLwwReg::new("true".to_string(), crate::crdt::hlc::HlcTimestamp::zero(""), 0);
+        state.settings.insert(crate::crdt::limits::nsfw_key("adult"), on);
+        let servers = HashMap::from([("srv".to_string(), state)]);
+        let refused = |fid: &str, kind: &str, context: &str, us: &str| {
+            store
+                .insert_file_metadata(fid, "a.pdf", "pdf", "application/pdf", 1, 0, false, None, None, Some(&format!("mid-{fid}")), kind, context, "alice", false, 1, None, None, None)
+                .unwrap();
+            if fid == "deleted" {
+                store.insert("alice", "x", false, 1, None, None, Some("mid-deleted"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
+                store.set_dm_message_hidden("mid-deleted", 5).unwrap();
+            }
+            let mut meta = store.get_file_metadata(fid).unwrap().unwrap();
+            meta.expired_at = (fid == "expired").then_some(1);
+            reask_refused(&store, &servers, us, &meta, false)
+        };
+        let channel = format!("srv:{general}");
+        super::super::age_gate::init_settled(&store, ["srv"].into_iter());
+        assert_eq!(refused("dm", "dm", "alice", "owner"), None);
+        assert_eq!(refused("channel", "channel", &channel, "owner"), None);
+        assert!(refused("expired", "dm", "alice", "owner").is_some());
+        assert!(refused("deleted", "dm", "alice", "owner").is_some());
+        assert!(refused("stranger", "channel", &channel, "mallory").is_some(), "a channel we may not read");
+        assert!(refused("left", "channel", "gone:general", "owner").is_some(), "a server we hold no more");
+        assert!(refused("nsfw", "channel", "srv:adult", "owner").is_some(), "a channel this device does not show");
+        let _phone = phone_process_for_test(Platform::Ios);
+        assert_eq!(refused("phone", "channel", &channel, "owner"), None, "SETUP a server known not to be 18+");
+        super::super::age_gate::unsettle(&store, "srv");
+        assert!(refused("hidden", "channel", &channel, "owner").is_some(), "a server the age gate hides here");
+    }
+
+    /// Bytes the media budget took are asked for again only for a tap, and a node-only file
+    /// never: no peer may bring it.
+    #[test]
+    fn e16mg2_an_evicted_or_node_only_file_is_not_asked_for_again() {
+        let _g = super::super::resolver::test_lock();
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let store = crate::storage::MessageStore::open(&tmp.path().join("e.db").to_string_lossy(), &"ab".repeat(32)).unwrap();
+        let state = ServerState::new("srv".into(), "S".into(), "owner".into());
+        let channel = format!("srv:{}", state.channels.keys().next().expect("a new server has a channel"));
+        let servers = HashMap::from([("srv".to_string(), state)]);
+        super::super::age_gate::init_settled(&store, ["srv"].into_iter());
+        let limit = file_transfer::DEFAULT_MAX_FILE_SIZE;
+        for (fid, size, kind, context) in [("evicted", 1, "channel", channel.as_str()), ("large", limit + 1, "dm", "alice")] {
+            store
+                .insert_file_metadata(fid, "a.pdf", "pdf", "application/pdf", size, 0, false, None, None, None, kind, context, "alice", false, 1, None, None, None)
+                .unwrap();
+        }
+        let refused = |fid: &str, tapped: bool| reask_refused(&store, &servers, "owner", &store.get_file_metadata(fid).unwrap().unwrap(), tapped);
+        assert_eq!((refused("evicted", false), refused("large", true)), (None, None), "SETUP plain rows");
+        store.mark_file_complete("evicted", "/x/evicted.pdf").unwrap();
+        assert!(store.mark_file_evicted("evicted", "/x/evicted.pdf", 5).unwrap(), "SETUP the budget took it");
+        assert!(store.mark_file_node_only("large", limit).unwrap(), "SETUP a node-only card");
+        assert!(refused("evicted", false).is_some(), "asked for again though nobody tapped for it");
+        assert_eq!(refused("evicted", true), None, "a tap's file never came back");
+        assert!(refused("large", true).is_some(), "a peer is asked for a node-only file");
+    }
+
+    /// "Stop waiting" and "Clear downloads" withdraw the tap with the wait, so a header that
+    /// comes all the same refills no evicted file, and only a new tap lets one in.
+    #[test]
+    fn e16mg2_stopping_withdraws_the_tap() {
+        let tapped = || PendingFileStream { pushed: false, tapped: true, ..pending_header("alice", 1) };
+        let mut held = HashMap::from([("a".to_string(), tapped()), ("b".to_string(), tapped())]);
+        note_stopped(&mut held, Some(&["a".to_string()]));
+        assert!(held["a"].stopped && !tap_admitted(&held, "a") && !header_is_tap(None, held.get("a")), "a stopped file is still a tap's");
+        assert!(!held["b"].stopped && tap_admitted(&held, "b"), "another file was stopped too");
+        note_asked_by_hand(&mut held, "a", false);
+        assert!(!held["a"].stopped && !tap_admitted(&held, "a"), "a sweep brought the tap back");
+        note_asked_by_hand(&mut held, "a", true);
+        assert!(tap_admitted(&held, "a"), "a new tap counts for nothing");
+        note_stopped(&mut held, None);
+        assert!(held.values().all(|p| p.stopped && !p.tapped), "clearing everything left one");
+    }
+
     /// Each transfer of a file streams under its own id: another file, sender or receiver
     /// is another id, both ends derive the same one, it is never a shard stream's id, and
     /// it has the one shape the stream lanes take for a file.
@@ -5327,7 +5644,7 @@ mod tests {
 
         let first = tmp.path().join("first.tmp");
         std::fs::write(&first, b"first ciphertext").unwrap();
-        stream_to_peer(&ws_tx, "us", &rooms, &webrtc, &mut sends, &event_tx, "bob", &StreamKind::File, &id, &first, 16, ws_stream_transfer::RelayRank::Member).await;
+        stream_to_peer(&ws_tx, "us", &rooms, &webrtc, &mut sends, &event_tx, "bob", &StreamKind::File, &id, &first, 16, ws_stream_transfer::RelayRank::Member, None).await;
         std::fs::remove_file(&first).unwrap();
         let Ok(NetworkEvent::WebRtcSendFile { transfer_id, file_path, .. }) = events.try_recv() else {
             panic!("the send never went to the data channel");
@@ -5338,7 +5655,7 @@ mod tests {
 
         let again = tmp.path().join("again.tmp");
         std::fs::write(&again, b"second ciphertext").unwrap();
-        stream_to_peer(&ws_tx, "us", &rooms, &webrtc, &mut sends, &event_tx, "bob", &StreamKind::File, &id, &again, 17, ws_stream_transfer::RelayRank::Member).await;
+        stream_to_peer(&ws_tx, "us", &rooms, &webrtc, &mut sends, &event_tx, "bob", &StreamKind::File, &id, &again, 17, ws_stream_transfer::RelayRank::Member, None).await;
         assert!(events.try_recv().is_err(), "a repeat went to the data channel while the first send runs");
         assert_eq!(std::fs::read(&file_path).ok().as_deref(), Some(&b"first ciphertext"[..]), "the running send's temp was rewritten");
         let relayed = tokio::time::timeout(std::time::Duration::from_secs(5), ws_rx.recv()).await;
@@ -5362,21 +5679,24 @@ mod tests {
         let (ws_tx, _ws_rx) = tokio::sync::mpsc::unbounded_channel();
         let rooms = HashMap::from([("room".to_string(), std::collections::HashSet::from(["bob".to_string()]))]);
         let us = "fallback_rank_us";
+        // Held, so the short stream is still there to look at.
+        ws_stream_transfer::pause_relay_streams(us, true);
         for rank in [RelayRank::Member, RelayRank::Own] {
             let mut webrtc = std::collections::HashSet::from(["bob".to_string()]);
             let mut sends = HashMap::new();
             let id = file_stream_id(&format!("{rank:?}").repeat(16), us, "bob");
             let src = tmp.path().join("fallback.tmp");
             std::fs::write(&src, b"ciphertext").unwrap();
-            stream_to_peer(&ws_tx, us, &rooms, &webrtc, &mut sends, &event_tx, "bob", &StreamKind::File, &id, &src, 10, rank).await;
+            stream_to_peer(&ws_tx, us, &rooms, &webrtc, &mut sends, &event_tx, "bob", &StreamKind::File, &id, &src, 10, rank, None).await;
             assert!(sends.contains_key(&id), "the send never went to the data channel");
             handle_webrtc_transfer_failed(
                 id.clone(), "bob".to_string(), "closed".to_string(), us, &mut webrtc, &mut sends,
-                &HashMap::new(), &mut HashMap::new(), &ws_tx, &rooms, &event_tx,
+                &HashMap::new(), &mut HashMap::new(), &ws_tx, &rooms, &event_tx, &mut Default::default(),
             ).await;
             assert_eq!(ws_stream_transfer::relay_stream_rank(us, &id), Some(rank), "the fallback changed the send's rank");
             ws_stream_transfer::end_relay_streams_to(us, "bob");
         }
+        ws_stream_transfer::pause_relay_streams(us, false);
     }
 
     /// MR-3 (HOL-SEC-270 meets the node exemption): a node-only card's header declares a size
