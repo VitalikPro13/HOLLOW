@@ -870,6 +870,11 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
 - Linux audio capture NEVER via `record` (needs `parecord`, absent on PipeWire): the mic
   test = WebRTC loopback, voice messages = `LinuxPulseCapture` (libpulse ffi).
   `feedback_linux_mic_parecord`.
+- The Linux sound helper plays `0x03` under `application.id` `com.anonlisten.hollow.share_sound`
+  (`audio_player_linux.cpp`). PipeWire and PulseAudio store volume, mute and output per
+  application id, else per name; without an id it took what the app's own sounds, also "Hollow",
+  had stored, half volume, so `0x03` played 6 dB below the track. The NAME stays "Hollow": the
+  entire-screen capture leaves out streams of that name.
 - Linux audio enumeration: the libwebrtc ADM sees 0 devices on pipewire-pulse, so a
   libpulse shim (`hollowLinuxAudioDevices`) lists them. A distorted mic = HARDWARE first
   (`amixer sget Capture`). `feedback_linux_audio_libpulse_enum_shim`,
