@@ -1,5 +1,6 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:hollow/src/core/album_grouping.dart';
 import 'package:hollow/src/core/models/channel_chat_message.dart';
 import 'package:hollow/src/core/models/file_attachment.dart';
 import 'package:hollow/src/core/moderation_format.dart';
@@ -449,6 +450,7 @@ class ChannelChatNotifier
       return;
     }
     _openPanes.remove(key);
+    _sweptFileIds.remove(key);
     Future.microtask(() {
       if (_openPanes.containsKey(key)) return;
       try {
@@ -1751,19 +1753,30 @@ class ChannelChatNotifier
     }
   }
 
-  /// Request file downloads for messages near the viewport.
-  final Set<String> _requestedFileIds = {};
+  /// The files the sweep asked for since a channel was opened, by its key: each once a
+  /// visit, so nothing is asked in a loop, and one nobody answered for is asked for
+  /// again when the channel is next opened.
+  final Map<String, Set<String>> _sweptFileIds = {};
 
-  Future<void> requestVisibleFiles(
+  /// Most files one [requestVisibleFiles] asks for.
+  static const maxFilesPerSweep = 64;
+
+  /// Asks for the missing files of the rows on screen, [firstVisible] to [lastVisible]
+  /// of [messages] (the rows as drawn), and of the rows just around them. An album is
+  /// one post: on screen it brings every photo [albums] folded into its row, the ones
+  /// behind "+N" too, while beside the screen it brings only the row's own.
+  ///
+  /// True when it stopped at [maxFilesPerSweep], so the caller sweeps again.
+  Future<bool> requestVisibleFiles(
       String serverId, String channelId,
       List<ChannelChatMessage> messages,
-      int firstVisible, int lastVisible) async {
+      int firstVisible, int lastVisible,
+      {AlbumCollapse<ChannelChatMessage>? albums}) async {
     // A pane left drawn in a hidden or minimized window is not looked at.
-    if (!ref
+    bool onScreen() => ref
         .read(channelsOnScreenProvider)
-        .contains((serverId: serverId, channelId: channelId))) {
-      return;
-    }
+        .contains((serverId: serverId, channelId: channelId));
+    if (messages.isEmpty || !onScreen()) return false;
     // The viewport sweep IS the auto-download for channel files (a push into a
     // channel not on screen keeps only its card), so it pulls only what the
     // server's setting takes (#41): nothing when off, nothing over the limit.
@@ -1774,7 +1787,7 @@ class ChannelChatNotifier
     // Candidates come from THIS server's online members (master-keyed) —
     // never unrelated global peers, who don't hold channel files at all.
     final onlineMembers = ref.read(onlineMembersProvider(serverId));
-    if (onlineMembers.isEmpty) return;
+    if (onlineMembers.isEmpty) return false;
     final links = ref.read(deviceLinkProvider);
     final myMaster = ref.read(identityProvider).peerId;
     // Rust's `use_vault_only`: from six members on, only pictures and voice
@@ -1784,10 +1797,18 @@ class ChannelChatNotifier
     final vaults = members >= 6 &&
         ref.read(channelInfoProvider((serverId: serverId, channelId: channelId)))?.usesSubgroup != true;
 
-    for (int i = start; i <= end; i++) {
-      final msg = messages[i];
+    final swept = _sweptFileIds.putIfAbsent(_key(serverId, channelId), () => {});
+    final transfers = ref.read(fileTransferProvider.notifier);
+    var asked = 0;
+    for (final msg in [
+      for (var i = firstVisible; i <= lastVisible; i++)
+        ...albums?.itemsFor(messages[i].messageId) ?? [messages[i]],
+      for (var i = start; i < firstVisible; i++) messages[i],
+      for (var i = lastVisible + 1; i <= end; i++) messages[i],
+    ]) {
       final att = msg.fileAttachment;
       if (att == null || att.isComplete || att.diskPath != null) continue;
+      if (att.isExpired || transfers.isStopped(att.fileId)) continue;
       // The name alone would let a sender label any bytes `voice_x.ogg` and have a
       // gated client pull them. The wire header's `voice` flag is not surfaced to
       // Dart yet, so name, extension and size carry the whole test here.
@@ -1804,7 +1825,7 @@ class ChannelChatNotifier
       )) {
         continue;
       }
-      if (_requestedFileIds.contains(att.fileId)) continue;
+      if (swept.contains(att.fileId)) continue;
       final transfer = ref.read(fileTransferProvider)[att.fileId];
       if (transfer != null && (transfer.isDownloading || transfer.isComplete)) continue;
 
@@ -1821,10 +1842,14 @@ class ChannelChatNotifier
         ...others,
       ];
       if (candidates.isEmpty) continue; // no throttle — a later pass retries
-      _requestedFileIds.add(att.fileId);
+      if (asked == maxFilesPerSweep) return true;
+      // Each ask is a wait, in which the person may have gone elsewhere.
+      if (!onScreen()) return false;
+      asked++;
+      swept.add(att.fileId);
       // A push declined off screen pinned the card: lift it so this pull's
       // progress shows, as every manual Download does.
-      ref.read(fileTransferProvider.notifier).clearDeclined(att.fileId);
+      transfers.clearDeclined(att.fileId);
       for (final peerId in candidates) {
         try {
           await network_api.requestFileFromPeer(
@@ -1833,6 +1858,7 @@ class ChannelChatNotifier
         } catch (_) {}
       }
     }
+    return false;
   }
 }
 

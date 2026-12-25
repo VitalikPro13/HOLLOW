@@ -79,6 +79,7 @@ import 'package:hollow/src/ui/dialogs/message_proof_dialog.dart';
 import 'package:hollow/src/ui/components/connection_progress.dart';
 import 'package:hollow/src/core/providers/relay_domain_provider.dart';
 import 'package:hollow/src/ui/chat/hollow_link_utils.dart';
+import 'package:hollow/src/ui/chat/viewport_file_sweep.dart';
 import 'package:hollow/src/ui/chat/voice_recorder_bar.dart';
 import 'package:hollow/src/core/services/voice_message_recorder.dart';
 import 'package:hollow/src/ui/components/hollow_avatar.dart';
@@ -275,8 +276,6 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
   ChannelWindow get _window =>
       ref.read(channelWindowProvider)[_stateKey] ?? const ChannelWindow();
 
-  Timer? _fileRequestDebounce;
-
   bool _wasNearBottom = false;
 
   void _onScrollPositionChanged() {
@@ -311,31 +310,25 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
           (ref.read(channelChatProvider)[_stateKey] ?? const []).length;
     }
     _wasNearBottom = nearBottom;
-    _requestViewportFiles();
+    _fileSweep.onMoved();
     _pager?.onPositions();
   }
 
-  void _requestViewportFiles() {
-    _fileRequestDebounce?.cancel();
-    _fileRequestDebounce = Timer(const Duration(milliseconds: 300), () {
-      if (!mounted) return;
-      final positions = _itemPositionsListener.itemPositions.value;
-      if (positions.isEmpty) return;
-      final msgs =
+  /// The files of the rows on screen.
+  late final _fileSweep = ViewportFileSweep(
+    positions: _itemPositionsListener,
+    rows: () {
+      if (!mounted) return null;
+      final display =
           _displayMessages(ref.read(channelChatProvider)[_stateKey] ?? []);
-      if (msgs.isEmpty) return;
-      // Positions are in REVERSED index space, so the visible range maps back to
-      // chronological indices here.
-      final indices = positions.map((p) => p.index);
-      final minRev = indices.reduce((a, b) => a < b ? a : b);
-      final maxRev = indices.reduce((a, b) => a > b ? a : b);
-      final firstVisible = (msgs.length - 1 - maxRev).clamp(0, msgs.length - 1);
-      final lastVisible = (msgs.length - 1 - minRev).clamp(0, msgs.length - 1);
-      ref.read(channelChatProvider.notifier).requestVisibleFiles(
-          widget.serverId, widget.channelId,
-          msgs, firstVisible, lastVisible);
-    });
-  }
+      return (display: display, albums: _albums);
+    },
+    sweep: (display, albums, first, last) => ref
+        .read(channelChatProvider.notifier)
+        .requestVisibleFiles(
+            widget.serverId, widget.channelId, display, first, last,
+            albums: albums),
+  );
 
   bool _loadingHistory = false;
 
@@ -371,7 +364,7 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
     ref.read(unreadProvider.notifier)
         .markChannelSeen(widget.serverId, widget.channelId, latestId);
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) _requestViewportFiles();
+      if (mounted) _fileSweep.onMoved();
     });
   }
 
@@ -383,7 +376,7 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
     _urlDebounce?.cancel();
     _latePreview.disarm();
     _slowModeTimer?.cancel();
-    _fileRequestDebounce?.cancel();
+    _fileSweep.dispose();
     _pager?.dispose();
     _chats?.paneClosed(widget.serverId, widget.channelId, reader: _reader);
     _itemPositionsListener.itemPositions.removeListener(_onScrollPositionChanged);
@@ -1385,7 +1378,7 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
         channelsOnScreenProvider.select((s) => s.contains(
             (serverId: widget.serverId, channelId: widget.channelId))),
         (prev, shown) {
-      if (shown && prev != true) _requestViewportFiles();
+      if (shown && prev != true) _fileSweep.onMoved();
     });
     // Opened by the global shortcut, which cannot focus the field itself.
     ref.listen<bool>(chatSearchOpenProvider, _onSearchOpenChanged);

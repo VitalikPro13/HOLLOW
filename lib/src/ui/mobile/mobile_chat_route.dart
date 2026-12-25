@@ -93,6 +93,7 @@ import 'package:hollow/src/ui/components/long_press_message.dart';
 import 'package:hollow/src/ui/components/saved_messages_avatar.dart';
 import 'package:hollow/src/ui/components/verified_mark.dart';
 import 'package:hollow/src/core/providers/verified_peers_provider.dart';
+import 'package:hollow/src/ui/chat/viewport_file_sweep.dart';
 import 'package:hollow/src/ui/chat/voice_recorder_bar.dart';
 import 'package:hollow/src/ui/components/hollow_toast.dart';
 import 'package:hollow/src/ui/media/media_item.dart';
@@ -395,7 +396,7 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
     // the cooldown derives from is not.
     _recomputeSlowMode();
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) _requestViewportFiles();
+      if (mounted) _fileSweep?.onMoved();
     });
   }
 
@@ -413,7 +414,7 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
     _pager?.dispose();
     _dmPager?.dispose();
     _chats?.paneClosed(widget.serverId!, widget.channelId!, reader: _reader);
-    _fileSweepDebounce?.cancel();
+    _fileSweep?.dispose();
     _urlDebounce?.cancel();
     _latePreview.disarm();
     _slowModeTimer?.cancel();
@@ -434,7 +435,7 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
     // arrivals can change.
     final positions = _positionsListener.itemPositions.value;
     if (positions.isEmpty) return;
-    _requestViewportFiles();
+    _fileSweep?.onMoved();
     _pager?.onPositions();
     _dmPager?.onPositions();
     final minIndex =
@@ -1788,36 +1789,29 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
           channelsOnScreenProvider.select((s) => s.contains(
               (serverId: widget.serverId!, channelId: widget.channelId!))),
           (prev, shown) {
-        if (shown && prev != true) _requestViewportFiles();
+        if (shown && prev != true) _fileSweep?.onMoved();
       });
     }
   }
 
-  Timer? _fileSweepDebounce;
-
-  /// The channel viewport sweep, as on desktop: the files of the rows in view
-  /// (and around them) within the server's auto-download limit.
-  void _requestViewportFiles() {
-    if (widget.isDm || _isConference) return;
-    _fileSweepDebounce?.cancel();
-    _fileSweepDebounce = Timer(const Duration(milliseconds: 300), () {
-      if (!mounted || _routeDeactivated) return;
-      final positions = _positionsListener.itemPositions.value;
-      if (positions.isEmpty) return;
-      final msgs = _displayMessages(
-          ref.read(channelChatProvider)[_channelKey] ??
-              const <ChannelChatMessage>[]);
-      if (msgs.isEmpty) return;
-      // Positions are in REVERSED index space.
-      final indices = positions.map((p) => p.index);
-      final minRev = indices.reduce((a, b) => a < b ? a : b);
-      final maxRev = indices.reduce((a, b) => a > b ? a : b);
-      final firstVisible = (msgs.length - 1 - maxRev).clamp(0, msgs.length - 1);
-      final lastVisible = (msgs.length - 1 - minRev).clamp(0, msgs.length - 1);
-      ref.read(channelChatProvider.notifier).requestVisibleFiles(
-          widget.serverId!, widget.channelId!, msgs, firstVisible, lastVisible);
-    });
-  }
+  /// The files of the channel rows on screen, as on desktop; none for a DM or a meeting.
+  late final _fileSweep = widget.isDm || _isConference
+      ? null
+      : ViewportFileSweep(
+          positions: _positionsListener,
+          rows: () {
+            if (!mounted || _routeDeactivated) return null;
+            final display = _displayMessages(
+                ref.read(channelChatProvider)[_channelKey] ??
+                    const <ChannelChatMessage>[]);
+            return (display: display, albums: _channelAlbums);
+          },
+          sweep: (display, albums, first, last) => ref
+              .read(channelChatProvider.notifier)
+              .requestVisibleFiles(
+                  widget.serverId!, widget.channelId!, display, first, last,
+                  albums: albums),
+        );
 
   /// The server whose leaving the list closes this page. A meeting is never in
   /// the server list.

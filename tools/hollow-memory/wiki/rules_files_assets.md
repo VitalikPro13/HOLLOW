@@ -57,14 +57,38 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
   (`node/on_screen.rs`) is process-global and defaults to "nothing" in builds, "everything" under `cfg(test)`
   (tests that predate it); its own tests set channels under `OnScreenReset`. Wiki
   `security_write_gates` §77.
-- A declined push and the answer to a later ask share ONE stream id (`file_stream_id`), so
-  everything that un-declines goes through `DeclinedFiles::lift`, never `remove`: it remembers
-  a push whose bytes are still on their way, and the answering Olm header names those exact
-  bytes (`declined_push_bytes`, a temp path in `PendingFileStream.stale_push`; none found =
-  no mark), so only they are dropped without the safety re-request. Never skip "the next
-  failure": the push may already be gone and the failure the answer's own. On the sender, a
-  peer's ask REPLACES our own push of that stream (`relay_plan`); only a running answer meets
-  `Running`. Fixed Nov 26 (a16-flakes), wiki `rust_file_handler` "A declined push still on
+- The data channel tells the node of a stream's bytes at its first frame, every 512 KB, and on
+  a slower channel every 2 s while bytes come (`rtcProgressDue`; no timer, so a stalled stream
+  is silent). The node reads silence as a push that died, so never thin these reports out.
+- The viewport sweep (`ViewportFileSweep`, one for the desktop pane and the phone route, over
+  `requestVisibleFiles`) takes the files of the rows ON SCREEN and of 15 rows either side. An
+  album is one row in the list the pane draws, its other photos folded out of it, so the sweep
+  is handed the `AlbumCollapse` too: on screen an album brings every photo, the ones behind
+  "+N" included, beside the screen only its first (0.12.0 to 0.15.2 never asked for the rest).
+  Never unfold them into the drawn list instead (`ui_chat_pane_shared` "One live row per
+  index"). Every photo passes the gates on its own: channel on screen (asked again before each
+  ask), the server's auto-download setting and size, voice notes, vaulted files, expired,
+  arriving or landed, and "Stop waiting" (`FileTransferNotifier.isStopped`, until the person
+  asks for the file or the app restarts). A pass runs 300 ms after the list last scrolled or
+  was built again (the vendored list reports its positions on every build, so a seventh photo,
+  which changes no tile, counts), and when the channel comes back on screen. It asks for 64 files at most; one that
+  stopped there is followed by another 2 s later. Each file is asked for once a channel visit,
+  and never again once it landed in this run, so a storage limit smaller than the screen
+  cannot make it fetch in circles. The sweep cannot tell a push already on its way from a
+  synced card (both are a `FileHeaderReceived`).
+- A declined push and the answer to a later ask share ONE stream id (`file_stream_id`), as do
+  all copies one device sends us of a file, each under its own key. So a new header never
+  makes a copy on its way worthless (0.15.3): the held header keeps the keys it replaced
+  (`PendingFileStream.old_keys`, `keys_before`: same device and file, 4 at most, the middle
+  goes first), and everything that un-declines goes through `DeclinedFiles::lift`, never
+  `remove`, which hands the push's key on. The first copy to finish lands, the file id judging
+  it; the others are deleted as they arrive (`EarlyStreams.landed`). The keys go when the file
+  lands, is stopped, expired or deleted, and a stopped file's late copy asks for nothing. Bytes no key opens wait for ONE more header, never a
+  third (`EarlyStream.tried`), and the held header stays, else neither a tap nor the repair
+  can bring the file. A lifted push evicted from the shelf does not mark the answer's header
+  `lost`. On the sender, a peer's ask REPLACES our own push of that stream on the relay
+  (`relay_plan`); over a data channel it gets a second copy (`rides_relay`), so the asker's
+  `keep_ask` is what saves the transfer. Wiki `rust_file_handler` "A declined push still on
   its way".
 - The sender side needs the `FileCompleted` emit too: a new `FileHeader`/`StoredFile`
   field misses the sender's UI unless the send path emits it. `feedback_sender_file_completed`.
@@ -136,6 +160,32 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
   registers one again keeps them from the header it replaces, else "Stop waiting" ends with
   the next header and a file that never gets through is sent for ever. Only a person's ask
   (`note_asked_by_hand`) clears them.
+- A header with no bytes behind it (0.15.3, `node/push_repair.rs`): bytes that came first and
+  were evicted (`EarlyStreams`, 16 per sender; their stream ids are remembered), or a header
+  from before our own session came back, pushed or asked for, whose bytes our outage took
+  (`SessionLost` throws every open stream away, and a resume past a gap can bring the tail of a
+  stream without its first chunk, which is ignored). The node asks for both by itself, on the
+  500 ms tick: the lost ones at once, the others after 15 silent seconds counted from OUR
+  return and once a session, 8 open per holder and 24 in all, inside the rules of every re-ask
+  (on screen, `stopped`, five times). A file whose ask has no header yet is the ask table's
+  alone. A holder keeps one entry or one stream per asker and file, so an ask it still has
+  queued and ours after an outage end in one copy. A relay stream is heard by its latest
+  chunk (`hear_running`), not by its first: 256 KB can take seconds. Silence counts only while
+  our session is up, and must last until a second look: a busy node looks before it reads what
+  waits for it. Silence is judged by ORDER: every version starts its streams in the order of their
+  headers on either lane, so bytes of an EARLIER file keep a later one waiting (10 min at most)
+  and bytes of a LATER one say it was passed over. A new lane or a parallel sender that breaks
+  that order breaks this. A vaulted file's header, and every header on a server with a gossip
+  overlay, comes with no bytes ON PURPOSE (`pushed_without_bytes` mirrors the sender's choice; only a
+  PUSHED header, the answer to an ask always has its bytes, and there every photo is one):
+  a new kind of byteless header joins it, else each resume pulls whole files.
+- `RequestFile` for a push, or the answer to an earlier ask, that may still come sends NOTHING: the ask is kept
+  (`PendingFileStream.soon`), the card says "Requesting...", and it goes out after 5 silent
+  seconds, at once when the bytes are known to be gone. So Dart's sweeps may ask liberally; Dart
+  itself cannot tell a let-in push from a synced card (both send `FileHeaderReceived`). For a
+  file that is whole and readable on disk (`whole_on_disk`: length and key checked) it sends
+  nothing either and answers with `FileCompleted`, since a sweep can run before Dart heard it. The node
+  hears a data channel only through `webrtcTransferProgress`, every 512 KB or 2 s.
 - Storage Manager: caps ENFORCED via `enforce_storage_caps` on `FileCompleted`.
   `project_storage_manager`.
 - `get_missing_file_ids()` checks DISK, not just the DB: files can exist without

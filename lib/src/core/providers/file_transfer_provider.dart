@@ -616,12 +616,19 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
   /// nothing is the broken promise this feature exists to end.
   Future<void> stopWaitingForFile(String fileId) async {
     await network_api.cancelFileRequest(fileId: fileId);
+    _stopped.add(fileId);
     clearAvailability(fileId);
   }
 
+  final _stopped = <String>{};
+
+  /// Whether the person stopped waiting for this file, since when only they ask for it.
+  bool isStopped(String fileId) => _stopped.contains(fileId);
+
   /// Clear the declined flag — called by every manual-download entry point so
-  /// the real transfer's progress renders again.
+  /// the real transfer's progress renders again. A stopped file is asked for again.
   void clearDeclined(String fileId) {
+    _stopped.remove(fileId);
     final current = state[fileId];
     if (current == null || !current.declined) return;
     final updated = Map<String, FileTransferState>.from(state);
