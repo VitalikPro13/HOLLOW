@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -62,11 +64,16 @@ double _avatarSizeFor(double width) => (width * 0.26).clamp(48.0, 88.0);
 class DmProfilePanel extends ConsumerWidget {
   final String peerId;
 
-  const DmProfilePanel({super.key, required this.peerId});
+  /// The most the pane can spare. The saved width yields to it and is kept.
+  final double maxWidth;
+
+  const DmProfilePanel(
+      {super.key, required this.peerId, this.maxWidth = double.infinity});
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final width = ref.watch(memberPanelWidthProvider);
+    final saved = ref.watch(memberPanelWidthProvider);
+    final width = math.min(saved, maxWidth);
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: [
@@ -74,8 +81,13 @@ class DmProfilePanel extends ConsumerWidget {
           label: 'Resize the profile panel',
           panelOnRight: true,
           width: width,
-          onResize: (w) =>
-              ref.read(memberPanelWidthProvider.notifier).setWidth(w),
+          onResize: (w) {
+            // Asking for more than fits must not save the smaller shown width.
+            if (saved > maxWidth && w >= width) return;
+            ref
+                .read(memberPanelWidthProvider.notifier)
+                .setWidth(math.min(w, maxWidth));
+          },
           onReset: () => ref.read(memberPanelWidthProvider.notifier).reset(),
         ),
         SizedBox(width: width, child: _Panel(peerId: peerId, width: width)),

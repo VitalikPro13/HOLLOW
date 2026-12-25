@@ -398,7 +398,9 @@ void main() {
         isTrue);
     expect(desktopDm.contains('final blockedPeer = ref.watch(blockedUsersProvider).contains(peerMaster);'),
         isTrue);
-    expect(desktopDm.contains('else if (blockedPeer)\n            Expanded(\n              child: BlockedConversationNotice('),
+    expect(
+        desktopDm.contains(RegExp(
+            r'else if \(blockedPeer\)\s+Expanded\(\s+child: BlockedConversationNotice\(')),
         isTrue, reason: 'a desktop DM swaps to the notice when blocked');
     final channel = read('lib/src/ui/chat/channel_chat_pane.dart');
     expect(channel.contains('onReport: _reportFor(context, msg, links),'), isTrue);
