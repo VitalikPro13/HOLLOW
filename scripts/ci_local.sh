@@ -131,7 +131,15 @@ relay_suites() {
 relay_quick='bash relay-uws/test/release_feed/run_tests.sh && bash relay-uws/test/release_feed/build_tree_tests.sh && bash relay-uws/test/installer/run_tests.sh'
 relay_full="bash relay-uws/test/run_tests.sh && RELAY_LIVE_JOBS=2 SANITIZE=1 bash relay-uws/test/run_tests.sh && cmake -S relay-uws -B relay-uws/build -DCMAKE_BUILD_TYPE=Release >/dev/null && cmake --build relay-uws/build -j\$(nproc) >/dev/null && $relay_quick"
 
-dart_analyze() { flutter pub get >/dev/null && flutter analyze --no-fatal-warnings --no-fatal-infos; }
+# ci.yml's rule: any finding fails, except the Material/Cupertino import deprecation.
+dart_analyze() {
+    local out rc=0
+    flutter pub get >/dev/null || return 1
+    out=$(flutter analyze --no-fatal-warnings --no-fatal-infos) || rc=$?
+    ! grep ' • ' <<<"$out" |
+        grep -v -E "'package:flutter/(material|cupertino)\.dart' is deprecated and shouldn't be used\." || return 1
+    return "$rc"
+}
 # The whole tree (tests read android/, ios/, flatpak/, .github/ ...) minus the relay
 # submodules, into a folder that keeps .dart_tool and build/ so native-asset hooks
 # are not rebuilt every run.
