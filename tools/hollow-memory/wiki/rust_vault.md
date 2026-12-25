@@ -235,7 +235,7 @@ Created on `open()`:
 
 ### Disk Layout
 
-Shard files live at `{base_dir}/{sanitized_server_id}/{sanitized_shard_key}.shard`. The base_dir is typically `~/.hollow/vault/`. `sanitize_path_component()` keeps only alphanumeric, hyphen, underscore.
+Shard files live at `{base_dir}/{sanitized_server_id}/{sanitized_shard_key}.shard`. The base_dir is typically `~/.hollow/vault/`. `sanitize_path_component()` keeps only alphanumeric, hyphen, underscore. In a backup or link snapshot the pieces lie loose (`vault/<key>.shard`) and the landing files them by row, see `rust_ffi_crdt_storage` "Backup and Restore". A row without its piece (a backup made up to 0.15.2) is dropped by the integrity check at every fresh relay connect. An app up to 0.15.2 leaves a newer backup's pieces loose; `settle_loose_pieces` files or erases them at the next node start.
 
 ### Shard Operations
 

@@ -105,6 +105,18 @@ fn sanitize_path_component(s: &str) -> String {
         .collect()
 }
 
+/// The key a stored piece's file name carries, `None` for any other file.
+pub(crate) fn piece_key(file_name: &str) -> Option<&str> {
+    file_name.strip_suffix(".shard").filter(|key| is_content_id(key))
+}
+
+/// A piece on this disk, as a snapshot carries it.
+pub(crate) struct HeldPiece {
+    pub key: String,
+    pub path: PathBuf,
+    pub bytes: u64,
+}
+
 /// Where answers wait beside a held copy a pin no rebuild proved contradicts. The dot
 /// keeps it apart from every server's directory (`sanitize_path_component` drops it).
 const STAGED_DIR: &str = ".staged";
@@ -114,6 +126,20 @@ fn now_secs() -> i64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64
+}
+
+/// At node start, before anything reads the vault: an app up to 0.15.2 lands a newer
+/// backup's pieces loose and never looks at them again. Opens no store unless one is there.
+pub(crate) fn settle_loose_pieces(db_path: &str, passphrase: &str, base_dir: &Path) {
+    let waiting = std::fs::read_dir(base_dir)
+        .is_ok_and(|dir| dir.flatten().any(|e| e.file_name().to_str().and_then(piece_key).is_some()));
+    if !waiting {
+        return;
+    }
+    match ContentStore::open(db_path, passphrase, base_dir).and_then(|cs| cs.file_loose_pieces()) {
+        Ok(erased) => crate::hollow_log!("[HOLLOW-VAULT] Filed the loose pieces of an older restore; {erased} erased"),
+        Err(e) => crate::hollow_log!("[HOLLOW-VAULT] Loose pieces of an older restore stay: {e}"),
+    }
 }
 
 // ── ContentStore ─────────────────────────────────────────────
@@ -133,8 +159,12 @@ impl ContentStore {
     /// `base_dir` is the root for shard file storage (e.g., ~/.hollow/vault/).
     pub fn open(db_path: &str, passphrase: &str, base_dir: &Path) -> Result<Self, String> {
         // Harness nodes share one data dir; each keeps its own shards, as an install does.
+        // `messages.db` beside its vault is an install already.
         #[cfg(test)]
-        let base_dir: &Path = &base_dir.join(&content_id(db_path.as_bytes())[..16]);
+        let base_dir: &Path = &match base_dir.parent().map(|home| home.join("messages.db")) {
+            Some(db) if db == Path::new(db_path) => base_dir.to_path_buf(),
+            _ => base_dir.join(&content_id(db_path.as_bytes())[..16]),
+        };
         #[cfg(test)]
         let counted = crate::storage::messages::open_connections::Counted::new(db_path);
         let conn =
@@ -525,6 +555,57 @@ impl ContentStore {
             )
             .map(|v| v as u64)
             .map_err(|e| format!("Failed to query total storage: {e}"))
+    }
+
+    /// Every piece of every server that is on this disk; a row whose file is gone is none.
+    pub(crate) fn held_pieces(&self) -> Result<Vec<HeldPiece>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT shard_key, server_id FROM vault_shards ORDER BY shard_key")
+            .map_err(|e| format!("Failed to prepare query: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+            .map_err(|e| format!("Failed to query shards: {e}"))?;
+        let mut held = Vec::new();
+        for row in rows {
+            let (key, server_id) = row.map_err(|e| format!("Failed to read row: {e}"))?;
+            let path = self.shard_path(&server_id, &key);
+            match std::fs::metadata(&path) {
+                Ok(meta) if meta.is_file() && is_content_id(&key) => held.push(HeldPiece { key, path, bytes: meta.len() }),
+                _ => {}
+            }
+        }
+        Ok(held)
+    }
+
+    /// Moves the pieces a snapshot landed loose in this store's folder to the server
+    /// each one's row names, and returns how many could not go there: they are erased, for
+    /// nothing would ever read one, and never fail the rest (other members hold the file).
+    /// The rows and names may be a stranger's; only a key's own shape and a sanitized
+    /// server id reach a path.
+    pub(crate) fn file_loose_pieces(&self) -> Result<usize, String> {
+        let loose: Vec<PathBuf> = std::fs::read_dir(&self.base_dir)
+            .map_err(|e| format!("Failed to read the landed pieces: {e}"))?
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.is_file())
+            .collect();
+        let mut left = 0;
+        for path in &loose {
+            let bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(u64::MAX);
+            let record = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(piece_key)
+                .and_then(|key| self.get_shard_record(key).ok().flatten())
+                .filter(|r| r.shard_size == bytes && !sanitize_path_component(&r.server_id).is_empty());
+            let placed = record.is_some_and(|r| std::fs::rename(path, self.shard_path(&r.server_id, &r.shard_key)).is_ok());
+            if !placed {
+                let _ = std::fs::remove_file(path);
+                left += 1;
+            }
+        }
+        Ok(left)
     }
 
     /// Check if a shard exists in the DB.

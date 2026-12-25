@@ -960,6 +960,9 @@ async fn run_event_loop(
         ];
         let data_root = crate::identity::data_dir().ok();
         if let Some(root) = &data_root {
+            // Here, not in the background: the check at connect drops the row of a piece
+            // that is not in place yet.
+            crate::vault::content_store::settle_loose_pieces(&db_path, &db_passphrase, &root.join("vault"));
             sweep_targets.push(root.join("audio_cache"));
             sweep_targets.push(root.join("custom_background.img"));
         }

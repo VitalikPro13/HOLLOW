@@ -31,6 +31,19 @@ final storageBreakdownProvider =
 void warmStorageBreakdown(ProviderContainer container) =>
     container.read(storageBreakdownProvider.future).ignore();
 
+/// What one backup file and one device link hold of the files this device keeps
+/// for its servers. Rust leaves them out past these (`BACKUP_VAULT_LIMIT`,
+/// `LINK_VAULT_LIMIT`), so the dialogs say it before the person goes ahead.
+const int kBackupVaultLimitMb = 512;
+const int kLinkVaultLimitMb = 256;
+
+/// The size of those files when it is past [limitMb] and they stay out; null
+/// when they fit, and while the size is unknown, when Rust decides alone.
+int? keptFilesPast(storage_api.StorageBreakdown? usage, int limitMb) {
+  final held = usage?.vaultShardBytes.toInt() ?? 0;
+  return held > limitMb * 1024 * 1024 ? held : null;
+}
+
 /// Progress of the one-time sweep that encrypts files left in the clear by an
 /// older version.
 ///

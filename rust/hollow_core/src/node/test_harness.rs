@@ -100279,3 +100279,199 @@ async fn e16mg3_a_node_held_file_is_neither_waited_for_nor_repaired() {
     }
     drop((o, b, relay, global_tmp));
 }
+
+// e16-vaultsnap
+
+/// A device restored from a backup made up to 0.15.2 holds the rows of its vault pieces
+/// and not the pieces. Its next connect drops those rows, so it takes the pieces again
+/// instead of refusing them as already held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn vault_rows_without_pieces_are_healed_at_connect() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, mut a, m, server_id) = vault_trio(&relay, 150, 151, 152).await;
+
+    let piece = b"a piece the old backup left behind".to_vec();
+    let cid = crate::vault::content_store::content_id(&piece);
+    let key = crate::vault::content_store::shard_key(&cid, 0);
+    {
+        let vault = vault_store_of(&a);
+        vault
+            .store_shard(&server_id, &cid, 0, 0, 0, piece.len() as u64, crate::vault::content_store::StorageTier::Standard, &piece)
+            .unwrap();
+        let held = vault.held_pieces().unwrap();
+        std::fs::remove_file(&held.iter().find(|p| p.key == key).expect("SETUP the piece is held").path).unwrap();
+        assert!(vault.has_shard(&key).unwrap(), "SETUP the row claims the piece");
+    }
+    relay.set_online(&a.device_id, false);
+    assert!(wait_until(10, async || !m.sees_peer(&a.device_id).await).await, "SETUP M never saw A go");
+    relay.set_online(&a.device_id, true);
+    assert!(wait_until(10, async || m.sees_peer(&a.device_id).await).await, "SETUP A is back");
+    assert!(
+        wait_until(10, async || !vault_store_of(&a).has_shard(&key).unwrap()).await,
+        "A still claims a piece it does not have",
+    );
+
+    m.cmd_tx
+        .send(NodeCommand::StoreShardOnPeer {
+            server_id: server_id.clone(),
+            content_id: cid.clone(),
+            shard_index: 0,
+            shard_key: key.clone(),
+            k: 0,
+            m: 0,
+            total_data_size: piece.len() as u64,
+            storage_tier: "standard".into(),
+            data: piece.clone(),
+            target_peer: a.master_id.clone(),
+        })
+        .await
+        .unwrap();
+    let stored = wait_event(&mut a, std::time::Duration::from_secs(20), |ev| {
+        matches!(ev, NetworkEvent::ShardStored { content_id, .. } if *content_id == cid)
+    })
+    .await;
+    assert!(stored, "A refused the piece it lacks");
+    assert_eq!(vault_store_of(&a).read_shard(&server_id, &key).unwrap(), piece);
+    drop((o, a, m, relay, global_tmp));
+}
+
+/// `n` types the code `p` shows and `p` is asked to add it.
+async fn ask_to_link(p: &mut TestNode, n: &TestNode, rendezvous: &str, secret: &str) {
+    p.cmd_tx
+        .send(NodeCommand::ClaimLinkCode { rendezvous: rendezvous.into(), secret: secret.into() })
+        .await
+        .unwrap();
+    assert!(
+        wait_event(p, std::time::Duration::from_secs(10), |ev| matches!(ev, NetworkEvent::LinkCodeClaimed { .. })).await,
+        "SETUP the relay confirms the claim",
+    );
+    n.cmd_tx
+        .send(NodeCommand::ResolveLinkCode { code: format!("{rendezvous}{secret}"), kind: "phone".into() })
+        .await
+        .unwrap();
+    assert!(
+        wait_event(p, std::time::Duration::from_secs(15), |ev| matches!(ev, NetworkEvent::SiblingLinkAvailable { .. })).await,
+        "SETUP the presenter is asked",
+    );
+}
+
+/// A link made with the files kept for servers: the pieces cross the relay and the
+/// joiner's own import puts each where it serves it from.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a_link_with_the_vault_lands_its_pieces_on_the_joiner() {
+    let _g = test_guard();
+    let root = crate::test_tmp::tempdir().expect("data root");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", root.path()); }
+    crate::identity::encryption::clear_session_key();
+    let relay = MockRelay::new();
+    let mut p = spawn_presenter_in_data_root(&relay, &root, 161, 162).await;
+    let mut n = spawn_node_on(&relay, 163, 163).await;
+    let piece = b"a piece kept for a server".to_vec();
+    let cid = crate::vault::content_store::content_id(&piece);
+    let key = vault_store_of(&p)
+        .store_shard("srv", &cid, 0, 0, 0, piece.len() as u64, crate::vault::content_store::StorageTier::Standard, &piece)
+        .unwrap();
+
+    ask_to_link(&mut p, &n, "ABCDEF", "GHJK").await;
+    p.cmd_tx
+        .send(NodeCommand::AcceptLinkPush { target_peer: n.device_id.clone(), include_vault: true, include_files: false })
+        .await
+        .unwrap();
+    assert!(
+        wait_event(&mut n, std::time::Duration::from_secs(60), |ev| matches!(ev, NetworkEvent::LinkComplete { .. })).await,
+        "the joiner stashes the snapshot",
+    );
+    let passphrase = p.passphrase.clone();
+    drop((p, n));
+
+    // The joiner's next launch, in a data folder of its own.
+    let joiner = crate::test_tmp::tempdir().expect("joiner root");
+    for stash in ["pending_link.hollow", "pending_link.code", "pending_link.device"] {
+        std::fs::rename(root.path().join(stash), joiner.path().join(stash)).unwrap();
+    }
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", joiner.path()); }
+    crate::identity::encryption::clear_session_key();
+    crate::api::storage::import_pending_link().expect("the link lands");
+    let landed = crate::vault::content_store::ContentStore::open(
+        joiner.path().join("messages.db").to_str().unwrap(), &passphrase, &joiner.path().join("vault"),
+    )
+    .unwrap();
+    assert_eq!(landed.read_shard("srv", &key), Ok(piece));
+}
+
+/// An upload that ends short can never be acknowledged: the presenter says so at once
+/// instead of showing "Sending your data" until its timer runs out. One of a link that
+/// is over already fails nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a_link_whose_upload_dies_says_so() {
+    use super::ws_stream_transfer::{end_relay_streams_to, pause_relay_streams, relay_streams_running};
+    let _g = test_guard();
+    let root = crate::test_tmp::tempdir().expect("data root");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", root.path()); }
+    crate::identity::encryption::clear_session_key();
+    let relay = MockRelay::new();
+    let mut p = spawn_presenter_in_data_root(&relay, &root, 161, 162).await;
+    let n = spawn_node_on(&relay, 163, 163).await;
+    pause_relay_streams(&p.device_id, true);
+    let accept = NodeCommand::AcceptLinkPush { target_peer: n.device_id.clone(), include_vault: false, include_files: false };
+
+    ask_to_link(&mut p, &n, "ABCDEF", "GHJK").await;
+    p.cmd_tx.send(accept).await.unwrap();
+    assert!(wait_until(30, async || relay_streams_running(&p.device_id) == 1).await, "SETUP the upload runs");
+    assert_eq!(end_relay_streams_to(&p.device_id, &n.device_id), 1);
+    assert!(
+        wait_event(&mut p, std::time::Duration::from_secs(10), |ev| matches!(ev, NetworkEvent::LinkFailed { .. })).await,
+        "the presenter goes on waiting for an ack that cannot come",
+    );
+
+    // The person gave this one up and shows another code.
+    ask_to_link(&mut p, &n, "MNPQRS", "GHJK").await;
+    let accept = NodeCommand::AcceptLinkPush { target_peer: n.device_id.clone(), include_vault: false, include_files: false };
+    p.cmd_tx.send(accept).await.unwrap();
+    assert!(wait_until(30, async || relay_streams_running(&p.device_id) == 1).await, "SETUP the second upload runs");
+    p.cmd_tx.send(NodeCommand::ClaimLinkCode { rendezvous: "TUVWXY".into(), secret: "GHJK".into() }).await.unwrap();
+    assert!(
+        wait_event(&mut p, std::time::Duration::from_secs(10), |ev| matches!(ev, NetworkEvent::LinkCodeClaimed { .. })).await,
+        "SETUP the next code is up",
+    );
+    assert_eq!(end_relay_streams_to(&p.device_id, &n.device_id), 1);
+    let failed = wait_event(&mut p, std::time::Duration::from_secs(2), |ev| matches!(ev, NetworkEvent::LinkFailed { .. })).await; // ABSENCE
+    pause_relay_streams(&p.device_id, false);
+    assert!(!failed, "the upload of a link that is over failed the next one");
+    drop((p, n, relay));
+}
+
+/// An app up to 0.15.2 landed a newer backup's pieces loose. The node's next start files
+/// the one a row still names and erases the rest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn loose_vault_pieces_are_settled_at_node_start() {
+    let _g = test_guard();
+    let root = crate::test_tmp::tempdir().expect("data root");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", root.path()); }
+    crate::identity::encryption::clear_session_key();
+    let vault_dir = root.path().join("vault");
+    let cid = crate::vault::content_store::content_id(b"named");
+    let key = {
+        let db = root.path().join("messages.db");
+        let vault = crate::vault::content_store::ContentStore::open(db.to_str().unwrap(), &passphrase_for(&tag_kp(161)), &vault_dir).unwrap();
+        vault.store_shard("srv", &cid, 0, 0, 0, 5, crate::vault::content_store::StorageTier::Standard, b"named").unwrap()
+    };
+    let (home, loose) = (vault_dir.join("srv").join(format!("{key}.shard")), vault_dir.join(format!("{key}.shard")));
+    std::fs::rename(&home, &loose).unwrap();
+    let stray = vault_dir.join(format!("{}.shard", "ab".repeat(32)));
+    std::fs::write(&stray, b"no row").unwrap();
+
+    let relay = MockRelay::new();
+    let p = spawn_presenter_in_data_root(&relay, &root, 161, 162).await;
+    assert!(wait_until(10, async || home.exists() && !stray.exists()).await, "the loose pieces are as they were");
+    assert!(!loose.exists());
+    assert_eq!(std::fs::read(&home).unwrap(), b"named");
+    drop((p, relay));
+}

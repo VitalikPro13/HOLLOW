@@ -454,7 +454,7 @@ Signature: `fn has_identity() -> Result<bool, String>`. Checks if `~/.hollow/ide
 
 ### storage.rs:export_backup()
 Signature: `fn export_backup(output_path: String, include_vault: bool, include_files: bool, passphrase: String) -> Result<u64, String>`. Creates an encrypted `.hollow` backup file. Process:
-1. Builds a ZIP archive in memory containing `identity.key` and `messages.db` (always included), plus optionally `vault/*` shard files and `files/*` downloaded files
+1. Builds a ZIP archive in memory containing `identity.key` and `messages.db` (always included), plus optionally the vault pieces of every server and `files/*` downloaded files. Pieces are written LOOSE as `vault/<shard key>.shard`, though they live in `vault/<server>/` on disk: `snapshot_landing` up to 0.15.2 refuses the whole backup for a deeper path (and 0.14.0 to 0.15.2 exported no piece at all). Everything is in memory, so past 512 MB of pieces in a backup and 256 MB in a device link (or when their rows cannot be read) the export goes ahead WITHOUT them (`vault_rides`), and the dialogs say so before the button is pressed (`keptFilesPast`, Dart holds the same bounds, guard `test/widget/kept_files_past_limit_test.dart`)
 2. Derives a 256-bit encryption key from the user passphrase via Argon2id (memory=64MB, iterations=3, parallelism=1, 16-byte random salt)
 3. Encrypts the ZIP with AES-256-GCM (12-byte random nonce)
 4. Writes output format: `[6-byte "HOLLOW" magic][16-byte salt][12-byte nonce][ciphertext...]`
@@ -467,7 +467,7 @@ Signature: `fn import_backup(backup_path: String, passphrase: String) -> Result<
 3. Extracts salt and nonce, derives key via same Argon2id parameters
 4. Decrypts ciphertext with AES-256-GCM. Wrong passphrase returns `"Wrong passphrase or corrupted backup"`
 5. Validates the ZIP contains `identity.key` (required)
-6. Extracts all files to `~/.hollow/`, creating subdirectories as needed (vault/, files/)
+6. Stages all files, moves each loose vault piece under the server its row in the staged database names (`ContentStore::file_loose_pieces`; one without a row, of another size, or that would not move is erased and logged, never a reason to refuse the restore; without a `messages.db` they all go), then moves the set into `~/.hollow/`
 
 ## Complete Function Classification
 

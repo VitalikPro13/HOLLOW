@@ -2755,6 +2755,7 @@ pub fn resolve_link_code(code: String, kind: String) -> Result<(), String> {
 /// target device. Build scope is chosen here (files/vault).
 #[frb]
 pub fn accept_link_push(target_peer: String, include_vault: bool, include_files: bool) -> Result<(), String> {
+    let include_vault = include_vault && super::storage::link_takes_vault();
     send_node_command(node::NodeCommand::AcceptLinkPush { target_peer, include_vault, include_files })
 }
 
