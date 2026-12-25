@@ -194,6 +194,33 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   await of a bring-up, and build legs only through `_createPeerConnection`, whose null means the room was
   left or the peer went while the connection was made. Until Dec 2026 a room left at the microphone prompt
   kept that microphone open with no room on screen until the app quit. `test/vc_build_race_test.dart`.
+- **One way to change rooms** (#109): a click, a move by someone else and the AFK move all go through
+  `VoiceChannelNotifier._oneSwitch` -> `_changeRoom`, one after another. Never call the join FFI beside it:
+  two changes at once seat one device twice. `_seatWish` lets the person's newest click or leave win. The mic
+  and the deafen are CARRIED (`CarriedMic`), set on the service BEFORE `startAudio` and then announced; before
+  this every switch, a click too, arrived unmuted. `micAfterSwitch`/`micOnLanding` (`voice_seat.dart`) are the
+  whole rule: never more open than before, muted when someone else moves a person out of the AFK room or while
+  they are away. Whoever leaves for another room unasked sets `movingTo`, so the open page follows.
+- **A change of room is ONE voice session** (#109): `VoiceChannelState.changingRoom` is true from the leave
+  until the new seat landed, `_holdSession`/`_endSession` are the only pair on `RealtimeSessionFlag` and
+  `CallAudioHold`, and the phone's OS call is kept and renamed (`os_calls`). An `end` + `begin` in between
+  silences a backgrounded Android phone for good: its microphone service cannot start from there. Ask
+  `inVoiceSession`, not `isInVoiceChannel`, for anything that must not stop and start in a move (hotkeys, App
+  Lock, tray, a DM call picked up on the way). A press of Mute or Deafen on the way goes to the carried mic
+  (`_pressMic`). A change that ends in no room ends the session (`_endIfNowhere`), at the latest 20 s after a
+  join the node never confirmed (`landingWait`). `onLocalLeft` during a change is the OLD room's end unless
+  `onLocalJoined` already began (`_landing`). A phone keeps its loudspeaker or earpiece (`isSpeakerOn`) through the
+  change and through the AFK room; only a landing that BEGINS a session is loud, or a move by someone else would
+  shout into the person's ear. `test/os_call_room_change_test.dart`,
+  `test/vc_room_change_gaps_test.dart`.
+- **The AFK room has no `VoiceChannelService`** (`VoiceChannelState.isSilent`): no mic, no legs, every media
+  signal dropped in `handleSignal`. Show the mic through `showsMuted`/`showsDeafened`, never `isMuted`, which
+  there holds what the person had. A new media entry point asks `isSilent` first; the recorder does too, since
+  it opens the microphone itself. A room NAMED AFK while people talk warns for 10 s (`fallsSilent`) before it goes
+  silent; one that stops being AFK reopens muted (`_wakeRoom`). `test/vc_silent_room_test.dart`.
+- Away is judged only from the computer's own idle time (`SystemIdle`: Windows `GetLastInputInfo`, macOS
+  `CGEventSource`, X11 XScreenSaver) together with speech, camera, share and watching (`AfkClock`). No source =
+  nobody is ever away: phones, and Wayland, where Hollow runs through XWayland and X11 hears only X11 windows.
 - Which key seals a room is asked of the node BY SERVER ID, only in `VoiceChannelNotifier._keyRoom`, and an
   unknown room takes no server-wide key (HOL-SEC-316, R-ME-23). `channelListProvider`,
   `selectedServerProvider` and `visibleChannelsProvider` describe the SCREEN: never let them pick a key, a
@@ -771,7 +798,7 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   Dart's `CallAudioHold` keys, which carry the gaps tracks leave (a media restart drops every
   track until the peer's new offer; a call answered inside a room has none between the room's
   leave and the offer). `dm-call` is held from `startCall`/`acceptCall` (before the room's
-  leave) to `_cleanup()`; `voice-channel` sits on every `RealtimeSessionFlag` edge of a room;
+  leave) to `_cleanup()`; `voice-channel` sits on both `RealtimeSessionFlag` edges of a voice session;
   every hold asks for the fork's FGS again. Call mode follows REAL audio only: a mic track or an
   audio connection activates it (`CallAudioHolders.activates`), and 4 s after the last one goes it
   ends even while an app key still holds the service (`endCallModeOnly`), so a ringing call stays

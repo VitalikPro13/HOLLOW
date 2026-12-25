@@ -5,6 +5,8 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/age_gate.dart';
 import 'package:hollow/src/core/friendly_error.dart';
+import 'package:hollow/src/core/providers/afk_room_provider.dart';
+import 'package:hollow/src/core/providers/seat_notice_provider.dart';
 import 'package:hollow/src/core/providers/sibling_call_provider.dart';
 import 'package:hollow/src/core/providers/clock_skew_provider.dart';
 import 'package:hollow/src/core/providers/avatar_provider.dart';
@@ -269,6 +271,8 @@ class EventStreamNotifier extends Notifier<bool> {
       _syncTimeouts.clear();
     });
     ref.listen(hiddenChannelsEffectsProvider, (_, _) {});
+    ref.listen(afkWatchProvider, (_, _) {});
+    ref.listen(seatNoticeProvider, (_, _) {});
     return false; // streaming?
   }
 
@@ -427,6 +431,7 @@ class EventStreamNotifier extends Notifier<bool> {
     ref.invalidate(serverEmotesProvider(serverId));
     ref.invalidate(serverStickersProvider(serverId));
     ref.invalidate(serverIsNsfwProvider(serverId));
+    ref.invalidate(serverAfkVoiceProvider(serverId));
     ref.invalidate(myPermissionsProvider(serverId));
     ref.invalidate(myRoleProvider(serverId));
     ref.invalidate(myMuteStatusProvider(serverId));
@@ -941,6 +946,7 @@ class EventStreamNotifier extends Notifier<bool> {
       case NetworkEvent_SyncCompleted(:final serverId, :final opsApplied):
         debugPrint('[HOLLOW] Sync completed: $serverId ($opsApplied ops)');
         _rekeyVoiceRoom(serverId);
+        ref.invalidate(serverAfkVoiceProvider(serverId));
         ref.read(serverListProvider.notifier).onServerUpdated(serverId);
         ref.read(serverAvatarProvider.notifier).loadAvatar(serverId);
         ref.read(serverAvatarAnimProvider.notifier).loadAnim(serverId);
@@ -1691,8 +1697,11 @@ class EventStreamNotifier extends Notifier<bool> {
         if (isSelf) {
           // Joining never moves the view (#110): a person in a text channel
           // stays there, and the surface that wants the stage opens it.
-          if (!isConferenceJoin) {
-            vcNotifier.preVcChannelId = ref.read(selectedChannelProvider);
+          // Moved here with the room on screen, the page before the first room stands.
+          final selected = ref.read(selectedChannelProvider);
+          if (!isConferenceJoin &&
+              !(vcNotifier.movingTo == channelId && selected == channelId)) {
+            vcNotifier.preVcChannelId = selected;
           }
           vcNotifier.onLocalJoined(serverId, channelId);
         } else {
@@ -1712,6 +1721,12 @@ class EventStreamNotifier extends Notifier<bool> {
         if (isSelf) {
           // Restore the channel selected before joining, falling back to the first text
           // channel. Conference leaves never touched channel selection.
+          final next = vcNotifier.movingTo;
+          if (next != null && ref.read(selectedChannelProvider) == channelId) {
+            ref.read(selectedChannelProvider.notifier).state = next;
+            vcNotifier.onLocalLeft();
+            break;
+          }
           if (!serverId.startsWith('conf:') &&
               ref.read(selectedChannelProvider) == channelId) {
             final cached = vcNotifier.preVcChannelId;
@@ -1734,6 +1749,14 @@ class EventStreamNotifier extends Notifier<bool> {
                 vcState.currentChannelId == channelId,
           );
         }
+
+      case NetworkEvent_VoiceMoveAsked(
+            :final serverId, :final from, :final to, :final by):
+        ref
+            .read(seatNoticeProvider.notifier)
+            .onMoveAsked(serverId: serverId, from: from, to: to, by: by)
+            .catchError((Object e) =>
+                debugPrint('[HOLLOW-VC] the move failed: $e'));
 
       case NetworkEvent_VoiceChannelSignal(
             :final serverId, :final channelId, :final peerId,

@@ -447,6 +447,9 @@ pub enum NetworkEvent {
     /// ROUTABLE DEVICE id, and id-form guessing caused the self-ghost dial bug.
     VoiceChannelJoined { server_id: String, channel_id: String, peer_id: String, is_self: bool },
     VoiceChannelLeft { server_id: String, channel_id: String, peer_id: String, is_self: bool },
+    /// `by` (a master) moves this device from the room it sits in to `to` (#109). The node
+    /// judged it: the app makes the one switch, unasked, and says who did it.
+    VoiceMoveAsked { server_id: String, from: String, to: String, by: String },
     VoiceChannelSignal { server_id: String, channel_id: String, peer_id: String, signal_type: String, payload: String },
     // -- Media forwarder events (media forwarding step 3) --
     /// Client-bound `fwd_*` signal from a media forwarder. Dart must gate on "from the
@@ -1328,6 +1331,7 @@ fn to_ffi_event(event: node::NetworkEvent) -> NetworkEvent {
         node::NetworkEvent::VoiceChannelLeft { server_id, channel_id, peer_id, is_self } => {
             NetworkEvent::VoiceChannelLeft { server_id, channel_id, peer_id, is_self }
         }
+        node::NetworkEvent::VoiceMoveAsked { server_id, from, to, by } => NetworkEvent::VoiceMoveAsked { server_id, from, to, by },
         node::NetworkEvent::VoiceChannelSignal { server_id, channel_id, peer_id, signal_type, payload } => {
             NetworkEvent::VoiceChannelSignal { server_id, channel_id, peer_id, signal_type, payload }
         }
@@ -4296,6 +4300,19 @@ pub fn voice_channel_leave(
     }))
     .map_err(|e| format!("Failed to send command: {e}"))?;
     Ok(())
+}
+
+/// Ask `device`, seated in `from`, to go to the voice room `to` (#109). Nothing answers: the
+/// move shows as that device's ordinary leave and join, or not at all.
+#[frb]
+pub fn voice_move_member(server_id: String, from: String, to: String, device: String) -> Result<(), String> {
+    send_node_command(node::NodeCommand::VoiceMoveMember { server_id, from, to, device })
+}
+
+/// The person went back on a move by `mover`: its moves are refused here for 10 minutes.
+#[frb]
+pub fn voice_refuse_mover(mover: String) -> Result<(), String> {
+    send_node_command(node::NodeCommand::VoiceRefuseMover { mover })
 }
 
 /// Send a voice channel signaling message (SDP/ICE) to a specific peer (Phase 5C).

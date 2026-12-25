@@ -1326,9 +1326,16 @@ const int _channelGroupSummaryId = 0x40000002;
 // never replace a real message card.
 const int _testNotifId = 0x40000003;
 
+// The hidden banner of a voice move, beside the one for messages (id 0).
+const int _hiddenMoveId = 0x40000004;
+
 /// The banner App Lock allows (C-35), posted in place of every content banner
 /// while it is on: one card for everything, no name, no text, no avatar.
 Future<void> showHiddenNotification() => _showGenericNotification();
+
+/// The same banner for a move to another voice room (#109).
+Future<void> showHiddenMoveNotification() =>
+    _showGenericNotification(id: _hiddenMoveId, body: kHiddenMoveBody);
 
 /// App Lock is on (a PIN or password guards the identity), so no banner names
 /// a sender or quotes a message, and no preview text is kept on disk. Asked of
@@ -1341,14 +1348,15 @@ Future<bool> _bannersHidden() async {
   }
 }
 
-Future<void> _showGenericNotification() async {
+Future<void> _showGenericNotification(
+    {int id = 0, String body = kHiddenNotificationBody}) async {
   if (!await _identityPresent()) return;
   final plugin = FlutterLocalNotificationsPlugin();
   await _initNotificationPlugin(plugin);
   await plugin.show(
-    0,
+    id,
     kHiddenNotificationTitle,
-    kHiddenNotificationBody,
+    body,
     const NotificationDetails(
       android: AndroidNotificationDetails(
         'hollow_messages',

@@ -1843,6 +1843,51 @@ void main() {
       expect(r.native.lastOf('update')['title'], kHiddenNotificationTitle);
     });
 
+    test('a change of room is the same call under the new room\'s name (#109)',
+        () async {
+      final r = await _rig(
+          pictures: (sid) async => sid == 's1' ? _denPicture : null);
+      r.voice.set(_room());
+      await r.settle();
+      final uuid = r.native.lastOf('begin')['uuid'];
+      r.native.clear();
+      r.voice.set(const VoiceChannelState(changingRoom: true, isMuted: true));
+      await r.settle();
+      expect(r.native.methods, ['setMuted'], reason: 'the way there');
+      r.voice.set(_room(server: 's2', channel: 'ch9', name: 'Stage'));
+      await r.settle();
+      expect(r.native.methods, isNot(contains('end')));
+      expect(r.native.methods, isNot(contains('begin')));
+      final update = r.native.lastOf('update');
+      expect((update['uuid'], update['title']), (uuid, 'Stage · Hall'));
+      expect(update, isNot(contains('avatar')),
+          reason: 'Den\'s picture beside Hall\'s room');
+      r.voice.set(const VoiceChannelState());
+      await r.settle();
+      expect(r.native.lastOf('end')['uuid'], uuid);
+    });
+
+    test('a name hidden once stays hidden in the next room', () async {
+      final r = await _rig(ageHidden: {'s1'});
+      r.voice.set(_room());
+      await r.settle();
+      r.native.clear();
+      r.voice.set(_room(server: 's2', channel: 'ch9', name: 'Stage'));
+      await r.settle();
+      expect(r.native.lastOf('update')['title'], kHiddenNotificationTitle);
+      expect(faced(r.native), isEmpty);
+    });
+
+    test('the way to a room begins no call, and keeps none of a DM', () async {
+      final r = await _rig(call: _placed('c1'));
+      expect(r.native.methods, contains('begin'), reason: 'control');
+      r.native.clear();
+      r.call.set(const CallState());
+      r.voice.set(const VoiceChannelState(changingRoom: true));
+      await r.settle();
+      expect(r.native.methods, ['end']);
+    });
+
     test('a room switch never paints the old server\'s picture', () async {
       final den = Completer<OsCallAvatar?>();
       final r = await _rig(
@@ -1853,27 +1898,27 @@ void main() {
       await r.settle();
       den.complete(_denPicture);
       await r.settle();
-      expect(r.native.lastOf('begin')['title'], 'Stage · Hall');
+      expect(r.native.lastOf('update')['title'], 'Stage · Hall');
       expect(faced(r.native), isEmpty,
           reason: 'Den\'s picture beside Hall\'s room');
     });
 
-    test('another channel of the same server gets the picture of its own '
-        'begin only', () async {
-      final first = Completer<OsCallAvatar?>();
-      var loads = 0;
-      final r = await _rig(pictures: (_) {
-        loads++;
-        return loads == 1 ? first.future : Future.value(_denPicture);
-      });
+    test('another channel of the same server keeps the picture, a late one '
+        'beside the new name', () async {
+      final late = Completer<OsCallAvatar?>();
+      final r = await _rig(pictures: (_) => late.future);
       r.voice.set(_room());
       await r.settle();
       r.voice.set(_room(channel: 'ch2', name: 'Stage'));
       await r.settle();
-      first.complete(_denPicture);
+      late.complete(_denPicture);
       await r.settle();
-      final second = r.native.lastOf('begin')['uuid'];
-      expect([for (final c in faced(r.native)) c.$2['uuid']], [second]);
+      expect({for (final c in faced(r.native)) c.$2['title']}, {'Stage · Den'});
+      r.voice.set(_room(channel: 'ch3', name: 'Attic'));
+      await r.settle();
+      final update = r.native.lastOf('update');
+      expect(update['title'], 'Attic · Den');
+      expect(update, containsPair('avatar', _denPicture.rgba));
     });
 
     test('a room left while its picture loads never gets it', () async {

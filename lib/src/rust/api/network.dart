@@ -1053,6 +1053,24 @@ Future<void> voiceChannelLeave({
   channelId: channelId,
 );
 
+/// Ask `device`, seated in `from`, to go to the voice room `to` (#109). Nothing answers: the
+/// move shows as that device's ordinary leave and join, or not at all.
+Future<void> voiceMoveMember({
+  required String serverId,
+  required String from,
+  required String to,
+  required String device,
+}) => RustLib.instance.api.crateApiNetworkVoiceMoveMember(
+  serverId: serverId,
+  from: from,
+  to: to,
+  device: device,
+);
+
+/// The person went back on a move by `mover`: its moves are refused here for 10 minutes.
+Future<void> voiceRefuseMover({required String mover}) =>
+    RustLib.instance.api.crateApiNetworkVoiceRefuseMover(mover: mover);
+
 /// Send a voice channel signaling message (SDP/ICE) to a specific peer (Phase 5C).
 Future<void> voiceChannelSendSignal({
   required String serverId,
@@ -2269,6 +2287,15 @@ sealed class NetworkEvent with _$NetworkEvent {
     required String peerId,
     required bool isSelf,
   }) = NetworkEvent_VoiceChannelLeft;
+
+  /// `by` (a master) moves this device from the room it sits in to `to` (#109). The node
+  /// judged it: the app makes the one switch, unasked, and says who did it.
+  const factory NetworkEvent.voiceMoveAsked({
+    required String serverId,
+    required String from,
+    required String to,
+    required String by,
+  }) = NetworkEvent_VoiceMoveAsked;
   const factory NetworkEvent.voiceChannelSignal({
     required String serverId,
     required String channelId,

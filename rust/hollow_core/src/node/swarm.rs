@@ -2624,6 +2624,15 @@ async fn run_event_loop(
                         ).await { continue; }
                     }
 
+                    NodeCommand::SetServerAfkVoice { server_id, channel_id, minutes } => {
+                        if sync_handler::handle_set_server_afk_voice(
+                            &mut server_states, &mut mls, &event_tx, &ws_cmd_tx,
+                            &ws_room_peers, &mut gossip_overlays, &local_peer_str,
+                            server_id, channel_id, minutes,
+                            &crypto_store, &crdt_store,
+                        ).await { continue; }
+                    }
+
                     NodeCommand::SetChannelVoiceChat { server_id, channel_id, mode } => {
                         if sync_handler::handle_set_channel_voice_chat(
                             &mut server_states, &mut mls, &event_tx, &ws_cmd_tx,
@@ -3388,6 +3397,16 @@ async fn run_event_loop(
 
                     // -- Voice channel commands --
                     NodeCommand::VoiceChannelJoin { server_id, channel_id } => {
+                        for (room, cid) in super::voice_move::other_seats(&voice_channel_participants, &local_peer_str, &device_peer_id, &server_id, &channel_id) {
+                            let step: BoxedStep<'_> = Box::pin(voice_handler::handle_voice_channel_leave(
+                                room, cid,
+                                &mut mls, &ws_cmd_tx, &ws_room_peers,
+                                &server_states, &bundle_keypair, &crypto_store,
+                                &mut voice_channel_participants, &mut voice_channel_gossip_mode,
+                                &gossip_overlays, &local_peer_str, &device_peer_id, &event_tx,
+                            ));
+                            step.await;
+                        }
                         // Who sits there is settled before the room hears of us: their first
                         // offers follow our join, and one from a device not seated yet is lost.
                         let step: BoxedStep<'_> = super::voice_seats::sweep_step(super::voice_seats::Seats {
@@ -3407,6 +3426,15 @@ async fn run_event_loop(
                         seat_book.on_announced(
                             &voice_channel_participants, &server_states, &ws_room_peers, &server_id, &channel_id, &device_peer_id,
                         );
+                        seat_book.moves.on_seated(super::frame_auth::now_ms());
+                    }
+
+                    NodeCommand::VoiceMoveMember { server_id, from, to, device } => {
+                        super::voice_move::send(&ws_cmd_tx, &server_states, &voice_channel_participants, &local_peer_str, server_id, from, to, &device);
+                    }
+
+                    NodeCommand::VoiceRefuseMover { mover } => {
+                        seat_book.moves.refuse(&mover, std::time::Instant::now());
                     }
 
                     NodeCommand::VoiceChannelLeave { server_id, channel_id } => {
@@ -9134,6 +9162,9 @@ async fn apply_remote_crdt_op_inner(
                     }).await;
                 }
                 CrdtPayload::PinnedPostAuthor { .. } => {
+                    let _ = event_tx.send(NetworkEvent::ServerUpdated { server_id: server_id.clone() }).await;
+                }
+                CrdtPayload::VoiceAfkChanged { .. } => {
                     let _ = event_tx.send(NetworkEvent::ServerUpdated { server_id: server_id.clone() }).await;
                 }
                 CrdtPayload::ChannelNsfwChanged { .. } => {
@@ -16817,6 +16848,16 @@ async fn handle_incoming_request_inner(
                 &voice_channel_participants, voice_channel_gossip_mode,
                 &gossip_overlays, device_peer_id, &event_tx,
             ).await;
+        }
+
+        HavenMessage::VoiceMove { server_id, from, to } => {
+            super::voice_move::hear(
+                &mut seat_book.moves,
+                super::voice_move::Here { server_states, participants: voice_channel_participants, call_book, local_master: local_peer_str, device_peer_id },
+                super::voice_move::Ask { server_id: &server_id, from: &from, to: &to, sender: peer_str, sealed_ms: frame_ts_ms, now_ms: super::frame_auth::now_ms() },
+                event_tx, db_path, db_passphrase,
+            )
+            .await;
         }
 
         HavenMessage::VoiceChannelAudioState { server_id, channel_id, muted, deafened } => {

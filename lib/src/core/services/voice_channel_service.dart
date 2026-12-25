@@ -351,6 +351,7 @@ class VoiceChannelService {
   /// arrives with a brand new receiver at full volume. Held here so
   /// [_restorePeerAudioState] can put them back.
   bool _isDeafened = false;
+  bool get isDeafened => _isDeafened;
   final Map<String, double> _peerVolumes = {};
 
   /// Whether received voices play from the Windows share redirect.

@@ -17,6 +17,17 @@ class RoomPlugin {
   /// Every shared key set, in order, by its first byte.
   final keys = <int>[];
 
+  /// The capture-muted flag as last told, and every track switched on or off, by id.
+  bool? captureMuted;
+  final enabled = <String, bool>{};
+
+  /// Every audio route asked for: true is the loudspeaker, false the earpiece.
+  final routes = <bool>[];
+
+  /// Whether an open microphone sends: a track is on until it is switched off.
+  bool get micLive => _open.entries
+      .any((e) => e.value == 'mic' && (enabled['t${e.key}'] ?? true));
+
   List<String> get open => _open.values.toList();
 
   void reset() {
@@ -25,6 +36,9 @@ class RoomPlugin {
     seen.clear();
     held.clear();
     keys.clear();
+    enabled.clear();
+    routes.clear();
+    captureMuted = null;
   }
 
   /// The next [step] waits for the returned gate, later ones pass; "x 2" is
@@ -54,6 +68,14 @@ class RoomPlugin {
       await gate.future;
     }
     switch (c.method) {
+      case 'setCaptureMuted':
+        captureMuted = a['muted'] as bool?;
+      case 'mediaStreamTrackSetEnable':
+        enabled['${a['trackId']}'] = a['enabled'] as bool;
+      case 'enableSpeakerphone':
+        routes.add(a['enable'] as bool);
+      case 'getSources':
+        return {'sources': <Object>[]};
       case 'getUserMedia':
         final id = 's${++_n}', kind = video ? 'video' : 'audio';
         _open[id] = video ? 'camera' : 'mic';

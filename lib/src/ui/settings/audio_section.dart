@@ -7,6 +7,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart' as webrtc;
+import 'package:hollow/src/core/providers/afk_room_provider.dart';
+import 'package:hollow/src/core/services/system_idle.dart';
 import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/providers/audio_route_provider.dart';
 import 'package:hollow/src/core/providers/call_provider.dart';
@@ -68,6 +70,51 @@ class VoiceSwitchPromptRow extends ConsumerWidget {
   }
 }
 
+/// Whether this computer goes to a server's AFK room by itself (#109). Not on a phone; a
+/// computer that cannot tell that someone is away moves nobody, and says why.
+class AfkMoveRow extends ConsumerWidget {
+  const AfkMoveRow({super.key});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final support = ref.watch(idleSupportProvider);
+    if (support == IdleSupport.phone) return const SizedBox.shrink();
+    final works = support == IdleSupport.works;
+    final stored = ref.watch(afkMoveEnabledProvider);
+    return SettingsSwitchRow(
+      title: "Move me to the AFK room when I'm away",
+      subtitle: switch (support) {
+        IdleSupport.wayland =>
+          'Not available on Wayland, which does not tell apps when you are away.',
+        IdleSupport.missing =>
+          'Not available here. This computer does not tell apps when you are '
+              'away.',
+        _ => 'People in your voice room can tell that this computer was not in '
+            'use.',
+      },
+      info: "A server can name one of its voice rooms as the AFK room. You go "
+          'there after this computer had no input for the time the server set, '
+          'if you did not speak, share or watch a screen either. A game '
+          'controller may not count as input. How long you were away is never '
+          'sent.',
+      value: works && (stored.valueOrNull ?? true),
+      onChanged: !works || !stored.hasValue
+          ? null
+          : (v) => ref
+                  .read(afkMoveEnabledProvider.notifier)
+                  .setEnabled(v)
+                  .catchError((Object e) {
+                if (!context.mounted) return;
+                HollowToast.show(
+                    context,
+                    friendlyError(e,
+                        fallback: "Couldn't save that setting. Try again."),
+                    type: HollowToastType.error);
+              }),
+    );
+  }
+}
+
 /// Only where calls can start on an earpiece (#154): not a desktop or tablet.
 class StartCallsOnSpeakerRow extends ConsumerStatefulWidget {
   const StartCallsOnSpeakerRow({super.key});
@@ -97,7 +144,7 @@ class _StartCallsOnSpeakerRowState
     return SettingsSwitchRow(
       title: 'Start calls on the speaker',
       subtitle: 'Off, voice calls start on the earpiece.',
-      info: 'Video calls and voice rooms use the speaker either way, and a '
+      info: 'Video calls and voice rooms start on the speaker either way, and a '
           'connected headset always comes first.',
       value: stored.valueOrNull ?? kStartCallsOnSpeakerDefault,
       onChanged: !stored.hasValue ? null : (v) => ref
@@ -635,7 +682,7 @@ class _AudioVideoSettingsViewState
         if (_isDesktop) _buildTalkingSection(isPtt),
         const SettingsSection(
           title: 'Voice rooms',
-          children: [VoiceSwitchPromptRow()],
+          children: [VoiceSwitchPromptRow(), AfkMoveRow()],
         ),
         SettingsSection(
           title: 'Sounds',

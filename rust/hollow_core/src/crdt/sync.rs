@@ -224,6 +224,7 @@ pub fn payload_name(payload: &super::operations::CrdtPayload) -> &'static str {
         P::FloorMark { .. } => "FloorMark",
         P::JoinWithdrawn { .. } => "JoinWithdrawn",
         P::ChannelNsfwChanged { .. } => "ChannelNsfwChanged",
+        P::VoiceAfkChanged { .. } => "VoiceAfkChanged",
     }
 }
 

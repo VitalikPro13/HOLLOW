@@ -1428,6 +1428,33 @@ pub(crate) mod tests {
         assert!(voice_join_refusal(Some(&m), &keys(MOD).1, "vc").is_some(), "outside a recovery the fold alone decides");
     }
 
+    /// A hold keeps people seated and lends nobody power (#109): a moderator the fold no
+    /// longer counts moves no one, however the state from before the trigger would judge.
+    #[test]
+    fn vmove_a_recovery_hold_lends_no_power() {
+        use crate::node::voice_move::offer_refusal;
+        let w = world();
+        let mut m = member_of(&w, MEMBER, MEMBER_PHONE, false);
+        hears_of_recovery(&mut m);
+        let mut owner = w.owner.clone();
+        for c in ["vc", "vc2"] {
+            owner.author_checked(P::ChannelAdded { channel_id: c.into(), name: c.into(), category: None, channel_type: "voice".into() }).unwrap();
+        }
+        let mut r = (**m.recovery.as_ref().unwrap()).clone();
+        let mut pre = (*r.pre).clone();
+        for c in ["vc", "vc2"] {
+            pre.channels.insert(c.into(), owner.channels[c].clone());
+        }
+        r.pre = Arc::new(pre);
+        r.leaves = Some([(String::new(), [keys(MOD).1, keys(MEMBER).1].into_iter().collect())].into_iter().collect());
+        m.recovery = Some(Arc::new(r));
+        let (moderator, member) = (keys(MOD).1, keys(MEMBER).1);
+        let held = m.judged_for(&moderator, Hold::Seat).expect("precondition: the hold seats the moderator");
+        assert_eq!(offer_refusal(held, &moderator, &member, "vc", "vc2"), None, "precondition: before the trigger it could");
+        assert!(!m.is_member(&moderator), "precondition: the fold does not count it");
+        assert_eq!(offer_refusal(&m, &moderator, &member, "vc", "vc2"), Some("may not move this member"));
+    }
+
     /// The order marks arrive in never decides the floor: a member whose own lowest mark
     /// names a fork, then a co-member's honest mark naming cp1, holds no floor.
     #[test]

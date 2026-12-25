@@ -97,25 +97,38 @@ class SettingsSearchEntry {
   /// A row only Dark and Light show: every other theme brings its own (#156).
   final bool fixedThemeOnly;
 
+  /// A row no phone shows: only a computer is asked how long it sat idle (#109).
+  final bool computerOnly;
+
   const SettingsSearchEntry(this.label, this.category, [this.keywords = ''])
       : nsfwRow = null,
         phoneOnly = false,
-        fixedThemeOnly = false;
+        fixedThemeOnly = false,
+        computerOnly = false;
 
   const SettingsSearchEntry.nsfw(NsfwRow row, this.label, this.category, [this.keywords = ''])
       : nsfwRow = row,
         phoneOnly = false,
-        fixedThemeOnly = false;
+        fixedThemeOnly = false,
+        computerOnly = false;
 
   const SettingsSearchEntry.phone(this.label, this.category, [this.keywords = ''])
       : nsfwRow = null,
         phoneOnly = true,
-        fixedThemeOnly = false;
+        fixedThemeOnly = false,
+        computerOnly = false;
+
+  const SettingsSearchEntry.computer(this.label, this.category, [this.keywords = ''])
+      : nsfwRow = null,
+        phoneOnly = false,
+        fixedThemeOnly = false,
+        computerOnly = true;
 
   const SettingsSearchEntry.fixedTheme(this.label, this.category, [this.keywords = ''])
       : nsfwRow = null,
         phoneOnly = false,
-        fixedThemeOnly = true;
+        fixedThemeOnly = true,
+        computerOnly = false;
 
   bool matches(String query) {
     final q = query.toLowerCase();
@@ -197,6 +210,7 @@ const List<SettingsSearchEntry> kSettingsSearchIndex = [
   SettingsSearchEntry('Send my voice', SettingsCategory.audio, 'push to talk ptt voice activity'),
   SettingsSearchEntry('Push-to-talk key', SettingsCategory.audio, 'ptt hotkey keybind'),
   SettingsSearchEntry('Ask before switching voice rooms', SettingsCategory.audio, 'switch voice room prompt confirm leave meeting'),
+  SettingsSearchEntry.computer("Move me to the AFK room when I'm away", SettingsCategory.audio, 'afk idle inactive voice room move'),
   SettingsSearchEntry('Ringtone', SettingsCategory.audio, 'call sound'),
   SettingsSearchEntry('Sound effects', SettingsCategory.audio, 'sounds volume'),
   SettingsSearchEntry('Let others show me on their stream overlay', SettingsCategory.streamOverlay, 'stream overlay obs privacy streamer delete'),

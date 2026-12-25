@@ -409,9 +409,11 @@ class _RoomCallBar extends ConsumerWidget {
         channelName: name,
       ),
       mute: CallMuteButton(
-        muted: vc.isMuted,
+        muted: vc.showsMuted,
         size: MobileCallMetrics.touch,
-        onPressed: () => ref.read(voiceChannelProvider.notifier).toggleMute(),
+        onPressed: vc.isSilent
+            ? null
+            : () => ref.read(voiceChannelProvider.notifier).toggleMute(),
       ),
       leave: CallLeaveButton(
         label: conference ? 'Leave the meeting' : 'Leave the room',

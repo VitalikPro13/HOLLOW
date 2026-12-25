@@ -631,6 +631,9 @@ pub(crate) enum NetworkEvent {
     /// participant set is keyed by ROUTABLE DEVICE ids.
     VoiceChannelJoined { server_id: String, channel_id: String, peer_id: String, is_self: bool },
     VoiceChannelLeft { server_id: String, channel_id: String, peer_id: String, is_self: bool },
+    /// `by` (a master) moves this device from the room it sits in to `to`, judged by
+    /// `voice_move::hear`; the app does the leave and the join.
+    VoiceMoveAsked { server_id: String, from: String, to: String, by: String },
     VoiceChannelSignal { server_id: String, channel_id: String, peer_id: String, signal_type: String, payload: String },
     // -- Media forwarder events (media forwarding step 3) --
     /// A client-bound `fwd_*` signal from a media forwarder. Dart gates on
@@ -1232,6 +1235,8 @@ pub(crate) enum NodeCommand {
     SetChannelSlowMode { server_id: String, channel_id: String, seconds: u32 },
     SetChannelMediaOnly { server_id: String, channel_id: String, media_only: bool },
     SetChannelNsfw { server_id: String, channel_id: String, nsfw: bool },
+    /// Name the server's AFK voice room; an empty channel and 0 minutes = none (#109).
+    SetServerAfkVoice { server_id: String, channel_id: String, minutes: u32 },
     SetChannelVoiceChat { server_id: String, channel_id: String, mode: crate::crdt::server_state::VoiceChat },
     // -- Label-gated access + temporary grants (issue #32) --
     SetChannelVisibilityLabels { server_id: String, channel_id: String, labels: Vec<String> },
@@ -1448,6 +1453,10 @@ pub(crate) enum NodeCommand {
     // -- Voice channel commands --
     VoiceChannelJoin { server_id: String, channel_id: String },
     VoiceChannelLeave { server_id: String, channel_id: String },
+    /// Ask `device`, seated in `from`, to go to `to` (#109).
+    VoiceMoveMember { server_id: String, from: String, to: String, device: String },
+    /// The person went back on a move by `mover`, a master.
+    VoiceRefuseMover { mover: String },
     VoiceChannelSendSignal { server_id: String, channel_id: String, peer_id: String, signal_type: String, payload: String },
     /// SFrame heal (issue #27): Dart's cryptors report sustained decrypt
     /// failures against `peer_id` — re-emit the current MLS key; with
@@ -1695,6 +1704,7 @@ impl NodeCommand {
             Self::SetChannelSlowMode { .. } => "SetChannelSlowMode",
             Self::SetChannelMediaOnly { .. } => "SetChannelMediaOnly",
             Self::SetChannelNsfw { .. } => "SetChannelNsfw",
+            Self::SetServerAfkVoice { .. } => "SetServerAfkVoice",
             Self::SetChannelVoiceChat { .. } => "SetChannelVoiceChat",
             Self::SetChannelVisibilityLabels { .. } => "SetChannelVisibilityLabels",
             Self::SetChannelPostingLabels { .. } => "SetChannelPostingLabels",
@@ -1787,6 +1797,8 @@ impl NodeCommand {
             Self::SetCallPresence { .. } => "SetCallPresence",
             Self::VoiceChannelJoin { .. } => "VoiceChannelJoin",
             Self::VoiceChannelLeave { .. } => "VoiceChannelLeave",
+            Self::VoiceMoveMember { .. } => "VoiceMoveMember",
+            Self::VoiceRefuseMover { .. } => "VoiceRefuseMover",
             Self::VoiceChannelSendSignal { .. } => "VoiceChannelSendSignal",
             Self::VoiceSframeHeal { .. } => "VoiceSframeHeal",
             Self::ForwarderSendSignal { .. } => "ForwarderSendSignal",
@@ -3404,6 +3416,18 @@ pub(crate) enum HavenMessage {
         channel_id: String,
     },
 
+    /// Targeted: asks the one device seated in `from` to go to `to` (#109). Its own node
+    /// judges it (`voice_move::refusal`) and nothing answers it.
+    #[serde(rename = "vc_move")]
+    VoiceMove {
+        #[serde(default)]
+        server_id: String,
+        #[serde(default)]
+        from: String,
+        #[serde(default)]
+        to: String,
+    },
+
     /// Broadcast: audio state (mute/deafen) in a voice channel.
     #[serde(rename = "vc_audio_state")]
     VoiceChannelAudioState {
@@ -4704,6 +4728,7 @@ impl HavenMessage {
             | Self::ProfileRelay { .. }
             | Self::VoiceChannelJoin { .. }
             | Self::VoiceChannelLeave { .. }
+            | Self::VoiceMove { .. }
             | Self::VoiceChannelAudioState { .. }
             | Self::VoiceChannelScreenState { .. }
             | Self::VoiceChannelCameraState { .. }
@@ -4740,6 +4765,7 @@ impl HavenMessage {
             | Self::ChannelNotificationHint { .. }
             | Self::VoiceChannelJoin { .. }
             | Self::VoiceChannelLeave { .. }
+            | Self::VoiceMove { .. }
             | Self::VoiceChannelAudioState { .. }
             | Self::VoiceChannelScreenState { .. }
             | Self::VoiceChannelCameraState { .. }
@@ -4892,6 +4918,7 @@ impl HavenMessage {
             | Self::PeerExchange { server_id, .. }
             | Self::VoiceChannelJoin { server_id, .. }
             | Self::VoiceChannelLeave { server_id, .. }
+            | Self::VoiceMove { server_id, .. }
             | Self::VoiceChannelAudioState { server_id, .. }
             | Self::VoiceChannelScreenState { server_id, .. }
             | Self::VoiceChannelCameraState { server_id, .. }
@@ -6619,6 +6646,15 @@ mod standing_wire_tests {
         for (o, s) in [(KpOutcome::Commit, "commit"), (KpOutcome::Cannot, "cannot")] {
             assert_eq!(serde_json::to_string(&o).unwrap(), format!("\"{s}\""));
         }
+    }
+
+    /// A move that arrives late is no move (#109), and the relay reads none.
+    #[test]
+    fn vmove_a_request_rides_olm_and_only_live() {
+        let msg = HavenMessage::VoiceMove { server_id: "s".into(), from: "a".into(), to: "b".into() };
+        assert_eq!(msg.lane(), Lane::Carried);
+        assert!(msg.live_only());
+        assert!(MessageEnvelope::Carried { msg: Box::new(msg), at_ms: 0 }.live_only());
     }
 
     /// Whoever reads a KeyPackage can seat its device in a group of their own (R6), so

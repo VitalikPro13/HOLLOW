@@ -1,5 +1,8 @@
 import 'dart:math' as math;
 
+import 'package:hollow/src/ui/components/hollow_badge.dart';
+import 'package:hollow/src/core/providers/afk_room_provider.dart';
+import 'package:hollow/src/ui/shell/voice_move.dart';
 import 'package:hollow/src/ui/components/server_name_text.dart';
 import 'package:hollow/src/ui/components/hidden_channels_line.dart';
 import 'package:hollow/src/core/providers/settings_place_provider.dart';
@@ -1385,6 +1388,9 @@ class _VoiceChannelTileState extends ConsumerState<_VoiceChannelTile> {
         vcState.currentChannelId == widget.channel.channelId;
     final participants =
         vcState.getParticipants(widget.serverId, widget.channel.channelId);
+    final isAfk = ref.watch(serverAfkVoiceProvider(widget.serverId)
+            .select((a) => a.valueOrNull?.channelId)) ==
+        widget.channel.channelId;
 
     // A peer back before their fade-out ended is a participant again: listed
     // twice, both rows would fade and one would stay a blank gap.
@@ -1445,7 +1451,11 @@ class _VoiceChannelTileState extends ConsumerState<_VoiceChannelTile> {
             const SizedBox(width: HollowSpacing.sm),
             const NsfwBadge(),
           ],
-          if (widget.channel.nsfw && isConnected)
+          if (isAfk) ...[
+            const SizedBox(width: HollowSpacing.sm),
+            const HollowBadge('AFK'),
+          ],
+          if ((widget.channel.nsfw || isAfk) && isConnected)
             const SizedBox(width: HollowSpacing.sm),
           if (isConnected && vcState.joinedAt != null)
             CallDurationText(
@@ -1474,41 +1484,58 @@ class _VoiceChannelTileState extends ConsumerState<_VoiceChannelTile> {
       child: channelRow,
     );
 
+    final room = Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        channelRow,
+        _AnimatedHeight(
+          duration: HollowDurations.normal,
+          curve: Curves.easeOutCubic,
+          child: Padding(
+            padding: const EdgeInsets.only(
+                left: HollowSpacing.sm + 2 + 18 + HollowSpacing.sm),
+            child: Column(
+              children: visible
+                  .map((peerId) => _AnimatedParticipantRow(
+                        key: ValueKey('vp-$peerId'),
+                        leaving: _leavingPeers.contains(peerId),
+                        onLeaveComplete: () {
+                          if (mounted) {
+                            setState(() => _leavingPeers.remove(peerId));
+                          }
+                        },
+                        child: _VoiceParticipantRow(
+                          peerId: peerId,
+                          serverId: widget.serverId,
+                          channelId: widget.channel.channelId,
+                        ),
+                      ))
+                  .toList(),
+            ),
+          ),
+        ),
+      ],
+    );
     return Padding(
       padding: evenListRowPadding(context,
           inset: HollowSpacing.sm, vertical: HollowSpacing.xxs),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          channelRow,
-          _AnimatedHeight(
-            duration: HollowDurations.normal,
-            curve: Curves.easeOutCubic,
-            child: Padding(
-              padding: const EdgeInsets.only(
-                  left: HollowSpacing.sm + 2 + 18 + HollowSpacing.sm),
-              child: Column(
-                children: visible
-                    .map((peerId) => _AnimatedParticipantRow(
-                          key: ValueKey('vp-$peerId'),
-                          leaving: _leavingPeers.contains(peerId),
-                          onLeaveComplete: () {
-                            if (mounted) {
-                              setState(() => _leavingPeers.remove(peerId));
-                            }
-                          },
-                          child: _VoiceParticipantRow(
-                            peerId: peerId,
-                            serverId: widget.serverId,
-                            channelId: widget.channel.channelId,
-                          ),
-                        ))
-                    .toList(),
+      child: !voiceSeatDragSupported
+          ? room
+          // The whole room takes a dragged person (#109), its people's rows too.
+          : VoiceSeatTarget(
+              serverId: widget.serverId,
+              channelId: widget.channel.channelId,
+              builder: (context, {required takes, required over}) =>
+                  DecoratedBox(
+                position: DecorationPosition.foreground,
+                decoration: BoxDecoration(
+                  borderRadius: radius,
+                  color: over ? hollow.accent.withValues(alpha: 0.14) : null,
+                  border: takes ? Border.all(color: hollow.accent) : null,
+                ),
+                child: room,
               ),
             ),
-          ),
-        ],
-      ),
     );
   }
 }
@@ -1616,8 +1643,8 @@ class _VoiceParticipantRow extends ConsumerWidget {
     final bool isMuted;
     final bool isDeafened;
     if (isSelf) {
-      isMuted = vcState.isMuted;
-      isDeafened = vcState.isDeafened;
+      isMuted = vcState.showsMuted;
+      isDeafened = vcState.showsDeafened;
     } else {
       final peerState = vcState.getPeerAudioState(peerId);
       isMuted = peerState.isMuted;
@@ -1644,7 +1671,7 @@ class _VoiceParticipantRow extends ConsumerWidget {
         : recState.remoteRecorders.contains(peerId);
 
     // The user menu, with the per-peer volume slider as its first row (#61).
-    return ContextMenuTarget(
+    final row = ContextMenuTarget(
       enabled: isRemote,
       semanticLabel: 'Participant actions',
       onOpen: (anchor) => showUserContextMenu(
@@ -1714,6 +1741,25 @@ class _VoiceParticipantRow extends ConsumerWidget {
           ],
         ),
       ),
+    );
+    // Another device of ours switches by itself, and dragging needs the right to move
+    // people at all; which rooms take them the node says.
+    final mayMove = isRemote &&
+        master != localPeerId &&
+        voiceSeatDragSupported &&
+        ((ref.watch(myPermissionsProvider(serverId)).valueOrNull ?? 0) &
+                Permission.kickMembers) !=
+            0;
+    if (!mayMove) return row;
+    return VoiceSeatDraggable(
+      seat: (
+        serverId: serverId,
+        channelId: channelId,
+        device: peerId,
+        master: master,
+        name: name,
+      ),
+      child: row,
     );
   }
 

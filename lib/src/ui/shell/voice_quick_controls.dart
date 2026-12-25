@@ -78,15 +78,20 @@ class VoiceQuickControls extends ConsumerWidget {
       );
     }
 
-    final (inVoice, muted, deafened) = ref.watch(voiceChannelProvider
-        .select((s) => (s.isInVoiceChannel, s.isMuted, s.isDeafened)));
+    final (inVoice, muted, deafened, silent) = ref.watch(voiceChannelProvider
+        .select((s) => (
+              s.isInVoiceChannel,
+              s.showsMuted,
+              s.showsDeafened,
+              s.isSilent,
+            )));
     if (!inVoice) return const SizedBox.shrink();
     final notifier = ref.read(voiceChannelProvider.notifier);
     return _QuickRow(
       muted: muted,
       deafened: deafened,
-      onMute: notifier.toggleMute,
-      onDeafen: notifier.toggleDeafen,
+      onMute: silent ? null : notifier.toggleMute,
+      onDeafen: silent ? null : notifier.toggleDeafen,
       leaveLabel: inActiveConferenceCall(ref)
           ? 'Leave the meeting'
           : 'Leave the room',
@@ -98,8 +103,10 @@ class VoiceQuickControls extends ConsumerWidget {
 class _QuickRow extends ConsumerWidget {
   final bool muted;
   final bool deafened;
-  final VoidCallback onMute;
-  final VoidCallback onDeafen;
+
+  /// Null in the AFK room, where nothing can be opened.
+  final VoidCallback? onMute;
+  final VoidCallback? onDeafen;
   final String leaveLabel;
   final VoidCallback onLeave;
 

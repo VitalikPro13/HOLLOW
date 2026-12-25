@@ -10,6 +10,7 @@ import 'package:flutter_webrtc/flutter_webrtc.dart';
 
 import 'package:hollow/src/core/providers/camera_quality_provider.dart';
 import 'package:hollow/src/core/providers/relay_denial_provider.dart';
+import 'package:hollow/src/core/providers/relay_status_provider.dart';
 import 'package:hollow/src/core/providers/sibling_call_provider.dart';
 import 'package:hollow/src/core/providers/audio_route_provider.dart';
 import 'package:hollow/src/core/providers/call_provider.dart';
@@ -34,6 +35,7 @@ import 'package:hollow/src/core/services/overlay_mic.dart';
 import 'package:hollow/src/core/services/audio_route.dart';
 import 'package:hollow/src/core/services/desktop_capture_support.dart';
 import 'package:hollow/src/core/mute_deafen.dart';
+import 'package:hollow/src/core/voice_seat.dart';
 import 'package:hollow/src/core/services/frame_cryptor_service.dart';
 import 'package:hollow/src/core/services/ice_privacy.dart' as ice_privacy;
 import 'package:hollow/src/core/services/ice_route_probe.dart';
@@ -145,6 +147,18 @@ class VoiceChannelState {
   /// Mobile audio route: true = loudspeaker, false = earpiece.
   final bool isSpeakerOn;
 
+  /// We sit in the server's AFK room (#109): no microphone is open here and no one is
+  /// heard, whatever the mute says.
+  final bool isSilent;
+
+  /// The server just named the room we sit in its AFK room: it turns silent in a moment.
+  final bool fallsSilent;
+
+  /// On the way from one room to the next (#109): for a moment we sit in none, yet the
+  /// person's voice session goes on, and [isMuted] and [isDeafened] are what they arrive
+  /// with.
+  final bool changingRoom;
+
   const VoiceChannelState({
     this.participants = const {},
     this.currentServerId,
@@ -170,6 +184,9 @@ class VoiceChannelState {
     this.peerCameraOn = const {},
     this.shareWatchers = const {},
     this.isSpeakerOn = false,
+    this.isSilent = false,
+    this.fallsSilent = false,
+    this.changingRoom = false,
   });
 
   Set<String> getParticipants(String serverId, String channelId) {
@@ -194,6 +211,14 @@ class VoiceChannelState {
   }
 
   bool get isInVoiceChannel => currentChannelId != null;
+
+  /// In a room or on the way to the next one: what a person takes for being in voice. For
+  /// everything that must not end and start again in the middle of a move.
+  bool get inVoiceSession => isInVoiceChannel || changingRoom;
+
+  /// What a mute and a deafen show: in the AFK room both are on, whatever the person set.
+  bool get showsMuted => isMuted || isSilent;
+  bool get showsDeafened => isDeafened || isSilent;
 
   /// Get audio state for a peer (returns default if unknown).
   PeerAudioState getPeerAudioState(String peerId) {
@@ -245,6 +270,9 @@ class VoiceChannelState {
     Map<String, bool>? peerCameraOn,
     Set<String>? shareWatchers,
     bool? isSpeakerOn,
+    bool? isSilent,
+    bool? fallsSilent,
+    bool? changingRoom,
   }) {
     return VoiceChannelState(
       participants: participants ?? this.participants,
@@ -254,8 +282,8 @@ class VoiceChannelState {
           clearCurrent ? null : (currentChannelId ?? this.currentChannelId),
       currentChannelName:
           clearCurrent ? null : (currentChannelName ?? this.currentChannelName),
-      isMuted: clearCurrent ? false : (isMuted ?? this.isMuted),
-      isDeafened: clearCurrent ? false : (isDeafened ?? this.isDeafened),
+      isMuted: isMuted ?? (clearCurrent ? false : this.isMuted),
+      isDeafened: isDeafened ?? (clearCurrent ? false : this.isDeafened),
       peerAudioStates: clearCurrent
           ? const {}
           : (peerAudioStates ?? this.peerAudioStates),
@@ -307,9 +335,11 @@ class VoiceChannelState {
       shareWatchers: clearCurrent
           ? const {}
           : (shareWatchers ?? this.shareWatchers),
-      isSpeakerOn: clearCurrent
-          ? false
-          : (isSpeakerOn ?? this.isSpeakerOn),
+      isSpeakerOn:
+          isSpeakerOn ?? (clearCurrent ? false : this.isSpeakerOn),
+      isSilent: clearCurrent ? false : (isSilent ?? this.isSilent),
+      fallsSilent: clearCurrent ? false : (fallsSilent ?? this.fallsSilent),
+      changingRoom: changingRoom ?? (clearCurrent ? false : this.changingRoom),
     );
   }
 }
@@ -630,7 +660,9 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
   /// The channels, labels or roles of [serverId] moved: the room we sit in may
   /// have become restricted, or open to everyone.
   Future<void> onServerAccessChanged(String serverId) async {
-    if (state.currentServerId != serverId || _service == null) return;
+    if (state.currentServerId != serverId) return;
+    unawaited(_followAfkRoom(serverId).catchError((_) {}));
+    if (_service == null) return;
     final before = _roomKeying?.applied;
     await _keyRoom();
     if (!identical(_roomKeying?.applied, before)) await _sealShareLegs();
@@ -729,6 +761,53 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
 
   bool _leaving = false;
 
+  /// The leave under way: a second caller waits for it, or it would join another room on
+  /// top of the seat we still hold.
+  Future<void>? _leaveInFlight;
+
+  /// The tail of the room changes: a click, a move and AFK run one after another (#109).
+  Future<void> _switches = Future.value();
+
+  /// Bumped by each click on a room and each leave: the person's newest wish wins, over an
+  /// older click still waiting and over any move.
+  int _seatWish = 0;
+
+  /// Completes when Rust says we sit in the room asked for, or are out of it.
+  Completer<void>? _seatSettled;
+
+  /// How many room changes run or wait for their turn.
+  int _switchesLeft = 0;
+
+  /// The room last asked for, until [state] says we sit there.
+  ({String serverId, String channelId})? _asked;
+
+  /// Rust said we sit in a room, and [onLocalJoined] is still on its way to say so in
+  /// [state]: from here on a leave is about THAT room.
+  bool _landing = false;
+
+  /// Ends a session whose seat the node never confirms.
+  Timer? _landingTimer;
+
+  /// How long that takes. Long on purpose: a phone in the background that lets go of its
+  /// call service gets no microphone back, a call left up a little longer costs nothing.
+  @visibleForTesting
+  static Duration landingWait = const Duration(seconds: 20);
+
+  /// The room a change nobody clicked here is taking us to: a screen on the old room
+  /// follows there instead of falling back to a chat (#109).
+  String? movingTo;
+
+  /// What the next seat is taken with. Kept when a newer click overtakes the change that
+  /// carried it, or that click would arrive with an open mic.
+  CarriedMic? _carried;
+
+  /// Runs between the warning that our room became the AFK room and its silence.
+  Timer? _silenceTimer;
+
+  /// How long people talking in a room get before it turns into the silent AFK room.
+  @visibleForTesting
+  static Duration silenceNotice = const Duration(seconds: 10);
+
   /// Bumped by every join and every teardown. `onLocalJoined` is a long async
   /// bring-up the user can leave or hop straight through; a run that resumes
   /// on a stale generation must abandon its half-built service, not `_service!`.
@@ -760,6 +839,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     });
     // Who we trust moved: a leg built direct to someone now relayed is rebuilt.
     ref.listen(legTrustRevisionProvider, (_, _) => _rejudgeLegs());
+    ref.onDispose(() => _landingTimer?.cancel());
     return const VoiceChannelState();
   }
 
@@ -984,14 +1064,119 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       return;
     }
     if (!await ensureTurnForCallFromRef(ref)) return;
+    final wish = ++_seatWish;
+    await _oneSwitch(() async {
+      if (wish != _seatWish) return;
+      await _changeRoom(serverId, channelId,
+          hand: SeatHand.own, stillWanted: () => wish == _seatWish);
+    });
+  }
+
+  /// Takes this device from the room it sits in to [toChannel] of the same server, by
+  /// someone else's move or because the person is away (#109). False when nothing was
+  /// done: the person left, changed rooms or clicked another one meanwhile, or this
+  /// device may not talk there now. Never a dialog: nobody asked for one.
+  Future<bool> moveSeat({
+    required String serverId,
+    required String fromChannel,
+    required String toChannel,
+    required SeatHand hand,
+    bool away = false,
+  }) async {
+    final wish = _seatWish;
+    var moved = false;
+    await _oneSwitch(() async {
+      bool sitsThere() =>
+          wish == _seatWish &&
+          state.currentServerId == serverId &&
+          state.currentChannelId == fromChannel;
+      if (!sitsThere() ||
+          fromChannel == toChannel ||
+          serverId.startsWith('conf:') ||
+          ref.read(serverRelayDeniedProvider(serverId)) ||
+          ref.read(serverElsewhereProvider(serverId)) != null ||
+          ref.read(callElsewhereProvider) != null ||
+          (ref.read(alwaysRelayCallsProvider) &&
+              ref.read(relayStatusProvider)?.turn == false)) {
+        return;
+      }
+      movingTo = toChannel;
+      try {
+        moved = await _changeRoom(serverId, toChannel,
+            hand: hand, away: away, stillWanted: () => wish == _seatWish);
+      } finally {
+        if (!moved) movingTo = null;
+      }
+    });
+    return moved;
+  }
+
+  /// Runs [change] after every room change asked for before it.
+  Future<void> _oneSwitch(Future<void> Function() change) {
+    _switchesLeft++;
+    final run = _switches
+        .then((_) => _seatLanded())
+        .then((_) => change())
+        .whenComplete(() {
+      _switchesLeft--;
+      _endIfNowhere();
+    });
+    _switches = run.catchError((_) {});
+    return run;
+  }
+
+  /// The person's voice session as the system sees it: the relay keeps a phone's socket,
+  /// and Android the microphone. Held through a change of room, or a phone in the
+  /// background could never open its microphone again.
+  void _holdSession() {
+    RealtimeSessionFlag.acquire('voice-channel');
+    CallAudioHold.acquire('voice-channel');
+  }
+
+  void _endSession() {
+    _landingTimer?.cancel();
+    _landingTimer = null;
+    _asked = null;
+    RealtimeSessionFlag.release('voice-channel');
+    CallAudioHold.release('voice-channel');
+    if (!state.changingRoom) return;
+    state = state.copyWith(changingRoom: false);
+    if (!state.isInVoiceChannel) _resetSpeakerRoute();
+  }
+
+  /// A change of room that ended in none ends the session, as a leave does. Not while a
+  /// seat, or a newer change, is still on its way.
+  void _endIfNowhere() {
+    if (_asked != null || _switchesLeft > 0) return;
+    if (state.isInVoiceChannel) {
+      // The old room's end is not told yet: it is then the end of voice.
+      if (state.changingRoom) state = state.copyWith(changingRoom: false);
+      return;
+    }
+    _carried = null;
+    _endSession();
+  }
+
+  /// The ONE way this device changes its voice room, whoever asked: the old seat ends
+  /// before the new one is taken, and the mic arrives as [micAfterSwitch] says. True when
+  /// the new room was asked for.
+  Future<bool> _changeRoom(
+    String serverId,
+    String channelId, {
+    required SeatHand hand,
+    bool away = false,
+    required bool Function() stillWanted,
+  }) async {
     _noTurnWarned = false;
     // Block if in a 1:1 call. Say so — a silent return reads as a dead
     // button (issue #49).
     final callState = ref.read(callProvider);
     if (callState.status != CallStatus.idle) {
       debugPrint('[HOLLOW-VC] Cannot join voice channel — in a call');
-      _showInfoToast("You're in a call. Hang up to join a voice channel.");
-      return;
+      if (hand == SeatHand.own) {
+        _showInfoToast("You're in a call. Hang up to join a voice channel.");
+      }
+      return false;
     }
 
     // Don't build new PCs while a forced teardown's mesh is mid-dispose.
@@ -1003,26 +1188,67 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       } catch (_) {}
     }
 
+    _carried = _carried?.by(hand);
     if (state.isInVoiceChannel) {
-      await leaveChannel();
+      final silent = state.isSilent;
+      final mic = micAfterSwitch(_micModel,
+          hand: hand, fromSilent: silent, away: away);
+      _carried = CarriedMic(mic, hand: hand, fromSilent: silent);
+      _mutedBeforeDeafen = mic.mutedBeforeDeafen;
+      // Shown from here on, or a press on the way would turn round what nobody saw.
+      state = state.copyWith(
+          changingRoom: true, isMuted: mic.muted, isDeafened: mic.deafened);
+      await _leaveRoom();
+      // A leave or another room clicked while the old one closed wins.
+      if (!stillWanted()) return false;
     }
 
     // While a voice session is live the relay socket retries every second
     // instead of backing off toward thirty, so a blinking Wi-Fi is back fast;
     // a phone also stays visible and connected in the background. Taken only
-    // now: a blocked join or the old room's leave above must not strand it.
-    RealtimeSessionFlag.acquire('voice-channel');
-    CallAudioHold.acquire('voice-channel');
+    // now: a blocked join must not strand it.
+    _holdSession();
+    _seatSettled = Completer<void>();
+    _asked = (serverId: serverId, channelId: channelId);
+    _landingTimer?.cancel();
+    _landingTimer = Timer(landingWait, () {
+      _asked = null;
+      _settleSeat();
+      _endIfNowhere();
+    });
     try {
       await network_api.voiceChannelJoin(
         serverId: serverId,
         channelId: channelId,
       );
     } catch (_) {
-      RealtimeSessionFlag.release('voice-channel');
-      CallAudioHold.release('voice-channel');
+      // The end of this change ends the session.
+      _asked = null;
+      _settleSeat();
       rethrow;
     }
+    return true;
+  }
+
+  /// Waits until Rust confirmed the seat we last asked for: [state] follows its word. A
+  /// node that refused the join says nothing, so the wait ends by itself.
+  Future<void> _seatLanded() async {
+    final settled = _seatSettled;
+    if (settled == null) return;
+    await settled.future.timeout(seatWait, onTimeout: () {});
+    if (identical(_seatSettled, settled)) _seatSettled = null;
+  }
+
+  @visibleForTesting
+  static Duration seatWait = const Duration(seconds: 5);
+
+  /// Completes once a room change under way is over, with [state] saying where we sit.
+  Future<void> seatLanded() => _switches.then((_) => _seatLanded());
+
+  void _settleSeat() {
+    final settled = _seatSettled;
+    _seatSettled = null;
+    if (settled != null && !settled.isCompleted) settled.complete();
   }
 
   /// A share never follows us into another room: whatever is left of one, or
@@ -1060,10 +1286,18 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
 
   /// Called after the local join event arrives to update state and start audio.
   Future<void> onLocalJoined(String serverId, String channelId) async {
+    final seat = (serverId: serverId, channelId: channelId);
+    // Another room was asked for since: the node leaves this one for it.
+    if (_asked != null && _asked != seat) return;
     // A join this device did not start through joinChannel holds it too.
-    RealtimeSessionFlag.acquire('voice-channel');
-    CallAudioHold.acquire('voice-channel');
+    _holdSession();
+    _landing = true;
+    _asked = seat;
+    _landingTimer?.cancel();
     final gen = ++_joinGen;
+    // Before the first await: what people in the new room say of themselves meanwhile
+    // stays.
+    state = state.copyWith(peerAudioStates: {});
     if (state.currentServerId != serverId ||
         state.currentChannelId != channelId) {
       await _dropShareFromElsewhere();
@@ -1080,28 +1314,140 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       } catch (_) {}
     }
 
+    final silent = await _isSilentRoom(serverId, channelId);
+    if (gen != _joinGen) return;
+    // A seat Rust names again without a leave keeps the mic it has.
+    final carried = _carried ??
+        (state.isInVoiceChannel
+            ? CarriedMic(_micModel,
+                hand: SeatHand.own, fromSilent: state.isSilent)
+            : null);
+    final mic = micOnLanding(carried, silent: silent);
+    _carried = null;
+    _mutedBeforeDeafen = mic.mutedBeforeDeafen;
+    // A phone at someone's ear must not turn loud because they changed rooms.
+    final startsLoud =
+        _isMobile && !state.changingRoom && !state.isInVoiceChannel;
     state = state.copyWith(
       currentServerId: serverId,
       currentChannelId: channelId,
       currentChannelName: channelName ?? 'Voice',
-      isMuted: false,
-      isDeafened: false,
-      peerAudioStates: {},
+      isMuted: mic.muted,
+      isDeafened: mic.deafened,
       joinedAt: DateTime.now(),
+      isSilent: silent == true,
+      fallsSilent: false,
+      changingRoom: false,
+      isSpeakerOn: startsLoud ? true : null,
     );
+    _landing = false;
+    _asked = null;
+    _settleSeat();
 
     // `duringCall` even though the mic isn't open yet (#55): the clip outlives
     // this line by half a second, by which point WebRTC owns the iOS session.
-    SoundService.instance.play(HollowSound.joinVoice, duringCall: true);
+    SoundService.instance
+        .play(HollowSound.joinVoice, duringCall: silent != true);
 
-    // Group voice channels default to the loudspeaker on mobile.
-    _setSpeakerRoute(true);
+    if (silent == true) {
+      // A seat named again while its mesh ran: nothing of it stays open here.
+      if (_service != null) await _teardownCall();
+      CallAudioHold.release('voice-channel');
+      _myDevicePeerId ??= await network_api.getLocalDevicePeerId();
+      _broadcastAudioState();
+      return;
+    }
+    await _openMedia(serverId, channelId, gen);
+  }
+
+  /// Whether [channelId] is its server's AFK room; null when the setting cannot be read.
+  Future<bool?> _isSilentRoom(String serverId, String channelId) async {
+    if (serverId.startsWith('conf:')) return false;
+    try {
+      final afk = await crdt_api.serverAfkVoice(serverId: serverId);
+      return afk != null && afk.channelId == channelId;
+    } catch (e) {
+      debugPrint('[HOLLOW-VC] The AFK room cannot be read: $e');
+      return null;
+    }
+  }
+
+  /// The server may have named, moved or cleared its AFK room: the one we sit in turns
+  /// silent after a warning, or opens again with our mic shut. A setting that cannot be
+  /// read changes nothing.
+  Future<void> _followAfkRoom(String serverId) async {
+    final channelId = state.currentChannelId;
+    if (state.currentServerId != serverId || channelId == null) return;
+    final silent = await _isSilentRoom(serverId, channelId);
+    bool here() =>
+        state.currentServerId == serverId &&
+        state.currentChannelId == channelId;
+    if (silent == null || !here()) return;
+    if (!silent) {
+      _silenceTimer?.cancel();
+      _silenceTimer = null;
+      if (state.fallsSilent) state = state.copyWith(fallsSilent: false);
+      if (state.isSilent) {
+        await _oneSwitch(() async {
+          if (here()) _wakeRoom(serverId, channelId);
+        });
+      }
+      return;
+    }
+    if (state.isSilent || _silenceTimer != null) return;
+    state = state.copyWith(fallsSilent: true);
+    _silenceTimer = Timer(silenceNotice, () {
+      _silenceTimer = null;
+      unawaited(_oneSwitch(() async {
+        if (!here() || !state.fallsSilent || _leaving) return;
+        await _silenceRoom();
+      }).catchError((_) {}));
+    });
+  }
+
+  /// Our seat stays, its media ends: the mic first, whatever else hangs or throws.
+  Future<void> _silenceRoom() async {
+    final camera = state.isCameraOn, sharing = state.isScreenSharing;
+    state = state.copyWith(isSilent: true, fallsSilent: false);
+    _service?.setMuted(true);
+    await _teardownCall();
+    // Somebody took the seat away or opened the room again meanwhile.
+    if (!state.isInVoiceChannel || !state.isSilent) return;
+    CallAudioHold.release('voice-channel');
+    state = state.copyWith(isCameraOn: false, peerCameraOn: const {});
+    ref.read(vcSpeakingProvider.notifier).reset();
+    ref.read(vcLocalSpeakingProvider.notifier).reset();
+    ref.read(vcLevelsProvider.notifier).reset();
+    ref.read(vcLocalLevelProvider.notifier).reset();
+    if (camera) _broadcastCameraState(false);
+    if (sharing) _broadcastScreenState(false);
+    _broadcastAudioState();
+  }
+
+  /// The room we sit in is no AFK room any more: people are heard again, and our mic
+  /// waits for the person to open it.
+  void _wakeRoom(String serverId, String channelId) {
+    if (!state.isSilent || _leaving) return;
+    final mic = keptMuted(_micModel);
+    _mutedBeforeDeafen = mic.mutedBeforeDeafen;
+    state = state.copyWith(
+        isSilent: false, isMuted: mic.muted, isDeafened: mic.deafened);
+    CallAudioHold.acquire('voice-channel');
+    unawaited(_openMedia(serverId, channelId, ++_joinGen).catchError(
+        (Object e) => debugPrint('[HOLLOW-VC] reopening the room failed: $e')));
+  }
+
+  /// Opens the mic as [state] has it and dials everyone in the room.
+  Future<void> _openMedia(String serverId, String channelId, int gen) async {
+    _setSpeakerRoute(state.isSpeakerOn);
 
     // CRITICAL: the service's localPeerId must be the ROUTABLE DEVICE id. VC
     // participants and signal senders are device-keyed, so a master id here
     // makes both sides elect themselves offerer: glare, crossed answers, dead mic.
     final localPeerId = await network_api.getLocalDevicePeerId() ??
         (ref.read(identityProvider).peerId ?? '');
+    // Left or silenced meanwhile: the teardown has run and would never close this one.
+    if (gen != _joinGen) return;
     final iceConfig = ref.read(iceConfigProvider);
 
     // Configure through the LOCAL handle, never `_service!`: a leave landing
@@ -1282,6 +1628,9 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       if (identical(_service, svc)) _localCameraRenderer?.srcObject = stream;
     };
 
+    // Before a leg exists, so no voice plays into a deafen we arrived with.
+    await svc.setDeafened(state.isDeafened);
+    if (await _joinSuperseded(gen, svc)) return;
     // Before the mic opens: a muted join opens its track off and never
     // records while alone (the meter loopback runs only while unmuted).
     _applyTxGate();
@@ -1293,6 +1642,8 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     // In PTT mode the mic starts capture-muted while state.isMuted stays false:
     // peers see us unmuted and the key gates actual transmission.
     _applyTxGate();
+    // Everyone takes a newcomer for unmuted until it says otherwise.
+    if (state.isMuted || state.isDeafened) _broadcastAudioState();
 
     // Re-assert the speaker route: the platform audio bring-up lands after the
     // early _setSpeakerRoute and can clobber it back to the earpiece.
@@ -1383,6 +1734,10 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
   /// Called when a remote peer joins our current voice channel.
   Future<void> onRemotePeerJoined(String peerId,
       {bool isNewArrival = true}) async {
+    if (state.isSilent) {
+      _sendAudioState(peerId);
+      return;
+    }
     if (_service == null || !state.isInVoiceChannel) return;
     // Deafened means silence, so channel chatter cues stay out; your own
     // toggles still click. [isNewArrival] false is a re-announce, not an arrival.
@@ -1418,18 +1773,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     }
 
     // audio_state is otherwise only sent on toggle, so a late joiner would miss it.
-    if (state.isMuted || state.isDeafened) {
-      network_api.voiceChannelSendSignal(
-        serverId: state.currentServerId!,
-        channelId: state.currentChannelId!,
-        peerId: peerId,
-        signalType: 'audio_state',
-        payload: jsonEncode({
-          'muted': state.isMuted,
-          'deafened': state.isDeafened,
-        }),
-      );
-    }
+    if (state.isMuted || state.isDeafened) _sendAudioState(peerId);
   }
 
   /// Called when a remote peer leaves a voice channel.
@@ -1475,6 +1819,8 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       ref.read(recordingProvider.notifier).onRemoteRecordingStop(peerId);
       return;
     }
+    // An app too old to know of the AFK room offers its media there: none is taken.
+    if (state.isSilent) return;
     if (signalType == 'camera_state') {
       _handleCameraState(peerId, payload);
       return;
@@ -1510,11 +1856,39 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
 
   /// Leave the current voice channel.
   Future<void> leaveChannel() async {
+    _seatWish++;
+    // A seat still on its way would land after this leave and hold us there.
+    if (_seatSettled != null) await _seatLanded();
+    final late = _asked;
+    if (late != null && !state.isInVoiceChannel) {
+      // It still has not landed: the node hears of the leave right behind the join.
+      _asked = null;
+      _joinGen++;
+      await network_api
+          .voiceChannelLeave(serverId: late.serverId, channelId: late.channelId)
+          .catchError((_) {});
+    }
+    _carried = null;
+    _endSession();
+    await _leaveRoom();
+  }
+
+  /// The leave itself, for good or on the way to another room.
+  Future<void> _leaveRoom() {
     _noTurnWarned = false;
-    RealtimeSessionFlag.release('voice-channel');
-    CallAudioHold.release('voice-channel');
-    if (!state.isInVoiceChannel || _leaving) return;
+    final running = _leaveInFlight;
+    if (running != null) return running;
+    if (!state.isInVoiceChannel || _leaving) return Future.value();
+    final run = _leaveInFlight = _runLeave();
+    return run.whenComplete(() {
+      if (identical(_leaveInFlight, run)) _leaveInFlight = null;
+    });
+  }
+
+  Future<void> _runLeave() async {
     _leaving = true;
+    _silenceTimer?.cancel();
+    _silenceTimer = null;
     // Retire the join before the FFI round-trip, not after it.
     _joinGen++;
 
@@ -1667,11 +2041,22 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
   /// A non-null `_service` means Rust FORCED us out (lost visibility, demoted,
   /// kicked) and the call is still running, so the media teardown must run here.
   void onLocalLeft() {
-    // A forced leave never runs leaveChannel, which is the other release.
-    RealtimeSessionFlag.release('voice-channel');
-    CallAudioHold.release('voice-channel');
+    // The old room's end on the way to the next one, or the end of voice.
+    final between = state.changingRoom && !_landing;
     final ownLeave = _leaving;
     _leaving = false;
+    // A bring-up still walking its awaits would put this room back, or open a microphone
+    // in none.
+    _joinGen++;
+    if (!between) {
+      _landing = false;
+      _carried = null;
+      _settleSeat();
+      // A forced leave never runs leaveChannel, which is the other end of a session.
+      _endSession();
+    }
+    _silenceTimer?.cancel();
+    _silenceTimer = null;
     if (state.isInVoiceChannel) {
       SoundService.instance.play(HollowSound.leaveVoice, duringCall: true);
     }
@@ -1682,19 +2067,28 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       }
       unawaited(_teardownCall());
     }
-    // So the next call doesn't inherit a stale speakerphone state. A DM call
-    // taking over (accepted from inside the room) owns the route by now; a
-    // bare ring owns nothing, so the reset still runs under it.
-    if (_isMobile && !ref.read(callProvider.notifier).ownsRoute) {
-      unawaited(Helper.setSpeakerphoneOn(false).catchError((_) {}));
-      ref.read(audioRouteProvider.notifier).reset();
-    }
-    state = state.copyWith(clearCurrent: true);
+    if (!between) _resetSpeakerRoute();
+    final carried = between ? _carried?.mic : null;
+    state = state.copyWith(
+        clearCurrent: true,
+        changingRoom: between,
+        isMuted: carried?.muted,
+        isDeafened: carried?.deafened,
+        isSpeakerOn: between ? state.isSpeakerOn : null);
     // Speaking state lives outside this state object — clear it with the rest.
     ref.read(vcSpeakingProvider.notifier).reset();
     ref.read(vcLocalSpeakingProvider.notifier).reset();
     ref.read(vcLevelsProvider.notifier).reset();
     ref.read(vcLocalLevelProvider.notifier).reset();
+  }
+
+  /// So the next call doesn't inherit a stale speakerphone state. A DM call taking over
+  /// (accepted from inside the room) owns the route by now; a bare ring owns nothing, so
+  /// the reset still runs under it. A next room sets its own route.
+  void _resetSpeakerRoute() {
+    if (!_isMobile || ref.read(callProvider.notifier).ownsRoute) return;
+    unawaited(Helper.setSpeakerphoneOn(false).catchError((_) {}));
+    ref.read(audioRouteProvider.notifier).reset();
   }
 
   // Push-to-talk transmit gate (issue #38). PTT state lives OUTSIDE
@@ -1739,16 +2133,26 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
   bool _mutedBeforeDeafen = false;
 
   /// While deafened this unmutes AND undeafens (#154, [MuteDeafen]).
-  void toggleMute() {
-    if (_leaving) return;
-    _setMic(_micModel.tapMute());
-  }
+  void toggleMute() => _pressMic((mic) => mic.tapMute());
 
   /// Deafen silences the room and mutes our mic; undeafen gives back the mic
   /// from before the deafen ([MuteDeafen]).
-  void toggleDeafen() {
-    if (_leaving) return;
-    _setMic(_micModel.tapDeafen());
+  void toggleDeafen() => _pressMic((mic) => mic.tapDeafen());
+
+  void _pressMic(MuteDeafen Function(MuteDeafen mic) press) {
+    final carried = _carried;
+    if (state.changingRoom && carried != null) {
+      // Between two rooms the press is for the mic on its way.
+      final next = press(carried.mic);
+      _carried = carried.holding(next);
+      _mutedBeforeDeafen = next.mutedBeforeDeafen;
+      state = state.copyWith(isMuted: next.muted, isDeafened: next.deafened);
+      // The old room may still be closing: it can only be shut, never opened.
+      if (next.muted) _service?.setMuted(true);
+      return;
+    }
+    if (_leaving || state.isSilent) return;
+    _setMic(press(_micModel));
   }
 
   MuteDeafen get _micModel => MuteDeafen(
@@ -1853,21 +2257,25 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     final localDevice = _service?.localPeerId ?? _myDevicePeerId ?? '';
     final peers = state.getParticipants(
         state.currentServerId!, state.currentChannelId!);
-    final payload = jsonEncode({
-      'muted': state.isMuted,
-      'deafened': state.isDeafened,
-    });
     for (final peerId in peers) {
       if (peerId == localMaster || peerId == localDevice) continue;
-      network_api.voiceChannelSendSignal(
+      _sendAudioState(peerId);
+    }
+  }
+
+  /// In the AFK room we are neither heard nor hear, whatever the mute waits to be.
+  void _sendAudioState(String peerId) => network_api
+      .voiceChannelSendSignal(
         serverId: state.currentServerId!,
         channelId: state.currentChannelId!,
         peerId: peerId,
         signalType: 'audio_state',
-        payload: payload,
-      );
-    }
-  }
+        payload: jsonEncode({
+          'muted': state.isMuted || state.isSilent,
+          'deafened': state.isDeafened || state.isSilent,
+        }),
+      )
+      .catchError((_) {});
 
   void _onRemoteAudioState(String peerId, String payload) {
     try {
@@ -2005,7 +2413,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     int windowHwnd = 0,
     ScreenContentProfile profile = ScreenContentProfile.motion,
   }) async {
-    if (!state.isInVoiceChannel || _leaving) return;
+    if (!state.isInVoiceChannel || _leaving || state.isSilent) return;
     if (state.isScreenSharing || _shareStarting) return;
 
     final callState = ref.read(callProvider);
@@ -4332,6 +4740,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
   /// are watching, from that assignment's forwarder.
   Future<void> handleForwarderSignal(
       String fromPeer, String signalType, String payload) async {
+    if (state.isSilent) return;
     Map<String, dynamic> v;
     try {
       v = Map<String, dynamic>.from(jsonDecode(payload) as Map);

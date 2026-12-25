@@ -194,6 +194,41 @@ void main() {
     });
   });
 
+  // #109: the start is announced to who sits there then; a person moved in later would
+  // otherwise be recorded unwarned.
+  test('someone who comes into a recorded room is told', () async {
+    final c = container(room: _inRoom);
+    final room = c.read(voiceChannelProvider.notifier) as _Room;
+    VoiceChannelState sits(Set<String> who, {String room = _channel}) =>
+        _inRoom.copyWith(participants: {
+          _server: {
+            _channel: {kLocalPeerId, _mira},
+            room: who,
+          }
+        });
+    await c.read(recordingProvider.notifier).startRecording();
+    announced.clear();
+    room.set(sits({kLocalPeerId, _mira, 'late'}));
+    expect(announced, ['recording_start:$_server']);
+    room.set(sits({kLocalPeerId, _mira}));
+    room.set(sits({'elsewhere'}, room: 'other'));
+    expect(announced, hasLength(1), reason: 'a leave, or another room');
+    await c.read(recordingProvider.notifier).stopRecording();
+    announced.clear();
+    room.set(sits({kLocalPeerId, _mira, 'later'}));
+    expect(announced, isEmpty);
+  });
+
+  test('a room that turns into the silent AFK room ends the recording',
+      () async {
+    final c = container(room: _inRoom);
+    await c.read(recordingProvider.notifier).startRecording();
+    (c.read(voiceChannelProvider.notifier) as _Room)
+        .set(_inRoom.copyWith(isSilent: true));
+    await settle();
+    expect(recorder.stops, 1);
+  });
+
   group('started while we only watch', () {
     test('films our window and keeps going while the room lasts', () async {
       final c = container(room: _inRoom);

@@ -761,6 +761,15 @@ pub enum CrdtPayload {
         channel_id: String,
         nsfw: bool,
     },
+    /// The server's AFK voice room and the minutes away before a member's own app goes
+    /// there (#109); no channel and 0 = none. Folds into a setting register
+    /// ([`super::limits::AFK_VOICE_KEY`]). A build up to 0.15.3 keeps it unread.
+    VoiceAfkChanged {
+        #[serde(default)]
+        channel_id: String,
+        #[serde(default)]
+        minutes: u32,
+    },
 }
 
 /// A joiner's own signed word that it gave up its ask to join one server, made at `at`

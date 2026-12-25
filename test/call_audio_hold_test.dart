@@ -149,17 +149,19 @@ void main() {
   });
 
   test('a voice room holds call audio for its whole life', () {
-    // The room's join and leave paths are paired with the relay's realtime
-    // flag, which already marks a room's whole life on every path.
+    // One pair opens and ends the room's session, together with the relay's realtime
+    // flag; `os_call_room_change_test` holds it through a change of room.
     final src = File(
       'lib/src/core/providers/voice_channel_provider.dart',
     ).readAsStringSync();
     int count(String s) => s.allMatches(src).length;
     final acquires = count("RealtimeSessionFlag.acquire('voice-channel')");
     final releases = count("RealtimeSessionFlag.release('voice-channel')");
-    expect(acquires, greaterThan(0));
-    expect(count("CallAudioHold.acquire('voice-channel')"), acquires);
-    expect(count("CallAudioHold.release('voice-channel')"), releases);
+    expect((acquires, releases), (1, 1));
+    // Beyond those, the server's AFK room (#109): its seat stays while no microphone is
+    // open, so the hold ends as the room turns silent and starts as it opens again.
+    expect(count("CallAudioHold.acquire('voice-channel')"), acquires + 1);
+    expect(count("CallAudioHold.release('voice-channel')"), releases + 2);
     for (final line in src.split('\n')) {
       if (line.contains("RealtimeSessionFlag.acquire('voice-channel')") ||
           line.contains("RealtimeSessionFlag.release('voice-channel')")) {

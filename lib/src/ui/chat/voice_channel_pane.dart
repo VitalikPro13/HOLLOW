@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:hollow/src/ui/call/seat_banner.dart';
 import 'package:hollow/src/core/providers/channel_provider.dart';
 import 'package:hollow/src/core/providers/device_link_provider.dart';
 import 'package:hollow/src/core/providers/server_provider.dart';
@@ -54,6 +55,12 @@ class VoiceChannelPane extends ConsumerWidget {
             serverId: serverId,
             channelId: channelId,
             channelName: channelName,
+          ),
+          SeatBanner(
+            serverId: serverId,
+            channelId: channelId,
+            padding: const EdgeInsets.fromLTRB(
+                HollowSpacing.lg, HollowSpacing.md, HollowSpacing.lg, 0),
           ),
           Expanded(
             child: joined

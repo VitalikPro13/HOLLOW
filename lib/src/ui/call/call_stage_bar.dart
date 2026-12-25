@@ -33,8 +33,14 @@ class CallBarModel {
   final DateTime? startedAt;
   final bool muted;
   final bool deafened;
-  final VoidCallback onMute;
-  final VoidCallback onDeafen;
+
+  /// Null greys the button: nothing to mute in the AFK room.
+  final VoidCallback? onMute;
+  final VoidCallback? onDeafen;
+
+  /// Whether More offers to record: the AFK room opens no microphone, the recorder's
+  /// included.
+  final bool canRecord;
   final bool cameraOn;
   final VoidCallback? onCamera;
   final bool sharing;
@@ -74,6 +80,7 @@ class CallBarModel {
     required this.deafened,
     required this.onMute,
     required this.onDeafen,
+    this.canRecord = true,
     required this.cameraOn,
     required this.onCamera,
     required this.sharing,
@@ -353,7 +360,7 @@ class CallStageBar extends ConsumerWidget {
         final rec = menuRef.watch(recordingProvider);
         final blocked = MacOsScreenAudioSupport.recordBlockedByOldOs;
         return [
-          if (recorderAvailable)
+          if (recorderAvailable && model.canRecord)
             HollowMenuItem(
               icon: rec.isMyRecording ? LucideIcons.circleStop : LucideIcons.circle,
               label: rec.isMyRecording ? 'Stop recording' : 'Record the call',

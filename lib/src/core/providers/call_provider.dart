@@ -1408,7 +1408,7 @@ class CallNotifier extends Notifier<CallState> {
   /// A DM call and a server voice channel must never run at the same time
   /// (issue #49): the session the user just chose wins, so leave the channel first.
   Future<void> _leaveVoiceChannelIfActive(HostMeetingChoice hostMeeting) async {
-    if (!ref.read(voiceChannelProvider).isInVoiceChannel) return;
+    if (!ref.read(voiceChannelProvider).inVoiceSession) return;
     _callLog('[HOLLOW-CALL] Leaving voice channel before DM call');
     try {
       await leaveVoiceForDmCall(ref.read, hostMeeting: hostMeeting);
@@ -3856,7 +3856,7 @@ class CallNotifier extends Notifier<CallState> {
     // still live owns the route, and a call that never reached media never set it.
     if (_isMobile &&
         _ownsRoute &&
-        !ref.read(voiceChannelProvider).isInVoiceChannel) {
+        !ref.read(voiceChannelProvider).inVoiceSession) {
       unawaited(Helper.setSpeakerphoneOn(false).catchError((_) {}));
       ref.read(audioRouteProvider.notifier).reset();
     }
@@ -4287,7 +4287,7 @@ Future<void> hangUpBeforeExit(ProviderRead read,
   final steps = <Future<void>>[
     if (read(callProvider).status != CallStatus.idle)
       read(callProvider.notifier).endCall(),
-    if (read(voiceChannelProvider).isInVoiceChannel) leaveVoiceForDmCall(read),
+    if (read(voiceChannelProvider).inVoiceSession) leaveVoiceForDmCall(read),
   ];
   if (steps.isEmpty) return;
   try {

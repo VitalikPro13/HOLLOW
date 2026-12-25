@@ -52,7 +52,7 @@ final appLockBusyProvider = Provider<String?>((ref) {
   final vc = ref.watch(voiceChannelProvider);
   if (call.status != CallStatus.idle ||
       call.isScreenSharing ||
-      vc.isInVoiceChannel ||
+      vc.inVoiceSession ||
       vc.isScreenSharing) {
     return 'Finish the call first.';
   }

@@ -7,6 +7,7 @@ import 'dart:typed_data';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:hollow/src/core/hidden_notification.dart';
 import 'package:hollow/src/core/models/chat_message.dart';
 import 'package:hollow/src/core/providers/app_lifecycle_provider.dart';
 import 'package:hollow/src/core/providers/app_lock_provider.dart';
@@ -34,6 +35,9 @@ class _RecordingSink extends OsNotificationSink {
 
   @override
   Future<void> hidden() async => calls.add('hidden');
+
+  @override
+  Future<void> hiddenMove() async => calls.add('hiddenMove');
 
   @override
   Future<void> mobileDm({
@@ -145,8 +149,37 @@ Future<void> _dmAndChannel(ProviderContainer c) async {
   );
 }
 
+Future<void> _moved(ProviderContainer c) => c
+    .read(systemNotificationProvider.notifier)
+    .notifyMoved(serverId: 'server1', channelId: 'raid', by: _peer);
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  group('a move to another voice room (#109)', () {
+    test('locked, says that it changed and no more: not a message', () async {
+      final sink = _RecordingSink(mobile: false);
+      final c = await _container(sink, appLockOn: true);
+      c.read(appLockedProvider.notifier).setLocked(true);
+      await _moved(c);
+      expect(sink.calls, ['hiddenMove']);
+      expect(sink.shown, isEmpty);
+      expect(kHiddenMoveBody, isNot(kHiddenNotificationBody));
+    });
+
+    test('a phone with App Lock on, the same', () async {
+      final sink = _RecordingSink(mobile: true);
+      await _moved(await _container(sink, appLockOn: true));
+      expect(sink.calls, ['hiddenMove']);
+    });
+
+    test('nothing hidden, it names who and where', () async {
+      final sink = _RecordingSink(mobile: false);
+      await _moved(await _container(sink, appLockOn: false));
+      expect(sink.calls, ['desktopChannel']);
+      expect(sink.shown.single, endsWith('moved you to this voice room'));
+    });
+  });
 
   group('desktop', () {
     test('locked, every toast is the hidden one', () async {

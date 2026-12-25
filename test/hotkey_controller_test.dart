@@ -76,6 +76,17 @@ class _TestVcNotifier extends VoiceChannelNotifier {
       );
 
   void exitVc() => state = state.copyWith(clearCurrent: true);
+
+  void betweenRooms() =>
+      state = state.copyWith(clearCurrent: true, changingRoom: true);
+
+  int presses = 0;
+
+  @override
+  void toggleMute() {
+    presses++;
+    super.toggleMute();
+  }
 }
 
 Future<void> _flush([int turns = 6]) async {
@@ -229,6 +240,21 @@ void main() {
     expect(rig.container.read(voiceChannelProvider).isMuted, isTrue);
     rig.backend.onEdge!(HotkeyAction.toggleMute, false); // release: no-op
     expect(rig.container.read(voiceChannelProvider).isMuted, isTrue);
+  });
+
+  test('between two rooms the keys stay registered and reach the room (#109)',
+      () async {
+    final rig = makeRig(loadMode: () async => kVoiceInputPtt);
+    await _flush();
+    rig.vc().enterVc();
+    await _flush();
+    final stops = rig.backend.stops;
+
+    rig.vc().betweenRooms();
+    await _flush();
+    expect(rig.backend.stops, stops);
+    rig.backend.onEdge!(HotkeyAction.toggleMute, true);
+    expect(rig.vc().presses, 1);
   });
 
   test('leaving the call stops the backend and clears PTT state', () async {

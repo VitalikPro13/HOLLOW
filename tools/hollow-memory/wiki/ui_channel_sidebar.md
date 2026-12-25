@@ -184,6 +184,8 @@ Each participant row has `ValueKey('vp-$peerId')` and passes `leaving: _leavingP
 
 **Names (#184, 0.15):** a participant row (`_VoiceParticipantRow`) names the person as the member list does, through `ref.serverName(serverId, master)` (`server_provider.dart`): the server nickname, else the local nickname, profile name or short id, each watched, so a rename shows at once. Rows are keyed by the routable DEVICE id; the name collapses to the master first. The same helper names the call stage tiles and shares (`VcCallStageSource`), the voice room preview, the Home rail's room cards, the phone's room list (`_VoicePeople`) and the user menu's title when it has a server (`userMenuEntries`). A meeting (`conf:`) has no member list and keeps profile names. `test/widget/vc_server_nickname_test.dart`.
 
+**Moving a person (#109, `ui/shell/voice_move.dart`):** the person's menu carries "Move to" (`moveToMenuItem`, every surface with `UserMenuSurface.voice`, so the stage tiles and the phone's long press too), and on a computer the row is a `VoiceSeatDraggable` while the whole room is a `VoiceSeatTarget`. Which rooms take the person is the NODE's answer (`voiceMoveRoomsProvider` -> `voice_move_rooms`), never worked out here: a room lights up only when it is in that answer, and "Move to" is absent when it is empty. A move targets the DEVICE in the row, never the person. A room named the server's AFK room wears an "AFK" badge, on the phone list too.
+
 ## _AnimatedParticipantRow -- Fade In/Out for Voice Participants
 
 `file:_AnimatedParticipantRow` extends `StatefulWidget` with `SingleTickerProviderStateMixin`. Props: `child`, `leaving` (bool), `onLeaveComplete` (nullable VoidCallback).

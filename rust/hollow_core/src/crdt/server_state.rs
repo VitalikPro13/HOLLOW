@@ -1729,6 +1729,14 @@ impl ServerState {
                 }
             }
 
+            CrdtPayload::VoiceAfkChanged { channel_id, minutes } => {
+                let made_after = self.stamps.channels.get(channel_id).and_then(|c| c.created.as_ref()).is_some_and(|c| c > at);
+                if !made_after {
+                    let priority = self.author_priority(&op.author);
+                    merge_into(&mut self.settings, super::limits::AFK_VOICE_KEY, super::limits::afk_voice_value(channel_id, *minutes), at, priority);
+                }
+            }
+
             CrdtPayload::ChannelVisibilityLabelsChanged { channel_id, labels } => {
                 if self.late_restriction_closes(channel_id, !labels.is_empty(), true, at) {
                     self.channel_mut(channel_id).is_public = false;
@@ -2322,6 +2330,7 @@ impl ServerState {
             let value = r.read();
             setting_bound(key).is_none_or(|max| value.len() <= max) && limits::setting_shape_fits(key, value)
         });
+        self.settings.retain(|key, r| key != limits::AFK_VOICE_KEY || limits::afk_voice_parse(r.read()).is_some());
         // A mark stands only on a channel the state holds, made no later than the mark.
         let (channels, stamps) = (&self.channels, &self.stamps.channels);
         self.settings.retain(|key, r| {
@@ -2333,7 +2342,7 @@ impl ServerState {
         });
         // Unknown keys share one budget, kept in key order so every replica keeps the same.
         let mut unknown: Vec<(String, usize)> =
-            self.settings.iter().filter(|(k, _)| setting_bound(k).is_none() && limits::nsfw_key_channel(k).is_none()).map(|(k, r)| (k.clone(), k.len() + r.read().len())).collect();
+            self.settings.iter().filter(|(k, _)| setting_bound(k).is_none() && !limits::own_payload_key(k)).map(|(k, r)| (k.clone(), k.len() + r.read().len())).collect();
         unknown.sort();
         let mut left = MAX_UNKNOWN_SETTING_BYTES;
         for (key, bytes) in unknown {
@@ -2579,6 +2588,23 @@ impl ServerState {
     /// access: what we serve and who holds keys never ask it.
     pub fn is_channel_nsfw(&self, channel_id: &str) -> bool {
         self.settings.get(&super::limits::nsfw_key(channel_id)).is_some_and(|reg| reg.read() == "true")
+    }
+
+    /// The AFK register as last written, its room deleted since or not.
+    pub(crate) fn afk_voice_set(&self) -> Option<(String, u32)> {
+        let value = self.settings.get(super::limits::AFK_VOICE_KEY)?.read();
+        super::limits::afk_voice_parse(value)?.map(|(c, m)| (c.to_string(), m))
+    }
+
+    /// The server's AFK voice room and the minutes away before a member's own app goes
+    /// there (#109). A room that is gone is none: the register keeps its name and stamp,
+    /// so every replica decides a late write alike and a room brought back is AFK again.
+    pub fn afk_voice(&self) -> Option<(String, u32)> {
+        let at = self.settings.get(super::limits::AFK_VOICE_KEY)?.hlc();
+        self.afk_voice_set().filter(|(c, _)| {
+            self.channels.get(c).is_some_and(|ch| ch.channel_type == ChannelType::Voice)
+                && self.stamps.channels.get(c).and_then(|s| s.created.as_ref()).is_none_or(|made| made <= at)
+        })
     }
 
     /// Whether any channel is marked NSFW.
@@ -2985,6 +3011,15 @@ impl ServerState {
             CrdtPayload::ChannelVoiceChatChanged { channel_id, .. } => {
                 has(Permission::MANAGE_CHANNELS)
                     && self.channels.get(channel_id).is_some_and(|c| c.channel_type == ChannelType::Voice)
+            }
+            CrdtPayload::VoiceAfkChanged { channel_id, minutes } => {
+                has(Permission::MANAGE_CHANNELS)
+                    && if channel_id.is_empty() {
+                        *minutes == 0
+                    } else {
+                        super::limits::AFK_MINUTES.contains(minutes)
+                            && self.channels.get(channel_id).is_some_and(|c| c.channel_type == ChannelType::Voice)
+                    }
             }
             CrdtPayload::ServerRenamed { new_name } => {
                 has(Permission::MANAGE_SERVER) && (!new || super::limits::valid_text(new_name, super::limits::MAX_SERVER_NAME_CHARS))
@@ -3445,6 +3480,22 @@ impl ServerState {
     /// Check if `actor` can mute `target`. Same hierarchy as kick/ban.
     pub fn can_mute(&self, actor: &str, target: &str) -> bool {
         self.can_kick(actor, target)
+    }
+
+    /// Whether `actor` may move `target` from one voice room to another (#109), by this fold
+    /// alone: a recovery hold revives no moderator's power. KICK_MEMBERS may be granted to
+    /// plain members, who would then all move each other, so the rank is asked too. A
+    /// person of the same rank may be moved, unlike a mute or a kick, and the owner by
+    /// nobody.
+    pub fn can_move(&self, actor: &str, target: &str) -> bool {
+        let (role, theirs) = (self.get_role(actor), self.get_role(target));
+        self.is_member(actor)
+            && self.is_member(target)
+            && super::resolve_identity(actor) != super::resolve_identity(target)
+            && role.priority() >= MemberRole::Moderator.priority()
+            && self.permissions_of(&role) & Permission::KICK_MEMBERS != 0
+            && theirs != MemberRole::Owner
+            && !theirs.outranks(&role)
     }
 
     /// List active mutes at `now_ms` as (master peer_id, expiry ms) pairs.
@@ -7080,3 +7131,6 @@ mod app_bound_tests;
 #[cfg(test)]
 #[path = "nsfw_tests.rs"]
 mod nsfw_tests;
+#[cfg(test)]
+#[path = "afk_voice_tests.rs"]
+mod afk_voice_tests;

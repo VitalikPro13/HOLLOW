@@ -91,14 +91,14 @@ The `VoiceChannelNotifier` holds significant mutable state beyond the immutable 
 **`joinChannel(serverId, channelId)`**
 1. Blocks if local user is in a 1:1 call (`callProvider.status != idle`).
 1b. Blocks with a toast when the relay refuses the server or meeting (`serverRelayDeniedProvider`, 0.14; `voice_room_switch.dart` does the same before it asks to leave the room we are in, so a refused target keeps the current room).
-2. If already in a voice channel, calls `leaveChannel()` first.
+2. Runs in `_oneSwitch`, after every change of room asked for before it; a newer click or leave drops it (`_seatWish`). If already in a voice channel, leaves it first (`_leaveRoom`) and carries the mute and the deafen along (`CarriedMic`, #109); the session (relay flag, call audio, OS call, a phone's loudspeaker or earpiece) goes on through it (`changingRoom`, `rules_media_calls`).
 3. Sends `voiceChannelJoin` FFI to Rust.
 4. Does NOT update state here -- waits for the local join event to call `onLocalJoined`.
 
 **`onLocalJoined(serverId, channelId)`**
 Called by event_provider after the Rust event arrives. This is the real initialization:
 0. **Takes a join generation** (`final gen = ++_joinGen;`). Everything below is awaited, and the user can leave or hop channels straight through it — `_joinSuperseded(gen, svc)` is re-checked before `startAudio`, after it, and between per-peer dials, returning early when this run no longer owns the call. Both `leaveChannel()` and `_teardownCall()` bump `_joinGen`. See memory `feedback_voice_join_generation_guard`.
-1. Updates state with `currentServerId`, `currentChannelId`, `isMuted: false`, `isDeafened: false`, `joinedAt: DateTime.now()`.
+1. Updates state with `currentServerId`, `currentChannelId`, the carried mute and deafen (`micOnLanding`; open on a fresh join), `joinedAt: DateTime.now()`, and `isSilent` when the room is the server's AFK room. A silent room ends here: no service, `CallAudioHold` released. The rest is `_openMedia`, which `_wakeRoom` runs again when the room stops being the AFK room.
 2. Creates `VoiceChannelService` with local peer ID and ICE config, and configures it through a LOCAL `svc` handle — never `_service!`, which a leave landing between two awaits nulls (the 0.8.5 "Null check operator used on a null value" crash).
 3. Loads device preferences from `audioInputDeviceProvider`, `audioOutputDeviceProvider`, `cameraDeviceProvider`.
 4. Loads audio quality preset (bitrate, stereo) from `audioQualityProvider`.
@@ -136,7 +136,7 @@ Called by event_provider on the `VoiceChannelLeft` event for the local peer. Two
 
 ### Methods: Audio Controls
 
-**`toggleMute()`** / **`toggleDeafen()`** -- one model (`MuteDeafen`, #154 Nov 24): deafen mutes the mic, Unmute while deafened also undeafens, undeafen gives back the mic from before the deafen (`_mutedBeforeDeafen`). Both go through `_setMic`: state, the tx gate (`_service.setMuted`), `_service.setDeafened` + `ShareAudioLevel.setDeafened` only when deafen changed (fire-and-forget, own `.catchError`), then the audio state broadcast.
+**`toggleMute()`** / **`toggleDeafen()`** -- one model (`MuteDeafen`, #154 Nov 24): deafen mutes the mic, Unmute while deafened also undeafens, undeafen gives back the mic from before the deafen (`_mutedBeforeDeafen`). Between two rooms the press goes to the carried mic (`_pressMic`, #109). Otherwise both go through `_setMic`: state, the tx gate (`_service.setMuted`), `_service.setDeafened` + `ShareAudioLevel.setDeafened` only when deafen changed (fire-and-forget, own `.catchError`), then the audio state broadcast.
 
 
 **`setPeerVolume(peerId, volume)`** -- stores in `peerVolumes` map, calls `_service.setRemoteVolume()` (receiver-keyed, HOL-SEC-190; only recorded while deafened).

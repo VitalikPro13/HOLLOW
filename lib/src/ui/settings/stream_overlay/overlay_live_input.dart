@@ -24,7 +24,7 @@ final overlaySelfLiveProvider = Provider.autoDispose<OverlaySelfLive?>((ref) {
       deafened ? 'deafened' : (muted ? 'muted' : (speaking ? 'talking' : 'idle'));
 
   final vc = ref.watch(voiceChannelProvider
-      .select((s) => (s.currentChannelId, s.isMuted, s.isDeafened)));
+      .select((s) => (s.currentChannelId, s.showsMuted, s.showsDeafened)));
   if (vc.$1 != null) {
     final muted = vc.$2 || vc.$3;
     return (

@@ -95719,3 +95719,138 @@ async fn cards_a_photo_cut_for_good_says_so() {
         assert_eq!(cards_cut_half_way(true, session_lost, seed + 4).await, (false, true), "on screen, session lost {session_lost}: told, came");
     }
 }
+
+// c-109-move
+
+/// A voice room `name` made by `owner`, once everyone in `nodes` holds it.
+async fn vmove_room(owner: &TestNode, nodes: &[&TestNode], sid: &str, name: &str) -> String {
+    let cid = crate::node::new_channel_id(sid);
+    owner
+        .cmd_tx
+        .send(NodeCommand::CreateChannel { server_id: sid.into(), channel_id: cid.clone(), name: name.into(), category: None, channel_type: "voice".into() })
+        .await
+        .unwrap();
+    for n in nodes {
+        assert!(wait_until(15, async || n.live_server_state(sid).await.is_some_and(|s| s.channels.contains_key(&cid))).await, "{name} reached {}", n.device_id);
+    }
+    cid
+}
+
+async fn vmove_sit(node: &TestNode, sid: &str, cid: &str) {
+    node.cmd_tx.send(NodeCommand::VoiceChannelJoin { server_id: sid.into(), channel_id: cid.into() }).await.unwrap();
+}
+
+/// #109: a move is a question to the one device in the room. It reaches the app only from
+/// someone who may move it, changes no seat by itself, leaves no other device or the relay
+/// the wiser, and the join that follows ends the old seat even if the app forgot to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn vmove_a_move_asks_one_device_and_only_its_own_join_changes_its_seat() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (mut o, mut m, mut x, sid) = three_member_server(&relay, 91, 92, 97).await;
+    let ten = std::time::Duration::from_secs(10);
+    let v1 = vmove_room(&o, &[&o, &m, &x], &sid, "One").await;
+    let v2 = vmove_room(&o, &[&o, &m, &x], &sid, "Two").await;
+    let (mdev, xdev) = (m.device_id.clone(), x.device_id.clone());
+    for n in [&m, &x] {
+        vmove_sit(n, &sid, &v1).await;
+    }
+    // In either order: the two joins race.
+    let mut unseen = std::collections::HashSet::from([mdev.clone(), xdev.clone()]);
+    let both = wait_event(&mut o, ten, |ev| {
+        if let NetworkEvent::VoiceChannelJoined { peer_id, .. } = ev {
+            unseen.remove(peer_id);
+        }
+        unseen.is_empty()
+    })
+    .await;
+    assert!(both, "O never saw these seated: {unseen:?}");
+    drain_events(&mut m);
+    drain_events(&mut x);
+    relay.start_wiretap();
+
+    // A plain member asks, through a modified app that skips its own check, then the owner.
+    let bad = super::types::HavenMessage::VoiceMove { server_id: sid.clone(), from: v1.clone(), to: v2.clone() };
+    x.cmd_tx.send(NodeCommand::TestCarryIn { device: mdev.clone(), room: sid.clone(), msg: Box::new(bad) }).await.unwrap();
+    // What X says after it proves the ask arrived: one ratchet delivers in order.
+    x.cmd_tx
+        .send(NodeCommand::VoiceChannelSendSignal {
+            server_id: sid.clone(), channel_id: v1.clone(), peer_id: mdev.clone(), signal_type: "sdp_offer".into(), payload: r#"{"sdp":"after"}"#.into(),
+        })
+        .await
+        .unwrap();
+    let mut asked = Vec::new();
+    let heard = wait_event(&mut m, ten, |ev| {
+        if let NetworkEvent::VoiceMoveAsked { by, .. } = ev {
+            asked.push(by.clone());
+        }
+        matches!(ev, NetworkEvent::VoiceChannelSignal { signal_type, .. } if signal_type == "sdp_offer")
+    })
+    .await;
+    assert!(heard && asked.is_empty(), "a plain member's move reached the app: {asked:?}");
+
+    o.cmd_tx.send(NodeCommand::VoiceMoveMember { server_id: sid.clone(), from: v1.clone(), to: v2.clone(), device: mdev.clone() }).await.unwrap();
+    let (by, sid2, a, b) = (o.master_id.clone(), sid.clone(), v1.clone(), v2.clone());
+    assert!(
+        wait_event(&mut m, ten, |ev| matches!(ev, NetworkEvent::VoiceMoveAsked { server_id, from, to, by: who } if (server_id, from, to, who) == (&sid2, &a, &b, &by))).await,
+        "the owner's move reached the app",
+    );
+    // Nothing moved yet: the seat is M's to change, and M still speaks from the old room.
+    m.cmd_tx
+        .send(NodeCommand::VoiceChannelSendSignal {
+            server_id: sid.clone(), channel_id: v1.clone(), peer_id: xdev.clone(), signal_type: "sdp_offer".into(), payload: r#"{"sdp":"still here"}"#.into(),
+        })
+        .await
+        .unwrap();
+    let mut others = 0;
+    let still = wait_event(&mut x, ten, |ev| {
+        others += usize::from(matches!(ev, NetworkEvent::VoiceMoveAsked { .. } | NetworkEvent::VoiceChannelLeft { .. }));
+        matches!(ev, NetworkEvent::VoiceChannelSignal { signal_type, .. } if signal_type == "sdp_offer")
+    })
+    .await;
+    assert!(still && others == 0, "the move itself changed a seat or reached someone else");
+    assert!(!relay.wiretap().frames.iter().any(|f| String::from_utf8_lossy(&f.body).contains("vc_move")), "the relay could read the move");
+
+    // The app joins without having left: one seat all the same.
+    vmove_sit(&m, &sid, &v2).await;
+    let (mut left, mut joined) = (false, false);
+    wait_event(&mut o, ten, |ev| {
+        left |= matches!(ev, NetworkEvent::VoiceChannelLeft { channel_id, peer_id, .. } if *channel_id == v1 && *peer_id == mdev);
+        joined |= matches!(ev, NetworkEvent::VoiceChannelJoined { channel_id, peer_id, .. } if *channel_id == v2 && *peer_id == mdev);
+        left && joined
+    })
+    .await;
+    assert!(left && joined, "M sits in two rooms (left {left}, joined {joined})");
+    drop((o, m, x));
+}
+
+/// The AFK room reaches every member, live and by catch-up, and a plain member names none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn afkroom_the_setting_reaches_everyone_and_a_plain_member_sets_none() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, mut m, x, sid) = three_member_server(&relay, 98, 99, 101).await;
+    let ten = std::time::Duration::from_secs(10);
+    let v1 = vmove_room(&o, &[&o, &m, &x], &sid, "Away").await;
+    let room = async |n: &TestNode| n.live_server_state(&sid).await.and_then(|s| s.afk_voice());
+    let set = async |n: &TestNode, minutes: u32| {
+        n.cmd_tx.send(NodeCommand::SetServerAfkVoice { server_id: sid.clone(), channel_id: v1.clone(), minutes }).await.unwrap();
+    };
+    drain_events(&mut m);
+    set(&m, 5).await;
+    assert!(wait_event(&mut m, ten, |ev| matches!(ev, NetworkEvent::Error { message } if message.contains("Permission denied"))).await, "M is told no");
+    relay.set_online(&x.device_id, false);
+    drain_events(&mut m);
+    set(&o, 15).await;
+    assert!(wait_event(&mut m, ten, |ev| matches!(ev, NetworkEvent::ServerUpdated { server_id } if *server_id == sid)).await, "M's app reads the server again");
+    assert!(wait_until(10, async || room(&m).await == Some((v1.clone(), 15))).await);
+    relay.set_online(&x.device_id, true);
+    assert!(wait_until(40, async || room(&x).await == Some((v1.clone(), 15))).await, "it came with the catch-up");
+    drop((o, m, x));
+}

@@ -1,0 +1,616 @@
+{
+ "_": [
+  "#109: move by menu, the mute kept, Go back, a refused mover, a plain member offered nothing, the AFK room silent and left muted.",
+  "Never run yet (written Dec 25 2026): the drag and the real idle time are hand steps, see wiki security_write_gates 119."
+ ],
+ "peers": [
+  "a",
+  "b",
+  "c"
+ ],
+ "steps": [
+  {
+   "peer": "all",
+   "op": "wait_for",
+   "provider": "connection",
+   "equals": "connected",
+   "timeout_ms": 120000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Create a server"
+  },
+  {
+   "peer": "a",
+   "op": "enter_text",
+   "target": "hint:My Awesome Server",
+   "value": "mv109-${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:Create",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "server:mv109-${RUN}",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "a",
+   "op": "open_server",
+   "name": "mv109-${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "channel:general",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Create channel",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "dialog > text:Create channel",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "dialog > text:Voice",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "enter_text",
+   "target": "dialog > type:TextField",
+   "value": "one-${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "dialog > text:Create",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "channel:one-${RUN}",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Create channel",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "dialog > text:Create channel",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "dialog > text:Voice",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "enter_text",
+   "target": "dialog > type:TextField",
+   "value": "two-${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "dialog > text:Create",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "channel:two-${RUN}",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Create channel",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "dialog > text:Create channel",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "dialog > text:Voice",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "enter_text",
+   "target": "dialog > type:TextField",
+   "value": "away-${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "dialog > text:Create",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "channel:away-${RUN}",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "a",
+   "op": "right_click",
+   "target": "server:mv109-${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "menu > text:Invite people"
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "type:HollowCopyField",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "a",
+   "op": "capture",
+   "target": "type:HollowCopyField",
+   "as": "INVITE"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "dialog > semantics:Close",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "gone": "dialog",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "semantics:Create a server"
+  },
+  {
+   "peer": "b",
+   "op": "enter_text",
+   "target": "hint:Invite link",
+   "value": "${INVITE}"
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "text:Join",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "server:mv109-${RUN}",
+   "timeout_ms": 90000
+  },
+  {
+   "peer": "b",
+   "op": "open_server",
+   "name": "mv109-${RUN}"
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "channel:away-${RUN}",
+   "timeout_ms": 60000
+  },
+  {
+   "peer": "c",
+   "op": "tap",
+   "target": "semantics:Create a server"
+  },
+  {
+   "peer": "c",
+   "op": "enter_text",
+   "target": "hint:Invite link",
+   "value": "${INVITE}"
+  },
+  {
+   "peer": "c",
+   "op": "tap",
+   "target": "text:Join",
+   "index": 0
+  },
+  {
+   "peer": "c",
+   "op": "wait_for",
+   "target": "server:mv109-${RUN}",
+   "timeout_ms": 90000
+  },
+  {
+   "peer": "c",
+   "op": "open_server",
+   "name": "mv109-${RUN}"
+  },
+  {
+   "peer": "c",
+   "op": "wait_for",
+   "target": "channel:away-${RUN}",
+   "timeout_ms": 60000
+  },
+  {
+   "peer": "b",
+   "op": "log",
+   "message": "b and c sit in one, b muted; a, the owner, sits nowhere"
+  },
+  {
+   "peer": "b",
+   "op": "open_channel",
+   "name": "one-${RUN}"
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "semantics:Leave the room",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "c",
+   "op": "open_channel",
+   "name": "one-${RUN}"
+  },
+  {
+   "peer": "c",
+   "op": "wait_for",
+   "target": "semantics:Leave the room",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "semantics:Mute",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "semantics:Unmute",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "b",
+   "op": "open_channel",
+   "name": "one-${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "type:_VoiceParticipantRow",
+   "count": 2,
+   "timeout_ms": 60000
+  },
+  {
+   "peer": "a",
+   "op": "log",
+   "message": "a moves b by the menu: b follows, still muted, and is told who did it"
+  },
+  {
+   "peer": "a",
+   "op": "right_click",
+   "target": "type:_VoiceParticipantRow > text:probe-b"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "menu > text:Move to",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "mv109-01-menu"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "menu > text:two-${RUN}",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "text:probe-a moved you to two-${RUN}",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "semantics:Unmute",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 6000
+  },
+  {
+   "peer": "a",
+   "op": "expect_no_text",
+   "value": "probe-b wasn't moved"
+  },
+  {
+   "peer": "all",
+   "op": "expect_count",
+   "target": "type:_VoiceParticipantRow",
+   "value": 2
+  },
+  {
+   "peer": "all",
+   "op": "shot",
+   "name": "mv109-02-moved"
+  },
+  {
+   "peer": "b",
+   "op": "log",
+   "message": "Go back: b is in one again, and a's next move is refused in silence"
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "text:Go back",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "gone": "text:probe-a moved you to two-${RUN}",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 5000
+  },
+  {
+   "peer": "a",
+   "op": "right_click",
+   "target": "type:_VoiceParticipantRow > text:probe-b"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "menu > text:Move to",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "menu > text:two-${RUN}",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "text:probe-b wasn't moved",
+   "timeout_ms": 12000
+  },
+  {
+   "peer": "b",
+   "op": "expect_count",
+   "target": "text:Go back",
+   "value": 0
+  },
+  {
+   "peer": "c",
+   "op": "log",
+   "message": "c, a plain member, is offered no move"
+  },
+  {
+   "peer": "c",
+   "op": "right_click",
+   "target": "type:_VoiceParticipantRow > text:probe-b"
+  },
+  {
+   "peer": "c",
+   "op": "wait_for",
+   "target": "menu > text:Profile",
+   "timeout_ms": 5000
+  },
+  {
+   "peer": "c",
+   "op": "expect_count",
+   "target": "menu > text:Move to",
+   "value": 0
+  },
+  {
+   "peer": "c",
+   "op": "key",
+   "key": "escape"
+  },
+  {
+   "peer": "a",
+   "op": "log",
+   "message": "a names away the AFK room; c is moved there, hears and says nothing, and comes out muted when moved out"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Server settings",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "type:ServerSettingsPlace > text:Channels",
+   "timeout_ms": 15000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "type:ServerSettingsPlace > text:Channels",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "reveal",
+   "target": "text:AFK room"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:AFK room, none",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "menu > text:away-${RUN}",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "text:Time away",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "mv109-03-setting"
+  },
+  {
+   "peer": "a",
+   "op": "open_server",
+   "name": "mv109-${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "open_channel",
+   "name": "general"
+  },
+  {
+   "peer": "all",
+   "op": "wait_for",
+   "target": "text:AFK",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "a",
+   "op": "right_click",
+   "target": "type:_VoiceParticipantRow > text:probe-c"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "menu > text:Move to",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "menu > text:away-${RUN}",
+   "index": 0
+  },
+  {
+   "peer": "c",
+   "op": "open_channel",
+   "name": "away-${RUN}"
+  },
+  {
+   "peer": "c",
+   "op": "wait_for",
+   "target": "text:This is the AFK room. Every microphone here is off and nobody hears anything.",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "c",
+   "op": "shot",
+   "name": "mv109-04-silent"
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 5000
+  },
+  {
+   "peer": "a",
+   "op": "right_click",
+   "target": "type:_VoiceParticipantRow > text:probe-c"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "menu > text:Move to",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "menu > text:two-${RUN}",
+   "index": 0
+  },
+  {
+   "peer": "c",
+   "op": "wait_for",
+   "target": "text:probe-a moved you to two-${RUN}",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "c",
+   "op": "wait_for",
+   "target": "semantics:Unmute",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "all",
+   "op": "shot",
+   "name": "mv109-05-out-muted"
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "semantics:Leave the room",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "gone": "semantics:Leave the room",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "c",
+   "op": "tap",
+   "target": "semantics:Leave the room",
+   "index": 0
+  },
+  {
+   "peer": "c",
+   "op": "wait_for",
+   "gone": "semantics:Leave the room",
+   "timeout_ms": 30000
+  }
+ ]
+}
