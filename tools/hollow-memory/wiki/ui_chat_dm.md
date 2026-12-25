@@ -6,7 +6,7 @@ Primary file: `lib/src/ui/chat/chat_pane.dart` (~4500 lines). The ChatPane is th
 
 ## Top-Level Providers Defined in This File
 
-- `dmProfilePanelProvider` -- `StateProvider<bool>`, defaults `true`. Controls visibility of the DM profile panel on the right. Toggled by the `circleUser` button, the last action in the chat header.
+- `dmProfilePanelProvider` -- `StateProvider<bool>`, defaults `true`. Controls visibility of the DM profile panel on the right. The user's CHOICE, not what is on screen: a pane too narrow for the panel leaves it untouched. Toggled by the `circleUser` button, the last action in the chat header.
 
 ## Top-Level Helper Functions
 
@@ -154,9 +154,9 @@ The `build()` method reads:
 
 Top-level structure is a `Row`:
 1. `Expanded` containing `ChatDropZone` wrapping a `Column`
-2. RIGHT (since 2026-09-24): `_DmProfilePanelSlider` (instant show/hide, shown unless screen share is active) holding `DmProfilePanel`
+2. RIGHT: `DmProfilePanel`, instant show/hide, while the user wants it AND it fits (see "A pane too narrow for the panel")
 
-The Column's children: header, `DmCallRow`, search bar, banners, then either the call's stage (`watchDmStageShown`) or `_buildMessageArea()`. With the stage up the right slot is the stage panel (Chat or Profile) instead of `_DmProfilePanelSlider`. What follows is the pre-2026-09-25 shape, kept for history only:
+The Column's children: header, `DmCallRow`, search bar, banners, then either the call's stage (`watchDmStageShown`) or `_buildMessageArea()`. With the stage up the right slot is the stage panel (Chat or Profile) instead. What follows is the pre-2026-09-25 shape, kept for history only:
 
 **If screen share active** (`isScreenShareActive`): Shows a `MouseRegion` + `Stack` with:
 - Layer 0: `_ScreenShareFullView` (full-bleed background)
@@ -307,9 +307,9 @@ Takes controller, before string, and after string. If no text is selected, inser
 
 The call UI no longer lives in this file: see wiki `ui_call_surfaces`. Under the header sits `DmCallRow` (ringing out = "Calling X" + Cancel; in the call = both of you as compact tiles, "Voice call" + timer, or the link's state ("Unstable connection", "Reconnecting", "Connection lost") while it is not healthy, an inline share offer with Watch, camera / share / "Open the call" | mute / deafen | Leave). When `watchDmStageShown` is true the message list is replaced by `CallStage(source: DmCallStageSource(peerId))`, the header gets `_InCallMark` ("In a call" + timer) and two panel toggles (Chat, Profile) that swap the ONE right panel: `_StageChatPanel` (320 px, `surface`, the same `_buildMessageArea`) or `DmProfilePanel`. The header's call buttons hide during a call with this person and start through `startDmCallFlow`. Deleted: `_InlineCallPanel*`, `_ScreenShareFullView` (and its camera-promoting `_resolveBig`), `_ScreenShareControlsOverlay`, `_ChatOverlaySlider`, the source pill and helpers, the resizable video area, `components/active_call_bar.dart`, `components/call_video_view.dart`, `ChatOverlayToggleButton`.
 
-## _DmProfilePanelSlider
+## A pane too narrow for the panel
 
-`StatelessWidget`: `DmProfilePanel` when `visible`, else `SizedBox.shrink()`. Instant, like every side panel (design language 3.8).
+A DM in half of a split window can be about 500 px. The chat keeps `_kChatMinWidth` (360: the header's buttons and a readable name); the panel gets the rest through `DmProfilePanel.maxWidth`, shrinking to `kMemberPanelWidthMin` (180), and below that it is not shown. Then the header button reads "Show profile", unselected, and opens `showProfileDialog`; the verified mark returns to the header. `dmProfilePanelProvider` and `memberPanelWidthProvider` are never written by the fit, and a drag stops at what fits (a width past it would take away the seam being dragged), and asking for MORE while the saved width is already cut saves nothing. The same rule holds for the Profile panel beside a call's stage. The width is only known in the pane's `LayoutBuilder`, so nothing is built or watched there: the message list and both headers (panel fits, panel does not) are made in `build` and the builder only picks. A `ref.watch(x.select())` inside a `LayoutBuilder` adds a subscription per resize step. Test: `test/widget/dm_profile_panel_narrow_test.dart`.
 
 ## DmProfilePanel (2026-09-24)
 

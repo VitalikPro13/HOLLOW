@@ -94,6 +94,9 @@ import 'package:hollow/src/core/services/attachment_export.dart';
 import 'package:hollow/src/core/color_utils.dart';
 import 'package:hollow/src/core/providers/name_color_provider.dart';
 import 'package:hollow/src/core/services/picked_copies.dart';
+import 'package:hollow/src/core/providers/layout_prefs_provider.dart';
+import 'package:hollow/src/ui/components/panel_resize_handle.dart';
+import 'package:hollow/src/ui/dialogs/profile_dialog.dart';
 
 // The twins' shared building blocks live in chat_pane_shared.dart, re-exported
 // here for the existing consumers (mobile routes, archive viewers).
@@ -111,6 +114,10 @@ export 'package:hollow/src/ui/chat/chat_pane_shared.dart'
         unreadDividerIndex;
 
 final dmProfilePanelProvider = StateProvider<bool>((ref) => true);
+
+/// What the chat keeps beside the profile panel: the header's controls and a
+/// readable name.
+const double _kChatMinWidth = 360;
 
 class ChatPane extends ConsumerStatefulWidget {
   final String peerId;
@@ -782,7 +789,6 @@ class _ChatPaneState extends ConsumerState<ChatPane>
 
     final typingPeers =
         ref.watch(typingProvider.select((t) => t[widget.peerId])) ?? {};
-    final showProfilePanel = ref.watch(dmProfilePanelProvider);
     final profiles = ref.watch(profileProvider);
     final localPeerId = ref.watch(identityProvider).peerId ?? '';
 
@@ -798,76 +804,89 @@ class _ChatPaneState extends ConsumerState<ChatPane>
     final peerMaster = ref.watch(deviceLinkProvider).identityOf(widget.peerId);
     final blockedPeer = ref.watch(blockedUsersProvider).contains(peerMaster);
 
-    // Custom-emote pull source for every token and reaction in this DM: the
-    // counterpart's devices.
-    final main = ChatDropZone(
-      onFilesDropped: _stageFiles,
-      child: Column(
-        children: [
-          _buildHeader(hollow,
-              isSavedMessages: isSavedMessages,
-              blocked: blockedPeer,
-              showProfilePanel: showProfilePanel,
-              stageShown: stageShown),
+    final profileWanted = stageShown
+        ? _stagePanel == _StagePanel.profile
+        : ref.watch(dmProfilePanelProvider);
 
-          if (!blockedPeer) DmCallRow(peerMaster: widget.peerId),
+    // Both headers are made here, not in the LayoutBuilder below: a provider
+    // watched during layout is subscribed again on every step of a resize.
+    Widget header({required bool profileFits}) => _buildHeader(hollow,
+        isSavedMessages: isSavedMessages,
+        blocked: blockedPeer,
+        profileFits: profileFits,
+        profileShown: profileWanted && profileFits,
+        stageShown: stageShown);
+    final roomyHeader = header(profileFits: true);
+    final narrowHeader = header(profileFits: false);
+    final underHeader = <Widget>[
+      if (!blockedPeer) DmCallRow(peerMaster: widget.peerId),
 
-          // Searching would bring a blocked person's messages back on screen.
-          if (ref.watch(chatSearchOpenProvider) && !blockedPeer)
-            _buildSearchBar(hollow, isSavedMessages),
+      // Searching would bring a blocked person's messages back on screen.
+      if (ref.watch(chatSearchOpenProvider) && !blockedPeer)
+        _buildSearchBar(hollow, isSavedMessages),
 
-          // Pinned above the message list rather than a toast, because the
-          // warning has to survive scrollback and restarts.
-          if (!isSavedMessages) SecurityAlertBanner(peerId: widget.peerId),
+      // Pinned above the message list rather than a toast, because the
+      // warning has to survive scrollback and restarts.
+      if (!isSavedMessages) SecurityAlertBanner(peerId: widget.peerId),
 
-          if (!isSavedMessages)
-            IdentityDestroyedBanner(peerId: widget.peerId),
+      if (!isSavedMessages)
+        IdentityDestroyedBanner(peerId: widget.peerId),
 
-          if (stageShown)
-            Expanded(
-              child: CallStage(source: DmCallStageSource(widget.peerId)),
-            )
-          else if (blockedPeer)
-            Expanded(
-              child: BlockedConversationNotice(
-                masterId: peerMaster,
-                displayName: displayNameFor(profiles, widget.peerId),
-              ),
-            )
-          else
-            ..._buildMessageArea(
+      if (stageShown)
+        Expanded(
+          child: CallStage(source: DmCallStageSource(widget.peerId)),
+        )
+      else if (blockedPeer)
+        Expanded(
+          child: BlockedConversationNotice(
+            masterId: peerMaster,
+            displayName: displayNameFor(profiles, widget.peerId),
+          ),
+        )
+      else
+        ..._buildMessageArea(
+            hollow, messages, typingPeers, profiles, localPeerId),
+    ];
+    final stagePanel = stageShown && _stagePanel == _StagePanel.chat
+        ? _StageChatPanel(
+            children: _buildMessageArea(
                 hollow, messages, typingPeers, profiles, localPeerId),
-        ],
-      ),
-    );
+          )
+        : null;
 
     // Custom-emote pull source for every token and reaction in this DM: the
     // counterpart's devices.
     return EmoteScope(
       peerHint: widget.peerId,
-      child: stageShown && _stagePanel == _StagePanel.chat
-          // The same resizable panel as a voice room's and a meeting's chat.
-          ? CallStageWithPanel(
-              stage: main,
-              panel: _StageChatPanel(
-                children: _buildMessageArea(
-                    hollow, messages, typingPeers, profiles, localPeerId),
-              ),
-            )
-          : Row(
-              children: [
-                Expanded(child: main),
-                if (stageShown)
-                  _stagePanel == _StagePanel.profile
-                      ? DmProfilePanel(peerId: widget.peerId)
-                      : const SizedBox.shrink()
-                else
-                  _DmProfilePanelSlider(
-                    visible: showProfilePanel,
-                    peerId: widget.peerId,
-                  ),
-              ],
-            ),
+      child: LayoutBuilder(builder: (context, constraints) {
+        // A half of a split window can be too narrow for both: the panel gives
+        // way, and what the user chose is kept for when there is room.
+        final panelRoom =
+            constraints.maxWidth - _kChatMinWidth - kPanelSeamWidth;
+        final profileFits = panelRoom >= kMemberPanelWidthMin;
+        final chat = ChatDropZone(
+          onFilesDropped: _stageFiles,
+          child: Column(
+            children: [
+              profileFits ? roomyHeader : narrowHeader,
+              ...underHeader,
+            ],
+          ),
+        );
+        // The same resizable panel as a voice room's and a meeting's chat.
+        if (stagePanel != null) {
+          return CallStageWithPanel(stage: chat, panel: stagePanel);
+        }
+        return Row(
+          children: [
+            Expanded(child: chat),
+            // Shows and hides instantly: a width animation would re-wrap the
+            // chat text on every frame.
+            if (profileWanted && profileFits)
+              DmProfilePanel(peerId: widget.peerId, maxWidth: panelRoom),
+          ],
+        );
+      }),
     );
   }
 
@@ -985,7 +1004,8 @@ class _ChatPaneState extends ConsumerState<ChatPane>
   Widget _buildHeader(HollowTheme hollow,
       {required bool isSavedMessages,
       required bool blocked,
-      required bool showProfilePanel,
+      required bool profileFits,
+      required bool profileShown,
       required bool stageShown}) {
     final searchOpen = ref.watch(chatSearchOpenProvider);
     final isSplit = ref.watch(splitViewProvider).isSplit;
@@ -1019,9 +1039,7 @@ class _ChatPaneState extends ConsumerState<ChatPane>
         // The open profile panel already says "Verified"; the header says it
         // only while the panel is closed.
         if (!isSavedMessages &&
-            !(stageShown
-                ? _stagePanel == _StagePanel.profile
-                : showProfilePanel) &&
+            !profileShown &&
             ref.watch(isPeerVerifiedProvider(widget.peerId)))
           const VerifiedMark(),
         if (stageShown) const _InCallMark(),
@@ -1059,33 +1077,36 @@ class _ChatPaneState extends ConsumerState<ChatPane>
           ),
         // Last, next to the ONE panel they swap.
         if (stageShown) ...[
-          _stagePanelButton(_StagePanel.chat, LucideIcons.messageSquare,
-              'Show the chat', 'Hide the chat'),
-          _stagePanelButton(_StagePanel.profile, LucideIcons.circleUser,
-              'Show profile', 'Hide profile'),
-        ] else
           HollowIconButton(
-            icon: LucideIcons.circleUser,
-            label: showProfilePanel ? 'Hide profile' : 'Show profile',
-            selected: showProfilePanel,
-            onPressed: () => ref.read(dmProfilePanelProvider.notifier).state =
-                !showProfilePanel,
+            icon: LucideIcons.messageSquare,
+            label: _stagePanel == _StagePanel.chat
+                ? 'Hide the chat'
+                : 'Show the chat',
+            selected: _stagePanel == _StagePanel.chat,
+            onPressed: () => _toggleStagePanel(_StagePanel.chat),
           ),
+        ],
+        HollowIconButton(
+          icon: LucideIcons.circleUser,
+          label: profileShown ? 'Hide profile' : 'Show profile',
+          selected: profileShown,
+          onPressed: () {
+            if (!profileFits) {
+              showProfileDialog(context, peerId: widget.peerId);
+            } else if (stageShown) {
+              _toggleStagePanel(_StagePanel.profile);
+            } else {
+              ref.read(dmProfilePanelProvider.notifier).state = !profileShown;
+            }
+          },
+        ),
       ],
     );
   }
 
   /// Panels swap instantly: a width animation re-lays the stage.
-  Widget _stagePanelButton(
-      _StagePanel panel, IconData icon, String show, String hide) {
-    final open = _stagePanel == panel;
-    return HollowIconButton(
-      icon: icon,
-      label: open ? hide : show,
-      selected: open,
-      onPressed: () => setState(() => _stagePanel = open ? null : panel),
-    );
-  }
+  void _toggleStagePanel(_StagePanel panel) =>
+      setState(() => _stagePanel = _stagePanel == panel ? null : panel);
 
   bool _inCallWithPeer() =>
       isDmCallWith(ref, ref.watch(callProvider), widget.peerId);
@@ -2026,19 +2047,5 @@ class _InCallMark extends ConsumerWidget {
         ],
       ],
     );
-  }
-}
-
-/// The DM profile panel's place on the right. It shows and hides instantly: a
-/// width animation would re-wrap the chat text on every frame.
-class _DmProfilePanelSlider extends StatelessWidget {
-  final bool visible;
-  final String peerId;
-  const _DmProfilePanelSlider({required this.visible, required this.peerId});
-
-  @override
-  Widget build(BuildContext context) {
-    if (!visible) return const SizedBox.shrink();
-    return DmProfilePanel(peerId: peerId);
   }
 }
