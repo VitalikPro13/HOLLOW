@@ -490,6 +490,83 @@ void main() {
         expect(_db.asked, _f([..._range(40, 50), ..._range(40, 50)]));
       });
 
+      for (final state in ['gone', 'cut']) {
+        testWidgets('a photo that ends "$state" half way is asked for on reopening',
+            (tester) async {
+          _db.photos(_range(40, 50));
+          final c = await s.pump(tester);
+          await s.idle(tester);
+          c.read(fileTransferProvider.notifier)
+            ..onFileProgress('f42', 1, 9)
+            ..onFileAvailability('f42', state, state == 'cut' ? '' : _peer);
+          await s.close(tester);
+          _db.asked.clear();
+          await s.open(tester);
+          await s.idle(tester);
+          expect(_db.asked, _f(_range(40, 50)));
+        });
+      }
+
+      testWidgets('a tap on a photo that was cut half way asks for it',
+          (tester) async {
+        _db.photos(_range(40, 50));
+        final c = await s.pump(tester);
+        await s.idle(tester);
+        final transfers = c.read(fileTransferProvider.notifier)
+          ..onFileProgress('f42', 1, 9);
+        await _settle(tester);
+        final tile = find.bySemanticsLabel('Download f42.png');
+        expect(tile, findsNothing);
+        transfers.onFileAvailability('f42', 'cut', '');
+        await _settle(tester);
+        _db.asked.clear();
+        await tester.tap(tile);
+        await _settle(tester);
+        expect(_db.asked, ['f42']);
+        await s.idle(tester);
+      });
+
+      testWidgets('a photo stopped half way stays stopped until a tap',
+          (tester) async {
+        _db.photos(_range(40, 50));
+        final c = await s.pump(tester);
+        await s.idle(tester);
+        final transfers = c.read(fileTransferProvider.notifier);
+        FileTransferState row() => c.read(fileTransferProvider)['f42']!;
+        transfers
+          ..onFileProgress('f42', 1, 9)
+          ..onFileAvailability('f42', 'requesting', _peer);
+        await transfers.stopWaitingForFile('f42');
+        expect(row().isDownloading, isFalse);
+        expect(row().totalChunks, 0);
+        expect(row().availability, isNull);
+
+        // What was under way is reported once more, then the node drops it.
+        transfers.onFileProgress('f42', 2, 9);
+        expect(row().isDownloading, isFalse, reason: 'the spinner is back');
+        transfers.onFileAvailability('f42', 'cut', '');
+        await s.close(tester);
+        _db.asked.clear();
+        await s.open(tester);
+        await s.idle(tester);
+        expect(_db.asked, _f(_range(40, 50).where((n) => n != 42)));
+
+        _db.asked.clear();
+        await tester.tap(find.bySemanticsLabel('Download f42.png'));
+        await _settle(tester);
+        expect(_db.asked, ['f42']);
+        transfers.onFileProgress('f42', 1, 9);
+        expect(row().isDownloading, isTrue);
+
+        // It lands while "Stop waiting" is on its way to the node.
+        final stopping = transfers.stopWaitingForFile('f42');
+        transfers.onFileCompleted('f42', '/hollow/files/f42.png');
+        await stopping;
+        expect(row().progress, 1);
+        expect(row().isComplete, isTrue);
+        await s.idle(tester);
+      });
+
       // The limit takes a landed file and leaves no mark on its card.
       testWidgets('what the storage limit takes is not fetched again and again',
           (tester) async {

@@ -94899,3 +94899,85 @@ async fn cards_an_answer_on_a_server_of_six_is_waited_for_and_repaired() {
     assert_eq!(fac_landed(&mut j, &files[1..], 30).await, 1, "a photo our outage cut never came");
     drop((o, j, nodes, relay, global_tmp));
 }
+
+// cards: a photo whose bytes are gone for good says so
+/// J holds half of a photo O pushed when its channel leaves the screen, or stays on it, and
+/// then the stream dies: it falls silent, or J's own session is lost. Returns whether J's
+/// card was told that nothing will bring the photo, and whether the photo came.
+async fn cards_cut_half_way(on_screen: bool, session_lost: bool, seed: u8) -> (bool, bool) {
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, mut j, server_id) = session_server_pair(&relay, seed, seed + 10).await;
+    let cid = format!("{}-general", &server_id[..8]);
+    super::on_screen::set_channels_on_screen([(server_id.clone(), cid.clone())]);
+    relay.hold_streams(&o.device_id, &j.device_id);
+    let src = global_tmp.path().join("photo.bin");
+    std::fs::write(&src, (0..3 * 1024 * 1024u32).map(|b| (b % 239) as u8).collect::<Vec<u8>>()).unwrap();
+    o.cmd_tx
+        .send(NodeCommand::SendFile(Box::new(super::types::SendFilePayload {
+            peer_id: None,
+            server_id: Some(server_id.clone()),
+            channel_id: Some(cid.clone()),
+            file_path: src.to_str().unwrap().to_string(),
+            message_id: "cards-cut".into(),
+            message_text: String::new(),
+            vthumb: None,
+            override_width: None,
+            override_height: None,
+            voice: false,
+            poster: None,
+            album: None,
+            read: None,
+        })))
+        .await
+        .unwrap();
+    let whole = super::ws_stream_transfer::file_stream_frames(3 * 1024 * 1024 + 16);
+    assert!(wait_until(20, async || relay.held_stream_count(&o.device_id, &j.device_id) == whole).await, "SETUP O sent all of it");
+    let mut card = None;
+    wait_event(&mut j, std::time::Duration::from_secs(20), |ev| {
+        if let NetworkEvent::FileHeaderReceived { file_id, .. } = ev {
+            card = Some(file_id.clone());
+        }
+        card.is_some()
+    })
+    .await;
+    let fid = card.expect("SETUP J has the card");
+    let stream = super::file_handler::file_stream_id(&fid, &o.device_id, &j.device_id);
+    relay.release_streams_part(&o.device_id, &j.device_id, 3);
+    assert!(wait_until(10, async || stream_bytes_received(&stream) > 0).await, "SETUP J holds part of it");
+    if !on_screen {
+        super::on_screen::set_channels_on_screen([]);
+    }
+    drain_events(&mut j);
+    if session_lost {
+        relay.set_online(&j.device_id, false);
+        assert!(wait_until(10, async || !o.sees_peer(&j.device_id).await).await, "SETUP O never saw J go");
+        relay.set_online(&j.device_id, true);
+    } else {
+        super::ws_stream_transfer::DEAD_FILE_STREAM_IDLE_MS.store(1_000, std::sync::atomic::Ordering::Relaxed);
+    }
+    let (mut told, mut came) = (false, false);
+    wait_event(&mut j, std::time::Duration::from_secs(if on_screen { 20 } else { 8 }), |ev| {
+        told |= matches!(ev, NetworkEvent::FileAvailability { file_id, state, .. } if *file_id == fid && state == "cut");
+        came |= matches!(ev, NetworkEvent::FileCompleted { file_id, .. } if *file_id == fid);
+        told || came
+    })
+    .await;
+    super::ws_stream_transfer::DEAD_FILE_STREAM_IDLE_MS.store(150_000, std::sync::atomic::Ordering::Relaxed);
+    drop((o, j, relay, global_tmp));
+    (told, came)
+}
+
+/// A photo cut half way that nothing will ask for again says so, else its card waits for
+/// ever; one that is asked for again never does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn cards_a_photo_cut_for_good_says_so() {
+    let _g = test_guard();
+    let _screen = super::on_screen::OnScreenReset;
+    for (session_lost, seed) in [(false, 202), (true, 204)] {
+        assert_eq!(cards_cut_half_way(false, session_lost, seed).await, (true, false), "off screen, session lost {session_lost}: told, came");
+        assert_eq!(cards_cut_half_way(true, session_lost, seed + 4).await, (false, true), "on screen, session lost {session_lost}: told, came");
+    }
+}

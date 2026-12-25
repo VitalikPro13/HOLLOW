@@ -35,7 +35,11 @@ class FileAvailabilityState {
   /// The server's retention policy removed it.
   static const String expired = 'expired';
 
-  /// One of [requesting], [waiting], [gone], [expired]. A string because it
+  /// The bytes under way were lost and nothing asks for them again: the plain
+  /// Download button, with nobody named.
+  static const String cut = 'cut';
+
+  /// One of [requesting], [waiting], [gone], [expired], [cut]. A string because it
   /// crosses the FFI as one; unknown values render as the old Download button.
   final String state;
 
@@ -568,6 +572,11 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
     state = updated;
   }
 
+  /// [row] with nothing under way. The counts go too, or its card shows a bar in
+  /// place of its Download button.
+  FileTransferState _notComing(FileTransferState row) =>
+      row.copyWith(isDownloading: false, chunksReceived: 0, totalChunks: 0);
+
   /// Record why the bytes are not here yet. Rust's ask walk emits one of
   /// `requesting` / `waiting` / `gone` / `expired`, and the card says so instead
   /// of offering a button that would do nothing. Creates a minimal entry when
@@ -586,7 +595,11 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
         availability: next,
       );
     } else {
-      updated[fileId] = current.copyWith(
+      // Only a request on its way leaves a running download as it stands.
+      final row = availability == FileAvailabilityState.requesting
+          ? current
+          : _notComing(current);
+      updated[fileId] = row.copyWith(
         availability: next,
         // We are the ones asking, so an old auto-download-gate pin must not survive
         // to swallow the answer (issue #41): Rust re-stamps the receipt on every
@@ -617,7 +630,11 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
   Future<void> stopWaitingForFile(String fileId) async {
     await network_api.cancelFileRequest(fileId: fileId);
     _stopped.add(fileId);
-    clearAvailability(fileId);
+    final current = state[fileId];
+    if (current == null || current.isComplete) return;
+    final updated = Map<String, FileTransferState>.from(state);
+    updated[fileId] = _notComing(current).copyWith(clearAvailability: true);
+    state = updated;
   }
 
   final _stopped = <String>{};
@@ -641,6 +658,9 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
     final current = state[fileId];
     // Declined by the gate: the arriving bytes are discarded, never surfaced (#41).
     if (current?.declined == true || current?.isComplete == true) return;
+    // The node may still take in what was on its way: it lands without a spinner,
+    // which nothing would end if it does not.
+    if (_stopped.contains(fileId)) return;
     if (current == null) {
       // WebRTC race: progress arrived before FileHeader, so make a minimal entry.
       updated[fileId] = FileTransferState(
@@ -706,8 +726,7 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
       fileId: fileId,
       fileName: current?.fileName ?? 'file',
       sizeBytes: current?.sizeBytes ?? 0,
-      totalChunks: current?.totalChunks ?? 0,
-      chunksReceived: current?.chunksReceived ?? 0,
+      totalChunks: 0,
       isSending: current?.isSending ?? false,
       error: error,
     );

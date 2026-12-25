@@ -76,6 +76,14 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
   and never again once it landed in this run, so a storage limit smaller than the screen
   cannot make it fetch in circles. The sweep cannot tell a push already on its way from a
   synced card (both are a `FileHeaderReceived`).
+- `isDownloading` holds off the sweep AND a tap ("File is already downloading..."), so whatever
+  ends a download must clear it with its counts (a video reads `totalChunks > 0` as under way):
+  every availability state but "requesting", `onFileFailed` and "Stop waiting"
+  (`FileTransferNotifier._notComing`; until 0.15.3 a photo cut half way kept its spinner until
+  the app restarted). The node says `FileAvailability` "cut", with no peer, when it drops a
+  stream and asks for it no more: the card is the plain Download. Progress after any of these
+  is a running download again, except on a stopped file: what is still on its way for it may
+  land, but shows no spinner until the person asks.
 - A declined push and the answer to a later ask share ONE stream id (`file_stream_id`), as do
   all copies one device sends us of a file, each under its own key. So a new header never
   makes a copy on its way worthless (0.15.3): the held header keeps the keys it replaced

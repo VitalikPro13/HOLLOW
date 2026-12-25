@@ -4252,6 +4252,16 @@ async fn run_event_loop(
                             hollow_log!("[HOLLOW-WS] Cleaning up {} in-progress WS transfers", pending_ws_transfers.len());
                             for (id, state) in pending_ws_transfers.drain() {
                                 let _ = tokio::fs::remove_file(&state.temp_path).await;
+                                // What the repair will not ask for once a session is back.
+                                let fid = file_handler::file_of_stream(&pending_file_streams, &id, &state.sender, &device_peer_id);
+                                if let Some(fid) = fid.filter(|f| {
+                                    pending_file_streams.get(f).is_some_and(|p| {
+                                        !file_handler::cut_stream_may_reask(p, false)
+                                            || file_handler::pushed_without_bytes(&server_states, &gossip_overlays, p)
+                                    })
+                                }) {
+                                    file_handler::tell_cut(&event_tx, &fid).await;
+                                }
                                 hollow_log!("[HOLLOW-WS-STREAM] Abandoned transfer {id} due to disconnect");
                             }
                         }
