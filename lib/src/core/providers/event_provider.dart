@@ -510,6 +510,34 @@ class EventStreamNotifier extends Notifier<bool> {
     }
   }
 
+  /// Servers [_rereadChannels] is reading, and whether another sync landed since.
+  final Map<String, bool> _channelRereads = {};
+
+  /// Refreshes [serverChannelsProvider] after a sync. A catch-up can report many
+  /// a second, so those that land during a read share the one that follows it.
+  Future<void> _rereadChannels(String serverId) async {
+    final channels = serverChannelsProvider(serverId);
+    if (_channelRereads.containsKey(serverId)) {
+      _channelRereads[serverId] = true;
+      return;
+    }
+    try {
+      // With nobody showing the channels, the next to open them reads anew.
+      do {
+        if (!ref.exists(channels)) return;
+        _channelRereads[serverId] = false;
+        ref.invalidate(channels);
+        try {
+          await ref.read(channels.future);
+        } catch (_) {
+          // What shows the list shows the failure.
+        }
+      } while (_channelRereads[serverId] ?? false);
+    } finally {
+      _channelRereads.remove(serverId);
+    }
+  }
+
   /// Feeds [event] through the same handling a node event gets.
   @visibleForTesting
   void debugDispatch(NetworkEvent event) => _dispatch(event);
@@ -918,6 +946,7 @@ class EventStreamNotifier extends Notifier<bool> {
         ref.read(serverAvatarAnimProvider.notifier).loadAnim(serverId);
         ref.read(serverBannerProvider.notifier).loadBanner(serverId);
         ref.invalidate(serverMembersProvider(serverId));
+        _rereadChannels(serverId).catchError((_) {});
         if (ref.read(selectedServerProvider) == serverId) {
           ref.read(channelListProvider.notifier).loadForServer(serverId);
           ref.read(channelLayoutProvider.notifier).loadForServer(serverId);

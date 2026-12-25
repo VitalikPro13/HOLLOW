@@ -8,6 +8,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hollow/src/core/models/server_info.dart';
+import 'package:hollow/src/core/providers/channel_provider.dart';
 import 'package:hollow/src/core/providers/event_provider.dart';
 import 'package:hollow/src/core/providers/server_provider.dart';
 import 'package:hollow/src/rust/api/crdt.dart' as crdt_api;
@@ -110,7 +111,8 @@ void main() {
     }
   }
 
-  Future<ProviderContainer> open(WidgetTester tester) async {
+  Future<ProviderContainer> open(WidgetTester tester,
+      {List<Override> extra = const []}) async {
     tester.view.physicalSize = const Size(375, 812);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.reset);
@@ -122,6 +124,7 @@ void main() {
       myPermissionsProvider(kServerId1)
           .overrideWith((_) async => Permission.all),
       myRoleProvider(kServerId1).overrideWith((_) async => 'owner'),
+      ...extra,
     ]));
     addTearDown(c.dispose);
     await tester.pumpWidget(UncontrolledProviderScope(
@@ -163,6 +166,50 @@ void main() {
             serverId: kServerId1, channelId: 'b', newName: 'lobby'));
     expect(find.text('lobby'), findsOneWidget);
     expect(find.text('news'), findsNothing);
+  });
+
+  const synced =
+      NetworkEvent.syncCompleted(serverId: kServerId1, opsApplied: 1);
+
+  testWidgets('a rename that arrives only as a finished sync shows too',
+      (tester) async {
+    final c = await open(tester);
+    store.names['b'] = 'lobby';
+    await hear(tester, c, synced);
+    expect(find.text('lobby'), findsOneWidget);
+    expect(find.text('news'), findsNothing);
+  });
+
+  testWidgets('a burst of syncs waits for the read that runs, then reads once more',
+      (tester) async {
+    var reads = 0;
+    Completer<void>? hold;
+    final c = await open(tester, extra: [
+      serverChannelsProvider.overrideWith((ref, id) async {
+        reads++;
+        final channels = await ChannelListNotifier.fetchChannels(id);
+        await hold?.future;
+        return channels;
+      }),
+    ]);
+    reads = 0;
+    hold = Completer();
+    for (var i = 0; i < 20; i++) {
+      if (i == 19) store.names['b'] = 'lobby';
+      await hear(tester, c, synced);
+    }
+    expect(reads, 1);
+    hold.complete();
+    await settle(tester);
+    expect(reads, 2);
+    // The last change came after the held read had its answer.
+    expect(find.text('lobby'), findsOneWidget);
+
+    // Nothing stays held back once the burst is over.
+    store.names['b'] = 'hall';
+    await hear(tester, c, synced);
+    expect(reads, 3);
+    expect(find.text('hall'), findsOneWidget);
   });
 
   testWidgets('a channel someone deletes leaves the list', (tester) async {
