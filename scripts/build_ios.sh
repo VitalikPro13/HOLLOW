@@ -15,6 +15,7 @@ echo "==> Hollow iOS $VERSION"
 
 # A Dependabot pub bump once moved the lockfile under an Apple release.
 flutter pub get --enforce-lockfile
+bash scripts/drop_stale_apple_hook_caches.sh
 flutter build ios --config-only --release
 bash scripts/apple_spm_resolve.sh ios
 
@@ -30,5 +31,7 @@ if [ "$NAME+$NUMBER" != "$VERSION" ]; then
   exit 1
 fi
 echo "==> archive $NAME ($NUMBER)"
+
+bash scripts/check_ios_archive.sh build/ios/archive/Runner.xcarchive
 
 open build/ios/archive/Runner.xcarchive

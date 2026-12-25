@@ -1,5 +1,11 @@
 [
   {
+    "id": "2026-12-25-v0153",
+    "date": "December 25, 2026",
+    "title": "v0.15.3 - Custom Themes, NSFW Channels & Sharper Screen Shares",
+    "body": "You won't believe it... I got sick again. At least it was just for a week, and now I'm (almost) fully recovered. But hey, I hope it's a sign that everything bad needs to stay in the old year. This version will be the last... for this year, obviously! There's some new stuff like custom themes, an updated flutter_webrtc with a more modern screen capturer for Windows, and overall improvements on all platforms. The latency should be better too, and I'll still look into it more later!\n\nIt wasn't the 'best of the best' year of my life, but it was certainly the year I started a project that I never thought would grow on me this much. Despite all the difficulties, I kept pushing myself past my limits, and now, almost a year later, Hollow is bigger than I thought it'd be. I always say that there is a lot of work that needs to be done, but I can't deny what's already accomplished, especially with the help of awesome contributors on the GitHub Issues page.\n\nThank you! To everybody who keeps using Hollow and supporting me, I'm deeply thankful that you believe in this project. Wherever you are, I wish you health, happiness, stability with steady growth (which is really needed these days), more time with the people you care about most, and simply staying afloat through the ups and downs! Merry Christmas, Happy Holidays, and I'll see you in the NEW YEAR 2027!!!"
+  },
+  {
     "id": "2026-12-17-v0152",
     "date": "December 17, 2026",
     "title": "v0.15.2 - Notification, Screen Share & Voice Fixes",

@@ -64,7 +64,7 @@ STALE_DLL = re.compile(r"^(ffmpeg-[0-9]+|mdk(-[A-Za-z0-9]+)?)\.dll$")
 ARTIFACTS = [
     ("hollow-{v}-win64-setup.exe", "windows-pc", "scripts/build_release.ps1"),
     ("hollow-{v}-win64.zip", "windows-pc", "scripts/build_release.ps1"),
-    ("hollow-{v}-android.apk", "windows-pc", "scripts/build_release.ps1"),
+    ("hollow-{v}-android.apk", "mac-mini", "scripts/build_android_release.sh"),
     ("hollow-{v}-linux.tar.gz", "linux-vm", "scripts/build_linux_release.sh"),
     ("hollow-{v}-linux-x86_64.flatpak", "linux-vm", "scripts/build_linux_release.sh"),
     ("hollow-{v}.dmg", "mac-mini", "scripts/build_macos_release.sh"),

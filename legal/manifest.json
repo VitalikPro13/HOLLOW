@@ -1,25 +1,25 @@
 {
-  "latest": "0.15.2",
+  "latest": "0.15.3",
   "versions": [
     {
-      "version": "0.15.2",
-      "date": "December 17, 2026",
-      "url_windows": "https://anonlisten.com/hollow/releases/hollow-0.15.2-win64.zip",
-      "url_windows_setup": "https://anonlisten.com/hollow/releases/hollow-0.15.2-win64-setup.exe",
-      "url_macos": "https://anonlisten.com/hollow/releases/hollow-0.15.2-macos.zip",
-      "url_macos_dmg": "https://anonlisten.com/hollow/releases/hollow-0.15.2.dmg",
-      "url_linux": "https://anonlisten.com/hollow/releases/hollow-0.15.2-linux-x86_64.flatpak",
-      "url_linux_targz": "https://anonlisten.com/hollow/releases/hollow-0.15.2-linux.tar.gz",
-      "url_android": "https://anonlisten.com/hollow/releases/hollow-0.15.2-android.apk",
-      "notes": "Notification, Screen Share & Voice Fixes",
-      "sha256_windows": "62bea2334b9792347027b0271075f7e20b05b3cafcb764fc96d8107ac3a2daef",
-      "sha256_macos": "3ba03c54d491437b4ec16e2da599845f221060ab3ed90ced2e9377df251b6929",
-      "sha256_linux": "0674ac835c8bbb49e6dee211e30c260f6a815efd2956bc93d78d77d5e61e7e34",
-      "sha256_linux_targz": "1a2a02b707a82f31b4ac3e8e709d3b8fa3cfd72165d7e210fef04118f53a9bf4",
-      "size_windows": 86864098,
-      "size_macos": 150638972,
-      "size_linux": 59885648,
-      "size_linux_targz": 80867874
+      "version": "0.15.3",
+      "date": "December 25, 2026",
+      "url_windows": "https://anonlisten.com/hollow/releases/hollow-0.15.3-win64.zip",
+      "url_windows_setup": "https://anonlisten.com/hollow/releases/hollow-0.15.3-win64-setup.exe",
+      "url_macos": "https://anonlisten.com/hollow/releases/hollow-0.15.3-macos.zip",
+      "url_macos_dmg": "https://anonlisten.com/hollow/releases/hollow-0.15.3.dmg",
+      "url_linux": "https://anonlisten.com/hollow/releases/hollow-0.15.3-linux-x86_64.flatpak",
+      "url_linux_targz": "https://anonlisten.com/hollow/releases/hollow-0.15.3-linux.tar.gz",
+      "url_android": "https://anonlisten.com/hollow/releases/hollow-0.15.3-android.apk",
+      "notes": "Custom Themes, NSFW Channels & Sharper Screen Shares",
+      "sha256_windows": "eec329c00f58f2c14f67ddd18d8dbe390a52753c97e92c2079e4b1a3b6265fef",
+      "sha256_macos": "2bcd36cbd102540cc6b3ec5dbfb165f5f9c78bd6e20888ed2cc85f093f5406a6",
+      "sha256_linux": "0da1d2ef44472b50d47f3c8a414260c207a23243916e57b7eeed982bc39e3c29",
+      "sha256_linux_targz": "63d2b0af475b9e989ae48a6e2eabe157f3746bcac2a50bc2f21b2440c7c41d55",
+      "size_windows": 87847058,
+      "size_macos": 147632335,
+      "size_linux": 60645336,
+      "size_linux_targz": 82184691
     }
   ]
 }

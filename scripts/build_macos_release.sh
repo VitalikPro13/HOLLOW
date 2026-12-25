@@ -252,6 +252,7 @@ if runs build; then
   echo "==> flutter pub get + webcrypto patch"
   flutter pub get --enforce-lockfile
   bash "$SCRIPT_DIR/patch_webcrypto_apple.sh"
+  bash "$SCRIPT_DIR/drop_stale_apple_hook_caches.sh"
   # The Xcode "Bundle screen audio capturer" phase only COPIES this binary; when
   # it is missing the release silently ships without screen-share audio.
   echo "==> screen_audio_capturer"
