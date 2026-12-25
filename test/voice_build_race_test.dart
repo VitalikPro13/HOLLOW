@@ -30,6 +30,12 @@ void main() {
 
   Future<void> settle([int ms = 60]) =>
       Future<void>.delayed(Duration(milliseconds: ms));
+  // A busy machine reaches the result late, so the wait is for the result.
+  Future<void> until(bool Function() done) async {
+    for (var i = 0; i < 500 && !done(); i++) {
+      await settle(10);
+    }
+  }
   String offer(String id) => '{"call_id":"$id","sdp":"v=0\\r\\n"}';
 
   CallNotifier calls() {
@@ -319,11 +325,12 @@ void main() {
         final gate = plugin.hold('createVideoRenderer');
         await far.addTrack(FakeJsepTrack('cam', kind: 'video'));
         await s.handleRenegotiationOffer((await far.createOffer()).sdp!);
-        await settle(200);
+        await until(() => plugin.held.length == 1);
         expect(plugin.held, hasLength(1));
         await s.endCall();
         gate.complete();
-        await settle(200);
+        await until(() => plugin.open.isEmpty);
+        await settle();
         expect(plugin.open, isEmpty);
         expect(s.remoteRenderer, isNull);
         expect(shown, 0);

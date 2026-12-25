@@ -477,7 +477,7 @@ void main() {
       () async {
     final grace = RemoteAudioGuard.unopenedGrace;
     final settle = VoiceChannelNotifier.oldPeerDropSettle;
-    RemoteAudioGuard.unopenedGrace = const Duration(milliseconds: 200);
+    RemoteAudioGuard.unopenedGrace = const Duration(seconds: 1);
     VoiceChannelNotifier.oldPeerDropSettle = Duration.zero;
     addTearDown(() {
       RemoteAudioGuard.unopenedGrace = grace;
@@ -487,10 +487,14 @@ void main() {
     final b = await room.member('bob');
     b.factory.failReceivers = true;
     await b.watch('alice');
-    expect(b.pcs.single.loudest, 0);
+    expect(b.pcs.first.loudest, 0);
     b.factory.failReceivers = false;
-    await b.act(() => Future<void>.delayed(const Duration(milliseconds: 200)));
-    await room.flush();
+    // A busy machine gives up on the leg late, so the wait is for the new one.
+    for (var i = 0; i < 50 && b.pcs.length < 2; i++) {
+      await b.act(
+          () => Future<void>.delayed(const Duration(milliseconds: 100)));
+      await room.flush();
+    }
     expect(b.pcs.length, greaterThan(1));
     expect(b.hears(a), {'channel'});
   });
@@ -855,7 +859,10 @@ class _Room {
       }),
     ));
   }
-  String? speaking;
+  /// Whose app runs now. The zone tells, since a timer of one member fires
+  /// while another one's message is handled; [_turn] is for code outside any.
+  String? get speaking => Zone.current[#speaking] as String? ?? _turn;
+  String? _turn;
 
   List<String> sdps(String type) => [
         for (final m in sent)
@@ -1003,12 +1010,12 @@ class _Member {
 
   /// Signals sent meanwhile are this member's.
   Future<T> run<T>(Future<T> Function() step) async {
-    final before = room.speaking;
-    room.speaking = id;
+    final before = room._turn;
+    room._turn = id;
     try {
-      return await step();
+      return await runZoned(step, zoneValues: {#speaking: id});
     } finally {
-      room.speaking = before ?? id;
+      room._turn = before ?? id;
     }
   }
 

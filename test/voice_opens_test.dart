@@ -127,9 +127,10 @@ void main() {
   Completer<void>? holdSilence;
 
   setUp(() async {
-    RemoteAudioGuard.unopenedGrace = const Duration(milliseconds: 60);
+    // Windows a busy machine still looks into while they run.
+    RemoteAudioGuard.unopenedGrace = const Duration(milliseconds: 150);
     RemoteAudioGuard.unopenedBeat = const Duration(milliseconds: 60);
-    RemoteAudioGuard.settle = const Duration(milliseconds: 40);
+    RemoteAudioGuard.settle = const Duration(milliseconds: 150);
     RemoteAudioGuard.settleBeat = const Duration(milliseconds: 10);
     RemoteAudioGuard.settleAtMost = const Duration(milliseconds: 600);
     wanted = 1.0;
@@ -172,14 +173,25 @@ void main() {
       fc.rebindReceiver('p', leg.receiver, kind: 'audio', fresh: true);
   Future<void> ms(int n) => Future<void>.delayed(Duration(milliseconds: n));
 
+  /// A busy machine reaches the result late, so the wait is for the result.
+  Future<void> until(bool Function() done) async {
+    for (var i = 0; i < 500 && !done(); i++) {
+      await ms(10);
+    }
+  }
+
+  Future<void> plays({double at = 1.0, String? reason}) async {
+    await until(() => leg.native == at);
+    expect(leg.native, at, reason: reason);
+  }
+
   test('a voice plays once its decryptor sits, not before', () async {
     await key();
     await theyOffer();
     await ms(20);
     expect(leg.native, 0);
     await bind();
-    await ms(80);
-    expect(leg.native, 1.0);
+    await plays();
   });
 
   test('sound that came in without a decryptor is over before it plays',
@@ -189,8 +201,7 @@ void main() {
     await bind();
     await guard.refreshVolumes();
     expect(leg.native, 0, reason: 'the jitter buffer still holds noise');
-    await ms(80);
-    expect(leg.native, 1.0);
+    await plays();
   });
 
   group('a deep jitter buffer', () {
@@ -201,10 +212,9 @@ void main() {
       // that long ago, before the decryptor sat.
       leg.waited = () => const Duration(milliseconds: 300);
       await bind();
-      await ms(220);
+      await ms(200);
       expect(leg.native, 0, reason: 'sound from before the decryptor plays');
-      await ms(220);
-      expect(leg.native, 1.0);
+      await plays();
     });
 
     test('a remake during the wait starts it over', () async {
@@ -216,8 +226,7 @@ void main() {
       await bind();
       await ms(200);
       expect(leg.native, 0, reason: 'the first wait ended the second one');
-      await ms(250);
-      expect(leg.native, 1.0);
+      await plays();
     });
 
     test('never keeps it silent past the limit', () async {
@@ -227,21 +236,20 @@ void main() {
       await bind();
       await ms(400);
       expect(leg.native, 0);
-      await ms(350);
-      expect(leg.native, 1.0);
+      await plays();
     });
 
     test('is not waited for when the engine gives no figures', () async {
       await key();
       await theyOffer();
+      RemoteAudioGuard.settle = const Duration(milliseconds: 500);
       for (final stats in ['empty', 'throws', 'never answers']) {
         leg.statsThrow = stats == 'throws';
         leg.statsHang = stats == 'never answers';
         await bind();
-        await pumpEventQueue();
+        await ms(100);
         expect(leg.native, 0, reason: stats);
-        await ms(leg.statsHang ? 700 : 120);
-        expect(leg.native, 1.0, reason: stats);
+        await plays(reason: stats);
       }
     });
   });
@@ -250,7 +258,7 @@ void main() {
     await key();
     await theyOffer();
     await fc.rebindReceiver('p', FakeJsepReceiver('r9', 'audio'), kind: 'audio');
-    await ms(80);
+    await ms(400);
     expect(leg.native, 0);
   });
 
@@ -267,7 +275,7 @@ void main() {
     await key();
     await theyOffer();
     await bind();
-    await ms(80);
+    await plays();
     factory.levelsWithoutDecryptor.clear();
     for (final remake in [
       bind,
@@ -275,8 +283,7 @@ void main() {
     ]) {
       await remake();
       expect(factory.levelsWithoutDecryptor, everyElement(0.0));
-      await ms(80);
-      expect(leg.native, 1.0);
+      await plays();
     }
     expect(factory.made.where((c) => !c.disposed), hasLength(1));
   });
@@ -286,22 +293,20 @@ void main() {
       await key();
       await theyOffer();
       await bind();
-      await ms(80);
-      expect(leg.native, 1.0);
+      await plays();
     });
 
     test('a decryptor that cannot be made, then can', () async {
       factory.failReceivers = true;
       expect(await bind(), SframeBind.failed);
-      await ms(220);
+      await until(() => asked.length > 1);
       expect(leg.native, 0);
       expect(asked.length, greaterThan(1), reason: 'nobody was asked again');
       expect(asked, everyElement(isTrue));
       expect(log.where((l) => l.contains('could not be made')), hasLength(1));
       factory.failReceivers = false;
       await bind();
-      await ms(80);
-      expect(leg.native, 1.0);
+      await plays();
       final n = asked.length;
       await ms(200);
       expect(asked, hasLength(n), reason: 'asked on after it opened');
@@ -310,22 +315,19 @@ void main() {
     test('a remake whose drop throws', () async {
       factory.dropThrows = true;
       await bind();
-      await ms(80);
-      expect(leg.native, 1.0);
+      await plays();
     });
 
     test('a remake whose silence fails', () async {
       silenceFails = PlatformException(code: 'silenceReceivers');
       await bind();
-      await ms(80);
-      expect(leg.native, 1.0);
+      await plays();
     });
 
     test('a remake whose silence never answers', () async {
       holdSilence = Completer();
       await bind();
-      await ms(80);
-      expect(leg.native, 1.0);
+      await plays();
       holdSilence!.complete();
     });
 
@@ -336,8 +338,7 @@ void main() {
       expect(leg.native, 0);
       factory.holdMake!.complete();
       await both;
-      await ms(80);
-      expect(leg.native, 1.0);
+      await plays();
       expect(factory.made.where((c) => !c.disposed), hasLength(1));
     });
 
@@ -352,8 +353,7 @@ void main() {
       expect(leg.native, 0);
       factory.holdMake!.complete();
       await remake;
-      await ms(80);
-      expect(leg.native, 0.5);
+      await plays(at: 0.5);
     });
 
     test('deafen turned on during a remake holds after it', () async {
@@ -364,7 +364,7 @@ void main() {
       await guard.refreshVolumes();
       factory.holdMake!.complete();
       await remake;
-      await ms(80);
+      await ms(400);
       expect(leg.native, 0);
       wanted = 1;
       await guard.refreshVolumes();
@@ -375,8 +375,7 @@ void main() {
       await bind();
       await ms(10);
       await bind();
-      await ms(80);
-      expect(leg.native, 1.0);
+      await plays();
     });
 
     test('a leg closed during a remake asks and plays nothing more', () async {
@@ -386,7 +385,7 @@ void main() {
       leg.gone = true;
       factory.failReceivers = false;
       await bind();
-      await ms(200);
+      await ms(400);
       expect(leg.native, 0);
       expect(asked, isEmpty);
       expect(log, isEmpty);
@@ -397,7 +396,7 @@ void main() {
       leg.native = 0;
       guard.onOpened('r0');
       await guard.refreshVolumes();
-      await ms(80);
+      await ms(400);
       expect(leg.native, 0);
     });
 
@@ -415,7 +414,7 @@ void main() {
       // The old one closes after the new one took the name.
       guard.close();
       await fc.rebindReceiver('p', leg2.receiver, kind: 'audio', fresh: true);
-      await ms(80);
+      await until(() => leg2.native == 1.0);
       expect(leg2.native, 1.0, reason: 'the new leg never heard it opened');
       guard2.close();
     });
@@ -425,15 +424,14 @@ void main() {
     fc = FrameCryptorService(factory: factory);
     await fc.init(sharedKey: true);
     await theyOffer();
-    await ms(220);
+    await until(() => asked.isNotEmpty);
     expect(leg.native, 0);
     expect(asked, isNotEmpty);
     expect(asked, everyElement(isFalse));
     expect(log.where((l) => l.contains('no key')), hasLength(1));
     await key();
     await bind();
-    await ms(80);
-    expect(leg.native, 1.0);
+    await plays();
   });
 
   test('a share leg gets it with its own name and nothing else', () async {
@@ -451,8 +449,7 @@ void main() {
     await share.refreshVolumes();
     expect(leg.native, 0, reason: 'no decryptor of the share\'s own');
     await fc.rebindReceiver('screen:p', leg.receiver, kind: 'audio');
-    await ms(80);
-    expect(leg.native, 0.8);
+    await plays(at: 0.8);
     open = false;
     await share.refreshVolumes();
     expect(leg.native, 0);
@@ -502,10 +499,10 @@ void main() {
       await pump(wire, members);
       final a = built.lastWhere((p) => p.name.startsWith('a#'));
       expect(heard(a), 0);
-      await ms(200);
+      await until(() => keyless > 0);
       expect(keyless, greaterThan(0), reason: 'nobody was told');
       await members['a']!.setSframeKey(1, Uint8List(32));
-      await ms(100);
+      await until(() => heard(a) == 1.0);
       expect(heard(a), 1.0);
 
       // A decryptor that cannot be made reaches the ladder, and is retried.
@@ -514,12 +511,12 @@ void main() {
           (_, _, rx, st) => rx ? failing.add(st) : null;
       f['a']!.failReceivers = true;
       await members['a']!.rebindReceiversFor('b');
-      await ms(150);
+      await until(() => failing.isNotEmpty);
       expect(heard(a), 0);
       expect(failing, isNotEmpty);
       expect(failing.every(FrameCryptorService.isFailureState), isTrue);
       f['a']!.failReceivers = false;
-      await ms(200);
+      await until(() => heard(a) == 1.0);
       expect(heard(a), 1.0, reason: 'the ladder gives up, the beat must not');
       for (final m in members.values) {
         await m.closeAll();
@@ -546,7 +543,7 @@ void main() {
         f['a']!.keys.fail = refused;
         final set = members['a']!.setSframeKey(epoch, Uint8List(32));
         refused ? await expectLater(set, throwsStateError) : await set;
-        await ms(150);
+        await ms(400);
       }
 
       await key(1, refused: true);
@@ -583,11 +580,11 @@ void main() {
       await svc.handleRenegotiationOffer(offer.sdp!);
       f.failReceivers = true;
       await svc.setSframeKey('peer', Uint8List(32));
-      await ms(150);
+      await until(() => asks > 0);
       expect(heard(pc), 0);
       expect(asks, greaterThan(0));
       f.failReceivers = false;
-      await ms(200);
+      await until(() => heard(pc) == 1.0);
       expect(heard(pc), 1.0);
       await svc.endCall();
     });

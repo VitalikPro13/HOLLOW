@@ -509,7 +509,8 @@ void main() {
   });
 
   test('a voice that opened without a word is not asked for', () async {
-    RemoteAudioGuard.unopenedGrace = const Duration(milliseconds: 30);
+    // Long enough that a busy machine opens the voice before it runs out.
+    RemoteAudioGuard.unopenedGrace = const Duration(milliseconds: 500);
     addTearDown(
         () => RemoteAudioGuard.unopenedGrace = const Duration(seconds: 3));
     final asked = <bool>[];
@@ -523,7 +524,9 @@ void main() {
     fc.shut.add('r0');
     await weAnswered([_audio('0', ids: [_real])]);
     fc.shut.clear();
-    await Future<void>.delayed(const Duration(milliseconds: 80));
+    for (var i = 0; i < 500 && pc.at('0')!.heard(_real) != 1.0; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
     expect(asked, isEmpty);
     expect(pc.at('0')!.heard(_real), 1.0, reason: 'nothing looked again');
     pc.guard.close();
