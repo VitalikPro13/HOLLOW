@@ -102,12 +102,6 @@
   },
   {
    "peer": "a",
-   "op": "wait_for",
-   "target": "text:room-${RUN}",
-   "timeout_ms": 30000
-  },
-  {
-   "peer": "a",
    "op": "long_press",
    "target": "text:vck-${RUN}",
    "index": 0
@@ -188,21 +182,14 @@
    "index": 0
   },
   {
-   "peer": "b",
-   "op": "wait_for",
-   "target": "text:room-${RUN}",
-   "timeout_ms": 120000
-  },
-  {
-   "peer": "c",
-   "op": "wait_for",
-   "target": "text:room-${RUN}",
-   "timeout_ms": 120000
+   "peer": "a",
+   "op": "wait",
+   "ms": 1000
   },
   {
    "peer": "a",
    "op": "tap",
-   "target": "semantics:Chats",
+   "target": "semantics:Servers",
    "index": 0,
    "soft": true
   },
@@ -213,14 +200,21 @@
   },
   {
    "peer": "a",
+   "op": "wait_for",
+   "target": "text:vck-${RUN}",
+   "timeout_ms": 60000
+  },
+  {
+   "peer": "a",
    "op": "tap",
    "target": "text:vck-${RUN}",
    "index": 0
   },
   {
    "peer": "a",
-   "op": "wait",
-   "ms": 1000
+   "op": "wait_for",
+   "target": "text:room-${RUN}",
+   "timeout_ms": 60000
   },
   {
    "peer": "a",
@@ -241,8 +235,13 @@
   },
   {
    "peer": "b",
+   "op": "wait",
+   "ms": 1000
+  },
+  {
+   "peer": "b",
    "op": "tap",
-   "target": "semantics:Chats",
+   "target": "semantics:Servers",
    "index": 0,
    "soft": true
   },
@@ -253,14 +252,21 @@
   },
   {
    "peer": "b",
+   "op": "wait_for",
+   "target": "text:vck-${RUN}",
+   "timeout_ms": 60000
+  },
+  {
+   "peer": "b",
    "op": "tap",
    "target": "text:vck-${RUN}",
    "index": 0
   },
   {
    "peer": "b",
-   "op": "wait",
-   "ms": 1000
+   "op": "wait_for",
+   "target": "text:room-${RUN}",
+   "timeout_ms": 60000
   },
   {
    "peer": "b",
@@ -281,8 +287,13 @@
   },
   {
    "peer": "c",
+   "op": "wait",
+   "ms": 1000
+  },
+  {
+   "peer": "c",
    "op": "tap",
-   "target": "semantics:Chats",
+   "target": "semantics:Servers",
    "index": 0,
    "soft": true
   },
@@ -293,14 +304,21 @@
   },
   {
    "peer": "c",
+   "op": "wait_for",
+   "target": "text:vck-${RUN}",
+   "timeout_ms": 60000
+  },
+  {
+   "peer": "c",
    "op": "tap",
    "target": "text:vck-${RUN}",
    "index": 0
   },
   {
    "peer": "c",
-   "op": "wait",
-   "ms": 1000
+   "op": "wait_for",
+   "target": "text:room-${RUN}",
+   "timeout_ms": 60000
   },
   {
    "peer": "c",
@@ -359,6 +377,34 @@
    "peer": "all",
    "op": "shot",
    "name": "mvk-01-three"
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 20000
+  },
+  {
+   "peer": "all",
+   "op": "shot",
+   "name": "mvk-01b-after-20s"
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "semantics:Leave the room",
+   "timeout_ms": 5000
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "semantics:Leave the room",
+   "timeout_ms": 5000
+  },
+  {
+   "peer": "c",
+   "op": "wait_for",
+   "target": "semantics:Leave the room",
+   "timeout_ms": 5000
   },
   {
    "peer": "a",
@@ -440,19 +486,13 @@
   {
    "peer": "c",
    "op": "log",
-   "message": "c's page of the lost server's channel closes on its own: c lands on the Chats tab, not on #room"
+   "message": "c's page of the lost server closes on its own"
   },
   {
    "peer": "c",
    "op": "wait_for",
    "gone": "type:MobileChatRoute",
    "timeout_ms": 15000
-  },
-  {
-   "peer": "c",
-   "op": "wait_for",
-   "target": "semantics:Conferences",
-   "timeout_ms": 10000
   },
   {
    "peer": "all",

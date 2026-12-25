@@ -465,7 +465,7 @@
   {
    "peer": "a",
    "op": "reveal",
-   "target": "text:Pictures and cards"
+   "target": "text:Avatars"
   },
   {
    "peer": "a",
@@ -697,7 +697,7 @@
   {
    "peer": "a",
    "op": "reveal",
-   "target": "text:Pictures and cards"
+   "target": "text:Avatars"
   },
   {
    "peer": "a",
@@ -929,7 +929,7 @@
   {
    "peer": "a",
    "op": "reveal",
-   "target": "text:Pictures and cards"
+   "target": "text:Avatars"
   },
   {
    "peer": "a",
@@ -1161,7 +1161,7 @@
   {
    "peer": "a",
    "op": "reveal",
-   "target": "text:Pictures and cards"
+   "target": "text:Avatars"
   },
   {
    "peer": "a",
@@ -1403,7 +1403,7 @@
   {
    "peer": "a",
    "op": "reveal",
-   "target": "text:Pictures and cards"
+   "target": "text:Avatars"
   },
   {
    "peer": "a",

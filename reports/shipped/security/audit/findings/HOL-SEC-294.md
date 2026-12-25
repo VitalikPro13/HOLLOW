@@ -48,10 +48,11 @@ one, so a peer cannot grow the app's memory that way.
 
 ## Residual
 
-The limit of 16 channels exists on macOS and iOS only. On Android, Windows and Linux a
-connected peer can still cost the app memory until the connection closes. The event handler
-of a closed connection is never removed, so that connection object stays in memory until the
-app quits. Both are planned fixes.
+None since 0.15.3 (7b5f1346). In 0.15.2 the limit of 16 channels existed on macOS and iOS only,
+so on Android, Windows and Linux a connected peer could still cost the app memory until the
+connection closed. The event handler of a closed connection was never removed either, so that
+connection object stayed in memory until the app quit. Now every platform has the limit, and
+closing a connection removes its event handlers and lets its channels go.
 
 ## Test
 

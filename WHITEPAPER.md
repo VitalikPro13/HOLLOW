@@ -1,6 +1,6 @@
 # Hollow Protocol Whitepaper
 
-**Version 0.15.2**\
+**Version 0.15.3**\
 **Author: Vitalii Rovinskyi**\
 *This document was generated with the assistance of Claude (AI). All technical content reflects the author's architecture and design decisions. Some sections may not match the version number shown above until the next release.*
 
@@ -1854,7 +1854,7 @@ The relay's parsers have libFuzzer targets of their own, ten of them, run every 
 - **Traffic analysis:** message timing and size patterns are visible to the relay and network observers. Constant-rate padding is not implemented.
 - **Local device compromise:** if an attacker has access to an unlocked device with the decrypted database open, they can read everything. This is true of any E2EE system. Identity at-rest protection (§2.3) mitigates offline attacks: the identity file is encrypted via DPAPI/Keychain (machine-bound) or a user password (Argon2id), so a stolen identity file is useless without the original machine or password. However, a live session with the wrapping key in memory remains vulnerable.
 - **Relay availability attacks:** a malicious relay can selectively drop or delay messages. The current single-relay architecture has no failover. Multi-relay support is designed but not yet deployed.
-- **Quantum computing:** all key exchanges use Curve25519. Migration to ML-KEM (Kyber) is planned but not prioritized for the beta.
+- **Quantum computing:** end-to-end encryption (Olm and MLS) uses Curve25519 key exchanges, and so do the keys for files and media that travel inside it or derive from it. The DTLS connection between two current apps also uses ML-KEM (§6.4), but that covers only the hop. Migration of Olm and MLS to ML-KEM (Kyber) is planned but not prioritized for the beta.
 - **Trust-on-first-use (TOFU):** peer identity verification relies on out-of-band fingerprint comparison. There is no certificate authority or web of trust. The recovery key is trusted on first sight too: someone who first meets an identity after a thief with its master key published a forged one keeps the forged one, while everyone who already knew the identity keeps the real one. An identity from before 0.12 publishes its real key at the first 0.12 start of a device that kept the phrase, so a forger has to act before that.
 - **Someone who has your recovery phrase** is you to Hollow: they can recover the identity and remove your devices. Hollow never stores the phrase; keep your copy offline.
 
@@ -1887,7 +1887,7 @@ The two auxiliary feeds served from the same location, news and service status, 
 
 ## 24. Limitations and Future Work
 
-- **No post-quantum cryptography:** all key exchanges use Curve25519. If quantum computers eventually break elliptic curve crypto, intercepted ciphertext could theoretically be decrypted retroactively. A future migration to ML-KEM (Kyber) is a consideration but not a priority; no consumer chat app has shipped this yet.
+- **No post-quantum end-to-end encryption:** Olm and MLS use Curve25519 key exchanges. If quantum computers eventually break elliptic curve crypto, intercepted ciphertext could theoretically be decrypted retroactively. The ML-KEM exchange on DTLS connections (§6.4) does not change this for messages, which never travel over them. A migration of Olm and MLS to ML-KEM (Kyber) is planned but not a priority.
 - **No traffic analysis protection:** the relay uses native TLS via uWebSockets C++ with OpenSSL (direct TLS termination, no reverse proxy), which protects message *content* from network eavesdroppers. However, message *timing and size patterns* remain visible: an observer can infer who is chatting with whom based on when messages are sent, even without reading them. Defeating this would require constant-rate padding (sending dummy traffic to hide real messages), which is impractical for a chat app.
 - **Single relay dependency:** multi-relay support with cross-relay room gossip is designed but not yet deployed. Horizontal scaling to millions of users via a swarm of relay nodes is the planned architecture.
 - **No social recovery:** Shamir's Secret Sharing for key recovery via trusted contacts is designed but not implemented.

@@ -1,6 +1,6 @@
 # Hollow: Privacy Policy
 
-**Last updated: December 17, 2026**
+**Last updated: December 25, 2026**
 
 Hollow is built on one principle: your conversations are yours. We cannot read your messages, listen to your calls, or identify you. This policy explains what data exists, where it exists, and what we can and cannot access.
 
@@ -18,7 +18,7 @@ Hollow is a fully distributed, encrypted communication platform. There is no cen
 
 - **Your identity** is a cryptographic keypair (Ed25519) generated on your device from a BIP-39 mnemonic phrase. We never see or store this keypair.
 - **Messages** are end-to-end encrypted using the Olm/Double Ratchet protocol (for direct messages) and OpenMLS (for group/server channels). Only the intended recipients can decrypt them.
-- **Voice and video calls** run over WebRTC, directly between devices or through a TURN server, and are encrypted between the participants (DTLS-SRTP), with an extra end-to-end layer (SFrame, AES-128-GCM) on voice, camera video and screen shares. Call content never passes through our infrastructure in a readable form.
+- **Voice and video calls** run over WebRTC, directly between devices or through a TURN server, and are encrypted between the participants (DTLS-SRTP), with an extra end-to-end layer (SFrame, AES-128-GCM) on voice, camera video and the picture of a screen share. The sound of a screen share normally has that layer too when both people use Hollow 0.15.3 or newer on Windows or Linux and no media forwarder carries the share to the viewer. Otherwise that sound is protected only by the encrypted connection between the two devices (DTLS). Call content never passes through our infrastructure in a readable form.
 - **Files** are end-to-end encrypted and sent between devices, directly or through the relay. The sender and everyone who opens or downloads a file keep a complete copy on their devices. In servers with 6 or more members, files other than images are also backed up as encrypted fragments spread across members' devices; a device holding fragments sees only encrypted data. Files in restricted channels are never backed up this way.
 - **Where your history begins** can be seen by other members. When a device has cleared a server's messages, keeps only a limited window of history, or joined a server late, its answers to other members' catch-up requests say which message its copy of a channel starts from. Their devices can tell from this that your history on that device begins later, but not what any cleared messages said.
 - **All local data** is stored in an encrypted database (SQLCipher) on your device.
@@ -135,7 +135,7 @@ When you type or paste a web link into the message box, your device fetches that
 
 **Posts on X and TikTok.** Those sites serve nothing useful to a preview fetch, so links to them are looked up through a public, key-free read-only API instead (FxEmbed for X, TikTok's own oEmbed endpoint). Those services read the post on their end, so X does not see your address for the post's text. Your device does still download the preview image from the site's own image servers, which does show your address there, as visiting the post would. What is new is that the operator of that lookup service can see that some address asked about some post. It carries no Hollow identity and nothing is stored on our side, because our side is not involved.
 
-**Turning it off, or adding a hop.** Settings › Network › Link Previews turns previews off entirely. With it off, your device never touches a pasted link, and the strongest version of this section is that nothing happens. The same section lets you route those X and TikTok lookups through a service of your choosing if you would rather the upstream never saw your address; it is empty by default, which means direct.
+**Turning it off, or adding a hop.** To stop these requests, turn off Previews for links I send in Settings › Network. Your device then never opens a link you paste to build a card. The Show link previews switch beside it only hides cards in your chats. The same page lets you route those X and TikTok lookups through a service of your choosing if you would rather the upstream never saw your address; it is empty by default, which means direct.
 
 **Videos.** A preview card for a video post shows a play button. Tapping it either plays the video in place, which downloads it from the host, or opens the page in your browser. Either way it happens only because you tapped it. Nothing about a video card loads or plays on its own, and the play button can only ever reach the address the sender's own app found, because that address is covered by the message's signature.
 
@@ -168,6 +168,8 @@ Hollow stores the following data locally on your device in an encrypted database
 This data never leaves your device in an unencrypted form, and it is kept out of iCloud and Android device backups. If you delete the Hollow application, this data is removed from your device.
 
 Call and screen recordings you make on a computer are ordinary video files in your Videos folder (Movies on a Mac), under Hollow Recordings, and Hollow does not encrypt them. Erasing an identity also deletes the recordings made with it; recordings from other profiles on the same computer, and anything else in that folder, stay.
+
+A picture, video or other file you save from a chat is an ordinary copy outside Hollow's encrypted storage, for example in Photos on an iPhone or in a folder you picked. Hollow does not encrypt that copy, and erasing your identity does not delete it. If that place syncs to a cloud service such as iCloud, the copy goes there too.
 
 ## Third-party services
 

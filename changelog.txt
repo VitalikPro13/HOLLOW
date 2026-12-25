@@ -1,3 +1,104 @@
+v0.15.3 - Custom Themes, NSFW Channels & Sharper Screen Shares
+
+No breaking changes, so 0.15.2 and 0.15.3 work together. This release closes two flaws in direct calls that let someone with a modified app hear your microphone, so please update soon. Apps older than 0.15.3 still show NSFW channels like any other channel. Self-hosters, update your relay and forwarder too, so locked phones stay quiet for things that aren't messages and relayed shares keep moving when a connection dips.
+
+SECURITY
+
+- A caller with a modified app can no longer hear your microphone before you answer
+- When a call ends, your microphone now always closes with it
+- Deafen, volume and mute now reach every sound another person sends you
+- A screen share can no longer stay connected to a viewer after you stop sharing
+- A share sent through the relay's forwarder is now always end-to-end encrypted
+- A restricted voice room now always uses its own encryption key, whatever server you have open
+- Fixed memory corruption on Windows and Linux that someone connected to you could use to crash the app
+- Someone connected to you can no longer fill Hollow's memory by opening data channels on Windows, Linux and Android
+- A member can no longer crash another member's app, fill their disk or block a download through files shared in a server
+- A meeting guest can no longer keep the others from connecting
+- Making an access label cosmetic now names the channels it opens to everyone and asks first
+- Editing categories in split view no longer sends one server's category names to another or overwrites the other's list
+- Phones no longer keep unencrypted copies of files you picked or exported
+- The archive viewer no longer leaves unencrypted copies of an archive's files on your device
+- Videos in an imported archive are only opened when you tap them
+- Exporting something on a phone no longer opens the save sheet over App Lock
+- The transport encryption of calls between two 0.15.3 apps now uses a post-quantum key exchange (X25519 with ML-KEM-768)
+
+THEMES & APPEARANCE
+
+- You can make your own theme from four colors, pick one of eight new ones and share a theme as one line of text (#156)
+- You can choose how round avatars and the pictures and cards in chat are, square included, in Settings, Appearance (#186)
+- Settings now show one short line each, with the details behind an "i"
+
+SERVERS & CHANNELS
+
+- Staff can put a cosmetic label on a channel, so members join it by picking that label on their server profile (#137)
+- Staff can mark a channel NSFW, which hides it on each device until you turn on Show NSFW channels in Settings, Network (#137)
+- An album now counts as one post in slow mode
+- "Mark as read" now works on servers, folders and channels you don't have open
+- If someone else changes the channel list while you're editing it, Save asks whose version to keep
+- A channel list that can't be loaded in Server settings now says so and lets you try again
+- On phones, new, renamed and deleted channels now show right away, both on the server page and in Server settings
+
+VOICE & CALLS
+
+- Someone who joins a server during a live voice room now hears and sees the others in it
+- A friend's voice no longer goes silent or garbled after a microphone change or a short connection drop
+- Calls no longer start with a short burst of noise
+- A direct call now recovers when its connection has to be rebuilt
+- Leaving a voice room while the microphone prompt is open no longer leaves the microphone on
+- People who leave a voice room and come right back no longer disappear from the list (#211)
+
+SCREEN SHARING
+
+- Shared sound between Windows and Linux computers now stays much closer to the picture (#212)
+- That sound also keeps playing while your system isn't drawing Hollow's window (#213)
+- On Linux, the sound of a share you watch no longer plays at half volume
+- Shares at 60 frames per second can use half as much bandwidth again, so fast motion looks sharper
+- Shares on Windows hold 60 frames per second better, and a covered window keeps streaming without coming to the front
+- Windows now draws a yellow border around the screen or window you share
+- Android phones with a capable hardware encoder now share at 60 frames per second
+- A phone held sideways now shares at full size
+- The third person to watch a share no longer looks at a black screen for half a minute
+- Relayed shares no longer freeze for about three seconds when the connection dips
+- With Always relay calls on, a share in a direct call no longer stays black
+- A share that can't connect now says so instead of staying black
+- Leaving a room or call while sharing now always lets go of the shared window (#214)
+- The call bar has a Stop watching button (#216)
+
+FILES
+
+- Videos and files sent from 0.15.3 in servers of six or more now open while the sender is online, even when most other members are away
+- A file Hollow can't send now says so in the chat instead of looking sent, with Try again when it can work
+- Files you missed while away in a big server now download in one tap
+- Loading many pictures at once no longer leaves some of them waiting forever
+- Opening a server channel now downloads every photo of an album on screen instead of only the first
+- A photo whose download was cut off now offers Download again instead of loading until you restart the app
+- Photos and files cut off when your connection dropped now load on their own once you reconnect
+- Videos in an imported archive now play
+- iPhone can now import a Hollow archive
+- Saving a picture or video on iPhone now puts it in Photos
+
+MESSAGES
+
+- Scrolling up no longer skips messages when an old one arrives late or you come back to thousands of new ones
+- Chats no longer stop scrolling and responding to clicks when several photos sent together arrive while you have the chat open
+- Opening or closing split view no longer resets the chat on the left, so your scroll position and attached files stay
+- Message on a profile card now opens the conversation in the split pane you opened the card from
+- Removing a friend now closes their conversation in both split panes
+- A direct message in a narrow split pane now closes the profile panel when there's no room, instead of squeezing the chat
+
+NOTIFICATIONS
+
+- A photo someone sends you in a DM without a caption while you're away now shows a notification and counts as unread
+- iPhone notifications now show posts from restricted channels you can see
+- A locked phone no longer lights up for things that aren't messages
+
+PHONES
+
+- You can paste pictures into the message box on iPhone
+- The photo picker in a chat now offers videos too
+- The keyboard no longer comes back over a message menu or on a page where you aren't typing
+- An empty bar no longer sits above the iPhone keyboard in chats and search
+
 v0.15.2 - Notification, Screen Share & Voice Fixes
 
 No breaking changes, so 0.15.1 and 0.15.2 work together. Mention notifications need both the sender and the phone on 0.15.2. The official relay already runs this release's relay changes. A self-hosted relay gets them by updating, so notifications in busy chats slow down instead of stopping and a message still notifies when a phone's fetch is cut short.

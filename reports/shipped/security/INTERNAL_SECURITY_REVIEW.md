@@ -1,14 +1,14 @@
 # Hollow Internal Security Review
 
 **Internal security review**\
-**Hollow version: 0.15.2**\
-**Date: October 30, 2026; revised November 15 (0.14), November 25 (0.14.3), December 5 (0.14.4), December 10 (0.15.0), December 12 (advisories only), December 13 (0.15.1) and December 17, 2026 (0.15.2)**\
-**Scope: the 0.15.2 release, tag `v0.15.2-beta`**\
-**Review period: 2026-09-26 to 2026-12-17**\
+**Hollow version: 0.15.3**\
+**Date: October 30, 2026; revised November 15 (0.14), November 25 (0.14.3), December 5 (0.14.4), December 10 (0.15.0), December 12 (advisories only), December 13 (0.15.1), December 17 (0.15.2) and December 25, 2026 (0.15.3)**\
+**Scope: the 0.15.3 release, tag `v0.15.3-beta`**\
+**Review period: 2026-09-26 to 2026-12-25**\
 **Author: Vitalii Rovinskyi**\
 *This report was generated with the assistance of Claude (AI), and the review it describes was carried out with Claude agents directed by the author. Every decision on what Hollow must allow, every severity and every conclusion is the author's. This is not an audit by an independent firm.*
 
-*Revision note: this edition was revised for 0.15.2 on December 17, 2026. It describes Hollow at the 0.15.2 release. The five advisories fixed in 0.15.2, the three fixed in 0.15.1, the 37 published with 0.15.0, the 16 fixed in 0.14.4 and the 39 fixed in 0.14.1 to 0.14.3 sit in their sections, and every total counts them. Since December 12, 2026 this report lists advisories only, the flaws that reached a version someone could install. What the reviews caught before a release is kept in per-release review records (`reports/shipped/security/reviews/`), and the 26 such flaws that were given HOL-SEC numbers keep them there (section 3.10). The findings table lists every number from 001 to 310. A number whose fix has not shipped is marked reserved until the release that carries it, and none is reserved at this edition. The 0.15.1 edition of December 13, 2026 stays in the repository's history (commit 2055c320), and so do the 0.15.0 edition of December 10, 2026, revised on December 12 to list advisories only (commit a525eab2), the 0.14.4 edition of December 5, 2026 (commit 87111789) and the 0.14.3 edition of November 25, 2026 (commit 76455bc9). The 0.14 edition of November 15, 2026 stays with the 0.14.0 release, and the 0.13 edition of October 30, 2026 with 0.13.0.*
+*Revision note: this edition was revised for 0.15.3 on December 25, 2026. It describes Hollow at the 0.15.3 release. The 20 advisories fixed in 0.15.3, the five fixed in 0.15.2, the three fixed in 0.15.1, the 37 published with 0.15.0, the 16 fixed in 0.14.4 and the 39 fixed in 0.14.1 to 0.14.3 sit in their sections, and every total counts them. Since December 12, 2026 this report lists advisories only, the flaws that reached a version someone could install. What the reviews caught before a release is kept in per-release review records (`reports/shipped/security/reviews/`), and the 26 such flaws that were given HOL-SEC numbers keep them there (section 3.10). The findings table lists every number from 001 to 330. A number whose fix has not shipped is marked reserved until the release that carries it; at this edition 298 and 299 are. The 0.15.2 edition of December 17, 2026 stays in the repository's history (commit c36de301), and so do the 0.15.1 edition of December 13, 2026 (commit 2055c320), the 0.15.0 edition of December 10, 2026, revised on December 12 to list advisories only (commit a525eab2), the 0.14.4 edition of December 5, 2026 (commit 87111789) and the 0.14.3 edition of November 25, 2026 (commit 76455bc9). The 0.14 edition of November 15, 2026 stays with the 0.14.0 release, and the 0.13 edition of October 30, 2026 with 0.13.0.*
 
 ---
 
@@ -21,21 +21,22 @@ Hollow is a distributed, end-to-end encrypted chat and voice application: Rust c
 (`relay-uws`) that members or Hollow run. This review covered the Rust core, the relay and
 its host, the parts of the Flutter app that make security decisions or handle untrusted
 input, the push path, the release and update signing, the macOS app bundle and the
-self-hosted relay's setup wizard. It ran from 2026-09-26 to 2026-12-17, across the
+self-hosted relay's setup wizard. It ran from 2026-09-26 to 2026-12-25, across the
 releases 0.12.0 (2026-10-05), 0.12.1 (2026-10-16), 0.12.2 (2026-10-20), the 0.13 wave
 (2026-10-22 to 2026-10-24, released as 0.13.0 on 2026-10-30), the 0.14 work
 (2026-10-31 to 2026-11-15) and the patch releases 0.14.1 (2026-11-19), 0.14.2
 (2026-11-21), 0.14.3 (2026-11-24) and 0.14.4 (2026-12-05), and the 0.15 work (2026-11-20 to
 2026-12-10), released as 0.15.0 on 2026-12-10, 0.15.1 (2026-12-11 to 2026-12-13),
-released on 2026-12-13, and 0.15.2 (2026-12-14 to 2026-12-17).
+released on 2026-12-13, 0.15.2 (2026-12-14 to 2026-12-17) and 0.15.3 (2026-12-18 to
+2026-12-25).
 
 ### Headline numbers
 
-This edition reports 280 advisories, numbered between HOL-SEC-001 and HOL-SEC-317. Each
+This edition reports 298 advisories, numbered between HOL-SEC-001 and HOL-SEC-330. Each
 one was in a version of Hollow that people could install, or in the official relay while
-it ran the flawed code. The numbers 166 to 169 were never used, 298, 299, 311 to 313,
-315 and 316 are reserved, and 26 numbers went to flaws the reviews caught before a release
-(see section 3.10).
+it ran the flawed code. The numbers 166 to 169 were never used, 298 and 299
+are reserved, and 26 numbers went to flaws the reviews caught before a release (see
+section 3.10).
 Every advisory reported here is fixed. What a fix did not remove is recorded as a residual
 in the finding and, where it is a decision, in the accepted-risk register (section 6).
 
@@ -47,11 +48,11 @@ so the tables below leave them out, and the review records in
 | Severity | Advisories |
 |---|---|
 | Critical | 8 |
-| High | 33 |
-| Medium | 108 |
-| Low | 127 |
+| High | 35 |
+| Medium | 118 |
+| Low | 133 |
 | Info | 4 |
-| Total | 280 |
+| Total | 298 |
 
 Every advisory also has a class, so that the totals do not read as if every bug were a
 break of confidentiality:
@@ -66,11 +67,11 @@ break of confidentiality:
 | Severity | C | A | P | S | Total |
 |---|---|---|---|---|---|
 | Critical | 7 | 1 | 0 | 0 | 8 |
-| High | 27 | 6 | 0 | 0 | 33 |
-| Medium | 56 | 37 | 14 | 1 | 108 |
-| Low | 72 | 37 | 17 | 1 | 127 |
+| High | 29 | 6 | 0 | 0 | 35 |
+| Medium | 62 | 41 | 14 | 1 | 118 |
+| Low | 75 | 40 | 17 | 1 | 133 |
 | Info | 2 | 0 | 2 | 0 | 4 |
-| Total | 164 | 81 | 33 | 2 | 280 |
+| Total | 175 | 88 | 33 | 2 | 298 |
 
 Where the fixes shipped:
 
@@ -87,8 +88,8 @@ Where the fixes shipped:
 | 0.15.0 (with relay 0.15.0; HOL-SEC-256 and 257 went with features 0.14.4 removed) | 37 | 0 | 0 | 13 | 23 | 1 |
 | 0.15.1 | 3 | 0 | 0 | 0 | 3 | 0 |
 | 0.15.2 | 5 | 0 | 0 | 3 | 2 | 0 |
-| 0.15.3 | 2 | 0 | 0 | 0 | 2 | 0 |
-| Total | 280 | 8 | 33 | 108 | 127 | 4 |
+| 0.15.3 | 20 | 0 | 2 | 10 | 8 | 0 |
+| Total | 298 | 8 | 35 | 118 | 133 | 4 |
 
 ### Verdict
 
@@ -180,12 +181,34 @@ computer, saving a file from a server's vault could open its dialog over the app
 them, and the stream overlay showed such nicknames to the stream's audience
 (HOL-SEC-293).
 
-0.15.3 adds two advisories, both Low and class C. Staff who turned an access label cosmetic
-opened the channels behind it to every member, while the app said the label opens none
-(HOL-SEC-314). In split view, editing the categories of the server on the right sent its
-members the category names and channel ids of the server on the left (HOL-SEC-317).
+0.15.3 adds 20 advisories: two High, ten Medium and eight Low; 13 are class C and seven
+class A. Both High ones are about the microphone in a direct call. A caller with a modified
+app could open it before the person called had answered (HOL-SEC-312), and the other person
+in a call could make it disappear from the screen while the microphone stayed open
+(HOL-SEC-315). Both were in every release from 0.3.1. They came out of the work on share
+sound, when we read every place where the app takes a peer's media. The same reading found
+sound that no control reached, on connections for files and shares (HOL-SEC-311) and under
+a sender id nobody had named (HOL-SEC-313). Three concern who can see a shared screen:
+a restricted voice room could take the server's key (HOL-SEC-316), a share could reach the
+relay's forwarder without its own encryption (HOL-SEC-323), and a second connection could
+outlive Stop sharing (HOL-SEC-324). A member could stop another member's app through the vault
+(HOL-SEC-318, 319) or fill their disk (HOL-SEC-321). A meeting guest could keep others from
+connecting (HOL-SEC-320), and the first viewer of a share could leave later ones with a black
+picture (HOL-SEC-322). Staff who turned an access label cosmetic opened the channels behind it
+to every member, while the app said the label opens none (HOL-SEC-314). In split view, editing
+the categories of the server on the right sent its members the category names and channel ids
+of the server on the left (HOL-SEC-317).
 
-We believe Hollow 0.15.2 keeps the promises in `audit/claims.md` as far as
+The other six came from work on phone saves, vault downloads and a newer WebRTC. Files picked
+on a phone, and exports saved from an iPhone, stayed behind as plain copies, some of them after
+a wipe and in device backups (HOL-SEC-325). An export on a phone could open its save sheet over
+the app lock (HOL-SEC-326), which HOL-SEC-297 had left open. The archive viewer left an imported
+archive's files in the temporary folder in plain (HOL-SEC-327), and could hand a video in it to
+a decoder before the person tapped it (HOL-SEC-330). A member who sent a vault manifest first
+could block another member's file (HOL-SEC-328). On Windows and Linux a connected peer could
+crash the app through the WebRTC library (HOL-SEC-329).
+
+We believe Hollow 0.15.3 keeps the promises in `audit/claims.md` as far as
 tests can show, with the residuals listed per finding and in section 6. This belief rests
 on an internal review, and the limits below are real.
 
@@ -211,12 +234,23 @@ on an internal review, and the limits below are real.
 
 ### What changed since the 0.15.2 edition
 
-- **Two new advisories**, HOL-SEC-314 and 317, both Low and fixed in 0.15.3. The work on
-  opt-in channels found the first, and a review of the NSFW channel screens found the
-  second. They sit in sections 4 and 5, and the totals above count them.
-- **Requirements.** R-CH-29 and R-CH-31 are new: a channel opens to every member only when
-  staff were told so, and an edit of a server's channel list is built only on that
-  server's own list.
+- **Twenty new advisories**, HOL-SEC-311 to 330, two High, ten Medium and eight Low, all
+  fixed in 0.15.3. The work on share sound and its reviews found HOL-SEC-311 to 313, 315 and
+  322 to 324. The work on opt-in and NSFW channels found HOL-SEC-314, 316 and 317, the reviews
+  of the vault and file changes found HOL-SEC-318, 319, 321 and 328, and the review of a voice
+  room fix found HOL-SEC-320. The work on saving files from a phone and its reviews found
+  HOL-SEC-325 to 327, the review of a fix for archived videos found HOL-SEC-330, and the move
+  to a newer WebRTC found HOL-SEC-329. They sit in sections 4 and 5, and the totals above
+  count them.
+- **Closed since.** The open ends of HOL-SEC-294, 296 and 297 are fixed in 0.15.3, and AR-20,
+  an accepted risk about vault manifests, is closed with HOL-SEC-328.
+- **Requirements.** R-CH-29, R-CH-31, R-ME-20, R-ME-21, R-ME-23 and R-AR-18 to R-AR-21 hold
+  the rules these fixes added, and R-ME-01, R-ME-04, R-ME-06, R-ME-14, R-ME-17, R-ME-18,
+  R-AR-16 and R-AR-17 were tightened.
+- **Builds.** Up to 0.15.2 the Mac and iPhone apps took their Swift packages without fixed
+  versions, so a build could pick up a newer package than the one we had tested. Since
+  0.15.3 both apps build only from committed lock files. We know of no build that got a
+  harmful package, and we do not count this as an advisory.
 
 ### What changed since the 0.15.1 edition
 
@@ -338,12 +372,30 @@ on an internal review, and the limits below are real.
 
 ### Published advisories
 
-These 280 findings were in a version of Hollow that people could install, or in the official relay while it ran the flawed code. Each one is an advisory, because anyone on an affected version was exposed until they updated. A flaw in the official relay counts as an advisory even when no released client used the feature it sits in, because the relay ran the flawed code. They are listed newest first, by the release that fixed them. The "Affected releases" column gives the released versions that had the flaw, as in the finding's file and its section 5 entry.
+These 298 findings were in a version of Hollow that people could install, or in the official relay while it ran the flawed code. Each one is an advisory, because anyone on an affected version was exposed until they updated. A flaw in the official relay counts as an advisory even when no released client used the feature it sits in, because the relay ran the flawed code. They are listed newest first, by the release that fixed them. The "Affected releases" column gives the released versions that had the flaw, as in the finding's file and its section 5 entry.
 
 | ID | Title | Severity | Affected releases | Fixed in |
 |-------------|--------------------------------|--------|----------------------|--------|
+| HOL-SEC-330 | Opening an imported archive could decode a video from someone else before a tap | Low | Windows and Linux 0.12.0 to 0.15.2; macOS and iPhone 0.14.1 to 0.15.2 | 0.15.3 |
+| HOL-SEC-329 | On Windows and Linux a connected peer could crash the app through the WebRTC library | Medium | Windows and Linux, 0.3.1 to 0.15.2 | 0.15.3 |
+| HOL-SEC-328 | A member's vault manifest, sent first, could block another member's file | Low | 0.12.0 to 0.15.2 | 0.15.3 |
+| HOL-SEC-327 | The archive viewer left an imported archive's files in plain in the temporary folder | Low | desktop, 0.3.1 to 0.15.2; iPhone 0.8.0 to 0.15.2 | 0.15.3 |
+| HOL-SEC-326 | On a phone, an export could open its save sheet over the app lock | Low | phones, 0.12.0 to 0.15.2 | 0.15.3 |
+| HOL-SEC-325 | On a phone, picked and exported files stayed behind as plain copies | Medium | Android 0.4.2 to 0.15.2; iPhone 0.8.0 to 0.15.2 | 0.15.3 |
+| HOL-SEC-324 | A second connection of a screen share could stay open after Stop sharing | Medium | 0.9.0 to 0.15.2 | 0.15.3 |
+| HOL-SEC-323 | A screen share could reach the relay's forwarder without its own encryption | Medium | 0.10.0 to 0.15.2 | 0.15.3 |
+| HOL-SEC-322 | The first viewer of a screen share could leave later viewers with a black picture | Low | 0.10.0 to 0.15.2 | 0.15.3 |
+| HOL-SEC-321 | A member could fill another member's disk with copies made for sending | Medium | 0.3.1 to 0.15.2 | 0.15.3 |
+| HOL-SEC-320 | A meeting guest could keep the other participants from connecting to each other | Low | 0.12.0 to 0.15.2 | 0.15.3 |
+| HOL-SEC-319 | A shard's own header decided how much memory a rebuild reserved | Medium | 0.3.1 to 0.15.2 | 0.15.3 |
+| HOL-SEC-318 | One member's storage pledge could stop the app of anyone opening a vault file | Medium | 0.3.1 to 0.15.2 | 0.15.3 |
 | HOL-SEC-317 | In split view, editing one server's channel list sent it another server's category names | Low | desktop, 0.3.1 to 0.15.2 | 0.15.3 |
+| HOL-SEC-316 | A restricted voice room could be sealed with the key of the whole server | Medium | 0.7.0 to 0.15.2 | 0.15.3 |
+| HOL-SEC-315 | The other person could end a call on screen while its microphone stayed open | High | 0.3.1 to 0.15.2 | 0.15.3 |
 | HOL-SEC-314 | Making an access label cosmetic opened its channels, and the app said it opened none | Low | 0.9.4 to 0.15.2 | 0.15.3 |
+| HOL-SEC-313 | A voice sent under an undeclared sender id ignored deafen, volume and encryption | Medium | 0.3.1 to 0.15.2 | 0.15.3 |
+| HOL-SEC-312 | A caller could open the microphone of the person called before they answered | High | 0.3.1 to 0.15.2 | 0.15.3 |
+| HOL-SEC-311 | A connection for files or a screen share played sound its far end added | Medium | 0.3.1 to 0.15.2 | 0.15.3 |
 | HOL-SEC-297 | On a computer, a file saved from a server's vault could open its save dialog over the app lock | Low | desktop, 0.12.0 to 0.15.1 | 0.15.2 |
 | HOL-SEC-296 | On Windows and Linux a connected peer could corrupt memory by opening data channels or streams | Medium | Windows and Linux, 0.4.0 to 0.15.1 | 0.15.2 |
 | HOL-SEC-295 | A push notification could show a post from a restricted channel the person may not see | Medium | Android 0.6.0 to 0.15.1; iPhone 0.6.0 | 0.15.2 |
@@ -752,6 +804,10 @@ group authentication is mistaken for authority over the object a message names.
 - **0.15.2** (2026-12-14 to 2026-12-17): a hostile review and one fix round for every
   track, the full suites, and a regression gate that measures screen shares and call voice
   on real Windows builds.
+- **0.15.3** (2026-12-18 to 2026-12-25): a hostile review and one fix round for every
+  track, the full suites, the regression gate, and calls, voice rooms and screen shares
+  between real builds on Windows, Linux, Android and iPhone, with 0.15.2 on the other side
+  as well.
 
 ### 3.4 Severity
 
@@ -868,8 +924,8 @@ counter hands out the lowest free number, so new findings fill the free numbers 
 The findings of 0.14.4 took HOL-SEC-233 to 239 and 270 to 278. Those of 0.15.0 took 279 to
 289, and 0.15.0 also ships 310 and every number reserved at 0.14.4 (209, 210, 240 to 243,
 245 to 247, 250 to 266 and 300). Those of 0.15.1 took 290 to 292, those of
-0.15.2 took 293 to 297 and those of 0.15.3 took 314 and 317, all ten flaws in released code.
-At this edition 298, 299, 311 to 313, 315 and 316 are reserved. A number taken by a finding
+0.15.2 took 293 to 297 and those of 0.15.3 took 311 to 330, all flaws in released code.
+At this edition 298 and 299 are reserved. A number taken by a finding
 whose fix has not shipped is listed as reserved, with no detail. Its finding is added to
 this report, and its file published, with the release that fixes it.
 
@@ -901,7 +957,7 @@ this folder is written so that outside reviewers can start from it.
 
 ## 4. Findings table
 
-The table lists every number from HOL-SEC-001 to HOL-SEC-317 in order. Status is Fixed for
+The table lists every number from HOL-SEC-001 to HOL-SEC-330 in order. Status is Fixed for
 every finding reported here; a number whose fix has not shipped reads Reserved and carries
 no detail, and numbers never handed out read Not used, or Not used yet where a future
 finding may take them (section 3.10). The 26 numbers given to flaws caught before a
@@ -1220,10 +1276,26 @@ the client release.
 | HOL-SEC-308 | A HEIC motion photo's clip kept its location | Low | P | Fixed | 0.14.3 (c8337ce1) |
 | HOL-SEC-309 | Samsung's `sefd` box kept the capture time and country code | Low | P | Fixed | 0.14.3 (5126de3e) |
 | HOL-SEC-310 | A HEIF image sequence's item list was freed and its Exif left behind | Info | P | Fixed | 0.15.0 (c55908c1) |
-| HOL-SEC-311 to 313 | Reserved | | | | |
+| HOL-SEC-311 | A connection for files or a screen share played sound its far end added | Medium | C | Fixed | 0.15.3 (a11af663, cb188d91) |
+| HOL-SEC-312 | A caller could open the microphone of the person called before they answered | High | C | Fixed | 0.15.3 (e902ce18, 8cfb74c8) |
+| HOL-SEC-313 | A voice sent under an undeclared sender id ignored deafen, volume and encryption | Medium | C | Fixed | 0.15.3 (e2a871f0) |
 | HOL-SEC-314 | Making an access label cosmetic opened its channels, and the app said it opened none | Low | C | Fixed | 0.15.3 (34c18fb5) |
-| HOL-SEC-315 to 316 | Reserved | | | | |
+| HOL-SEC-315 | The other person could end a call on screen while its microphone stayed open | High | C | Fixed | 0.15.3 (468c5046) |
+| HOL-SEC-316 | A restricted voice room could be sealed with the key of the whole server | Medium | C | Fixed | 0.15.3 (96894319) |
 | HOL-SEC-317 | In split view, editing one server's channel list sent it another server's category names | Low | C | Fixed | 0.15.3 (347f8fbd) |
+| HOL-SEC-318 | One member's storage pledge could stop the app of anyone opening a vault file | Medium | A | Fixed | 0.15.3 (c24ac671) |
+| HOL-SEC-319 | A shard's own header decided how much memory a rebuild reserved | Medium | A | Fixed | 0.15.3 (c24ac671) |
+| HOL-SEC-320 | A meeting guest could keep the other participants from connecting to each other | Low | A | Fixed | 0.15.3 (c81f0a0c) |
+| HOL-SEC-321 | A member could fill another member's disk with copies made for sending | Medium | A | Fixed | 0.15.3 (51a778ed, d29c07bf) |
+| HOL-SEC-322 | The first viewer of a screen share could leave later viewers with a black picture | Low | A | Fixed | 0.15.3 (e76b5a80) |
+| HOL-SEC-323 | A screen share could reach the relay's forwarder without its own encryption | Medium | C | Fixed | 0.15.3 (ac5853e1, e76b5a80) |
+| HOL-SEC-324 | A second connection of a screen share could stay open after Stop sharing | Medium | C | Fixed | 0.15.3 (632e1f7d, ac5853e1) |
+| HOL-SEC-325 | On a phone, picked and exported files stayed behind as plain copies | Medium | C | Fixed | 0.15.3 (204cfadd) |
+| HOL-SEC-326 | On a phone, an export could open its save sheet over the app lock | Low | C | Fixed | 0.15.3 (204cfadd) |
+| HOL-SEC-327 | The archive viewer left an imported archive's files in plain in the temporary folder | Low | C | Fixed | 0.15.3 (204cfadd) |
+| HOL-SEC-328 | A member's vault manifest, sent first, could block another member's file | Low | A | Fixed | 0.15.3 (54b52853) |
+| HOL-SEC-329 | On Windows and Linux a connected peer could crash the app through the WebRTC library | Medium | A | Fixed | 0.15.3 (b1d33161, 444b90d6) |
+| HOL-SEC-330 | Opening an imported archive could decode a video from someone else before a tap | Low | C | Fixed | 0.15.3 (82c9056d) |
 
 ## 5. Findings
 
@@ -2561,7 +2633,7 @@ One section per finding, condensed from its file in `reports/shipped/security/au
 
 **Fix.** The creator's manifest pins each shard's hash; contradicted copies are refused and deleted, and a holder that answered wrongly is not asked again.
 
-**Residual.** Older manifests carry no hashes; the first manifest for a content id still wins (AR-20).
+**Residual.** Older manifests carry no hashes; the first manifest for a content id still won (AR-20, closed in 0.15.3 with HOL-SEC-328).
 
 **Test.** `a_planted_vault_shard_is_dropped_and_the_real_one_pulled`, `a_holder_that_answers_with_a_wrong_shard_is_not_asked_again`, `a_shard_must_be_the_one_its_manifest_names`. Mutation passes 19/19 and 14/14.
 
@@ -4665,7 +4737,7 @@ One section per finding, condensed from its file in `reports/shipped/security/au
 
 **Fix.** A channel's event sink and queue are used on the main thread only. A closed channel stays on its connection until WebRTC reports it closed and its last callback has ended, and the other channels go only once the connection has closed. The channel, track and stream dictionaries are locked, and every other event sink another thread reads is atomic. A connection that already holds 16 channels refuses the peer's next one.
 
-**Residual.** The limit of 16 channels exists on macOS and iOS only (see HOL-SEC-296). The event handler of a closed connection is never removed, so that connection object stays in memory until the app quits.
+**Residual.** None since 0.15.3 (7b5f1346). In 0.15.2 the limit of 16 channels existed on macOS and iOS only (see HOL-SEC-296), and the event handler of a closed connection was never removed, so that connection object stayed in memory until the app quit.
 
 **Test.** `run_native_tests.sh event-race-darwin` (the real plugin classes against the real WebRTC library). The released plugin let go of a channel during one of its callbacks in 25 of 25 closes, the fixed one in none of 83,793.
 
@@ -4693,7 +4765,7 @@ One section per finding, condensed from its file in `reports/shipped/security/au
 
 **Fix.** The channel map and the engine's handler table are touched on the platform thread only. A channel the peer opens is observed at once, so no early message is lost, and is added by a task posted to the platform thread. The stream and track maps share a lock that is never held over a call into WebRTC, and tracks and channels that were looked up are held by reference while in use. Channels Dart never closed go with their connection, and a refused channel is returned as an error.
 
-**Residual.** A peer can still open any number of channels inside one connection, which costs memory until that connection is disposed. The observer of a closed connection is never freed, as before.
+**Residual.** In 0.15.2 a peer could still open any number of channels inside one connection, which cost memory until that connection was disposed, and the observer of a closed connection was never freed. Both are fixed in 0.15.3 (7b5f1346). Races of the same kind in the WebRTC library under the plugin are HOL-SEC-329.
 
 **Test.** `run_native_tests.sh data-channels` under ThreadSanitizer and AddressSanitizer (the whole plugin over a stand-in for WebRTC). Six of its seven cases fail on the old code.
 
@@ -4707,7 +4779,7 @@ One section per finding, condensed from its file in `reports/shipped/security/au
 
 **Fix.** No save dialog or sheet opens, and nothing is decrypted, while the app is locked. A phone asks only once the app is back on screen, since a phone locks as it returns, and on iPhone a sheet the lock catches open is closed. A desktop dialog that is already open cannot be closed by the app, so its answer is written only after the unlock.
 
-**Residual.** Saving a backup, a sticker pack or a server template still opens its dialog without this check, and a phone backup takes long enough to prepare that its sheet can still open over the cover.
+**Residual.** In 0.15.2 a backup, a sticker pack or a server template still opened its dialog without this check, and a phone backup takes long enough to prepare that its sheet could open over the cover. That is HOL-SEC-326, fixed in 0.15.3.
 
 **Test.** `test/attachment_download_test.dart` ("no sheet and no plain copy over the lock cover" and the per-platform cases with no plain copy left), with a mutation of each check.
 
@@ -4865,6 +4937,48 @@ One section per finding, condensed from its file in `reports/shipped/security/au
 
 **Test.** `media_strip::tests::the_items_a_freed_meta_names_lose_their_bytes`, `a_udta_ending_in_quicktimes_terminator_loses_its_items`, `an_item_list_the_walk_cannot_read_refuses_the_file`, `a_second_item_table_refuses_the_file`, `an_xmp_item_named_by_an_early_entry_loses_its_bytes`, `an_item_without_a_location_refuses_the_file`, `xmp_under_any_prefixes_refuses_a_heif_or_a_raw`, `a_clip_inside_a_movie_becomes_padding`, `exif_or_xmp_the_heif_walk_does_not_reach_refuses_the_file`, `many_item_lists_cost_what_the_file_holds`, `a_forwarded_sequence_loses_its_movies_items`; harness `fms310_a_sequence_sent_on_leaves_without_its_movies_items`, `strip_answers_as_0_14_did`.
 
+### HOL-SEC-311: A connection for files or a screen share played sound its far end added
+
+**Severity:** Medium (Impact M, Exploitability M). **Class:** C. **Fixed in:** 0.15.3. **Affected:** 0.3.1 to 0.15.2.
+
+**Impact.** A friend, or anyone in a shared server, could play sound on a person's speakers with no call running. Deafen, volume and mute did not reach it, and only blocking the person or closing Hollow stopped it. On a screen share it lasted as long as the share. Nothing was read.
+
+**Description.** A screen share and the exchange of files each run on a connection that has no place for a voice. The WebRTC library offers to receive sound and video unless told not to, and nothing told it. A modified app could add sound to such a connection and the engine played it. It was measured in the app on Linux in every direction; the other platforms have the same code.
+
+**Fix.** Our offers ask for no sound, our answers turn off every section the far end adds, and our own description is checked before it is used. A description that would send media on a general connection is dropped. The side that shares receives no picture either. Nothing rests on a volume.
+
+**Residual.** Members on 0.15.2 or older stay open to it until they update.
+
+**Test.** `silent_leg_test` for each connection and direction. On Linux the same modified far end was silent in all 14 cases after the fix.
+
+### HOL-SEC-312: A caller could open the microphone of the person called before they answered
+
+**Severity:** High (Impact H, Exploitability M). **Class:** C. **Fixed in:** 0.15.3. **Affected:** 0.3.1 to 0.15.2.
+
+**Impact.** An accepted friend with a modified app could hear the person called while the call still rang, until it was declined or timed out. Before 0.12.0 anyone who could get a call to the person could. The screen showed an ordinary ringing call.
+
+**Description.** The connection for the voices is agreed on after a call is accepted. The called app checked that a connection offer belonged to the call, never that the call had been accepted. An offer sent right behind the invite opened the microphone and connected. It was confirmed in the unmodified 0.15.2 app on Linux. A regular app cannot do it by accident, because its own node holds the offer back.
+
+**Fix.** A ringing call, in either direction, acts only on the signals a ringing call needs and drops the rest, unknown ones included. The accepted state is checked again after every wait before the microphone opens. The node drops a caller's media signals as well, until our accept has left and again after our end.
+
+**Residual.** Members on 0.15.2 or older stay open to it until they update.
+
+**Test.** `call_accept_gate_test`; harness `a_ringing_call_takes_no_media_signal_before_our_accept_or_after_our_end`. The same modified caller heard nothing from the fixed app, and calls with 0.15.2 still worked.
+
+### HOL-SEC-313: A voice sent under an undeclared sender id ignored deafen, volume and encryption
+
+**Severity:** Medium (Impact M, Exploitability M). **Class:** C. **Fixed in:** 0.15.3. **Affected:** 0.3.1 to 0.15.2.
+
+**Impact.** A participant of a call, voice room or meeting could keep playing for a listener who had deafened or silenced them, while showing as muted. The listener could only leave. Neither the relay nor a TURN server could use it.
+
+**Description.** Each side names the sender id its voice will carry, and our volume, deafen and SFrame decryptor follow that id. The engine also plays sound that arrives under an id nobody named, at full level. A modified app could name one id and send under another. HOL-SEC-190 reached the same result through the track id.
+
+**Fix.** Every description of a voice connection passes a guard before the engine sees it. A new sound section starts silent and plays only while the far end names one sender id for it and a decryptor of ours sits on it. What the guard cannot read or silence fails the connection.
+
+**Residual.** Members on 0.15.2 or older stay open to it until they update.
+
+**Test.** `remote_audio_guard_test`, `remote_audio_guard_edges_test`, `voice_leg_audio_guard_test`, `voice_opens_test`; the native case `silence` in `run_native_tests.sh data-channels`.
+
 ### HOL-SEC-314: Making an access label cosmetic opened its channels, and the app said it opened none
 
 **Severity:** Low (Impact M, Exploitability L). **Class:** C. **Fixed in:** 0.15.3. **Affected:** 0.9.4 to 0.15.2. From 0.12.0 the app also said the label opens no channels.
@@ -4879,6 +4993,34 @@ One section per finding, condensed from its file in `reports/shipped/security/au
 
 **Test.** Harness `optin_an_access_label_made_cosmetic_opens_its_channels_to_any_member`; widget `optin_channels_test` ("Access to Cosmetic names its channels and waits for a yes" on desktop and phone, "a flip saves nothing while its channels cannot be read", "a label that became Access under the editor saves nothing yet", "a label deleted under the editor is not written back").
 
+### HOL-SEC-315: The other person could end a call on screen while its microphone stayed open
+
+**Severity:** High (Impact H, Exploitability M). **Class:** C. **Fixed in:** 0.15.3. **Affected:** 0.3.1 to 0.15.2.
+
+**Impact.** The other person in a direct call, with a modified app, could make the call disappear from the screen and go on hearing the microphone. Another direct call, or closing Hollow, ended it.
+
+**Description.** A decline or a "busy" belongs to a call that still rings, but the app also took one in a running call. It removed the call from the screen and left the microphone and the connection open. A test on the released code showed it; it was not run in the app.
+
+**Fix.** Every way a call ends closes its media first. Each build of a call's media is numbered, and what finishes opening for an older one, for example behind a permission prompt, is closed at once.
+
+**Residual.** Members on 0.15.2 or older stay open to it until they update.
+
+**Test.** `call_accept_gate_test` (a call that ends by a reject or a busy closes the microphone), `voice_build_race_test`.
+
+### HOL-SEC-316: A restricted voice room could be sealed with the key of the whole server
+
+**Severity:** Medium (Impact H, Exploitability L). **Class:** C. **Fixed in:** 0.15.3. **Affected:** 0.7.0 to 0.15.2.
+
+**Impact.** The operator of the relay, holding a key every member of the server has, could have opened a screen share from a restricted room that went through the relay's forwarder. Nobody outside could cause the moment. In practice the others in the room heard silence until the app repaired the key, about 19 seconds in a test.
+
+**Description.** To decide which key a voice room needs, the app looked at the channel list of the server on screen. With another server or a direct message open, a restricted room counted as an open one, and the next key change sealed that person's voice, camera and shares with the server's key. Before 0.9.0 it happened with the room's own server open as well. Voices, cameras and direct shares travel straight between the people in the room, so an outsider had nothing to open there.
+
+**Fix.** One place sets a room's key. It asks the node about the room's own server, counts a room it cannot look up as restricted, and never lets an older answer land last. A room restricted or opened while people sit in it changes key with it.
+
+**Residual.** Members on 0.15.2 or older still do it to their own voice and shares until they update.
+
+**Test.** `vc_room_key_test`; in the app a room kept its own key when a third person joined.
+
 ### HOL-SEC-317: In split view, editing one server's channel list sent it another server's category names
 
 **Severity:** Low (Impact L, Exploitability L). **Class:** C. **Fixed in:** 0.15.3. **Affected:** desktop, 0.3.1 to 0.15.2. Category names crossed from 0.10.1; before that only channel ids did, through the settings of the server on the right.
@@ -4892,6 +5034,188 @@ One section per finding, condensed from its file in `reports/shipped/security/au
 **Residual.** The app can't bring an overwritten layout back: someone who manages channels makes the categories again and drags the channels into place. What crossed stays in members' databases until the owner's device has written two more checkpoints. Someone on an older version can still write the wrong layout.
 
 **Test.** `split_view_server_test` (renaming, creating and deleting a category on the right, "Create channel here", an unread list or layout, a channel the editor cannot see); `channel_layout_mutation_test` (a write with either half missing or another server's is refused).
+
+### HOL-SEC-318: One member's storage pledge could stop the app of anyone opening a vault file
+
+**Severity:** Medium (Impact M, Exploitability M). **Class:** A. **Fixed in:** 0.15.3. **Affected:** 0.3.1 to 0.15.2.
+
+**Impact.** Any member of a server of six or more, with a modified app, could stop the node of a person who opened a file from the server's vault, until the app was restarted. No data was lost or exposed.
+
+**Description.** On such a server each device works out which members hold a file's shards, and the share of each follows the storage it pledged. A member sets its own pledge and nothing checked the number. The pledges were added up in a width a member could overflow, and the result was used as a divisor.
+
+**Fix.** A pledge counts for at most 1 PiB wherever it is read, and the pledges are added up in a width that cannot wrap. For the pledges the app offers, every file stays where 0.15.2 looks for it.
+
+**Residual.** Members on 0.15.2 or older stay open to it until they update. In a server that holds a pledge over 1 PiB, older and newer apps can disagree about where a file's shards are.
+
+**Test.** `a_huge_pledge_breaks_no_placement`, `a_members_pledge_breaks_no_download`, `huge_pledges_add_up_without_wrapping`, `honest_pledges_place_as_0_15_2_does`, `vault_gates_stay_wired`.
+
+### HOL-SEC-319: A shard's own header decided how much memory a rebuild reserved
+
+**Severity:** Medium (Impact M, Exploitability M). **Class:** A. **Fixed in:** 0.15.3. **Affected:** 0.3.1 to 0.15.2.
+
+**Impact.** A member who posted a crafted file could stop the app of anyone who downloaded it from the vault. No data was lost or exposed.
+
+**Description.** Each shard of a vault file starts with a header that names the size of the whole file, and a rebuild reserved that much memory before it looked at anything else. The gates in front judge a shard's real length and hash, but the file's creator writes both the shard and the hash.
+
+**Fix.** A rebuild takes the size only when the shards that arrived are as long as a file of that size makes them, and makes room only for the bytes it holds. Such a file fails its own download and nothing else.
+
+**Residual.** Members on 0.15.2 or older stay open to it until they update.
+
+**Test.** `shards_claiming_an_absurd_size_fail_only_their_download`, `a_shard_claiming_more_than_can_exist_breaks_no_decode`, `a_shard_claiming_more_than_there_is_memory_breaks_no_decode`, `a_shard_claiming_another_size_than_its_own_is_refused`, `a_raw_decode_makes_room_only_for_its_shards`.
+
+### HOL-SEC-320: A meeting guest could keep the other participants from connecting to each other
+
+**Severity:** Low (Impact L, Exploitability M). **Class:** A. **Fixed in:** 0.15.3. **Affected:** 0.12.0 to 0.15.2.
+
+**Impact.** A guest admitted to a meeting, with a modified app, could keep new connections between the others from forming and lost ones from being repaired. Voices already connected went on.
+
+**Description.** Each participant answered a join with its own place, to the whole meeting, and each answer counts toward the limit on voice signals its sender has at everyone else. Someone who joined over and over made every participant spend that limit on answers, so their offers to each other were dropped. The deliberate use was read from the code and not demonstrated.
+
+**Fix.** The answer to a join goes to the joining device alone and is not answered again.
+
+**Residual.** A participant on 0.15.2 or older still answers to the whole meeting, which spends its own limit only.
+
+**Test.** Harness `seatlag_two_in_a_meeting_lose_no_offer_to_their_joins`, `seatlag_three_in_a_meeting_lose_no_offer_to_their_joins`.
+
+### HOL-SEC-321: A member could fill another member's disk with copies made for sending
+
+**Severity:** Medium (Impact M, Exploitability M). **Class:** A. **Fixed in:** 0.15.3. **Affected:** 0.3.1 to 0.15.2.
+
+**Impact.** A member who may read a person's files, or the other side of a DM, could fill that person's disk with a modified app. From 0.7.0 the storage limit then removed the person's own older files. Messages stayed and nothing was disclosed.
+
+**Description.** A device asked for a file, or for a piece of a vault file, over a direct connection writes an encrypted copy and keeps it until the send is over. Nothing limited how many could stand. Someone who asked for everything and took nothing from the connection kept every copy there, and the copies counted toward the storage limit, which removes the oldest files first. From 0.7.0 the copies went at the next start.
+
+**Fix.** One person, over all their devices and both ways of sending, has at most 64 files and 408 MB on their way from a device, and at most 16 pieces of vault files and 272 MB. All copies for direct connections stay under 1,088 MB. A request past a limit waits and is checked again when its turn comes. The copies no longer count toward the storage limit, and a send that never ends gives its copy back.
+
+**Residual.** Members on 0.15.2 or older stay open to it until they update.
+
+**Test.** Harness `fac_stalled_data_channels_never_fill_the_holders_disk`, `fac_many_stalled_members_share_one_bound_and_shut_nobody_out`, `vk_a_stalled_data_channel_never_fills_the_authors_disk`, `vk_held_shards_leave_under_one_share_over_both_lanes`; unit `evict_dir_passes_transfer_temps_by`.
+
+### HOL-SEC-322: The first viewer of a screen share could leave later viewers with a black picture
+
+**Severity:** Low (Impact L, Exploitability L). **Class:** A. **Fixed in:** 0.15.3. **Affected:** 0.10.0 to 0.15.2.
+
+**Impact.** Viewers of a share in a voice room who get it through the relay's forwarder could look at black for the whole share. Nothing was exposed, and the picture could not be changed.
+
+**Description.** To save the person sharing one upload, the app asked its first viewer to pass the share on to the forwarder and stopped sending there itself once that viewer said it was ready. Nothing checked that a picture came. Without an attacker, a first viewer who could not reach the forwarder left the third viewer waiting about half a minute.
+
+**Fix.** The person sharing supplies every forwarder that has viewers and keeps doing so. No app offers to pass a share on to a forwarder, asks another one to, or does it when asked.
+
+**Residual.** A share from someone on 0.15.2 or older still works the old way.
+
+**Test.** `vc_share_supply_test`; harness `thirdv_an_older_viewers_feed_report_reaches_no_app`.
+
+### HOL-SEC-323: A screen share could reach the relay's forwarder without its own encryption
+
+**Severity:** Medium (Impact H, Exploitability L). **Class:** C. **Fixed in:** 0.15.3. **Affected:** 0.10.0 to 0.15.2.
+
+**Impact.** Whoever runs the forwarder a share goes through, for the relay's forwarder the relay's operator, could see the shared screen until the room's next key change. It took a new connection to the forwarder while the old one was still closing.
+
+**Description.** A share through a forwarder is encrypted twice, and the outer layer ends at the forwarder. The app kept one inner seal per forwarder under one name. A connection that replaced one still closing found the name taken and went out with no seal. A test on the 0.15.2 code showed it. Nobody has seen it on a real network, and how often it happened is not known.
+
+**Fix.** Each connection to a forwarder has a seal of its own. One that cannot be sealed is never offered, takes an answer only after its sealed offer has left, and keeps its seal until it is closed.
+
+**Residual.** A person on 0.15.2 or older can still send a share this way until they update.
+
+**Test.** `share_leg_close_race_test` ("a new ingest stays sealed when the old one closes late", "an ingest that fails to close keeps its seal", "an answer that arrives before our offer left is ignored").
+
+### HOL-SEC-324: A second connection of a screen share could stay open after Stop sharing
+
+**Severity:** Medium (Impact H, Exploitability L). **Class:** C. **Fixed in:** 0.15.3. **Affected:** 0.9.0 to 0.15.2.
+
+**Impact.** Someone who had been allowed to watch a share, with a modified app and a race won, could have gone on seeing the screen on Windows and Linux after the share ended, in a direct call or a voice room.
+
+**Description.** When a viewer asked for a share again while the old connection was still closing, two requests close together could each build a new one. The app remembered only the last, so nothing ever closed the other. Tests on the 0.15.2 code, with stand-ins for the network connections, showed it open after Stop sharing. That the picture goes on with it on Windows and Linux, and stops on Android, iPhone and Mac, is known from reading the code. Direct calls had it from 0.9.4.
+
+**Fix.** The place for a viewer's connection is checked again after the old one has closed, so two requests leave one connection, and none is built while Stop sharing runs.
+
+**Residual.** A person who shares from 0.15.2 or older stays open to it until they update.
+
+**Test.** `share_sound_call_test`, group "nothing captures after Stop sharing"; `share_leg_close_race_test` "two size changes at once leave no ingest behind".
+
+### HOL-SEC-325: On a phone, picked and exported files stayed behind as plain copies
+
+**Severity:** Medium (Impact M, Exploitability M). **Class:** C. **Fixed in:** 0.15.3. **Affected:** Android 0.4.2 to 0.15.2; iPhone 0.8.0 to 0.15.2.
+
+**Impact.** Photos and documents picked on a phone stayed on it unencrypted, and so did exports saved from an iPhone. Someone with the unlocked phone could read them, on iPhone also from a device backup or after a wipe.
+
+**Description.** The file picker makes a plain copy of every pick and never deletes it. On Android it lay in the app's cache. On iPhone a library picture lay in Documents and a file from the Files app in the temporary folder. Saving an export on iPhone wrote it to Documents first and left it there: a message archive, the debug logs, a server template, a sticker pack, or a backup, which is itself encrypted. Hollow has encrypted its own files on disk since 0.12.0 and keeps them out of device backups, but these copies had neither protection. Destroy and the duress code emptied Android's cache and the iPhone's temporary folder, not Documents. A remote destroy order carried out in the background left every copy.
+
+**Fix.** A copy goes as soon as its use is over, and every launch and every wipe empties the folders. A phone export lies in a private folder only while the Save sheet is open. A ringtone and an imported archive, which are needed again, are encrypted into Hollow's own folder.
+
+**Residual.** Older copies stay until 0.15.3 has moved the kept ringtone and archives, normally on its first launch. After a remote destroy order that the iPhone's notification extension carries out, a copy stays until Hollow is next opened. A copy already in a device backup stays in that backup.
+
+**Test.** `picked_copies_test`, `kept_picks_test`, `stored_picks_test`, `save_dialogs_lock_test`, `picked_copy_cleanup_test`; `x1_a_wipe_takes_the_android_pickers_copies`, `x1_r5_a_kept_pick_lands_sealed_in_the_data_root`.
+
+### HOL-SEC-326: On a phone, an export could open its save sheet over the app lock
+
+**Severity:** Low (Impact L, Exploitability L). **Class:** C. **Fixed in:** 0.15.3. **Affected:** phones, 0.12.0 to 0.15.2.
+
+**Impact.** Someone holding the locked phone could see an export's name and save that one file. It needs the owner to start an export and leave while it is prepared.
+
+**Description.** HOL-SEC-297 gave the lock check to files saved from a chat, not to exports, and said so. On a phone a backup, the debug logs, a message archive, a file of server pieces, a server template or a sticker pack opened the Save sheet without asking whether the app was locked. A backup or an archive can take long enough that the lock is up when the owner comes back, and the sheet then opened above it. A backup is still encrypted with its passphrase, an archive is not.
+
+**Fix.** A phone asks whether the app is locked before it writes anything and before a sheet opens, once the app is back on screen. On iPhone a sheet the lock catches open is closed.
+
+**Residual.** None known.
+
+**Test.** `save_dialogs_lock_test` ("an export under the lock writes and opens nothing" on each platform, "saveExportFromPhone under the lock writes nothing"), with a mutation of each check.
+
+### HOL-SEC-327: The archive viewer left an imported archive's files in plain in the temporary folder
+
+**Severity:** Low (Impact M, Exploitability L). **Class:** C. **Fixed in:** 0.15.3. **Affected:** Windows, macOS and Linux 0.3.1 to 0.15.2; iPhone 0.8.0 to 0.15.2.
+
+**Impact.** The pictures and files of an imported message archive stayed readable after Hollow closed, for anyone with the disk or the person's account. With the Linux tarball other accounts on the same computer could read them too.
+
+**Description.** Opening an archive unpacked every file in it into a new folder in the system's temporary folder, and Hollow never deleted it. Showing the Imported list did the same, because the check of an archive ran the same code. The Linux tarball used the `/tmp` all accounts share, with the usual default permissions. The Flatpak has its own `/tmp`. On Android we expect nothing landed, which was not tried on a device. From 0.12.0 Destroy and the duress code deleted these folders.
+
+**Fix.** The viewer encrypts each file into a folder inside Hollow's data folder, with a key per file, and deletes both when it closes. The next start and every wipe delete what a closed app left. Checking an archive unpacks nothing.
+
+**Residual.** Folders an older version left go when 0.15.3 first starts its node.
+
+**Test.** `x1_r4_an_archive_view_seals_its_files_in_the_data_root_temp`, `x1_r4_verifying_an_archive_unpacks_nothing`, `x1_r4_the_old_os_temp_unpacks_are_swept`; `stored_picks_test` (group "archive viewer copies").
+
+### HOL-SEC-328: A member's vault manifest, sent first, could block another member's file
+
+**Severity:** Low (Impact L, Exploitability M). **Class:** A. **Fixed in:** 0.15.3. **Affected:** 0.12.0 to 0.15.2.
+
+**Impact.** A member of a server of six or more, with a modified app, could keep a file from members who were away when it was posted, and could make their devices delete stored copies of it. Nothing was exposed.
+
+**Description.** A manifest names a vault file's content, its key and its post. Since HOL-SEC-024 a device never let a second creator's manifest replace the first one for the same content, so whoever was heard first won. Every member who reads the channel knows a file's content id and key, so a member could send a manifest of their own before the real one arrived, and the real one was refused. HOL-SEC-117 named this as a residual and AR-20 accepted it. The reviews then found that the wrong hashes in such a manifest also made a download from the attacker's post delete the real copies.
+
+**Fix.** A second creator's manifest is kept as a candidate for that creator's own post, and replaces the first only after a download has rebuilt the file the post was signed for. No manifest deletes a stored copy on its word alone. A wrong copy is replaced only once a rebuild has proven the content.
+
+**Residual.** A member can still be first with a post of their own for the same content, which costs one failed download. Members on 0.15.2 or older stay open to it until they update.
+
+**Test.** `rr2_a_live_manifest_for_another_files_content_never_keeps_the_real_one_out`, `a_squatting_manifest_and_its_card_give_way_to_the_proven_card`, `a_squatters_pins_never_delete_held_copies`; harness `r4_planted_copies_give_way_to_the_answers_a_rebuild_proves`.
+
+### HOL-SEC-329: On Windows and Linux a connected peer could crash the app through the WebRTC library
+
+**Severity:** Medium (Impact H, Exploitability L). **Class:** A. **Fixed in:** 0.15.3. **Affected:** Windows and Linux, 0.3.1 to 0.15.2.
+
+**Impact.** A peer with a WebRTC connection to the user could corrupt the app's memory, which at least crashes the app. It needs a narrow moment, and no exploit was tried. Nobody has seen it in the running app.
+
+**Description.** HOL-SEC-296 fixed races in our plugin. These sit one layer down, in the C++ code between the plugin and WebRTC, which comes from an open source project. When a peer added or removed tracks, WebRTC's thread rebuilt a stream's track lists while the plugin copied them with no lock. When a peer opened a data channel just as the app opened one, both threads replaced the same reference, and the old channel could be released twice. The lock around a data channel's observer locked nothing, though we found no way to reach freed memory through it. A test program that runs this code outside the app crashed on the first two, on Windows and Linux.
+
+**Fix.** All three change only under a lock, which is never held over a call into WebRTC, and what a change replaces is released after it. Opening a data channel returns the channel that was made. The libraries shipped for Windows and Linux were rebuilt.
+
+**Residual.** People on 0.15.2 or older stay open to it until they update.
+
+**Test.** `race_probe` (`stream`, `dc-inflight`, `dc-stress`, `pc-dc`, `pc-streams`, `pc-closed`) on Windows and Linux, under ThreadSanitizer on Linux. The old code crashes or fails, the fixed code passes.
+
+### HOL-SEC-330: Opening an imported archive could decode a video from someone else before a tap
+
+**Severity:** Low (Impact H, Exploitability L). **Class:** C. **Fixed in:** 0.15.3. **Affected:** Windows and Linux 0.12.0 to 0.15.2; macOS and iPhone 0.14.1 to 0.15.2.
+
+**Impact.** Whoever made an archive could get a video in it to a decoder on the reader's device without a tap. That does harm only if the decoder has a memory bug, and we know of none that could have been used this way. The person has to import the archive and open it first.
+
+**Description.** Since HOL-SEC-149 a received video waits for a tap, while the app cuts a preview picture from one's own video as soon as it shows. The viewer for imported archives took the sender from the archive, which can name the reader as the sender of any video. The app then handed that video to ffmpeg on Windows and Linux, and from 0.14.1 to the system's decoder on Mac and iPhone. Before 0.12.0 this was part of HOL-SEC-149.
+
+**Fix.** A video in an imported archive counts as received, whoever the archive names. It is decoded, or read whole for a decoder, only after a tap.
+
+**Residual.** People on 0.15.2 or older stay open to it until they update.
+
+**Test.** `archive_video_card_test` (`an_archived_video_claimed_as_mine_waits_for_a_tap`), with a mutation of the rule.
 
 ## 6. Accepted risks and open items
 
@@ -5041,16 +5365,6 @@ accepted. Since 0.14.4, AR-41 is resolved, and the relay no longer leaves AR-38'
 **Reason.** The Olm remainder needs an honest sender's clock to step back, or a frame already lost to its gap; either way the DM catch-up brings the message back. Backdating moves only the poster's own posts, which still pass every membership and posting gate, and slow mode is courtesy, not authority. Mutual removal is the ID-1 design: the phrase is the last word, the 3-day grace exists for it, and the owner's devices show the removal at once. Reboots are rare and planned, every device shows its roster on each connect, and pushing a record out under the budget takes many address blocks (phase G).
 
 **Next review.** If slow mode ever becomes a moderation guarantee, and when 0.11 identities have aged out.
-
-#### AR-20
-
-**Risk.** A vault manifest is unsigned and its content id names no author, so the first manifest a member receives for a content id wins: a server member who lands one before the creator's sets that receiver's shard hashes, and the receiver then refuses (and deletes) genuine copies of that one content (HOL-SEC-117 residual, re-check files A-V10).
-
-**Decision.** Accepted (2026-10-03)
-
-**Reason.** Availability of one vault file at one receiver, from a member of that server; the bytes it serves are still checked against the content id, so nothing false is ever shown. The real fix binds the vault content id into the file's own signed commitment, a protocol change (send path, a new card field, FFI and three Dart call sites); phase F WP7 left it as it is.
-
-**Next review.** If vault content ids ever join the file's signed commitment.
 
 #### AR-21
 
@@ -5253,6 +5567,7 @@ These risks were accepted at first and fixed since. They stay in the register fo
 - **AR-09.** A signed `KeyRequest` stays valid for the 300 s skew window, so the relay can replay a captured one (resetting a session after the 5 s cooldown), and any new identity can make us mint one-time keys, which can push a friend request's carried key bundle back to the live key exchange (candidate L6). Closed (replay half 2026-09-27, HOL-SEC-054; minting half 2026-10-03, HOL-SEC-111).
 - **AR-12.** An op older than a checkpoint's `covers` (the newest clock the owner's state reflects) that the owner had not seen is dropped by every member (design E residual R3). Closed in 0.14 (2026-11-05, 56587ca2).
 - **AR-17.** A guest previewing a server was shown its name, avatar, banner and public channel list by whichever peer answered, with nothing tying them to the owner. Closed (2026-12-04): public channels, guest previews and the web viewer were removed in 0.14.4 (HOL-SEC-272).
+- **AR-20.** A vault manifest is unsigned and its content id names no author, so the first manifest a member receives for a content id wins: a server member who lands one before the creator's sets that receiver's shard hashes, and the receiver then refuses (and deletes) genuine copies of that one content (HOL-SEC-117 residual, re-check files A-V10). Closed in 0.15.3 (2026-12-18, HOL-SEC-328).
 - **AR-26.** Push wakes sent through Google (FCM) and Apple (APNs) carry the sender's device id, and for channel wakes the server id, channel id and mention flag, in the clear, so Google and Apple can see who messages a phone and which servers it belongs to; UnifiedPush already encrypts the same block (phase E+F relay_push C-RP-05). Closed (2026-10-18, 0.12.2).
 - **AR-28.** Images from peers still reach Flutter's image decoder (Skia and its libwebp) without a pure-Rust check first in two places: asset-rail blobs (emotes, stickers, avatar frames, banners), which are content-addressed and so cannot be re-encoded without changing their id, and image attachments that auto-download; an attacker who holds a decoder bug and can send us an image could reach it without a tap (phase E+F files C-FILES-04; thumbnails ARE re-encoded in Rust since 0.12). Closed in 0.13 (2026-10-22).
 - **AR-29.** A device removal reaches a contact only when that contact hears it: contacts who were offline at the time learn it on a later roster exchange, nothing makes a held roster expire, and nothing notices two contacts holding different rosters for one identity, so a relay that withholds the removal from a contact keeps the removed device receiving that contact's DMs (phase E+F identity C-IDENTITY-05, lead L-05; WhatsApp answers this with a 35-day device list expiry). Closed (2026-10-17, 0.12.2).
@@ -5327,18 +5642,16 @@ step, or a residual already stated in a finding or an accepted risk.
 - **From 0.15.1.** Beside a 0.15.0 peer, a DM share leg built before the first leg's
   answer arrives can freeze until it is watched again; it is never sent in the clear
   (HOL-SEC-290).
-- **From 0.15.2.** On Android, Windows and Linux a connected peer can open any number of
-  data channels in one connection, which costs memory until the connection closes, and on
-  Mac, iPhone, Windows and Linux the plugin keeps a closed connection's observer in memory
-  until the app quits (HOL-SEC-294, 296). Saving a backup, a sticker pack or a server
-  template still opens its dialog without the lock check, and a phone backup's sheet can
-  still open over the cover (HOL-SEC-297). Posts sent before the update keep a private
-  nickname until they are edited or deleted (HOL-SEC-293).
+- **From 0.15.2.** Posts sent before the update keep a private nickname until they are edited
+  or deleted (HOL-SEC-293).
 - **From 0.15.3.** A channel opened by turning its access label cosmetic before the update
   stays open until staff take the label off, and staff on an older app still make that
   change with no question asked (HOL-SEC-314). Someone on an older app can still write one
   server's channel list into another from split view, and a list overwritten that way is
-  put right by hand (HOL-SEC-317).
+  put right by hand (HOL-SEC-317). A plain copy that reached an iCloud or computer backup
+  before the update stays in that backup (HOL-SEC-325). What the other fixes of 0.15.3 close stays open on every
+  device that still runs 0.15.2 or older. The microphone flaws (HOL-SEC-312, 315) are the
+  reason to update first.
 - **Assurance.** An external audit, a formal model of at least one protocol, and property
   tests for the Dart link parsers.
 
@@ -5894,7 +6207,7 @@ EF/files (31 STRIDE cells; phase B authorisation rows cited, not redone).
 085, 102 to 106, 116, 117, 122, 148 (link previews fetched loopback and LAN addresses on the
 sender), 149 (ffmpeg decoded received media with no tap), 150 (location metadata in sent media),
 151, 163 (iOS save let a sender's file name replace sandbox files). Accepted: AR-05, AR-06,
-AR-13, AR-20, AR-23, AR-35 (share manifest, fixed in 0.13); AR-28 closed in 0.13. The 0.13
+AR-13, AR-20 (closed in 0.15.3), AR-23, AR-35 (share manifest, fixed in 0.13); AR-28 closed in 0.13. The 0.13
 image-check track found a panic in `image-webp` 0.2.4 that reached the event loop through a
 stranger's friend-request thumbnail (see "Phase G").
 
@@ -6139,6 +6452,14 @@ the full suites.
 |---|---|---|---|
 | Opt-in channels | Who may open a channel to every member, and what the app says first | HOL-SEC-314 | R-CH-29 |
 | Split view | Whose channel list an edit in the right pane reads and writes | HOL-SEC-317 | R-CH-31 |
+| WebRTC m150 and share sound | What every connection receives and plays, and under which name | HOL-SEC-311, 313 | R-ME-04, R-ME-20 |
+| Direct calls | Which signals a ringing call takes, and what each way of ending closes | HOL-SEC-312, 315 | R-ME-21 |
+| Voice rooms and meetings | Which key a room takes, who hears a join answered | HOL-SEC-316, 320 | R-ME-14, R-ME-23 |
+| Screen shares | Who supplies a forwarder, the seal of each connection, what Stop sharing leaves | HOL-SEC-322 to 324 | R-ME-01, R-ME-06, R-ME-19 |
+| Vault and files | Numbers a member writes into the vault, copies made for sending, whose manifest counts | HOL-SEC-318, 319, 321, 328 | R-RB-10, R-RB-11, R-AR-16, R-AR-20, R-AR-21 |
+| Phone picks and exports | What a pick or an export leaves on the phone, what opens over the lock | HOL-SEC-325, 326 | R-AR-17, R-AR-18 |
+| Archive viewer | Where an imported archive's files are unpacked and for how long, what reaches a decoder | HOL-SEC-327, 330 | R-AR-19 |
+| WebRTC library, Windows and Linux | What the library's callbacks change while the plugin reads it | HOL-SEC-329 | R-ME-18 |
 
 #### Exit criteria against the record
 

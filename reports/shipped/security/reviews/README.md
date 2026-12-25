@@ -6,7 +6,8 @@ These are not advisories. No released version had these flaws, so nobody was exp
 
 | Release | Released | Caught before release |
 |---------|----------|-----------------------|
-| [0.15.3](0.15.3.md) | not yet | 0 |
+| [0.16.0](0.16.0.md) | not yet | 0 |
+| [0.15.3](0.15.3.md) | December 25, 2026 | 5 |
 | [0.15.2](0.15.2.md) | December 17, 2026 | 1 |
 | [0.15.1](0.15.1.md) | December 13, 2026 | 0 |
 | [0.15.0](0.15.0.md) | December 10, 2026 | 2 |
