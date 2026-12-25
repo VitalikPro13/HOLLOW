@@ -214,6 +214,11 @@ regexes = [
 ]
 
 [[allowlists]]
+description = "The blob format's test vectors: every key in them is a byte ramp with a fixed step (001d3a57...), never a real key"
+targetRules = ["generic-api-key"]
+paths = ['''^rust/hollow_core/tests/blob_vectors\.json$''']
+
+[[allowlists]]
 description = "Widget keys (peer, server and message ids) in the UI navigation map, not credentials"
 targetRules = ["generic-api-key"]
 paths = ['''(?:^|/)UI_NAVIGATION_MAP\.md$''']

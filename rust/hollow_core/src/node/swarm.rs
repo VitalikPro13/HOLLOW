@@ -851,7 +851,7 @@ async fn run_event_loop(
     // Early-arrival file streams: WebRTC bytes arrived before the FileHeader.
     // Key: stream id (`file_handler::file_stream_id`). Parked only through
     // `file_handler::park_early_stream`.
-    let mut early_file_streams: HashMap<String, EarlyStream> = HashMap::new();
+    let mut early_file_streams = file_handler::EarlyStreams::default();
     let mut pending_shard_streams: HashMap<String, PendingShardStream> = HashMap::new();
 
     // Pending multi-device link snapshots awaiting reassembly. Key: link session id,
@@ -1028,6 +1028,7 @@ async fn run_event_loop(
     // Senders back from a gap in their relay session, with when: their streams to us
     // are judged by the frames that follow (`file_stream_return_window`).
     let mut file_senders_back: HashMap<String, std::time::Instant> = HashMap::new();
+    let mut push_repair = super::push_repair::PushRepair::default();
 
     // -- Recovery pool state (Evidence Recovery) --
     let mut recovery_pool_state: Option<crate::node::recovery_pool::RecoveryPoolState> = None;
@@ -3285,6 +3286,15 @@ async fn run_event_loop(
 
                     NodeCommand::RequestFile { file_id, peer_id: peer_id_str, chunks }
                     | NodeCommand::RequestFileTapped { file_id, peer_id: peer_id_str, chunks } => {
+                        // The app's sweep can run before it heard that a file landed: a second
+                        // copy would only be thrown away.
+                        let here = crate::storage::MessageStore::lease(&db_path, &db_passphrase)
+                            .ok()
+                            .and_then(|store| file_handler::whole_on_disk(&store, &file_id));
+                        if let Some(disk_path) = here {
+                            let _ = event_tx.send(NetworkEvent::FileCompleted { file_id, disk_path }).await;
+                            continue;
+                        }
                         // Bytes the media budget took come back only on a tap: a sweep's pull
                         // asks nobody and stamps nothing (S10).
                         if !tapped && super::media_budget::untapped_refill_refused(&db_path, &db_passphrase, &file_id) {
@@ -3296,6 +3306,32 @@ async fn run_event_loop(
                         // but the rowless path below never reaches the table, so stamp here.
                         requested_file_receipts.insert(file_id.clone(), file_asks::FileReceipt::now(tapped));
                         declined_file_ids.lift(&file_id);
+                        // A push we let in that may still bring it: a second copy would come under
+                        // another key and spoil the first. The ask is kept, and the card says so.
+                        let gone = |device: &str| {
+                            !webrtc_peers.contains(device) && crypto_handler::send_room_for_peer(&ws_room_peers, device).is_none()
+                        };
+                        let bare = |p: &PendingFileStream| file_handler::pushed_without_bytes(&server_states, &gossip_overlays, p);
+                        push_repair.hear_running(&pending_ws_transfers, &pending_file_streams, &device_peer_id);
+                        if file_asks::node_brings(&pending_file_asks, &device_peer_id, &file_id) {
+                            // The header of a peer's copy ended the ask, but not the fill.
+                            if !pending_file_asks.contains_key(&file_id)
+                                && file_handler::ask_after_fill(&mut pending_file_streams, &file_id, tapped)
+                            {
+                                continue;
+                            }
+                        } else if let Some(holder) = push_repair.keep_ask(&mut pending_file_streams, &file_id, &peer_id_str, gone, bare, std::time::Instant::now()) {
+                            if let Some(p) = pending_file_streams.get_mut(&file_id) {
+                                p.tapped |= tapped;
+                            }
+                            hollow_log!("[HOLLOW-FILE] {file_id} may still be on its way from {holder}: asked for if it does not come");
+                            let _ = event_tx.send(NetworkEvent::FileAvailability {
+                                file_id,
+                                state: "requesting".to_string(),
+                                peer_id: super::resolver::resolve(&holder),
+                            }).await;
+                            continue;
+                        }
                         file_handler::note_asked_by_hand(&mut pending_file_streams, &file_id, tapped);
                         file_handler::handle_request_file(
                             file_id, peer_id_str, chunks,
@@ -3311,6 +3347,13 @@ async fn run_event_loop(
                     }
 
                     NodeCommand::NodeFillEnded { file_id, outcome, generation } => {
+                        file_handler::note_landed_elsewhere(&mut pending_file_streams, &mut early_file_streams, &file_id, &device_peer_id, &db_path, &db_passphrase);
+                        if !pending_file_asks.contains_key(&file_id) {
+                            let running = pending_file_streams.get(&file_id)
+                                .is_some_and(|p| pending_ws_transfers.contains_key(&file_handler::file_stream_id(&file_id, &p.sender, &device_peer_id)));
+                            let gave_way = outcome == super::blob_fill::Outcome::Cancelled;
+                            Box::pin(file_handler::fill_left_header(&mut pending_file_streams, &event_tx, &device_peer_id, &file_id, gave_way, running)).await;
+                        }
                         Box::pin(file_asks::node_fill_ended(
                             &ws_cmd_tx, &ws_room_peers, &server_states, &event_tx,
                             &mut pending_file_asks, &mut requested_file_receipts, &mut declined_file_ids,
@@ -3330,6 +3373,8 @@ async fn run_event_loop(
                             &mut requested_file_receipts,
                             &file_id,
                         );
+                        // A peer's header may have ended the ask while the node's fill went on.
+                        super::blob_fill::cancel(&device_peer_id, &file_id);
                         file_handler::note_stopped(&mut pending_file_streams, Some(std::slice::from_ref(&file_id)));
                         vault_ops::stop_download(&mut vault_shard_asks, &mut pending_vault_downloads, &file_id, &db_path, &db_passphrase);
                     }
@@ -3421,6 +3466,8 @@ async fn run_event_loop(
                             &transfer_id, &sender_peer_id, &device_peer_id,
                             &pending_file_streams, &pending_file_asks,
                         );
+                        let header = || file_id.as_ref().and_then(|f| pending_file_streams.get(f)).map(|p| p.since);
+                        push_repair.heard(&sender_peer_id, &transfer_id, header, std::time::Instant::now());
                         if let Some(file_id) = file_id.filter(|f| !declined_file_ids.contains(f)) {
                             let _ = event_tx.send(NetworkEvent::FileProgress {
                                 file_id,
@@ -3433,7 +3480,7 @@ async fn run_event_loop(
                         file_handler::handle_webrtc_transfer_failed(
                             transfer_id, peer_id, error, &device_peer_id,
                             &mut webrtc_peers, &mut pending_webrtc_sends,
-                            &pending_file_streams, &mut early_file_streams,
+                            &mut pending_file_streams, &mut early_file_streams,
                             &ws_cmd_tx, &ws_room_peers, &event_tx, &mut vault_shard_asks.files,
                         ).await;
                     }
@@ -4030,6 +4077,7 @@ async fn run_event_loop(
                     }
                     WsEvent::Connected => {
                         hollow_log!("[HOLLOW-WS] Fresh relay session: joining inbox, server and DM rooms");
+                        push_repair.on_session(std::time::Instant::now());
                         mls_turn.on_session(true);
                         turn_book.on_session();
                         super::roster_reach::on_session_up(&ws_cmd_tx, &cmd_tx, &device_peer_id, true, &db_path, &db_passphrase);
@@ -4209,6 +4257,7 @@ async fn run_event_loop(
                     // throttle, ask and transfer stays, and sends wait in ws_client's queue.
                     WsEvent::Suspended => {
                         hollow_log!("[HOLLOW-WS] Relay socket lost, session held: keeping every room and peer");
+                        push_repair.on_session_away();
                         mls_turn.on_session(false);
                         turn_book.on_session();
                         super::roster_reach::on_session_down(&device_peer_id, false);
@@ -4218,6 +4267,7 @@ async fn run_event_loop(
                     // missed. Only a gap (frames that fell out of its ring) runs the catch-ups.
                     WsEvent::Resumed { gap } => {
                         hollow_log!("[HOLLOW-WS] Relay session resumed (gap: {gap})");
+                        push_repair.on_session(std::time::Instant::now());
                         // Presence followed our socket: every room heard us leave and dropped
                         // our voice seat, which gates each signal we send it. We kept everything,
                         // so the room hears our seat again once its fresh `members` lands (the
@@ -4262,6 +4312,7 @@ async fn run_event_loop(
                     }
                     WsEvent::SessionLost => {
                         hollow_log!("[HOLLOW-WS] Relay session lost: purging, a fresh one follows");
+                        push_repair.on_session_away();
                         report_acks.session_lost();
                         mls_turn.on_session(false);
                         turn_book.on_session();
@@ -4326,6 +4377,16 @@ async fn run_event_loop(
                             hollow_log!("[HOLLOW-WS] Cleaning up {} in-progress WS transfers", pending_ws_transfers.len());
                             for (id, state) in pending_ws_transfers.drain() {
                                 let _ = tokio::fs::remove_file(&state.temp_path).await;
+                                // What the repair will not ask for once a session is back.
+                                let fid = file_handler::file_of_stream(&pending_file_streams, &id, &state.sender, &device_peer_id);
+                                if let Some(fid) = fid.filter(|f| {
+                                    pending_file_streams.get(f).is_some_and(|p| {
+                                        !file_handler::cut_stream_may_reask(p, false)
+                                            || file_handler::pushed_without_bytes(&server_states, &gossip_overlays, p)
+                                    })
+                                }) {
+                                    file_handler::tell_cut(&event_tx, &device_peer_id, &fid).await;
+                                }
                                 hollow_log!("[HOLLOW-WS-STREAM] Abandoned transfer {id} due to disconnect");
                             }
                         }
@@ -5493,6 +5554,10 @@ async fn run_event_loop(
                                 continue;
                             }
                         };
+                        if let Some(id) = super::ws_stream_transfer::opens_file(&data) {
+                            let header = || super::push_repair::header_of_stream(&pending_file_streams, &id, &from, &device_peer_id);
+                            push_repair.heard(&from, &id, header, std::time::Instant::now());
+                        }
                         if let Some(completed) = super::ws_stream_transfer::ws_stream_receive(
                             &mut pending_ws_transfers, &from, &data,
                             |kind, id| super::ws_stream_transfer::StreamExpect {
@@ -7060,10 +7125,11 @@ async fn run_event_loop(
                         }
                     }
                     for id in &stale_early {
-                        if let Some(early) = early_file_streams.remove(id) {
-                            let _ = tokio::fs::remove_file(&early.temp_path).await;
+                        if let Some(temp) = early_file_streams.give_up(id) {
+                            let _ = tokio::fs::remove_file(&temp).await;
                         }
                     }
+                    file_handler::forget_old_keys(&mut pending_file_streams, &db_path, &db_passphrase);
                     if !stale_early.is_empty() {
                         hollow_log!("[HOLLOW-STREAM] Cleaned {} orphaned early-arrival file streams", stale_early.len());
                     }
@@ -7341,6 +7407,22 @@ async fn run_event_loop(
                             &db_path, &db_passphrase,
                         )).await;
                     }
+                }
+                let gone = |device: &str| {
+                    !webrtc_peers.contains(device) && crypto_handler::send_room_for_peer(&ws_room_peers, device).is_none()
+                };
+                let bare = |p: &PendingFileStream| file_handler::pushed_without_bytes(&server_states, &gossip_overlays, p);
+                push_repair.hear_running(&pending_ws_transfers, &pending_file_streams, &device_peer_id);
+                let overdue = push_repair.due(
+                    &pending_file_streams, &pending_ws_transfers, &device_peer_id, gone, bare,
+                    |fid: &str| pending_file_asks.contains_key(fid), std::time::Instant::now(),
+                );
+                if !overdue.is_empty() {
+                    Box::pin(file_handler::ask_cut_files(
+                        overdue, &mut pending_file_streams, &ws_cmd_tx, &ws_room_peers, &server_states, &event_tx,
+                        &mut pending_file_asks, &mut requested_file_receipts, &mut declined_file_ids,
+                        &local_peer_str, &device_peer_id, &db_path, &db_passphrase, &cmd_tx,
+                    )).await;
                 }
                 file_handler::drop_outlived_sends(&mut pending_webrtc_sends);
                 // Members who asked us for shards of our own files, made again off the loop.
@@ -9715,7 +9797,7 @@ fn handle_incoming_request(
     relay_catchup_done: &mut std::collections::HashSet<(String, String)>,
     pending_file_streams: &mut HashMap<String, PendingFileStream>,
     pending_shard_streams: &mut HashMap<String, PendingShardStream>,
-    early_file_streams: &mut HashMap<String, EarlyStream>,
+    early_file_streams: &mut file_handler::EarlyStreams,
     pending_ws_transfers: &HashMap<String, super::ws_stream_transfer::WsTransferState>,
     pending_link_snapshots: &mut HashMap<String, file_handler::LinkSnapshotState>,
     vault_shard_asks: &mut vault_ops::ShardAsks,
@@ -11086,7 +11168,7 @@ async fn handle_incoming_request_inner(
     relay_catchup_done: &mut std::collections::HashSet<(String, String)>,
     pending_file_streams: &mut HashMap<String, PendingFileStream>,
     pending_shard_streams: &mut HashMap<String, PendingShardStream>,
-    early_file_streams: &mut HashMap<String, EarlyStream>,
+    early_file_streams: &mut file_handler::EarlyStreams,
     pending_ws_transfers: &HashMap<String, super::ws_stream_transfer::WsTransferState>,
     pending_link_snapshots: &mut HashMap<String, file_handler::LinkSnapshotState>,
     vault_shard_asks: &mut vault_ops::ShardAsks,
@@ -12306,7 +12388,7 @@ async fn handle_incoming_request_inner(
                     // declined. The metadata row still renders the card with a manual
                     // Download button, and queued bytes are deleted on arrival.
                     if !already_complete && !inline_done && !auto_ok && !node_only_card && aes_key.is_some() {
-                        declined_file_ids.insert(&fid, peer_str);
+                        declined_file_ids.insert(&fid, peer_str, file_handler::kept_key(aes_key.as_deref(), aes_nonce.as_deref()));
                         if let Some(early) = early_file_streams.remove(&stream_id) {
                             let _ = tokio::fs::remove_file(&early.temp_path).await;
                             declined_file_ids.note_discarded(&fid);
@@ -12331,15 +12413,19 @@ async fn handle_incoming_request_inner(
                         let carried_retry = pending_file_streams.get(&fid)
                             .map(|p| p.retry_count)
                             .unwrap_or(0);
-                        let (stopped, reasks) = pending_file_streams.get(&fid).map_or((false, 0), |p| (p.stopped, p.reasks));
+                        let (stopped, reasks, soon) = pending_file_streams.get(&fid).map_or((false, 0, false), |p| (p.stopped, p.reasks, p.soon));
                         let pushed = file_handler::header_is_push(explicitly_requested, pending_file_streams.get(&fid));
                         let tapped = tap_waits || file_handler::header_is_tap(receipt, pending_file_streams.get(&fid));
                         // Only this header's own lift marks; a later header starts clean,
                         // which costs at most one re-request.
-                        let stale_push = declined_file_ids
-                            .take_lifted(&fid, peer_str)
-                            .then(|| file_handler::declined_push_bytes(&stream_id, peer_str, pending_ws_transfers, early_file_streams))
-                            .flatten();
+                        let push_key = declined_file_ids.take_lifted(&fid, peer_str);
+                        let stale_push = push_key
+                            .as_ref()
+                            .and_then(|_| file_handler::declined_push_bytes(&stream_id, peer_str, pending_ws_transfers, early_file_streams))
+                            .or_else(|| file_handler::tried_bytes(&stream_id, peer_str, early_file_streams));
+                        // Bytes of a push we declined at first are nothing this header waits for.
+                        let lost = early_file_streams.take_lost(&stream_id, peer_str) && push_key.is_none();
+                        let old_keys = file_handler::keys_before(pending_file_streams, &fid, peer_str, push_key);
                         pending_file_streams.insert(fid.clone(), PendingFileStream {
                             aes_key: ak,
                             aes_nonce: an,
@@ -12360,6 +12446,9 @@ async fn handle_incoming_request_inner(
                             stopped,
                             reasks,
                             since: std::time::Instant::now(),
+                            lost,
+                            soon,
+                            old_keys,
                         });
                         hollow_log!("[HOLLOW-FILE] Registered pending stream for {fid} (streamed transfer)");
                         // Bytes on a data channel show here only once they are whole, and a

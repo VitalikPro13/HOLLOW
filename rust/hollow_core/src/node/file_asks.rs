@@ -283,6 +283,11 @@ enum NodeStep {
     Peers,
 }
 
+/// Whether a storage node fills `file_id` on this device (`us`), or does once a slot is free.
+pub(crate) fn node_brings(pending: &HashMap<String, PendingFileAsk>, us: &str, file_id: &str) -> bool {
+    super::blob_fill::fills(us, file_id) || pending.get(file_id).is_some_and(|a| a.node.leg == NodeLeg::Queued)
+}
+
 fn playing(fill: &super::blob_fill::FillCtx, fid: &str) -> bool {
     super::blob_stream::find(&fill.device, fid).is_some_and(|s| s.playing())
 }
@@ -1393,10 +1398,10 @@ mod tests {
         let mut pending = HashMap::new();
         let mut receipts = HashMap::new();
         let mut declined = super::super::file_handler::DeclinedFiles::default();
-        declined.insert("fid", "alice-dev");
+        declined.insert("fid", "alice-dev", Default::default());
         dispatch_one(&ws_cmd_tx, &event_tx, &mut pending, &mut receipts, &mut declined, "fid", "alice-dev", "room").await;
         assert!(!declined.contains("fid") && receipts.contains_key("fid"), "the retry left the push declined");
-        assert!(declined.take_lifted("fid", "alice-dev"), "the retry forgot that the declined push's bytes were still owed");
+        assert!(declined.take_lifted("fid", "alice-dev").is_some(), "the retry forgot that the declined push's bytes were still owed");
     }
 }
 

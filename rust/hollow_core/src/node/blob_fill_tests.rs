@@ -1918,6 +1918,7 @@ fn held_header(size: u64, tapped: bool) -> crate::node::types::PendingFileStream
         aes_key: String::new(), aes_nonce: String::new(), file_name: "a.bin".into(), ext: "bin".into(), sender: FRIEND_DEV.into(),
         server_id: String::new(), channel_id: String::new(), message_id: String::new(), is_image: false, width: None, height: None,
         retry_count: 0, size, pushed: false, tapped, stale_push: None, stopped: false, reasks: 0, since: Instant::now() - Duration::from_secs(1),
+        lost: false, soon: false, old_keys: Vec::new(),
     }
 }
 
@@ -1998,4 +1999,107 @@ async fn e16mg2_a_fill_gives_way_only_to_bytes_and_never_while_played() {
     s.touch();
     assert!(s.playing(), "SETUP somebody plays it");
     assert!(!stops(&stream(FRIEND_DEV, Duration::ZERO)), "a file being played lost its fill");
+}
+
+// ── e16-merge3: the repair of cut files beside the node's fill ──────────────
+
+/// While the node fills a file, the peer's copy we hold a header of is neither asked for again
+/// nor called cut, however it was lost; once the fill ended without the file it is both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e16mg3_a_file_its_node_fills_is_neither_repaired_nor_called_cut() {
+    use crate::node::file_handler::{ask_after_fill, ask_cut_files, handle_webrtc_transfer_failed, tell_cut};
+    let mut f = Fix::new(Opts::default()).await;
+    let mut t = Table::new(&f);
+    let (device, fid) = (f.ctx.device.clone(), f.fid.clone());
+    let due = |held: &Held| {
+        let none = HashMap::<String, ()>::new();
+        crate::node::push_repair::PushRepair::default().due(held, &none, &device, |_| false, |_| false, |_| false, Instant::now()).len()
+    };
+    let filling = occupy_slot_for_test(&device, &fid);
+    let mut held = Held::from([(fid.clone(), held_header(5 * MIB + 1234, false))]);
+    handle_webrtc_transfer_failed(
+        crate::node::file_handler::file_stream_id(&fid, FRIEND_DEV, &device), FRIEND_DEV.into(), "closed".into(), &device,
+        &mut HashSet::new(), &mut Default::default(), &mut held, &mut Default::default(), &t.ws_tx, &t.peers, &f.ctx.event_tx, &mut Default::default(),
+    )
+    .await;
+    assert!(held[&fid].lost, "SETUP its data channel died");
+    assert_eq!(due(&held), 0, "a peer is asked beside the node");
+    ask_cut_files(
+        vec![(fid.clone(), FRIEND_DEV.into())], &mut held, &t.ws_tx, &t.peers, &t.servers, &f.ctx.event_tx, &mut t.pending, &mut t.receipts,
+        &mut t.declined, &f.ctx.local_master, &device, &f.ctx.db_path, &f.ctx.db_passphrase, &f.ctx.cmd_tx,
+    )
+    .await;
+    assert_eq!((f.state(), t.pending.len(), held[&fid].lost), (None, 0, true), "told, asked, still known to be lost");
+    held.get_mut(&fid).unwrap().stopped = true;
+    assert!(ask_after_fill(&mut held, &fid, true) && !ask_after_fill(&mut held, "another", true));
+    let p = &held[&fid];
+    assert_eq!((p.soon, p.tapped, p.stopped), (true, true, false), "the tap waits for the fill's end");
+
+    filling.store(true, Ordering::SeqCst);
+    assert_eq!(due(&held), 1, "the fill ended without the file and nobody asks");
+    tell_cut(&f.ctx.event_tx, &device, &fid).await;
+    assert_eq!(f.state().as_deref(), Some("cut"));
+}
+
+/// A fill that ends without the file, its ask long ended by a peer's header: the peer is
+/// asked, or the card is told. A copy on its way is neither asked for nor called cut.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e16mg3_a_fill_without_an_ask_hands_over_to_the_header() {
+    use crate::node::file_handler::fill_left_header;
+    let mut f = Fix::new(Opts::default()).await;
+    let (device, fid) = (f.ctx.device.clone(), f.fid.clone());
+    let used_up = || {
+        let mut p = held_header(5 * MIB + 1234, false);
+        p.reasks = u8::MAX;
+        p
+    };
+    let stopped = || {
+        let mut p = held_header(5 * MIB + 1234, false);
+        p.stopped = true;
+        p
+    };
+    // (header, called off, a copy arrives) -> (asked for soon, what the card is told)
+    for (what, p, gave_way, running, soon, told) in [
+        ("failed", held_header(5 * MIB + 1234, false), false, false, true, None),
+        ("gave way to the peer", held_header(5 * MIB + 1234, false), true, false, false, None),
+        ("asked too often", used_up(), false, false, false, Some("cut")),
+        ("asked too often, but it arrives", used_up(), false, true, false, None),
+        ("stopped by the person", stopped(), true, false, false, Some("cut")),
+    ] {
+        let mut held = Held::from([(fid.clone(), p)]);
+        fill_left_header(&mut held, &f.ctx.event_tx, &device, &fid, gave_way, running).await;
+        assert_eq!((held[&fid].soon, f.state().as_deref()), (soon, told), "{what}");
+    }
+}
+
+/// A file its node brought ends the header held for it, and a peer's copy still on its way is
+/// dropped; a fill that brought nothing leaves the header alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e16mg3_a_file_the_node_brought_waits_for_no_peer() {
+    use crate::node::file_handler::{note_landed_elsewhere, EarlyStreams};
+    let mut f = Fix::new(Opts::default()).await;
+    let mut held = Held::from([(f.fid.clone(), held_header(5 * MIB + 1234, false))]);
+    let mut early = EarlyStreams::default();
+    let ended = |held: &mut Held, early: &mut EarlyStreams, f: &Fix| note_landed_elsewhere(held, early, &f.fid, &f.ctx.device, &f.ctx.db_path, &f.ctx.db_passphrase);
+    ended(&mut held, &mut early, &f);
+    assert_eq!(held.len(), 1, "the file is not here, and its header is forgotten");
+    assert_eq!(f.fill().await, Outcome::Complete);
+    ended(&mut held, &mut early, &f);
+    assert!(held.is_empty(), "a landed file still waits for a peer");
+    let copy = f.w._tmp.path().join("copy.tmp");
+    std::fs::write(&copy, b"a second copy").unwrap();
+    let request = crate::node::ws_stream_transfer::StreamRequest {
+        kind: crate::node::ws_stream_transfer::StreamKind::File,
+        id: crate::node::file_handler::file_stream_id(&f.fid, FRIEND_DEV, &f.ctx.device),
+        size: 13,
+        temp_path: copy.clone(),
+    };
+    let t = Table::new(&f);
+    crate::node::file_handler::handle_completed_stream(
+        request, FRIEND_DEV, &f.ctx.device, &mut held, &mut HashMap::new(), &mut HashMap::new(), &mut early, &mut HashMap::new(),
+        &crate::identity::native_identity::NativeKeypair::from_secret_bytes(&[9; 32]), &f.ctx.event_tx, &t.ws_tx, &t.peers,
+        &f.ctx.db_path, &f.ctx.db_passphrase,
+    )
+    .await;
+    assert!(early.is_empty() && !copy.exists(), "the peer's copy is parked for a header nobody waits for");
 }

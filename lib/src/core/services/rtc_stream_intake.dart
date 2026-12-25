@@ -127,6 +127,18 @@ RtcChunk rtcChunkVerdict(RtcIncomingStream? stream, String sender, int payload) 
   return received == stream.totalSize ? RtcChunk.complete : RtcChunk.append;
 }
 
+/// Received bytes that are reported to Rust at once, and how long fewer than that wait.
+const int kRtcReportBytes = 512 * 1024;
+const Duration kRtcReportEvery = Duration(seconds: 2);
+
+/// Whether a stream with [unreported] new bytes, last reported [quietFor] ago, reports
+/// now. Asked only as bytes arrive, so a stalled or ended stream says nothing. On a slow
+/// channel the byte step alone leaves the node silent for so long that it would ask for
+/// a file that is still arriving.
+bool rtcProgressDue({required int unreported, required Duration quietFor}) =>
+    unreported >= kRtcReportBytes ||
+    (unreported > 0 && quietFor >= kRtcReportEvery);
+
 /// Bounds the streams one connection sends at once to [max].
 class RtcSendSlots {
   final int max;
