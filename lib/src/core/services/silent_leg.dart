@@ -2,9 +2,10 @@ import 'package:flutter_webrtc/flutter_webrtc.dart';
 
 import 'sdp_sections.dart';
 
-/// Offers and answers for connections that never play their far end's sound:
-/// screen shares (their sound rides the 0x03 data channel) and the general
-/// data-channel legs, which carry no media at all.
+/// Offers and answers for connections that play no sound of their far end:
+/// screen shares and the general data-channel legs, which carry no media at
+/// all. The one exception is a watched share's own sound, on the one section
+/// its caller judged ([createAnswer]).
 ///
 /// libwebrtc plays every audio track a connection receives with no Dart
 /// involved, past deafen and every volume slider. The plugin's default
@@ -17,7 +18,7 @@ import 'sdp_sections.dart';
 /// Whoever offers a leg is the one that sends on it, so our own offer takes
 /// nothing back on either kind.
 enum SilentLeg {
-  /// Answered with the sharer's picture, never its sound.
+  /// Answered with the sharer's picture, and its sound only when named.
   share({'audio'}),
 
   /// Answered with neither.
@@ -44,18 +45,33 @@ enum SilentLeg {
 
   /// An answer with every refused section turned off. Peers up to 0.15.2 list
   /// empty ones in each offer, so a section alone is no reason to refuse.
-  Future<RTCSessionDescription> createAnswer(RTCPeerConnection pc) async {
+  ///
+  /// [hears] is the mid of the one audio section this leg may receive: a share
+  /// we asked to hear on a track, whose sharer sealed it. The connection then
+  /// runs under a `RemoteAudioGuard`, never without one.
+  Future<RTCSessionDescription> createAnswer(RTCPeerConnection pc,
+      {String? hears}) async {
+    assert(hears == null || this == share);
     final first = await pc.createAnswer();
-    if (!sdpReceives(first.sdp!, refused)) return first;
+    if (!_hearsMore(first, hears)) return first;
     for (final t in await pc.getTransceivers()) {
-      if (refused.contains(t.receiver.track?.kind)) {
+      if (refused.contains(t.receiver.track?.kind) &&
+          (hears == null || t.mid != hears)) {
         await t.setDirection(TransceiverDirection.Inactive);
       }
     }
     final answer = await pc.createAnswer();
-    _judge(answer, refused);
+    if (_hearsMore(answer, hears)) throw LegHearsPeer(this);
     return answer;
   }
+
+  /// Whether [ours] receives a refused kind anywhere but on [hears].
+  bool _hearsMore(RTCSessionDescription ours, String? hears) =>
+      sdpMediaSections(ours.sdp!).any((s) =>
+          refused.contains(s.kind) &&
+          s.live &&
+          s.receives &&
+          (hears == null || s.mid != hears || s.kind != 'audio'));
 
   void _judge(RTCSessionDescription ours, Set<String> kinds) {
     if (sdpReceives(ours.sdp!, kinds)) throw LegHearsPeer(this);

@@ -156,6 +156,24 @@ class FakeJsepPc implements RTCPeerConnection {
     return t.sender;
   }
 
+  /// Always a section of its own; [init] gives its direction.
+  @override
+  Future<RTCRtpTransceiver> addTransceiver(
+      {MediaStreamTrack? track,
+      RTCRtpMediaType? kind,
+      RTCRtpTransceiverInit? init}) async {
+    await _hop();
+    final n = _senders++;
+    final media = track?.kind ??
+        (kind == RTCRtpMediaType.RTCRtpMediaTypeVideo ? 'video' : 'audio');
+    final t = FakeJsepTransceiver(FakeJsepSender('$name-s$n')..track = track,
+        init?.direction ?? TransceiverDirection.SendRecv,
+        kind: media, receiver: FakeJsepReceiver('$name-r$n', media))
+      ..streams = init?.streams ?? const [];
+    all.add(t);
+    return t;
+  }
+
   @override
   Future<bool> removeTrack(RTCRtpSender sender) async {
     await _hop();
@@ -448,6 +466,16 @@ class FakeJsepSender implements RTCRtpSender {
   bool everSent = false;
 
   @override
+  RTCRtpParameters parameters = RTCRtpParameters(encodings: [RTCRtpEncoding()]);
+
+  @override
+  Future<bool> setParameters(RTCRtpParameters parameters) async => true;
+
+  @override
+  Future<void> replaceTrack(MediaStreamTrack? track) async =>
+      this.track = track;
+
+  @override
   dynamic noSuchMethod(Invocation invocation) => null;
 }
 
@@ -461,6 +489,9 @@ class FakeJsepTransceiver implements RTCRtpTransceiver {
 
   @override
   final FakeJsepReceiver receiver;
+
+  /// The streams it was added with (`addTransceiver`).
+  List<MediaStream> streams = const [];
 
   /// Whether `onTrack` fired since the section last stopped receiving.
   bool firedRecv = false;

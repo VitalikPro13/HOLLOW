@@ -15,10 +15,13 @@ import 'sdp_sections.dart';
 import 'mac_sck_screen_audio_capturer.dart';
 import 'mobile_screen_audio_capturer.dart';
 import 'macos_version.dart';
+import 'remote_audio_guard.dart';
 import 'setup_failure_grace.dart';
+import 'share_audio_level.dart';
 import 'share_blind_leg.dart';
 import 'share_frame_rate.dart';
 import 'share_recv_stats.dart';
+import 'share_sound.dart';
 import 'silent_leg.dart';
 
 /// Method channel exposed by the forked `flutter_webrtc` for the macOS-only
@@ -104,6 +107,45 @@ class ScreenShareService {
   /// its name. The leg stays as it is: the owner lowers the whole share.
   void Function(String encoder)? onSoftwareEncoder;
 
+  /// The sound of the share we watch arrived on this leg, on [receiver]: it
+  /// plays once a decryptor sits on it.
+  void Function(RTCRtpReceiver receiver)? onSound;
+
+  /// The sound this leg opened still has no decryptor.
+  void Function()? onSoundUnopened;
+
+  /// This leg offered the share's sound and its viewer's answer leaves it off.
+  void Function()? onSoundRefused;
+
+  /// Keeps the sound of the share we watch silent until it is ours to play.
+  RemoteAudioGuard? _soundGuard;
+
+  /// The audio section this leg offered with our share's sound, or opened for
+  /// the sound of the share we watch.
+  String? _soundMid;
+
+  /// Whether this outgoing leg brings its viewer our share's sound, from the
+  /// start of its build: what the viewer got over the data channel until then
+  /// would play on under the track. False once the answer left the section off,
+  /// for that viewer is served over the data channel.
+  bool get carriesSound => _carriesSound;
+  bool _carriesSound = false;
+
+  /// Whether this incoming leg opened its share's sound: what comes over the
+  /// data channel is the same sound a second time.
+  bool get hearsSound => _soundMid != null && _soundGuard != null;
+
+  /// The received sound with the level it plays at now, for the Windows voice
+  /// redirect; empty while none arrived.
+  Future<List<({RTCRtpReceiver receiver, double volume})>> heardSound() async {
+    final guard = _soundGuard;
+    if (guard == null) return const [];
+    return [
+      for (final r in await guard.voices())
+        (receiver: r, volume: guard.volumeNow(r)),
+    ];
+  }
+
   /// How long a `failed` before this link's first connect is held, waiting
   /// for a late candidate, before it counts as a setup failure.
   @visibleForTesting
@@ -112,11 +154,18 @@ class ScreenShareService {
   late final SetupFailureGrace _setupFailure = SetupFailureGrace(onExpired: () {
     _log('[HOLLOW-SCREEN] Still failed after the setup grace — dropping the leg');
     _stopLivenessWatchdog();
+    _failed = true;
     onDisconnected?.call();
   });
 
   /// Whether the current peer connection has reached `connected` once.
   bool _everConnected = false;
+
+  /// Whether the transport itself gave up, so only a new leg can help. An
+  /// [onDisconnected] without it is the liveness watchdog's suspicion, and that
+  /// leg can still come back by itself.
+  bool get failed => _failed;
+  bool _failed = false;
 
   RTCVideoRenderer? get remoteRenderer => _remoteRenderer;
   RTCVideoRenderer? get localRenderer => _localRenderer;
@@ -581,24 +630,7 @@ class ScreenShareService {
           types: DesktopCaptureSupport.sourceTypes);
     }
 
-    // Audio never rides getDisplayMedia: the WASAPI path crashes on Windows,
-    // is unavailable on macOS, yields nothing on Linux, and on mobile a
-    // WebRTC track would drag music through the voice-comm AEC/AGC. Every
-    // platform sends share audio over the 0x03 data channel instead.
-    //
-    // On macOS that is ScreenCaptureKit, deliberately NOT the 14.2+ CoreAudio
-    // Process Tap, which injects into the system default input that our
-    // CoreAudio ADM does not follow and so fed 0 tracks. Below 13.0 there is
-    // no capture API at all and the UI locks the toggle off.
-    final useDataChannelAudio = shareAudio &&
-        (Platform.isWindows ||
-            Platform.isLinux ||
-            Platform.isAndroid ||
-            Platform.isIOS ||
-            (Platform.isMacOS && MacOsScreenAudioSupport.hasSckAudio));
-    final getDisplayAudio = shareAudio && !useDataChannelAudio;
-
-    await _captureScreenStream(sourceId, width, height, fps, getDisplayAudio);
+    await _captureScreenStream(sourceId, width, height, fps);
 
     final videoTracks = _screenStream!.getVideoTracks();
     if (videoTracks.isEmpty) {
@@ -614,7 +646,7 @@ class ScreenShareService {
     await _localRenderer!.initialize();
     _localRenderer!.srcObject = _screenStream;
 
-    _pc = await createPeerConnection(iceServers);
+    _pc = await _newPeerConnection();
     _setupCallbacks();
 
     // The cap rides the transceiver INIT encodings: the only pre-negotiation
@@ -638,8 +670,6 @@ class ScreenShareService {
     // Second layer: setParameters also carries degradationPreference, which
     // transceiver init cannot. Re-applied post-connect either way.
     await _applyResolutionCap(width, height, fps, profile);
-
-    await _addCapturedAudioTracks(shareAudio);
 
     final offer = await SilentLeg.share.createOffer(_pc!);
     await _pc!.setLocalDescription(offer);
@@ -675,7 +705,6 @@ class ScreenShareService {
     int width,
     int height,
     int fps,
-    bool getDisplayAudio,
   ) async {
     if (Platform.isAndroid) {
       // The Android plugin ignores constraints (MediaProjection captures at
@@ -704,7 +733,8 @@ class ScreenShareService {
             'height': height,
           },
         },
-        'audio': getDisplayAudio,
+        // A share's sound never comes from the capture (ShareCapture.open).
+        'audio': false,
       });
       // The portal grant now exists, so the next share this run can offer
       // "same as last time" without a prompt.
@@ -794,22 +824,6 @@ class ScreenShareService {
     }
   }
 
-  /// Adds any audio tracks getDisplayMedia delivered (macOS Process Tap
-  /// path). Logs when audio was requested but no track is available.
-  Future<void> _addCapturedAudioTracks(bool shareAudio) async {
-    final audioTracks = _screenStream!.getAudioTracks();
-    _log('[HOLLOW-SCREEN] getDisplayMedia audio tracks: ${audioTracks.length}');
-    if (audioTracks.isNotEmpty) {
-      for (final track in audioTracks) {
-        await _pc!.addTrack(track, _screenStream!);
-      }
-      _log('[HOLLOW-SCREEN] Added ${audioTracks.length} audio track(s)');
-    } else if (shareAudio) {
-      _log('[HOLLOW-SCREEN] Audio sharing requested but not available '
-          'on this platform');
-    }
-  }
-
   /// Creates an offer from a pre-captured screen stream, for voice channels
   /// where one capture is shared across many peer connections. The caller
   /// manages the track poller.
@@ -817,6 +831,9 @@ class ScreenShareService {
   /// [simulcast] encodes TWO rid layers, 'q' first so congestion protects
   /// it, letting the forwarder engine pick per-viewer layers by packet
   /// selection. Simulcast legs are constrained to VP8.
+  ///
+  /// [sound] is our share's sound track, for a viewer that takes it. It enters a
+  /// leg only here: an audio track in [stream] is never offered.
   Future<String> createOfferFromStream(
     MediaStream stream, {
     int maxWidth = 1920,
@@ -824,9 +841,11 @@ class ScreenShareService {
     int fps = 60,
     ScreenContentProfile profile = ScreenContentProfile.motion,
     bool simulcast = false,
+    MediaStreamTrack? sound,
   }) async {
     _log('[HOLLOW-SCREEN] Creating offer from shared stream '
-        '(profile=${profile.name}${simulcast ? ', simulcast f+q' : ''})');
+        '(profile=${profile.name}${simulcast ? ', simulcast f+q' : ''}'
+        '${sound != null ? ', with sound' : ''})');
     _contentProfile = profile;
     _simulcast = simulcast;
 
@@ -836,6 +855,7 @@ class ScreenShareService {
       await close();
     }
 
+    _carriesSound = sound != null;
     // The caller owns this shared capture stream; do NOT dispose it here.
     _ownsScreenStream = false;
     _screenStream = stream;
@@ -860,8 +880,7 @@ class ScreenShareService {
       ensureOpen();
       renderer.srcObject = stream;
 
-      pc = await (debugPeerConnectionFactory ?? createPeerConnection)(
-          iceServers);
+      pc = await _newPeerConnection();
       ensureOpen();
       _pc = pc;
       published = true;
@@ -895,18 +914,28 @@ class ScreenShareService {
       await _applyResolutionCap(maxWidth, maxHeight, fps, profile);
       ensureOpen();
 
-      // macOS Process Tap audio arrives as tracks.
-      final audioTracks = stream.getAudioTracks();
-      if (audioTracks.isNotEmpty) {
-        for (final track in audioTracks) {
-          await pc.addTrack(track, stream);
-          ensureOpen();
-        }
-        _log('[HOLLOW-SCREEN] Added ${audioTracks.length} audio track(s)');
+      if (sound != null) {
+        // The picture's stream names both: that is what WebRTC keeps in step.
+        await pc.addTransceiver(
+          track: sound,
+          kind: RTCRtpMediaType.RTCRtpMediaTypeAudio,
+          init: RTCRtpTransceiverInit(
+            direction: TransceiverDirection.SendOnly,
+            streams: [stream],
+          ),
+        );
+        ensureOpen();
       }
 
-      final offer = await SilentLeg.share.createOffer(pc);
+      var offer = await SilentLeg.share.createOffer(pc);
       ensureOpen();
+      if (sound != null) {
+        offer = RTCSessionDescription(shareSoundSdp(offer.sdp!), offer.type);
+        _soundMid = shareSoundSection(offer.sdp!);
+        if (_soundMid == null) {
+          throw StateError('the share\'s sound is not one section of its offer');
+        }
+      }
       await pc.setLocalDescription(offer);
       ensureOpen();
 
@@ -963,10 +992,10 @@ class ScreenShareService {
     } catch (_) {}
   }
 
-  /// Handles the remote peer's SDP answer on our outgoing PC.
   /// Moves this outgoing leg onto [stream], a share's new source (#172): the
   /// same sender, transceiver and frame cryptor carry it, so nothing is
-  /// offered again and the viewer keeps the same track. The caller still
+  /// offered again and the viewer keeps the same track. The share's sound
+  /// track stays; what it captures is its own matter. The caller still
   /// owns [stream] and stops the old capture only after this returns.
   ///
   /// False when the leg carries the new source but a connected sender
@@ -978,15 +1007,9 @@ class ScreenShareService {
     final videos = stream.getVideoTracks();
     if (videos.isEmpty) return true;
     final video = videos.first;
-    final audios = stream.getAudioTracks();
     _screenStream = stream;
     for (final sender in await pc.getSenders()) {
-      final kind = sender.track?.kind;
-      if (kind == 'video') {
-        await sender.replaceTrack(video);
-      } else if (kind == 'audio' && audios.isNotEmpty) {
-        await sender.replaceTrack(audios.first);
-      }
+      if (sender.track?.kind == 'video') await sender.replaceTrack(video);
     }
     final preview = _localRenderer;
     if (preview != null) preview.srcObject = stream;
@@ -1092,6 +1115,7 @@ class ScreenShareService {
   /// start the capture for the new one.
   Future<void> stopScreenAudioCapture() => _stopScreenAudioCapture();
 
+  /// Handles the remote peer's SDP answer on our outgoing PC.
   Future<void> handleAnswer(String sdp) async {
     if (_pc == null) {
       _log('[HOLLOW-SCREEN] handleAnswer: no PC');
@@ -1102,6 +1126,13 @@ class ScreenShareService {
     await _pc!.setRemoteDescription(RTCSessionDescription(sdp, 'answer'));
     _remoteDescriptionSet = true;
     _log('[HOLLOW-SCREEN] Remote description set (answer)');
+    if (carriesSound &&
+        !sdpMediaSections(sdp).any((s) =>
+            s.kind == 'audio' && s.mid == _soundMid && s.live && s.receives)) {
+      _carriesSound = false;
+      _log('[HOLLOW-SCREEN] The viewer leaves the sound track off');
+      onSoundRefused?.call();
+    }
     await _applyLowLayer();
     await _flushPendingCandidates();
   }
@@ -1110,7 +1141,10 @@ class ScreenShareService {
 
   /// Handles the remote peer's SDP offer, wires onTrack for the remote
   /// screen renderer, and returns the SDP answer.
-  Future<String> handleOffer(String sdp) async {
+  ///
+  /// [sound] opens the one section [sdp] sends the share's sound on. Without it,
+  /// and for every other audio section, nothing is received.
+  Future<String> handleOffer(String sdp, {ShareSoundHearing? sound}) async {
     _log('[HOLLOW-SCREEN] Handling incoming screen offer');
     // Before the prior connection closes: a refused offer changes nothing.
     checkSdpSections(sdp);
@@ -1122,25 +1156,51 @@ class ScreenShareService {
     }
 
     try {
-      _pc = await (debugPeerConnectionFactory ?? createPeerConnection)(
-          iceServers);
+      final pc = _pc = await _newPeerConnection();
+      void ensureOpen() {
+        if (!identical(_pc, pc)) throw const ShareLegClosed();
+      }
+
+      final mid = sound == null ? null : shareSoundSection(sdp);
+      final guard = mid == null ? null : _guardSound(pc, sound!);
       _setupCallbacks();
 
-      _pc!.onTrack = (event) {
+      void onTrack(RTCTrackEvent event) {
         _log('[HOLLOW-SCREEN] Remote track: ${event.track.kind} '
             'id=${event.track.id} streams=${event.streams.length}');
 
         if (event.track.kind == 'video') {
           _handleRemoteVideoTrack(event);
+        } else if (mid != null &&
+            event.transceiver?.mid == mid &&
+            event.receiver != null) {
+          onSound?.call(event.receiver!);
         }
-      };
+      }
 
-      await _pc!.setRemoteDescription(RTCSessionDescription(sdp, 'offer'));
+      pc.onTrack = (event) => guard == null
+          ? onTrack(event)
+          : guard.track(() => onTrack(event));
+
+      final offer = RTCSessionDescription(sdp, 'offer');
+      await (guard?.setRemote(offer) ?? pc.setRemoteDescription(offer));
+      ensureOpen();
       _remoteDescriptionSet = true;
       await _flushPendingCandidates();
 
-      final answer = await SilentLeg.share.createAnswer(_pc!);
-      await _pc!.setLocalDescription(answer);
+      var answer = await SilentLeg.share.createAnswer(pc, hears: mid);
+      ensureOpen();
+      if (guard == null) {
+        await pc.setLocalDescription(answer);
+      } else {
+        answer = RTCSessionDescription(shareSoundSdp(answer.sdp!), answer.type);
+        await guard.setLocal(answer);
+        ensureOpen();
+        _soundMid = mid;
+        ShareAudioLevel.attachLeg(
+            this, () => unawaited(guard.refreshVolumes()));
+      }
+      ensureOpen();
 
       // Route audio to the preferred output device, as a voice call does.
       if (preferredAudioOutputDeviceId != null) {
@@ -1162,6 +1222,42 @@ class ScreenShareService {
       await close();
       rethrow;
     }
+  }
+
+  RemoteAudioGuard _guardSound(RTCPeerConnection pc, ShareSoundHearing sound) =>
+      _soundGuard = RemoteAudioGuard(pc,
+          name: sound.name,
+          cryptors: sound.cryptors,
+          kindOf: (_) => kShareSoundKind,
+          volumeOf: (_) => sound.watched() ? ShareAudioLevel.legGain : 0.0,
+          onUnopened: (_) => onSoundUnopened?.call(),
+          log: _log);
+
+  /// Silences the sound of the share we watch for good, landed once this
+  /// answers. The first step of every end of a watch: its decryptor and its
+  /// connection go after it, and a new leg may take its name.
+  Future<void> hushSound() {
+    ShareAudioLevel.detachLeg(this);
+    return _soundGuard?.hush() ?? Future.value();
+  }
+
+  @visibleForTesting
+  Future<bool> debugRefreshSound() =>
+      _soundGuard?.refreshVolumes() ?? Future.value(true);
+
+  /// A share connection. `hollowShare` starts each received sound at volume 0
+  /// natively, under what the descriptions already refuse; passing constraints
+  /// replaces the plugin's own, so those are here too.
+  Future<RTCPeerConnection> _newPeerConnection() {
+    final seam = debugPeerConnectionFactory;
+    if (seam != null) return seam(iceServers);
+    return createPeerConnection(iceServers, {
+      'mandatory': <String, Object>{},
+      'optional': [
+        {'DtlsSrtpKeyAgreement': true},
+      ],
+      'hollowShare': true,
+    });
   }
 
   /// Adds an ICE candidate, queued when the remote description is not set.
@@ -1319,7 +1415,10 @@ class ScreenShareService {
     _closeEpoch++;
     _log('[HOLLOW-SCREEN] Closing screen share service');
 
-    // Stop the watchdog FIRST: a planned teardown is not a suspected crash.
+    // Asked for before the first await: the caller drops the decryptors next.
+    final hushed = hushSound();
+
+    // A planned teardown is not a suspected crash.
     _stopLivenessWatchdog();
 
     await _stopScreenAudioCapture();
@@ -1347,6 +1446,7 @@ class ScreenShareService {
 
     await _disposeSyntheticRemoteStream();
 
+    await hushed.timeout(const Duration(seconds: 1), onTimeout: () {});
     await _closeAndDisposePc();
 
     // Restore ownership defaults so the next use of this instance is clean.
@@ -1435,6 +1535,10 @@ class ScreenShareService {
     _setupFailure.cancel();
     final pc = _pc;
     _pc = null;
+    _soundGuard?.close();
+    _soundGuard = null;
+    _soundMid = null;
+    _carriesSound = false;
     if (pc == null) return;
     try {
       await pc.close();
@@ -1457,6 +1561,7 @@ class ScreenShareService {
 
   void _setupCallbacks() {
     _everConnected = false;
+    _failed = false;
     _setupFailure.cancel();
     _pc!.onIceCandidate = (candidate) {
       if (candidate.candidate == null || candidate.candidate!.isEmpty) return;
@@ -1465,9 +1570,11 @@ class ScreenShareService {
       final leaving =
           candidateForLeg(candidate.candidate!, relayOnly: relayOnly);
       if (leaving == null) return;
-      onIceCandidate?.call(relayOnly
+      void send() => onIceCandidate?.call(relayOnly
           ? RTCIceCandidate(leaving, candidate.sdpMid, candidate.sdpMLineIndex)
           : candidate);
+      final guard = _soundGuard;
+      guard == null ? send() : guard.candidate(send);
     };
 
     _pc!.onConnectionState = (state) {
@@ -1495,6 +1602,7 @@ class ScreenShareService {
       case RTCPeerConnectionState.RTCPeerConnectionStateConnected:
         _everConnected = true;
         onConnected?.call();
+        unawaited(_soundGuard?.refreshVolumes());
         _scheduleIceRouteLog();
         _scheduleResolutionCapEnforcement();
         _startLivenessWatchdog();
@@ -1502,6 +1610,7 @@ class ScreenShareService {
       case RTCPeerConnectionState.RTCPeerConnectionStateClosed:
         _stopLivenessWatchdog();
         _publishRoute(null);
+        _failed = true;
         onDisconnected?.call();
       case RTCPeerConnectionState.RTCPeerConnectionStateDisconnected:
         _publishRoute(null);
@@ -1919,6 +2028,7 @@ class ScreenShareService {
     }
     String? source;
     String? bwe;
+    String? sound;
     final layers = <String>[];
     for (final r in stats) {
       final v = r.values;
@@ -1927,6 +2037,11 @@ class ScreenShareService {
         if (b is num) bwe = 'bwe=${(b / 1000).round()}kbps';
       }
       final kind = v['kind'] ?? v['mediaType'];
+      if (kind == 'audio' && r.type == 'outbound-rtp') {
+        final target = v['targetBitrate'];
+        sound = 'sound packets=${fmt(v['packetsSent'])} '
+            'target=${target is num ? '${(target / 1000).round()}kbps' : '?'}';
+      }
       if (kind != 'video') continue;
       if (r.type == 'media-source') {
         source = 'source ${fmt(v['width'])}x${fmt(v['height'])}'
@@ -1953,7 +2068,7 @@ class ScreenShareService {
       }
     }
     if (source == null && layers.isEmpty) return null;
-    return [source ?? 'source ?', ?bwe, ...layers].join(' | ');
+    return [source ?? 'source ?', ?bwe, ...layers, ?sound].join(' | ');
   }
 
   Future<void> _handleRemoteVideoTrack(RTCTrackEvent event) async {

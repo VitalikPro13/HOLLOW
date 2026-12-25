@@ -43,7 +43,9 @@ plus Hollow's changes, carried over from our 1.5.2 fork by a three-way merge
 
 `createShareAudioTrack`, `setShareAudioSource` and `disposeShareAudioTrack`
 (`flutter_share_audio.cc`, Dart `ShareAudioTrack`) give a screen share one local
-audio track fed by a capture helper process (`HelperPipe`). No capture's stop
+audio track fed by a capture helper process (`HelperPipe`). The events
+`shareAudioEnded` (a helper that quit by itself, with the number of its run) and
+`shareAudioLog` (a line of its stderr) come over the plugin's event channel. No capture's stop
 and no stream's dispose touches it. `createPeerConnection` reads a `hollowShare` constraint: the
 audio such a connection receives starts at volume 0.
 

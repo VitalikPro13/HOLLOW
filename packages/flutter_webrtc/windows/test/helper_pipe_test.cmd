@@ -13,6 +13,6 @@ if "%VSCMD_VER%"=="" call "C:\Program Files\Microsoft Visual Studio\2022\Communi
 cd /d "%OUT%" || exit /b 1
 cl /nologo /std:c++20 /EHsc /MD /O1 /W3 /DNOMINMAX "%PLUGIN%\linux\test\share_helper_stub.cc" /Fe:helper.exe >build.log 2>&1 || (type build.log & exit /b 1)
 cl /nologo /std:c++20 /EHsc /MD /O1 /W3 /DNOMINMAX /DWIN32 /DWIN32_LEAN_AND_MEAN /I "%PLUGIN%\common\cpp\include" /I "%PLUGIN%\third_party\libwebrtc\include" /I "%PLUGIN%\windows" ^
-  "%PLUGIN%\linux\test\helper_pipe_test.cc" "%PLUGIN%\common\cpp\src\hollow_helper_pipe.cc" "%PLUGIN%\windows\hollow_helper_pipe_win.cc" "%PLUGIN%\windows\hollow_spawn.cc" /Fe:helper_pipe_test.exe >build.log 2>&1 || (type build.log & exit /b 1)
+  "%PLUGIN%\linux\test\helper_pipe_test.cc" "%PLUGIN%\common\cpp\src\hollow_helper_pipe.cc" "%PLUGIN%\common\cpp\src\hollow_share_feed.cc" "%PLUGIN%\windows\hollow_helper_pipe_win.cc" "%PLUGIN%\windows\hollow_spawn.cc" /Fe:helper_pipe_test.exe >build.log 2>&1 || (type build.log & exit /b 1)
 helper_pipe_test.exe "%OUT%\helper.exe"
 exit /b %errorlevel%

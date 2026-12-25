@@ -4,7 +4,9 @@
 #include <utility>
 #include <vector>
 
+#include "flutter_utf8_sanitize.h"
 #include "hollow_helper_pipe.h"
+#include "hollow_share_feed.h"
 #include "rtc_rtp_sender.h"
 
 namespace flutter_webrtc_plugin {
@@ -19,7 +21,7 @@ FlutterShareAudio::~FlutterShareAudio() {
 
 void FlutterShareAudio::PostSource(const char* op, std::shared_ptr<Share> share,
                                    const EncodableMap& source,
-                                   std::function<void(bool started)> done) {
+                                   std::function<void(bool started, int run)> done) {
   std::string exe = findString(source, "exe");
   std::vector<std::string> args;
   for (const EncodableValue& arg : findList(source, "args")) {
@@ -30,13 +32,45 @@ void FlutterShareAudio::PostSource(const char* op, std::shared_ptr<Share> share,
     // The old helper is gone before the new one starts: two never feed one
     // track, and the caller may disarm the voice redirect after the answer.
     if (share->helper) share->helper->Stop();
+    share->feed->HelperGone();
     bool started = false;
     if (!exe.empty() && !closing_) {
-      if (!share->helper) share->helper = std::make_shared<HelperPipe>();
-      started = share->helper->Start(exe, args, share->source);
+      const int run = ++share->run;
+      const std::string id = share->id;
+      HelperPipe::Events events;
+      events.ended = [this, id, run, feed = share->feed] {
+        feed->HelperGone();
+        Say("shareAudioEnded", id, "run", EncodableValue(run));
+      };
+      events.log = [this, id](const std::string& line) {
+        Say("shareAudioLog", id, "line",
+            EncodableValue(SanitizeUtf8ForFlutter(line)));
+      };
+      share->helper = std::make_shared<HelperPipe>(std::move(events));
+      started = share->helper->Start(exe, args, share->feed);
     }
-    if (!closing_) done(started);
+    if (!closing_) done(started, share->run);
   });
+}
+
+void FlutterShareAudio::PostEnd(std::shared_ptr<Share> share,
+                                std::function<void()> done) {
+  worker_.Post("shareAudioDispose", [this, share = std::move(share),
+                                     done = std::move(done)]() {
+    if (share->helper) share->helper->Stop();
+    share->feed->Close();
+    if (!closing_ && done) done();
+  });
+}
+
+void FlutterShareAudio::Say(const char* event, const std::string& track_id,
+                            const char* key, const EncodableValue& value) {
+  if (closing_) return;
+  EncodableMap info;
+  info[EncodableValue("event")] = EncodableValue(event);
+  info[EncodableValue("trackId")] = EncodableValue(track_id);
+  info[EncodableValue(key)] = value;
+  base_->event_channel()->Success(EncodableValue(info));
 }
 
 void FlutterShareAudio::CreateShareAudioTrack(
@@ -50,6 +84,7 @@ void FlutterShareAudio::CreateShareAudioTrack(
   options.highpass_filter = false;
   const std::string track_id = base_->GenerateUUID();
   auto share = std::make_shared<Share>();
+  share->id = track_id;
   share->source = base_->factory_->CreateAudioSource(
       ("share_audio_" + track_id).c_str(), RTCAudioSource::SourceType::kCustom,
       options);
@@ -61,13 +96,15 @@ void FlutterShareAudio::CreateShareAudioTrack(
     result->Error("createShareAudioTrackFailed", "no audio track");
     return;
   }
+  share->feed = new RefCountedObject<ShareFeed>(share->source);
   shares_[track_id] = share;
   base_->local_tracks_[track_id] = share->track;
   std::shared_ptr<MethodResultProxy> answer(std::move(result));
-  PostSource("shareAudioCreate", share, params, [track_id, answer](bool started) {
+  PostSource("shareAudioCreate", share, params, [track_id, answer](bool started, int run) {
     EncodableMap map;
     map[EncodableValue("trackId")] = EncodableValue(track_id);
     map[EncodableValue("started")] = EncodableValue(started);
+    map[EncodableValue("run")] = EncodableValue(run);
     answer->Success(EncodableValue(map));
   });
 }
@@ -81,9 +118,10 @@ void FlutterShareAudio::SetShareAudioSource(
   }
   std::shared_ptr<MethodResultProxy> answer(std::move(result));
   PostSource("shareAudioSource", it->second, findMap(params, "source"),
-             [answer](bool started) {
+             [answer](bool started, int run) {
                EncodableMap map;
                map[EncodableValue("started")] = EncodableValue(started);
+               map[EncodableValue("run")] = EncodableValue(run);
                answer->Success(EncodableValue(map));
              });
 }
@@ -116,7 +154,7 @@ void FlutterShareAudio::DisposeShareAudioTrack(
     base_->local_tracks_.erase(track_id);
   }
   std::shared_ptr<MethodResultProxy> answer(std::move(result));
-  PostSource("shareAudioDispose", share, EncodableMap(), [sent, answer](bool) {
+  PostEnd(share, [sent, answer] {
     EncodableMap map;
     map[EncodableValue("disposed")] = EncodableValue(!sent);
     answer->Success(EncodableValue(map));
@@ -130,7 +168,7 @@ bool FlutterShareAudio::OwnsShareAudioTrack(const std::string& track_id) const {
 void FlutterShareAudio::DisposeAllShareAudioTracks() {
   for (const auto& share : shares_) {
     base_->local_tracks_.erase(share.first);
-    PostSource("shareAudioDispose", share.second, EncodableMap(), [](bool) {});
+    PostEnd(share.second, nullptr);
   }
   shares_.clear();
 }

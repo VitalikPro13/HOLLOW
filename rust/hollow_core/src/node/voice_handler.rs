@@ -580,6 +580,7 @@ fn build_call_json_signal(signal_type: &str, payload: &str) -> Option<HavenMessa
             want: v["want"].as_bool().unwrap_or(false),
             viewer_width: v["viewer_width"].as_u64().unwrap_or(0) as u32,
             viewer_height: v["viewer_height"].as_u64().unwrap_or(0) as u32,
+            audio_track: v["audio_track"].as_bool().unwrap_or(false),
         }),
         "recording_start" | "recording_stop" => parsed.map(|v| HavenMessage::CallRecordingState {
             call_id: jstr(&v, "call_id"),
@@ -821,13 +822,14 @@ pub(crate) async fn handle_call_signal_message(
                 "role": role,
             }).to_string());
         }
-        HavenMessage::CallScreenWatch { call_id, want, viewer_width, viewer_height } => {
-            hollow_log!("[HOLLOW-CALL] CallScreenWatch from {peer_str} call={call_id} want={want} viewer={viewer_width}x{viewer_height}");
+        HavenMessage::CallScreenWatch { call_id, want, viewer_width, viewer_height, audio_track } => {
+            hollow_log!("[HOLLOW-CALL] CallScreenWatch from {peer_str} call={call_id} want={want} viewer={viewer_width}x{viewer_height} audio_track={audio_track}");
             emit!("screen_watch", serde_json::json!({
                 "call_id": call_id,
                 "want": want,
                 "viewer_width": viewer_width,
                 "viewer_height": viewer_height,
+                "audio_track": audio_track,
             }).to_string());
         }
         HavenMessage::CallRecordingState { call_id, recording } => {
@@ -1657,6 +1659,7 @@ fn build_vc_signal_envelope(
             relay_private: v["relay_private"].as_bool().unwrap_or(false),
             fwd_simulcast: v["fwd_simulcast"].as_bool().unwrap_or(false),
             refused: refused_forwarder(jstr(&v, "refused")),
+            audio_track: v["audio_track"].as_bool().unwrap_or(false),
             target: None,
         }),
         "screen_assign" => parsed.and_then(|v| {
@@ -2611,6 +2614,7 @@ pub(crate) async fn handle_envelope_voice_channel_screen_watch(
     relay_private: bool,
     fwd_simulcast: bool,
     refused: String,
+    audio_track: bool,
 ) {
     let vc_key = format!("{sid}:{cid}");
     if !is_vc_participant(voice_channel_participants, &vc_key, &sender_peer_id) {
@@ -2618,7 +2622,7 @@ pub(crate) async fn handle_envelope_voice_channel_screen_watch(
         return;
     }
     let refused = refused_forwarder(refused);
-    hollow_log!("[HOLLOW-VC] Screen watch from {sender_peer_id}: want={want} viewer={viewer_width}x{viewer_height} route={route} fwd_capable={fwd_capable} relay_private={relay_private} fwd_simulcast={fwd_simulcast} refusal={}", !refused.is_empty());
+    hollow_log!("[HOLLOW-VC] Screen watch from {sender_peer_id}: want={want} viewer={viewer_width}x{viewer_height} route={route} fwd_capable={fwd_capable} relay_private={relay_private} fwd_simulcast={fwd_simulcast} audio_track={audio_track} refusal={}", !refused.is_empty());
     // Only the fields Dart reads, named one by one: whatever else a peer's watch
     // carried (an old client's `relay_with` list) never reaches the sharer.
     let mut payload = serde_json::json!({
@@ -2629,6 +2633,7 @@ pub(crate) async fn handle_envelope_voice_channel_screen_watch(
         "fwd_capable": fwd_capable,
         "relay_private": relay_private,
         "fwd_simulcast": fwd_simulcast,
+        "audio_track": audio_track,
     });
     if !refused.is_empty() {
         payload["refused"] = serde_json::Value::String(refused);
@@ -2772,10 +2777,10 @@ mod tests {
         assert!(register.get("feeder").is_none() && register["allowed_viewers"][0] == "v", "{register}");
     }
 
-    /// Both swarm arms (Olm and MLS) hand the watch's refusal on; no current
+    /// Both swarm arms (Olm and MLS) hand the watch's refusal and `audio_track` on; no current
     /// sender puts a targeted watch on MLS, so only this guard sees that arm.
     #[test]
-    fn both_swarm_arms_pass_a_watchs_refusal_on() {
+    fn both_swarm_arms_pass_a_watchs_last_fields_on() {
         let swarm = std::fs::read_to_string(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/node/swarm.rs"),
         )
@@ -2787,7 +2792,7 @@ mod tests {
             .collect();
         assert_eq!(arms.len(), 2, "the Olm and the MLS arm");
         for args in arms {
-            assert!(args.trim_end().ends_with("fwd_simulcast, refused,"), "an arm drops the refusal: {args}");
+            assert!(args.trim_end().ends_with("fwd_simulcast, refused, audio_track,"), "an arm drops a field: {args}");
         }
     }
 
@@ -2805,7 +2810,7 @@ mod tests {
         for refused in ["not a peer", fwd] {
             handle_envelope_voice_channel_screen_watch(
                 &participants, &tx, "viewer-dev".into(), "srv".into(), "vc".into(), true,
-                0, 0, "direct_failed".into(), false, false, false, refused.into(),
+                0, 0, "direct_failed".into(), false, false, false, refused.into(), false,
             ).await;
             match rx.try_recv() {
                 Ok(NetworkEvent::VoiceChannelSignal { payload, .. }) => {
@@ -3240,7 +3245,7 @@ mod tests {
             let (s, i, c) = at();
             handle_envelope_voice_channel_screen_ice(p, &tx, s, i, c, "candidate:1".into(), "0".into(), 0, "sender".into(), None, me).await;
             let (s, i, c) = at();
-            handle_envelope_voice_channel_screen_watch(p, &tx, s, i, c, true, 1280, 720, "direct".into(), false, false, false, String::new()).await;
+            handle_envelope_voice_channel_screen_watch(p, &tx, s, i, c, true, 1280, 720, "direct".into(), false, false, false, String::new(), false).await;
             let (s, i, c) = at();
             handle_envelope_voice_channel_leg_restart(p, &tx, s, i, c).await;
             let (s, i, c) = at();

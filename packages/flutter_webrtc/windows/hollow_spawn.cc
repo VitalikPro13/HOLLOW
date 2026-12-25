@@ -23,19 +23,20 @@ HANDLE OurStandardHandle(DWORD which) {
 
 }  // namespace
 
-bool MakePrivatePipe(HANDLE* read_end, HANDLE* write_end) {
-  return CreatePipe(read_end, write_end, nullptr, 0) != FALSE;
+bool MakePrivatePipe(HANDLE* read_end, HANDLE* write_end, DWORD size) {
+  return CreatePipe(read_end, write_end, nullptr, size) != FALSE;
 }
 
 bool SpawnHelper(const std::wstring& command_line, HANDLE in, HANDLE out,
-                 HANDLE job, PROCESS_INFORMATION* process) {
+                 HANDLE err, HANDLE job, PROCESS_INFORMATION* process) {
   STARTUPINFOEXW si = {};
   si.StartupInfo.cb = sizeof(si);
   si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
   si.StartupInfo.hStdInput = in;
   si.StartupInfo.hStdOutput =
       out != nullptr ? out : OurStandardHandle(STD_OUTPUT_HANDLE);
-  si.StartupInfo.hStdError = OurStandardHandle(STD_ERROR_HANDLE);
+  si.StartupInfo.hStdError =
+      err != nullptr ? err : OurStandardHandle(STD_ERROR_HANDLE);
 
   std::vector<HANDLE> given;
   for (HANDLE h : {si.StartupInfo.hStdInput, si.StartupInfo.hStdOutput,

@@ -1315,6 +1315,7 @@ class _Leg extends ScreenShareService {
     int fps = 60,
     ScreenContentProfile profile = ScreenContentProfile.motion,
     bool simulcast = false,
+    MediaStreamTrack? sound,
   }) async {
     offeredFrom = stream;
     final before = closes;

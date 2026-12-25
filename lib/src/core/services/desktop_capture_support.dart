@@ -172,7 +172,6 @@ class ShareCapture {
     required int width,
     required int height,
     required int fps,
-    required bool shareAudio,
   }) async {
     final seam = debugOpen;
     if (seam != null) return seam();
@@ -201,11 +200,6 @@ class ShareCapture {
           types: DesktopCaptureSupport.sourceTypes,
         );
       }
-      // Windows and Linux carry share audio over a data channel, so never ask
-      // getDisplayMedia for audio: the WASAPI path crashes Windows.
-      final getDisplayAudio =
-          shareAudio && !Platform.isWindows && !Platform.isLinux;
-
       final capture = DesktopCaptureSupport.captureOptions();
       final stream = await navigator.mediaDevices.getDisplayMedia({
         'video': {
@@ -217,7 +211,10 @@ class ShareCapture {
             'height': height,
           },
         },
-        'audio': getDisplayAudio,
+        // A share's sound is captured apart from its picture, so a change of
+        // source never swaps a track under a leg (ShareSound, and the capture
+        // behind the data channel).
+        'audio': false,
       });
       // The portal grant now exists: the next share can reuse it promptless.
       if (DesktopCaptureSupport.isPortalSourceId(sourceId)) {

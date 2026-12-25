@@ -6059,6 +6059,7 @@ async fn call_signal_routes_to_friend_device_and_drops_unknown() {
                 "viewer_width": 1920,
                 "viewer_height": 1080,
                 "source_quality": false,
+                "audio_track": true,
             })
             .to_string(),
         })
@@ -6081,6 +6082,7 @@ async fn call_signal_routes_to_friend_device_and_drops_unknown() {
     assert_eq!(dm_watch["want"], serde_json::Value::Bool(true), "want must round-trip");
     assert_eq!(dm_watch["viewer_width"], serde_json::json!(1920), "viewer_width must round-trip");
     assert_eq!(dm_watch["viewer_height"], serde_json::json!(1080), "viewer_height must round-trip");
+    assert_eq!(dm_watch["audio_track"], serde_json::json!(true), "audio_track must round-trip");
     // "Source quality" was REMOVED 2026-08-15 (the clamp is keyed to the
     // viewer's MONITOR, so it already delivers everything they can display).
     // An older client's key must be DROPPED, not forwarded.
@@ -91662,7 +91664,7 @@ async fn rwa_a_screen_watch_carries_one_refused_forwarder_and_no_relay_list() {
         .collect();
     let known = [
         "want", "viewer_width", "viewer_height", "route", "fwd_capable",
-        "relay_private", "fwd_simulcast", "refused",
+        "relay_private", "fwd_simulcast", "refused", "audio_track",
     ];
 
     // An older viewer's list and any other key it adds stay on its device's side
@@ -91687,8 +91689,13 @@ async fn rwa_a_screen_watch_carries_one_refused_forwarder_and_no_relay_list() {
     .await;
     assert!(w.get("refused").is_none(), "a malformed refusal must not reach Dart: {w}");
 
-    // No refusal, no key.
+    // The viewer that plays a share's sound as a track says so to the sharer.
+    let w = watch_from_j(&j, &mut o, &server_id, &voice_cid, &o_master, serde_json::json!({"audio_track": true})).await;
+    assert_eq!(w["audio_track"], serde_json::json!(true), "{w}");
+
+    // No refusal, no key; a viewer that says nothing reads as one without the track.
     let w = watch_from_j(&j, &mut o, &server_id, &voice_cid, &o_master, serde_json::json!({})).await;
+    assert_eq!(w["audio_track"], serde_json::json!(false), "{w}");
     assert!(w.get("refused").is_none(), "{w}");
     assert!(w.get("relay_with").is_none(), "{w}");
 
@@ -94871,6 +94878,7 @@ async fn thirdv_an_older_viewers_feed_report_reaches_no_app() {
         relay_private: false,
         fwd_simulcast: false,
         refused: String::new(),
+        audio_track: false,
         target: None,
     };
     let sent = [report(), watch()];

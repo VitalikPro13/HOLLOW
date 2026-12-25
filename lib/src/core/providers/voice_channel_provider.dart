@@ -45,6 +45,7 @@ export 'package:hollow/src/core/services/screen_audio_capturer.dart'
 import 'package:hollow/src/core/services/screen_audio_receiver.dart';
 import 'package:hollow/src/core/services/share_audio_level.dart';
 import 'package:hollow/src/core/services/share_frame_rate.dart';
+import 'package:hollow/src/core/services/share_sound.dart';
 import 'package:hollow/src/core/services/sound_service.dart';
 import 'package:hollow/src/core/services/screen_share_service.dart';
 import 'package:hollow/src/core/services/voice_channel_service.dart';
@@ -429,6 +430,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
             bool fwdCapable,
             bool relayPrivate,
             bool fwdSimulcast,
+            bool audioTrack,
           })>
       _watcherRoutes = {};
 
@@ -659,6 +661,14 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
   /// a phone the Rust Opus encoder is a process singleton anyway.
   ShareAudioCapture? _shareAudioCapture;
 
+  /// The same sound as a track, for the direct legs of viewers that take it; it
+  /// lives as long as the share, whatever its source. Null = every viewer hears
+  /// the share over the data channel.
+  ShareSound? _shareSound;
+
+  /// The share whose sound track quit for good: it gets no other.
+  String? _shareSoundGivenUp;
+
   /// Names the current capture; a packet from any other one is dropped.
   Object? _shareAudioToken;
 
@@ -787,9 +797,10 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
 
   /// Whether share audio arriving from [peerId] may play (HOL-SEC-058). Sharers
   /// send audio straight to each watcher, so only a share we asked to watch plays,
-  /// never any other open data channel.
+  /// never any other open data channel, and not beside the same sound on its leg.
   bool acceptsShareAudioFrom(String peerId) =>
-      state.watchingScreenShares.contains(peerId);
+      state.watchingScreenShares.contains(peerId) &&
+      !(_incomingScreenShares[peerId]?.hearsSound ?? false);
 
   /// Live camera device switch: rebind the self-view to the fresh capture stream.
   Future<void> _applyCameraDevice(String? deviceId) async {
@@ -1544,6 +1555,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     _audioConnectedPeers.clear();
     await _teardownPhase(
         'screen shares', () => _cleanupAllScreenShares(watched));
+    await _teardownPhase('share sound', _disposeShareSound);
     // AFTER the capturer is gone; idempotent with stopScreenShare.
     await _teardownPhase('voice redirect', _disarmVoiceRedirect);
     await _teardownPhase('share audio', _stopShareAudioPlayback);
@@ -1998,8 +2010,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
         sourceId: sourceId,
         width: width,
         height: height,
-        fps: fps,
-        shareAudio: shareAudio);
+        fps: fps);
     if (opened == null) return;
     _shareOriginPeer = opened.origin;
     _screenCaptureStream = opened.capture;
@@ -2068,8 +2079,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
           sourceId: sourceId,
           width: _screenShareMaxWidth,
           height: _screenShareMaxHeight,
-          fps: _screenShareFps,
-          shareAudio: _screenShareAudio);
+          fps: _screenShareFps);
       if (_shareSuperseded(session)) return false;
       final old = _screenCaptureStream;
       // The fields move first: the track poller, any leg built from here on
@@ -2087,6 +2097,8 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       };
       final rebuild = <String>[];
       final reingest = <_FwdBranch>[];
+      // No viewer sees the new source with the old one's sound.
+      if (_screenShareAudio) await _quietShareAudio();
       for (final e in direct.entries) {
         if (!await _moveLeg(e.value, next)) rebuild.add(e.key);
       }
@@ -2166,19 +2178,34 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     }
   }
 
-  /// The share audio follows a new source: the old capture stops before the
-  /// first await that could let a packet of it through, the entire-screen
-  /// voice redirect is armed or disarmed for the new kind (stop the capture
-  /// first, then disarm), and one new capture starts.
-  Future<void> _restartShareAudioFor(String session) async {
+  /// Whether the source we share is a whole screen whose capture would take
+  /// this app's voices with it.
+  bool get _shareWantsRedirect =>
+      _screenSharePid == 0 &&
+      _screenShareHwnd == 0 &&
+      (debugArmEveryShare || Platform.isWindows);
+
+  /// The share changed source: the old capture stops before the first await
+  /// that could let a packet of it through, then the voice redirect goes when
+  /// the new source needs none.
+  Future<void> _quietShareAudio() async {
     await _stopShareAudio();
-    final entire = _screenSharePid == 0 && _screenShareHwnd == 0;
-    final wantRedirect = entire && (debugArmEveryShare || Platform.isWindows);
-    if (!wantRedirect && _voiceRedirectActive) {
+    if (!_shareWantsRedirect && _voiceRedirectActive) {
       await _disarmVoiceRedirect();
-    } else if (wantRedirect && !_voiceRedirectActive) {
+    }
+  }
+
+  /// One new capture for the new source, the voice redirect armed before it
+  /// when it needs one.
+  Future<void> _restartShareAudioFor(String session) async {
+    // One a start of the old source landed since.
+    if (_shareAudioCapture != null) await _quietShareAudio();
+    if (_shareSuperseded(session)) return;
+    if (_shareWantsRedirect && !_voiceRedirectActive) {
       await _armVoiceRedirect(session);
     }
+    if (_shareSuperseded(session)) return;
+    await _startShareSound(session);
     if (_shareSuperseded(session)) return;
     await _startShareAudio(session);
   }
@@ -2203,7 +2230,6 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     required int width,
     required int height,
     required int fps,
-    required bool shareAudio,
   }) async {
     _shareStarting = true;
     MediaStream? capture;
@@ -2217,8 +2243,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
           sourceId: sourceId,
           width: width,
           height: height,
-          fps: fps,
-          shareAudio: shareAudio);
+          fps: fps);
       if (_shareStartLost(session)) return null;
       preview = ShareCapture.newPreview();
       await preview.initialize();
@@ -2257,6 +2282,8 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
 
     // ONE audio capture per share, after the redirect armed (its excludePid).
     if (shareAudio) {
+      await _startShareSound(session);
+      if (_shareSuperseded(session)) return;
       await _startShareAudio(session);
       if (_shareSuperseded(session)) return;
     }
@@ -2284,9 +2311,9 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
   bool get _shareEnding =>
       _stoppingScreenShare || _leaving || _teardownInFlight != null;
 
-  /// The viewers our share's audio goes to: every CURRENT watcher whose video
-  /// we serve, on a direct leg or through a forwarder branch (a peer branch's
-  /// own head included). Audio always rides our data channel to the viewer; a
+  /// The viewers our share's audio goes to over the data channel: every CURRENT
+  /// watcher whose video we serve, on a direct leg that does not carry the sound
+  /// itself or through a forwarder branch (a peer branch's own head included). A
   /// forwarder carries video only and, never a watcher, never hears it (#135).
   /// Read per packet, so an unwatch, leave or kick is silent at the next one.
   @visibleForTesting
@@ -2294,12 +2321,109 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     if (!_screenShareAudio || _screenCaptureStream == null || _shareEnding) {
       return const {};
     }
-    final served = <String>{..._outgoingScreenShares.keys};
+    final served = <String>{
+      for (final e in _outgoingScreenShares.entries)
+        if (!e.value.carriesSound) e.key,
+    };
     for (final branch in _fwdBranches.values) {
       served.addAll(branch.viewers);
       if (branch.isPeer) served.add(branch.forwarderId);
     }
     return served.intersection(_watchers);
+  }
+
+  /// Our share's sound track for [viewer]'s direct leg, or null: that viewer is
+  /// served over the data channel. Never without a key to seal it.
+  MediaStreamTrack? _soundFor(String viewer) {
+    final sound = _shareSound;
+    if (!_screenShareAudio || sound == null) return null;
+    // Between two sources it is silent and comes back on the same track; one
+    // that does not is given up, which offers the leg again without it.
+    if (!sound.live && !_shareSwitching) return null;
+    if (!(_watcherRoutes[viewer]?.audioTrack ?? false)) return null;
+    if (!(_service?.frameCryptor?.isEnabled ?? false)) return null;
+    return sound.track;
+  }
+
+  /// The start of a share's sound track running now: a new source waits for it
+  /// ([_stopShareAudio]), or that start would capture the old one from then on.
+  Future<void>? _shareSoundOpening;
+
+  /// Puts [session]'s current source on its sound track, made on first use.
+  Future<void> _startShareSound(String session) async {
+    final before = _shareSoundOpening;
+    final opening = () async {
+      try {
+        await before;
+      } catch (_) {}
+      if (!_shareSuperseded(session)) await _openShareSound(session);
+    }();
+    _shareSoundOpening = opening;
+    try {
+      await opening;
+    } finally {
+      if (identical(_shareSoundOpening, opening)) _shareSoundOpening = null;
+    }
+  }
+
+  Future<void> _openShareSound(String session) async {
+    if (!ShareSoundSupport.canSend || _shareSoundGivenUp == session) return;
+    final capture = ShareSoundCapture(
+        pid: _screenSharePid,
+        windowHwnd: _screenShareHwnd,
+        excludePid: _screenShareExcludePid);
+    var sound = _shareSound;
+    if (sound != null) {
+      await sound.play(capture);
+    } else {
+      sound = await ShareSound.open(capture);
+      if (sound == null) return;
+      if (_shareSuperseded(session) || _shareSound != null) {
+        await sound.dispose();
+        return;
+      }
+      _shareSound = sound;
+    }
+    if (_shareSuperseded(session) || !identical(_shareSound, sound)) return;
+    sound.onLost = () => _giveUpShareSound(session);
+    if (!sound.live) _giveUpShareSound(session);
+  }
+
+  /// [session]'s sound track is silent for good. Each leg that carries it is
+  /// offered again without, which is what tells its viewer to take the sound over
+  /// the data channel.
+  void _giveUpShareSound(String session) {
+    final sound = _shareSound;
+    if (sound == null || _shareSuperseded(session)) return;
+    _shareSound = null;
+    _shareSoundGivenUp = session;
+    final silent = {
+      for (final e in _outgoingScreenShares.entries)
+        if (e.value.carriesSound) e.key: e.value,
+    };
+    _vcLog('[HOLLOW-AU-SCREEN] The share\'s sound track ended; '
+        '${silent.length} viewer(s) go to the data channel');
+    unawaited(() async {
+      for (final e in silent.entries) {
+        if (_shareSuperseded(session) ||
+            !identical(_outgoingScreenShares[e.key], e.value)) {
+          continue;
+        }
+        try {
+          await _sendScreenShareToPeer(e.key);
+        } catch (err) {
+          _vcLog('[HOLLOW-VC] Share leg to ${e.key} not rebuilt: $err');
+        }
+      }
+      await sound.dispose();
+    }());
+  }
+
+  /// After every leg that carried it is closed.
+  Future<void> _disposeShareSound() async {
+    final sound = _shareSound;
+    _shareSound = null;
+    await sound?.dispose();
   }
 
   /// Starts [session]'s audio capture; one that lands after its share ended
@@ -2356,7 +2480,8 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
   }
 
   /// Takes the capture away before the first await, so nothing that runs
-  /// while it stops can send through it or restart it.
+  /// while it stops can send through it or restart it. The sound track goes
+  /// silent with it and keeps its place on the legs.
   Future<void> _stopShareAudio() async {
     _shareAudioWatchdog?.cancel();
     _shareAudioWatchdog = null;
@@ -2364,12 +2489,20 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     _shareAudioRestarts = 0;
     final capture = _shareAudioCapture;
     _shareAudioCapture = null;
-    if (capture == null) return;
+    final silenced = _shareSound?.stop();
     try {
-      await capture.stop();
+      await capture?.stop();
     } catch (e) {
       debugPrint('[HOLLOW-AU-SCREEN] share audio stop failed: $e');
     }
+    await silenced;
+    final opening = _shareSoundOpening;
+    if (opening == null) return;
+    // It ends by itself once the share did; a stop does not hang on it.
+    try {
+      await opening.timeout(const Duration(seconds: 2));
+    } catch (_) {}
+    await _shareSound?.stop();
   }
 
   Future<ShareAudioCapture?> _openShareAudio(
@@ -2466,6 +2599,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       for (final peerId in sharePeers) {
         await _dropShareSenders(peerId);
       }
+      await _disposeShareSound();
 
       await _disarmVoiceRedirect();
 
@@ -2539,9 +2673,30 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       if (_voiceRedirectActive && _shareSuperseded(session)) {
         await _disarmVoiceRedirect();
       }
+      await _redirectHeardSound(_incomingScreenShares.values.toList());
     } finally {
       if (identical(_armInFlight, done.future)) _armInFlight = null;
       done.complete();
+    }
+  }
+
+  /// Test seam: stands in for the native redirect of a share's sound.
+  @visibleForTesting
+  Future<void> Function(
+          List<({RTCRtpReceiver receiver, double volume})> heard)?
+      debugRedirectSound;
+
+  /// The sound of a share we watch joins the voices in the redirect's child:
+  /// played in Hollow itself it would leave again inside our own entire-screen
+  /// share.
+  Future<void> _redirectHeardSound(List<ScreenShareService> legs) async {
+    if (!_voiceRedirectActive) return;
+    try {
+      final heard = [for (final leg in legs) ...await leg.heardSound()];
+      if (heard.isEmpty || !_voiceRedirectActive) return;
+      await (debugRedirectSound ?? Helper.voiceRedirectStart)(heard);
+    } catch (e) {
+      _vcLog('[HOLLOW-AU-SCREEN] A watched share\'s sound was not redirected: $e');
     }
   }
 
@@ -2562,6 +2717,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       } else {
         await Helper.voiceRedirectStop();
       }
+      ShareAudioLevel.refreshLegs();
       _vcLog('[HOLLOW-AU-SCREEN] VC voice redirect disarmed');
     } catch (e) {
       _vcLog('[HOLLOW-AU-SCREEN] VC voice redirect disarm failed: $e');
@@ -2689,6 +2845,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
         maxHeight: effMaxH,
         fps: _screenShareFps,
         profile: _screenShareProfile,
+        sound: _soundFor(peerId),
       );
       // The share changed source while this leg was built.
       final current = _screenCaptureStream;
@@ -2706,6 +2863,11 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
           if (!ours()) throw const ShareLegClosed();
           throw StateError('a share sender would leave unsealed');
         }
+      }
+      final sealed =
+          _service?.frameCryptor?.sealedKinds('screen:$peerId') ?? const {};
+      if (service.carriesSound && !sealed.contains(kShareSoundKind)) {
+        throw StateError('the share\'s sound would leave unsealed');
       }
 
       final earlyKey = 'outgoing:$peerId';
@@ -2732,7 +2894,10 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
         peerId: peerId,
         signalType: 'screen_offer',
         payload: jsonEncode({
-          'sdp': markShareSframe(sdp),
+          // Only a viewer that asked for the track is told what is sealed.
+          'sdp': service.carriesSound
+              ? markShareSeals(sdp, sealed)
+              : markShareSframe(sdp),
           'origin': ?origin,
         }),
       );
@@ -2906,6 +3071,14 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       // forwarder is an availability helper, never authority.
       service.onDisconnected = () {
         if (_incomingScreenShares[originPeer] != service) return;
+        if ((_fwdFallbackCount[originPeer] ?? 0) >= 2) {
+          // Only suspected dead, it may still take a fresh watch, but never
+          // ends ours: one that truly is dead fails by itself soon after.
+          if (service.failed || (_shareRewatches[originPeer] ?? 0) < 3) {
+            _replaceFailedShareLeg(originPeer);
+          }
+          return;
+        }
         _vcLog('[HOLLOW-VC] Forwarder leg for $originPeer disconnected — '
             'walking the fallback ladder');
         _fallbackToDirect(originPeer);
@@ -2915,7 +3088,9 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       // doctrine), but only while the originator still advertises the share.
       service.onDisconnected = () {
         if (_incomingScreenShares[originPeer] != service) return;
-        _rerequestDirectShare(originPeer);
+        service.failed
+            ? _replaceFailedShareLeg(originPeer)
+            : _rerequestDirectShare(originPeer);
       };
     }
 
@@ -2939,6 +3114,14 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       }
     };
 
+    service.onSound =
+        (_) => unawaited(_redirectHeardSound([service]));
+    service.onSoundUnopened = () {
+      if (_incomingScreenShares[originPeer] != service) return;
+      _vcLog('[HOLLOW-VC] The sound of $originPeer\'s share has no decryptor');
+      _dropShareTrack(originPeer);
+    };
+
     _incomingScreenShares[originPeer] = service;
     _incomingShareOrigins[originPeer] = (
       deliverer: delivererPeer,
@@ -2946,7 +3129,10 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       stream: (rawOrigin?['stream'] as String?) ?? '',
     );
 
-    final answerSdp = await service.handleOffer(offerSdp);
+    final answerSdp = await service.handleOffer(offerSdp,
+        sound: viaForwarder || delivererPeer != originPeer
+            ? null
+            : _hearingOf(originPeer, service, offerSdp));
 
     // Keyed on the ORIGINATOR, whose sender key encrypted the frames.
     if (service.pc != null && _service?.frameCryptor != null) {
@@ -2970,6 +3156,24 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     }
 
     return answerSdp;
+  }
+
+  /// Lets [leg] open the section [offer] brings [originPeer]'s sound on: only a
+  /// share we watch, whose sharer says it sealed the sound, with a key of ours to
+  /// open it. Null = the leg takes no sound and the data channel brings it.
+  ShareSoundHearing? _hearingOf(
+      String originPeer, ScreenShareService leg, String offer) {
+    if (!_takesShareTrack(originPeer) ||
+        !(shareSdpSeals(offer)?.contains(kShareSoundKind) ?? false) ||
+        !(_service?.frameCryptor?.isEnabled ?? false)) {
+      return null;
+    }
+    return ShareSoundHearing(
+        name: 'screen:$originPeer',
+        cryptors: () => _service?.frameCryptor,
+        watched: () =>
+            identical(_incomingScreenShares[originPeer], leg) &&
+            state.watchingScreenShares.contains(originPeer));
   }
 
   Future<void> _handleScreenAnswer(String peerId, String payload) async {
@@ -3100,6 +3304,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
         fwdCapable: fwdCapable,
         relayPrivate: relayPrivate,
         fwdSimulcast: fwdSimulcast,
+        audioTrack: v['audio_track'] as bool? ?? false,
       );
       // A refusal takes the viewer off the refused branch first, so the
       // direct_failed path below records no failure for it.
@@ -4307,6 +4512,9 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       'fwd_simulcast': canFwd,
       // Never `fwd_feed`: a sharer up to 0.15.2 has whoever says it supply the
       // relay's forwarder in its place (HOL-SEC-322).
+      // A hint of what this build can play; the leg we are offered is judged
+      // on its own ([_hearingOf]).
+      'audio_track': _takesShareTrack(sharerPeer),
     };
   }
 
@@ -4470,7 +4678,8 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
   /// [_fwdFallbackCount]: this path never claims a forwarder failed.
   final Map<String, int> _directRerequestCount = {};
 
-  /// A direct incoming share leg died while we still want the share.
+  /// A direct incoming share leg looks dead while we still want the share. One
+  /// that truly is fails by itself soon after, see [_replaceFailedShareLeg].
   ///
   /// Deliberately NOT [_fallbackToDirect]: that re-watches with
   /// `route: "direct_failed"`, telling the sharer to descend onto a forwarder,
@@ -4482,10 +4691,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     if (!state.isInVoiceChannel) return;
     if (_screenAssignments.containsKey(originPeer)) return; // forwarder-served
     final attempts = _directRerequestCount[originPeer] ?? 0;
-    if (attempts >= 2) {
-      _vcLog('[HOLLOW-VC] Direct share from $originPeer died again — giving up');
-      return;
-    }
+    if (attempts >= 2) return;
     _directRerequestCount[originPeer] = attempts + 1;
     _vcLog('[HOLLOW-VC] Direct share leg from $originPeer died — re-requesting '
         '(attempt ${attempts + 1}, receiver-initiates)');
@@ -4602,19 +4808,24 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     }
 
     // Detaches from a forwarder that served it and withdraws our forwarding
-    // offer for that origin.
-    await _releaseWatch(peerId);
-
-    if (state.isInVoiceChannel) {
-      network_api
-          .voiceChannelSendSignal(
-            serverId: state.currentServerId!,
-            channelId: state.currentChannelId!,
-            peerId: peerId,
-            signalType: 'screen_watch',
-            payload: jsonEncode({'want': false}),
-          )
-          .catchError((_) {});
+    // offer for that origin. Its close is awaited only after the signal below:
+    // a Watch pressed during it must not be taken back.
+    final released = _releaseWatch(peerId);
+    try {
+      if (state.isInVoiceChannel) {
+        network_api
+            .voiceChannelSendSignal(
+              serverId: state.currentServerId!,
+              channelId: state.currentChannelId!,
+              peerId: peerId,
+              signalType: 'screen_watch',
+              payload: jsonEncode({'want': false}),
+            )
+            .catchError((_) {});
+      }
+    } finally {
+      // Whatever the signal did, or a failed release would reach nobody.
+      await released;
     }
     if (keyless) _reofferAfterOldDrop(peerId);
   }
@@ -4736,7 +4947,8 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     // as it stopped: its watch of OUR share has no decryptor any more.
     final keyless = _shareMarks[originPeer] == false && _watchesDirect(originPeer);
     _shareRewatches.remove(originPeer);
-    _shareDecryptGrace.remove(originPeer)?.cancel();
+    _shareTrackOff.remove(originPeer);
+    _forgetDecryptFailures(originPeer);
     await _releaseWatch(originPeer);
     if (keyless) _reofferAfterOldDrop(originPeer);
   }
@@ -4816,10 +5028,31 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     final spent = _shareRewatches[originPeer] ?? 0;
     if (spent >= 3) return;
     _shareRewatches[originPeer] = spent + 1;
-    final focus = state.focusedScreenSharePeerId;
-    final focusType = state.focusedSourceType;
     _vcLog('[HOLLOW-VC] Watching $originPeer\'s share again '
         '(rebuild ${spent + 1} of 3)');
+    _watchAfresh(originPeer);
+  }
+
+  /// Sharers whose sound does not open on a leg of ours, until that share ends.
+  final Set<String> _shareTrackOff = {};
+
+  bool _takesShareTrack(String sharer) =>
+      ShareSoundSupport.canPlay && !_shareTrackOff.contains(sharer);
+
+  /// The sound of [originPeer]'s share does not open on its leg: watched again
+  /// without it, which brings it over the data channel. Once a share, and
+  /// beside the three re-watches, or a spent count would leave it silent.
+  void _dropShareTrack(String originPeer) {
+    if (!state.watchingScreenShares.contains(originPeer)) return;
+    if (!_shareTrackOff.add(originPeer)) return;
+    _vcLog('[HOLLOW-VC] Watching $originPeer\'s share again, its sound over '
+        'the data channel');
+    _watchAfresh(originPeer);
+  }
+
+  void _watchAfresh(String originPeer) {
+    final focus = state.focusedScreenSharePeerId;
+    final focusType = state.focusedSourceType;
     unawaited(() async {
       await stopWatchingScreenShare(originPeer);
       await Future<void>.delayed(oldPeerDropSettle);
@@ -4837,6 +5070,23 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
                 focusedScreenSharePeerId: focus, focusedSourceType: focusType);
       }
     }());
+  }
+
+  /// The leg that brought [originPeer]'s share failed for good: fresh legs at
+  /// both ends (a repeated watch alone is a cap change to a sharer that still
+  /// holds its end), and after the last try no tile that stays black.
+  void _replaceFailedShareLeg(String originPeer) {
+    if (!state.isInVoiceChannel) return;
+    // The originator stopped sharing: a clean end, not a failure.
+    if (state.peerScreenSharing[originPeer] != true) return;
+    if ((_shareRewatches[originPeer] ?? 0) < 3) {
+      _rewatchShare(originPeer);
+      return;
+    }
+    _vcLog('[HOLLOW-VC] The share from $originPeer failed for the last time — '
+        'no longer watching it');
+    unawaited(stopWatchingScreenShare(originPeer).catchError((Object _) {}));
+    _toast("Couldn't connect to the screen share", HollowToastType.error);
   }
 
   /// Viewer-side bookkeeping for [originPeer]'s share: timers, route hints,
@@ -4861,7 +5111,8 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     _forgetWatchOf(peerId);
     _shareMarks.remove(peerId);
     _shareRewatches.remove(peerId);
-    _shareDecryptGrace.remove(peerId)?.cancel();
+    _shareTrackOff.remove(peerId);
+    _forgetDecryptFailures(peerId);
     _watchers.remove(peerId);
     _syncWatchers();
     _watcherDisplays.remove(peerId);
@@ -4993,6 +5244,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     _fwdFallbackCount.clear();
     _assignRefusals.clear();
     _directRerequestCount.clear();
+    _shareTrackOff.clear();
     _selfAttachRetried.clear();
     for (final fwd in fwdRooms) {
       _maybeLeaveFwdRoom(fwd);
@@ -5129,7 +5381,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
   void _onSframeCryptorState(
       String peerId, String kind, bool isReceiver, FrameCryptorState st) {
     if (kind.startsWith('screen_')) {
-      _onShareCryptorState(peerId, isReceiver, st);
+      _onShareCryptorState(peerId, kind, isReceiver, st);
       return;
     }
     final key = '$peerId|$kind|${isReceiver ? 'rx' : 'tx'}';
@@ -5166,18 +5418,28 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
   /// fails to open, the group key is fine and its LEG lost a cryptor (a
   /// 0.15.0 peer drops both directions), which no leaf repair brings back. A
   /// decryptor still failing after [shareDecryptGrace] watches its share again.
-  void _onShareCryptorState(
-      String originPeer, bool isReceiver, FrameCryptorState st) {
+  void _onShareCryptorState(String originPeer, String kind, bool isReceiver,
+      FrameCryptorState st) {
     if (!isReceiver) return;
+    // Per kind: a picture that opens says nothing of a sound that does not.
+    final of = '$originPeer|$kind';
     if (!FrameCryptorService.isFailureState(st)) {
-      _shareDecryptGrace.remove(originPeer)?.cancel();
+      _shareDecryptGrace.remove(of)?.cancel();
       return;
     }
-    _shareDecryptGrace[originPeer] ??= Timer(shareDecryptGrace, () {
-      _shareDecryptGrace.remove(originPeer);
-      _vcLog('[HOLLOW-VC] Share from $originPeer still fails to decrypt');
-      _rewatchShare(originPeer);
+    _shareDecryptGrace[of] ??= Timer(shareDecryptGrace, () {
+      _shareDecryptGrace.remove(of);
+      _vcLog('[HOLLOW-VC] Share from $originPeer still fails to decrypt ($kind)');
+      kind == kShareSoundKind
+          ? _dropShareTrack(originPeer)
+          : _rewatchShare(originPeer);
     });
+  }
+
+  void _forgetDecryptFailures(String originPeer) {
+    for (final kind in const ['screen_video', kShareSoundKind]) {
+      _shareDecryptGrace.remove('$originPeer|$kind')?.cancel();
+    }
   }
 
   @visibleForTesting

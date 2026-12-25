@@ -3,6 +3,7 @@
 #include <windows.h>
 
 #include <cstdint>
+#include <thread>
 
 #include "hollow_spawn.h"
 
@@ -12,6 +13,9 @@ namespace {
 
 constexpr DWORD kStopGraceMs = 1500;
 constexpr DWORD kKillGraceMs = 500;
+// About a third of a second of sound: the default would hold 21 ms, and the
+// capture waits whenever our reader is late by more.
+constexpr DWORD kSoundPipeBytes = 64 * 1024;
 
 void Close(HANDLE* handle) {
   if (*handle != nullptr) CloseHandle(*handle);
@@ -46,6 +50,17 @@ std::wstring Quoted(const std::wstring& arg) {
   return out + L"\"";
 }
 
+// Ends with the helper, unless some other process got hold of the far end of
+// the pipe it reads: then the read is cancelled, again if it was between two.
+void JoinReader(std::thread* reader) {
+  if (!reader->joinable()) return;
+  HANDLE handle = reader->native_handle();
+  while (WaitForSingleObject(handle, 50) == WAIT_TIMEOUT) {
+    CancelSynchronousIo(handle);
+  }
+  reader->join();
+}
+
 }  // namespace
 
 struct HelperPipe::Child {
@@ -53,16 +68,19 @@ struct HelperPipe::Child {
   HANDLE process = nullptr;
   HANDLE in = nullptr;   // we write
   HANDLE out = nullptr;  // we read
+  HANDLE err = nullptr;  // its log, we read
+  std::thread logger;
 
   ~Child() {
     Close(&in);
     Close(&out);
+    Close(&err);
     Close(&process);
     Close(&job);  // ends whatever still runs in it
   }
 };
 
-HelperPipe::HelperPipe() = default;
+HelperPipe::HelperPipe(Events events) : events_(std::move(events)) {}
 HelperPipe::~HelperPipe() { Stop(); }
 
 bool HelperPipe::Start(
@@ -79,16 +97,19 @@ bool HelperPipe::Start(
                                &limits, sizeof(limits))) {
     return false;
   }
-  HANDLE child_in = nullptr, child_out = nullptr;
-  if (!MakePrivatePipe(&child_in, &child->in)) return false;
-  if (!MakePrivatePipe(&child->out, &child_out)) {
-    CloseHandle(child_in);
+  HANDLE child_in = nullptr, child_out = nullptr, child_err = nullptr;
+  if (!MakePrivatePipe(&child_in, &child->in) ||
+      !MakePrivatePipe(&child->out, &child_out, kSoundPipeBytes) ||
+      !MakePrivatePipe(&child->err, &child_err)) {
+    Close(&child_in);
+    Close(&child_out);
     return false;
   }
   std::wstring command = Quoted(Wide(exe));
   for (const std::string& arg : args) command += L" " + Quoted(Wide(arg));
   PROCESS_INFORMATION process = {};
-  if (!SpawnHelper(command, child_in, child_out, child->job, &process)) {
+  if (!SpawnHelper(command, child_in, child_out, child_err, child->job,
+                   &process)) {
     return false;
   }
   CloseHandle(process.hThread);
@@ -96,8 +117,16 @@ bool HelperPipe::Start(
   child_ = std::move(child);
   source_ = source;
   rest_.clear();
+  line_.clear();
   stopping_ = false;
   reader_ = std::thread([this] { Read(); });
+  child_->logger = std::thread([this] {
+    char chunk[1024];
+    DWORD got = 0;
+    while (ReadFile(child_->err, chunk, sizeof(chunk), &got, nullptr)) {
+      LogBytes(chunk, got);
+    }
+  });
   return true;
 }
 
@@ -110,6 +139,7 @@ void HelperPipe::Read() {
     Deliver(chunk.data(), got);
     if (stopping_) rest_.clear();
   }
+  if (!stopping_ && events_.ended) events_.ended();
 }
 
 void HelperPipe::Stop() {
@@ -122,15 +152,8 @@ void HelperPipe::Stop() {
     TerminateJobObject(child_->job, 1);
     WaitForSingleObject(child_->process, kKillGraceMs);
   }
-  if (reader_.joinable()) {
-    // The read ends with the helper, unless some other process got hold of the
-    // pipe's far end: then it is cancelled, again if it was between two reads.
-    HANDLE reader = reader_.native_handle();
-    while (WaitForSingleObject(reader, 50) == WAIT_TIMEOUT) {
-      CancelSynchronousIo(reader);
-    }
-    reader_.join();
-  }
+  JoinReader(&reader_);
+  JoinReader(&child_->logger);
   child_.reset();
   source_ = nullptr;
 }

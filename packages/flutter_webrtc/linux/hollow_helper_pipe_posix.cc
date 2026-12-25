@@ -6,6 +6,7 @@
 #include <csignal>
 #include <cstdint>
 #include <mutex>
+#include <thread>
 
 #include <fcntl.h>
 #include <poll.h>
@@ -21,7 +22,11 @@ namespace flutter_webrtc_plugin {
 namespace {
 
 constexpr auto kStopGrace = std::chrono::milliseconds(1500);
-constexpr auto kKillGrace = std::chrono::milliseconds(500);
+#ifndef HOLLOW_HELPER_KILL_GRACE_MS  // 0 in a test: a helper outlives its kill
+#define HOLLOW_HELPER_KILL_GRACE_MS 500
+#endif
+constexpr auto kKillGrace =
+    std::chrono::milliseconds(HOLLOW_HELPER_KILL_GRACE_MS);
 
 void Close(int* fd) {
   if (*fd >= 0) close(*fd);
@@ -48,8 +53,8 @@ bool MakePipe(int ends[2]) {
 }
 
 // In the forked child, where only async-signal-safe calls are allowed.
-[[noreturn]] void BecomeHelper(char* const* argv, int in, int out, int failed,
-                               pid_t parent, int max_fd) {
+[[noreturn]] void BecomeHelper(char* const* argv, int in, int out, int err,
+                               int failed, pid_t parent, int max_fd) {
 #ifdef __linux__
   // Signalled when the thread that forked us ends, not only the process, which
   // is why the reader thread forks and lives as long as the helper.
@@ -60,6 +65,7 @@ bool MakePipe(int ends[2]) {
 #endif
   dup2(in, 0);
   dup2(out, 1);
+  dup2(err, 2);
   bool marked = false;
 #if defined(__linux__) && defined(SYS_close_range)
   constexpr unsigned int kCloseOnExec = 1U << 2;  // CLOSE_RANGE_CLOEXEC
@@ -69,7 +75,7 @@ bool MakePipe(int ends[2]) {
   sigset_t none;
   sigemptyset(&none);
   sigprocmask(SIG_SETMASK, &none, nullptr);
-  // A closed terminal behind stderr must not end the capture.
+  // A log nobody reads any more must not end the capture.
   signal(SIGPIPE, SIG_IGN);
   execv(argv[0], argv);
   const int error = errno;
@@ -84,6 +90,7 @@ struct HelperPipe::Child {
   int pidfd = -1;
   int in = -1;    // we write
   int out = -1;   // we read
+  int err = -1;   // its log, we read
   int wake[2] = {-1, -1};
 
   std::mutex mutex;
@@ -97,6 +104,7 @@ struct HelperPipe::Child {
     Close(&pidfd);
     Close(&in);
     Close(&out);
+    Close(&err);
     Close(&wake[0]);
     Close(&wake[1]);
   }
@@ -139,7 +147,7 @@ struct HelperPipe::Child {
 };
 
 bool HelperPipe::Child::Spawn() {
-  int to_child[2], from_child[2], failed[2];
+  int to_child[2], from_child[2], log[2], failed[2];
   if (!MakePipe(to_child)) return false;
   if (!MakePipe(from_child)) {
     Close(&to_child[0]);
@@ -148,9 +156,16 @@ bool HelperPipe::Child::Spawn() {
   }
   in = to_child[1];
   out = from_child[0];
+  if (!MakePipe(log)) {
+    Close(&to_child[0]);
+    Close(&from_child[1]);
+    return false;
+  }
+  err = log[0];
   if (!MakePipe(failed)) {
     Close(&to_child[0]);
     Close(&from_child[1]);
+    Close(&log[1]);
     return false;
   }
   std::vector<char*> argv;
@@ -162,11 +177,12 @@ bool HelperPipe::Child::Spawn() {
   const pid_t parent = getpid();
   pid = fork();
   if (pid == 0) {
-    BecomeHelper(argv.data(), to_child[0], from_child[1], failed[1], parent,
-                 max_fd);
+    BecomeHelper(argv.data(), to_child[0], from_child[1], log[1], failed[1],
+                 parent, max_fd);
   }
   Close(&to_child[0]);
   Close(&from_child[1]);
+  Close(&log[1]);
   Close(&failed[1]);
 #if defined(__linux__) && defined(SYS_pidfd_open)
   if (pid > 0) pidfd = static_cast<int>(syscall(SYS_pidfd_open, pid, 0));
@@ -184,7 +200,7 @@ bool HelperPipe::Child::Spawn() {
   return pid > 0 && got == 0;
 }
 
-HelperPipe::HelperPipe() = default;
+HelperPipe::HelperPipe(Events events) : events_(std::move(events)) {}
 HelperPipe::~HelperPipe() { Stop(); }
 
 bool HelperPipe::Start(
@@ -201,6 +217,7 @@ bool HelperPipe::Start(
   }
   source_ = source;
   rest_.clear();
+  line_.clear();
   stopping_ = false;
   reader_ = std::thread([this] { Read(); });
   bool started;
@@ -223,25 +240,35 @@ void HelperPipe::Read() {
   }
   if (!started) return;
   std::vector<uint8_t> chunk(16384);
-  struct pollfd wait[2] = {{child_->out, POLLIN, 0},
+  struct pollfd wait[3] = {{child_->out, POLLIN, 0},
+                           {child_->err, POLLIN, 0},
                            {child_->wake[0], POLLIN, 0}};
+  // How many bytes came; 0 once that pipe is over, and it is not asked again.
+  const auto take = [&](struct pollfd& from) -> size_t {
+    if (from.revents == 0) return 0;
+    const ssize_t got = read(from.fd, chunk.data(), chunk.size());
+    if (got > 0) return static_cast<size_t>(got);
+    if (got == 0 || errno != EINTR) from.fd = -1;
+    return 0;
+  };
+  // This thread stays until Stop even when the helper closed its output: its
+  // end would kill a helper still finishing.
   for (;;) {
-    if (poll(wait, 2, -1) < 0) {
+    if (poll(wait, 3, -1) < 0) {
       if (errno == EINTR) continue;
       return;
     }
-    if (wait[1].revents != 0) return;
-    const ssize_t got = read(child_->out, chunk.data(), chunk.size());
-    if (got < 0 && errno == EINTR) continue;
-    if (got <= 0) break;
+    if (wait[2].revents != 0) return;
+    LogBytes(reinterpret_cast<const char*>(chunk.data()), take(wait[1]));
+    const bool sounding = wait[0].fd >= 0;
     // After the stop was asked the pipe is still emptied, so a helper blocked
     // on it can end by itself; Deliver hands nothing on.
-    Deliver(chunk.data(), static_cast<size_t>(got));
-    if (stopping_) rest_.clear();
-  }
-  // The helper closed its output. This thread stays until Stop: its end would
-  // kill a helper still finishing.
-  while (poll(&wait[1], 1, -1) < 0 && errno == EINTR) {
+    Deliver(chunk.data(), take(wait[0]));
+    if (stopping_) {
+      rest_.clear();
+    } else if (sounding && wait[0].fd < 0 && events_.ended) {
+      events_.ended();
+    }
   }
 }
 
@@ -254,7 +281,14 @@ void HelperPipe::Stop() {
     Close(&child_->in);
     if (!child_->ExitedWithin(kStopGrace)) {
       child_->Kill();
-      child_->ExitedWithin(kKillGrace);
+      if (!child_->ExitedWithin(kKillGrace)) {
+        // Nothing of it reaches the source any more, but nobody else would
+        // collect it either.
+        std::thread([pid = child_->pid] {
+          while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {
+          }
+        }).detach();
+      }
     }
   }
   Close(&child_->wake[1]);

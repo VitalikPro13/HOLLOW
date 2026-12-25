@@ -3,6 +3,8 @@ import 'dart:io';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
+// ignore: implementation_imports
+import 'package:flutter_webrtc/src/native/event_channel.dart';
 
 /// The Dart face of the fork's share-audio track. What the native half does
 /// with these calls is run_native_tests.sh share-audio.
@@ -13,20 +15,41 @@ void main() {
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
   final calls = <MethodCall>[];
   var starts = true, held = false;
+  var run = 0;
+
+  /// What native says between a call and its answer.
+  void Function()? beforeAnswer;
+  void event(Map<String, Object?> map) =>
+      FlutterWebRTCEventChannel.instance.eventListener(map);
+  void ended(int run, {String id = 't1'}) =>
+      event({'event': 'shareAudioEnded', 'trackId': id, 'run': run});
 
   setUp(() {
     calls.clear();
     starts = true;
     held = false;
+    run = 0;
+    beforeAnswer = null;
     messenger.setMockMethodCallHandler(channel, (call) async {
       if (call.method == 'initialize') return null;
       calls.add(call);
       final source = call.method == 'createShareAudioTrack'
           ? call.arguments
           : (call.arguments as Map)['source'];
+      if (call.method != 'disposeShareAudioTrack' && source != null) run++;
+      final now = run;
+      beforeAnswer?.call();
+      await pumpEventQueue();
       return switch (call.method) {
-        'createShareAudioTrack' => {'trackId': 't1', 'started': starts},
-        'setShareAudioSource' => {'started': source != null && starts},
+        'createShareAudioTrack' => {
+            'trackId': 't1',
+            'started': starts,
+            'run': now,
+          },
+        'setShareAudioSource' => {
+            'started': source != null && starts,
+            'run': now,
+          },
         'disposeShareAudioTrack' => {'disposed': !held},
         _ => throw MissingPluginException(call.method),
       };
@@ -66,6 +89,58 @@ void main() {
     expect(share.hasSource, isFalse);
     expect(await share.setSource(two), isFalse);
     expect(await share.dispose(), isFalse);
+  });
+
+  test('a helper that quits by itself is told once, and never one that was '
+      'replaced', () async {
+    final share = await ShareAudioTrack.create(one);
+    var ends = 0;
+    share.onEnded = () => ends++;
+    ended(1, id: 'another');
+    await pumpEventQueue();
+    expect(ends, 0);
+    expect(share.hasSource, isTrue);
+
+    ended(1);
+    await pumpEventQueue();
+    expect(ends, 1);
+    expect(share.hasSource, isFalse, reason: 'the track is silent');
+    ended(1);
+    await pumpEventQueue();
+    expect(ends, 1);
+
+    expect(await share.setSource(two), isTrue);
+    // The first one's end, late: the second still runs.
+    ended(1);
+    await pumpEventQueue();
+    expect(share.hasSource, isTrue);
+    expect(ends, 1);
+    await share.dispose();
+  });
+
+  test('a helper that quit before its answer never reads as started', () async {
+    beforeAnswer = () => ended(run);
+    final share = await ShareAudioTrack.create(one);
+    var ends = 0;
+    share.onEnded = () => ends++;
+    expect(share.hasSource, isFalse);
+    expect(await share.setSource(two), isFalse);
+    expect(share.hasSource, isFalse);
+    expect(ends, 0, reason: 'the answer already says so');
+    beforeAnswer = null;
+    expect(await share.setSource(one), isTrue);
+    await share.dispose();
+  });
+
+  test('what a helper writes about itself reaches the app', () async {
+    final lines = <String>[];
+    ShareAudioTrack.onLog = lines.add;
+    addTearDown(() => ShareAudioTrack.onLog = null);
+    final share = await ShareAudioTrack.create(one);
+    event({'event': 'shareAudioLog', 'trackId': 't1', 'line': '[PIPE] hello'});
+    await pumpEventQueue();
+    expect(lines, ['[PIPE] hello']);
+    await share.dispose();
   });
 
   test('every native child on Windows gets only the handles it is given', () {

@@ -99,6 +99,12 @@ class RemoteAudioGuard implements SealedPlayback {
 
   bool _closed = false;
 
+  /// The silence of a leg on its way out, once [hush] asked for it.
+  Future<void>? _hushed;
+
+  /// Nothing is raised, asked for or waited for any more.
+  bool get _over => _closed || _hushed != null;
+
   /// Receivers whose voice waits for the jitter buffer, each with its own wait.
   final Map<String, Object> _settling = {};
   Timer? _unopened;
@@ -167,7 +173,30 @@ class RemoteAudioGuard implements SealedPlayback {
   /// Hears from the cryptor service from now on. Every description and volume
   /// pass does this; call it when the service is made later than the leg.
   void attach() {
-    if (!_closed) cryptors()?.playsFor(name, this);
+    if (!_over) cryptors()?.playsFor(name, this);
+  }
+
+  /// Silence for good, landed once this answers, for a leg that ends while its
+  /// connection still runs: from here on it leaves its [name] to the next one,
+  /// and a decryptor of it that goes meanwhile waits for the silence.
+  Future<void> hush() => _hushed ??= _silenceAll();
+
+  Future<void> _silenceAll() async {
+    _unopened?.cancel();
+    _again?.cancel();
+    _settling.clear();
+    final mids = [
+      for (final e in _sent.entries)
+        if (e.value > 0 && _midOf[e.key] != null) _midOf[e.key]!,
+    ];
+    _sent.updateAll((_, _) => 0);
+    if (_closed || mids.isEmpty) return;
+    try {
+      // Asked for before anything else runs, so no later raise overtakes it.
+      await (debugSilence?.call(pc, mids) ?? Helper.silenceReceivers(pc, mids));
+    } catch (e) {
+      _log('[HOLLOW-AUDIO] silencing the ended $name failed: $e');
+    }
   }
 
   /// The connection is going: nothing plays, asks or waits any more.
@@ -181,6 +210,7 @@ class RemoteAudioGuard implements SealedPlayback {
 
   @override
   Future<void> onClosing(String receiverId) async {
+    if (_hushed != null) return _hushed;
     _settling.remove(receiverId);
     final mid = _midOf[receiverId];
     // A drop with nothing made after it starts no pass of its own.
@@ -194,7 +224,7 @@ class RemoteAudioGuard implements SealedPlayback {
 
   @override
   void onOpened(String receiverId) {
-    if (_closed) return;
+    if (_over) return;
     _settling.remove(receiverId);
     // A section not listed yet is a new one, whose buffer may hold sound too.
     final mid = _midOf[receiverId];
@@ -269,7 +299,7 @@ class RemoteAudioGuard implements SealedPlayback {
       .any((r) => _named.contains(_midOf[r.receiverId]) && !_opens(r));
 
   void _armUnopened() {
-    if (_closed) return;
+    if (_over) return;
     _unopened ??= Timer(
         _saidUnopened ? unopenedBeat : unopenedGrace, _stillUnopened);
   }
@@ -277,13 +307,13 @@ class RemoteAudioGuard implements SealedPlayback {
   Future<void> _stillUnopened() async {
     _unopened = null;
     // Not up yet: nothing is sent, and connecting asks for a pass.
-    if (_closed ||
+    if (_over ||
         pc.connectionState !=
             RTCPeerConnectionState.RTCPeerConnectionStateConnected) {
       return;
     }
     try {
-      if (_waits(await voices()) && !_closed) {
+      if (_waits(await voices()) && !_over) {
         final keyed = cryptors()?.isEnabled ?? false;
         if (!_saidUnopened) {
           _saidUnopened = true;
@@ -303,7 +333,7 @@ class RemoteAudioGuard implements SealedPlayback {
   /// the running pass, which runs again for them. False when a voice did not
   /// take its volume.
   Future<bool> refreshVolumes() {
-    if (_closed) return Future.value(true);
+    if (_over) return Future.value(true);
     attach();
     _wish++;
     return _pass ??= Future.microtask(_runPasses);
@@ -354,7 +384,7 @@ class RemoteAudioGuard implements SealedPlayback {
         _watchUnopened(heard);
         for (final r in heard) {
           // The wish may already be the next session's.
-          if (_closed) return ok;
+          if (_over) return ok;
           final id = r.receiverId;
           final last = _sent[id];
           final volume = volumeNow(r);
@@ -382,7 +412,7 @@ class RemoteAudioGuard implements SealedPlayback {
 
   /// A voice that did not take its level tries again, for as long as it takes.
   void _askAgain() {
-    if (_closed ||
+    if (_over ||
         pc.connectionState ==
             RTCPeerConnectionState.RTCPeerConnectionStateClosed) {
       return;
