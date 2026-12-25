@@ -38,7 +38,7 @@ pub(crate) const FRESH_MEMBER_MS: u64 = 10 * 60 * 1000;
 const MAX_MOVES_PER_SWEEP: usize = 8;
 
 /// How long an ask's record waits for its answer (a late answer of a replaced ask too).
-const NEXT_PAGE_TTL: Duration = Duration::from_secs(300);
+pub(crate) const NEXT_PAGE_TTL: Duration = Duration::from_secs(300);
 
 /// The floor of the asked-set's cap; `set_cap` sizes it from the channels we hold.
 const MIN_ASKED: usize = 256;
@@ -758,6 +758,16 @@ impl ChannelAsks {
             .any(|a| a.sid == server_id && a.cid == channel_id && a.device == device && now.saturating_duration_since(a.sent_at) < NEXT_PAGE_TTL)
     }
 
+    /// The newest ask aside of `device` for this channel, while it waits for its page.
+    pub(crate) fn aside_nonce(&self, server_id: &str, channel_id: &str, device: &str) -> Option<u64> {
+        self.asides.get(&(server_id.to_string(), channel_id.to_string(), device.to_string())).copied().filter(|n| self.is_asked(*n))
+    }
+
+    /// How long the ask `nonce` has waited for its page, while it does.
+    pub(crate) fn waited(&self, nonce: u64, now: Instant) -> Option<Duration> {
+        self.asked.get(&nonce).map(|a| now.saturating_duration_since(a.sent_at))
+    }
+
     /// `holders` in this channel's ask order: each person's first device in turn, then
     /// their next ones.
     pub(crate) fn holder_order(&self, server_id: &str, channel_id: &str, holders: &[Holder]) -> Vec<String> {
@@ -1288,6 +1298,18 @@ pub(crate) struct DeferredAsk {
     pub(crate) changes: bool,
     /// Paced through the frame budget, else carried.
     pub(crate) paced: bool,
+    /// Asks only for what one sender's dropped frames held.
+    pub(crate) lost: Option<LostRows>,
+}
+
+/// The rows a repair asks for: `author`'s after the newest we hold from before its oldest
+/// lost frame was sealed (its clock), or since its usual mark when that says nothing, and
+/// nobody else's. `gap` = older ones may be missing too, so the gap digest rides.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LostRows {
+    pub(crate) author: String,
+    pub(crate) sealed_ms: Option<i64>,
+    pub(crate) gap: bool,
 }
 
 /// Asks waiting for their build; past it no new catch-up is asked until it drains.

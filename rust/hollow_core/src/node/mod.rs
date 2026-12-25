@@ -36,6 +36,7 @@ pub(crate) mod fetch;
 pub(crate) mod fetch_keep;
 pub(crate) mod frame_auth;
 pub(crate) mod frame_budget;
+pub(crate) mod frame_hold;
 pub(crate) mod channel_asks;
 pub(crate) mod history_fill;
 pub(crate) mod history_peek;
@@ -172,6 +173,8 @@ pub(crate) mod dm_change_asks;
 pub(crate) mod dm_fill_progress;
 pub(crate) mod dm_history;
 pub(crate) mod dm_sync;
+pub(crate) mod drop_repair;
+pub(crate) mod early_changes;
 #[cfg(test)]
 mod e15_sec247_tests;
 #[cfg(test)]

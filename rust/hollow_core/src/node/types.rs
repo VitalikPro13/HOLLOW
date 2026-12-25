@@ -1983,6 +1983,8 @@ pub(crate) struct DebugSnapshotReply {
     pub ws_transfers: Vec<String>,
     /// Sender DEVICE id -> frames the inbound rate limit has dropped from it.
     pub rate_dropped: std::collections::HashMap<String, u64>,
+    /// (server, sender device) whose dropped frames are still owed.
+    pub drops_owed: Vec<(String, String)>,
     /// Group keys holding a staged commit for a retry.
     pub mls_held_commits: Vec<String>,
     /// Group keys holding a commit dropped at its bound, judged again for a repair.
@@ -5908,6 +5910,12 @@ pub(crate) struct PendingServerSync {
     pub started_at: Instant,
     /// Whether we've already dispatched probes for this server.
     pub dispatched: bool,
+    /// Rows are known to be missing: a channel this round could not ask for goes again.
+    owed: bool,
+    /// Times such channels went again.
+    again: u8,
+    /// Peers owed a round of their own once this dispatched one is over.
+    next: Vec<String>,
 }
 
 /// A server ready for its catch-up: (server, peers, channels with our newest timestamp).
@@ -5922,6 +5930,10 @@ pub(crate) struct SyncCoordinator {
 }
 
 impl SyncCoordinator {
+    const AGAIN_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
+    /// Five minutes of looks: by then the ask in the way ended or changed hands.
+    const MAX_AGAIN: u8 = 120;
+
     /// The relay session ended: every pending catch-up is dropped, dispatched or not, so
     /// the peers of the next session set off a new one (T0: a session back within the
     /// 30 s a dispatched entry lives asked no catch-up at all).
@@ -5949,6 +5961,9 @@ impl SyncCoordinator {
                 channels: channels_with_timestamps.clone(),
                 started_at: Instant::now(),
                 dispatched: false,
+                owed: false,
+                again: 0,
+                next: Vec::new(),
             }
         });
         let peer_string = peer_str.to_string();
@@ -5957,6 +5972,36 @@ impl SyncCoordinator {
         }
         if entry.channels.len() < channels_with_timestamps.len() {
             entry.channels = channels_with_timestamps;
+        }
+    }
+
+    /// [`Self::register_peer`] after frames were lost: never folded into a round already
+    /// out, whose answers may predate the loss, but owed one of its own after it.
+    pub(crate) fn register_owed(&mut self, server_id: &str, peer: &str, channels: Vec<(String, i64)>) {
+        if let Some(sync) = self.pending.get_mut(server_id).filter(|s| s.dispatched) {
+            if !sync.next.iter().any(|p| p == peer) {
+                sync.next.push(peer.to_string());
+            }
+            sync.channels = channels;
+            return;
+        }
+        self.register_peer(server_id, peer, channels);
+        if let Some(sync) = self.pending.get_mut(server_id) {
+            sync.owed = true;
+        }
+    }
+
+    /// `channels` of an owed round just collected could not be asked for (another ask of
+    /// them is out, or just was): they go again shortly.
+    pub(crate) fn put_back(&mut self, server_id: &str, channels: Vec<(String, i64)>) {
+        if channels.is_empty() {
+            return;
+        }
+        if let Some(sync) = self.pending.get_mut(server_id).filter(|s| s.owed && s.dispatched && s.again < Self::MAX_AGAIN) {
+            sync.again += 1;
+            sync.dispatched = false;
+            sync.channels = channels;
+            sync.started_at = Instant::now() + Self::AGAIN_AFTER;
         }
     }
 
@@ -5989,16 +6034,92 @@ impl SyncCoordinator {
         self.pending.values().any(|s| !s.dispatched)
     }
 
-    /// Clean up dispatched entries older than 30 seconds (sync should be done by then).
+    /// Clean up dispatched entries older than 30 seconds (sync should be done by then);
+    /// one with peers owed a round becomes that round.
     pub(crate) fn cleanup_stale(&mut self) {
-        let now = Instant::now();
+        self.cleanup_stale_at(Instant::now());
+    }
+
+    fn cleanup_stale_at(&mut self, now: Instant) {
         self.pending.retain(|_, sync| {
-            if sync.dispatched {
-                now.duration_since(sync.started_at) < std::time::Duration::from_secs(30)
-            } else {
-                true
+            if !sync.dispatched || now.saturating_duration_since(sync.started_at) < std::time::Duration::from_secs(30) {
+                return true;
             }
+            if sync.next.is_empty() {
+                return false;
+            }
+            sync.available_peers = std::mem::take(&mut sync.next);
+            (sync.started_at, sync.dispatched, sync.owed, sync.again) = (now, false, true, 0);
+            true
         });
+    }
+}
+
+#[cfg(test)]
+mod sync_coordinator_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn chans(names: &[&str]) -> Vec<(String, i64)> {
+        names.iter().map(|c| (c.to_string(), 1)).collect()
+    }
+
+    fn collected(c: &mut SyncCoordinator) -> Vec<ReadySync> {
+        c.collection_window = Duration::ZERO;
+        c.collect_ready()
+    }
+
+    #[test]
+    fn a_loss_during_a_round_is_owed_the_next_one() {
+        let mut c = SyncCoordinator::new();
+        c.register_peer("s", "a", chans(&["x"]));
+        assert_eq!(collected(&mut c).len(), 1);
+        c.register_owed("s", "b", chans(&["x", "y"]));
+        c.register_owed("s", "b", chans(&["x", "y"]));
+        assert!(collected(&mut c).is_empty(), "a second round beside the first");
+        let t = Instant::now();
+        c.cleanup_stale_at(t + Duration::from_secs(29));
+        assert!(collected(&mut c).is_empty(), "rounds closer than 30 s");
+        c.cleanup_stale_at(t + Duration::from_secs(31));
+        c.pending.get_mut("s").unwrap().started_at = t;
+        assert_eq!(collected(&mut c), vec![("s".to_string(), vec!["b".to_string()], chans(&["x", "y"]))], "the loss was forgotten with the round");
+        c.cleanup_stale_at(t + Duration::from_secs(62));
+        assert!(c.pending.is_empty(), "a round owed to nobody");
+    }
+
+    #[test]
+    fn a_peer_coming_online_during_a_round_is_owed_none() {
+        let mut c = SyncCoordinator::new();
+        c.register_peer("s", "a", chans(&["x"]));
+        collected(&mut c);
+        c.register_peer("s", "b", chans(&["x"]));
+        c.cleanup_stale_at(Instant::now() + Duration::from_secs(31));
+        assert!(c.pending.is_empty());
+    }
+
+    #[test]
+    fn an_owed_round_asks_again_for_what_it_could_not() {
+        let mut c = SyncCoordinator::new();
+        c.register_owed("s", "a", chans(&["x", "y"]));
+        assert_eq!(collected(&mut c).len(), 1);
+        c.put_back("s", chans(&["y"]));
+        assert!(collected(&mut c).len() <= 1);
+        for _ in 0..500 {
+            c.pending.get_mut("s").unwrap().started_at = Instant::now();
+            let ready = collected(&mut c);
+            if ready.is_empty() {
+                break;
+            }
+            assert_eq!(ready[0].2, chans(&["y"]), "only the channel put back");
+            c.put_back("s", chans(&["y"]));
+        }
+        assert!(c.pending["s"].dispatched, "a channel nobody may ask for goes round for ever");
+        // A round nothing is owed to never repeats.
+        let mut c = SyncCoordinator::new();
+        c.register_peer("s", "a", chans(&["x"]));
+        collected(&mut c);
+        c.put_back("s", chans(&["x"]));
+        assert!(collected(&mut c).is_empty());
     }
 }
 

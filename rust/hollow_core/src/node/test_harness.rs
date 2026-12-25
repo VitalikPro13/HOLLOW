@@ -18,6 +18,9 @@ use super::crdt_store::CrdtStore;
 use super::types::{CallPresence, NetworkEvent, NodeCommand, ReadMarker};
 use super::ws_client::{WsCommand, WsEvent};
 
+#[path = "bulk_drop_tests.rs"]
+mod bulk_drop_tests;
+
 /// Process-wide guard: the resolver and the other global statics the nodes touch
 /// are process-global, so harness tests run serially from a clean resolver. The
 /// guard IS `resolver::test_lock()`, shared with the unit tests, so neither can
@@ -302,6 +305,7 @@ fn cmd_kind(cmd: &WsCommand) -> &'static str {
         WsCommand::AfterSave { .. } => "after_save",
         WsCommand::AfterMlsSave { .. } => "after_mls_save",
         WsCommand::MlsSaveAgain { .. } => "mls_save_again",
+        WsCommand::AnswerWritten(_) => "answer_written",
         WsCommand::Subscribe { .. } => "subscribe",
         WsCommand::SendToRoomTopic { .. } => "send_topic",
         WsCommand::CheckPeers { .. } => "check_peers",
@@ -1265,6 +1269,7 @@ impl MockRelay {
     #[allow(dead_code)]
     pub(crate) fn inject_raw(&self, room: &str, from: &str, target: &str, data: Vec<u8>) {
         self.inner.lock().unwrap().deliver_any(target, WsEvent::Message {
+            topic: None,
             room: room.to_string(),
             from: from.to_string(),
             data,
@@ -1558,6 +1563,7 @@ impl MockRelay {
         let mut inner = self.inner.lock().unwrap();
         let data = inner.sealed_as(from, room, super::frame_auth::ROUTE_ROOM, data);
         inner.write(target, WsEvent::Message {
+            topic: None,
             room: room.to_string(),
             from: from.to_string(),
             data,
@@ -1876,6 +1882,7 @@ impl RelayInner {
                 let n = data.len() as u64;
                 let reach = inner.hidden_reach(&room_code, from, &data, None);
                 let delivered = inner.broadcast_data_except(&room_code, from, reach.as_ref(), WsEvent::Message {
+                    topic: None,
                     room: room_code.clone(),
                     from: from.to_string(),
                     data,
@@ -1974,6 +1981,7 @@ impl RelayInner {
                 if let Some(m) = inner.meter.as_mut() { m.send_topic_cmds += 1; }
                 let n = data.len() as u64;
                 let delivered = inner.fan_out(&room_code, from, reach.as_ref(), WsEvent::Message {
+                    topic: Some(topic.clone()),
                     room: room_code.clone(),
                     from: from.to_string(),
                     data,
@@ -2036,6 +2044,7 @@ impl RelayInner {
                     .unwrap_or_default();
                 for (sender, data) in frames {
                     inner.write(from, WsEvent::Message {
+                        topic: Some(channel_id.clone()),
                         room: room_code.clone(),
                         from: sender,
                         data,
@@ -2880,7 +2889,7 @@ impl RelayInner {
             let ev = if direct {
                 WsEvent::DirectMessage { room, from, data }
             } else {
-                WsEvent::Message { room, from, data }
+                WsEvent::Message { room, from, topic: None, data }
             };
             self.write(peer, ev);
         }
@@ -2897,7 +2906,7 @@ impl RelayInner {
             let ev = if m.direct {
                 WsEvent::DirectMessage { room: m.room, from: m.from, data: m.data }
             } else {
-                WsEvent::Message { room: m.room, from: m.from, data: m.data }
+                WsEvent::Message { room: m.room, from: m.from, topic: None, data: m.data }
             };
             self.write(peer, ev);
         }
@@ -3372,7 +3381,8 @@ impl RelayInner {
             self.deliver_any(from, left);
             return;
         }
-        if matches!(cmd, WsCommand::RetryDenied { .. }) {
+        // Neither writes a frame.
+        if matches!(cmd, WsCommand::RetryDenied { .. } | WsCommand::AnswerWritten(_)) {
             return;
         }
         // ws_client keeps it for its pacer; it never reaches the relay.
@@ -42398,6 +42408,8 @@ async fn a_resumed_ring_past_the_bucket_is_asked_for_again() {
     let _g = test_guard();
     let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
     unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    // Nothing waits, so what the bucket cannot take is dropped as past a full hold.
+    let _hold = super::frame_hold::hold_at_most(0);
     let relay = MockRelay::new();
     let (mut o, mut j, server_id) = session_server_pair(&relay, 249, 251).await;
     let general = general_channel_of(&server_id);
@@ -55379,6 +55391,8 @@ async fn g13w3_a_joiner_past_a_full_ring_still_gets_its_welcome() {
     let _g = test_guard();
     let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
     unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    // Nothing waits, so what the bucket cannot take is dropped as past a full hold.
+    let _hold = super::frame_hold::hold_at_most(0);
     let relay = MockRelay::new();
     let mut o = spawn_node_with_friends(&relay, 120, 121, &[]).await;
     sleep_ms(1200).await; // spawn stagger
@@ -55458,6 +55472,8 @@ async fn g13w3_a_repair_asks_an_unplaced_member_device_for_its_profile() {
     let _g = test_guard();
     let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
     unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    // Nothing waits, so what the bucket cannot take is dropped as past a full hold.
+    let _hold = super::frame_hold::hold_at_most(0);
     let relay = MockRelay::new();
     let mut o = spawn_node_with_friends(&relay, 124, 125, &[]).await;
     sleep_ms(1200).await; // spawn stagger
@@ -86689,7 +86705,7 @@ impl MockRelay {
         let mut inner = self.inner.lock().unwrap();
         if let Some(held) = inner.held_broadcasts.get_mut(&(from.to_string(), target.to_string())) {
             held.retain(|event| match event {
-                WsEvent::Message { room, from, data } => {
+                WsEvent::Message { room, from, data, .. } => {
                     TapFrame { from: from.clone(), room: room.clone(), to: None, topic: None, body: super::frame_auth::unchecked_body(data).to_vec() }
                         .label() != kind
                 }

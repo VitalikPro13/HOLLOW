@@ -150,6 +150,9 @@ pub enum WsCommand {
     /// `after`, which an `AfterMlsSave` frame waited on and which did not land; any
     /// later save covers the frame. Never reaches the relay.
     MlsSaveAgain { after: u64 },
+    /// Queued right behind an answer of ours and writes nothing: dropping it tells the node
+    /// the answer is off the queue (`frame_budget`).
+    AnswerWritten(Arc<super::frame_budget::AnswerShare>),
     /// Subscribe to specific channel topics in a room (reduces fan-out).
     Subscribe { room_code: String, topics: Vec<String> },
     /// Broadcast to peers subscribed to a specific topic in a room.
@@ -296,8 +299,9 @@ pub enum WsEvent {
     /// The answer to a [`WsCommand::Flush`]: every frame the relay wrote before it came
     /// ahead of this event.
     Flushed,
-    /// Encrypted message from another peer, routed through a room.
-    Message { room: String, from: String, data: Vec<u8> },
+    /// Encrypted message from another peer, routed through a room; `topic` = the topic of
+    /// a topic frame, as the relay names it.
+    Message { room: String, from: String, topic: Option<String>, data: Vec<u8> },
     /// Direct message from a specific peer (shard transfers, etc.)
     DirectMessage { room: String, from: String, data: Vec<u8> },
     /// Binary data from a specific peer (file/shard streaming chunks).
@@ -2815,6 +2819,7 @@ fn command_frame(cmd: &WsCommand) -> Option<Frame> {
         | WsCommand::AfterSave { .. }
         | WsCommand::AfterMlsSave { .. }
         | WsCommand::MlsSaveAgain { .. }
+        | WsCommand::AnswerWritten(_)
         | WsCommand::RetryDenied { .. }
         | WsCommand::RefuseRoom { .. } => None,
     }
@@ -3397,7 +3402,7 @@ fn dispatch_binary(event_tx: &mpsc::UnboundedSender<WsEvent>, data: &[u8]) {
     }
     let event = match data[0] {
         0x02 => parse_binary_relay_frame(&data[1..]).map(|(room, from, data)| WsEvent::BinaryDirect { room, from, data }),
-        0x05 => parse_binary_relay_frame(&data[1..]).map(|(room, from, data)| WsEvent::Message { room, from, data }),
+        0x05 => parse_binary_relay_frame(&data[1..]).map(|(room, from, data)| WsEvent::Message { room, from, topic: None, data }),
         0x06 => parse_binary_relay_frame(&data[1..]).map(|(room, from, data)| WsEvent::DirectMessage { room, from, data }),
         // Topic broadcast: [0x08][room\0][topic\0][sender\0][payload]
         0x08 => {
@@ -3406,10 +3411,11 @@ fn dispatch_binary(event_tx: &mpsc::UnboundedSender<WsEvent>, data: &[u8]) {
                 let room = String::from_utf8_lossy(&rest[..room_end]).to_string();
                 let after_room = &rest[room_end + 1..];
                 let topic_end = after_room.iter().position(|&b| b == 0)?;
+                let topic = String::from_utf8_lossy(&after_room[..topic_end]).to_string();
                 let after_topic = &after_room[topic_end + 1..];
                 let sender_end = after_topic.iter().position(|&b| b == 0)?;
                 let from = String::from_utf8_lossy(&after_topic[..sender_end]).to_string();
-                Some(WsEvent::Message { room, from, data: after_topic[sender_end + 1..].to_vec() })
+                Some(WsEvent::Message { room, from, topic: Some(topic), data: after_topic[sender_end + 1..].to_vec() })
             })
         }
         _ => None,
@@ -3809,6 +3815,19 @@ pub(crate) mod fuzz_hooks {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_topic_frame_names_its_topic_and_a_room_frame_none() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        dispatch_binary(&tx, b"\x08room\0chan\0peer\0body");
+        dispatch_binary(&tx, b"\x05room\0peer\0body");
+        let mut next = || match rx.try_recv() {
+            Ok(WsEvent::Message { room, from, topic, data }) => (room, from, topic, data),
+            _ => panic!("no message"),
+        };
+        assert_eq!(next(), ("room".into(), "peer".into(), Some("chan".into()), b"body".to_vec()));
+        assert_eq!(next(), ("room".into(), "peer".into(), None, b"body".to_vec()));
+    }
 
     fn feed(tx: &mpsc::UnboundedSender<WsEvent>, rooms: &mut Rooms, background: bool, frame: &str) {
         let mut joins = HashMap::new();

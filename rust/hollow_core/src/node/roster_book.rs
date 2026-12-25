@@ -2602,7 +2602,7 @@ mod tests {
         };
         for (from, to, gate) in [
             ("if let Ok(msg) = parsed {", "if msg.live_only()", "roster_book::heard_from(&from, &msg)"),
-            ("let rate_ok", "if !rate_ok", "resolver::is_bare_master(&from)"),
+            ("let free = replay.is_some()", "if !free {", "resolver::is_bare_master(&frame.from)"),
             ("WsEvent::BinaryDirect { room, from, data } => {", "ws_stream_receive(", "resolver::is_bare_master(&from)"),
             ("WsEvent::PeerJoined { room, peer_id } => {", "ws_room_peers.entry(", "bare_presence.admits(&peer_id)"),
             ("WsEvent::RoomMembers { room, peers } => {", "ws_room_peers.insert(", "bare_presence.admits(p)"),

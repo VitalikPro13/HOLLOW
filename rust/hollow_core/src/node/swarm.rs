@@ -4054,6 +4054,7 @@ async fn run_event_loop(
                         snap.synced_peers = synced_peers.iter().cloned().collect();
                         snap.ws_transfers = pending_ws_transfers.keys().cloned().collect();
                         snap.rate_dropped = frame_budget.limiter.dropped_totals();
+                        snap.drops_owed = frame_budget.repairs.owed();
                         (snap.resync_marks, snap.resync_asks) = crdt_resync.debug();
                         snap.digest_busy = crdt_resync.op_sync.busy();
                         snap.denied_rooms = denials.rooms();
@@ -4068,7 +4069,7 @@ async fn run_event_loop(
                 }
             }
             // -- WebSocket relay events --
-            Some((ws_event, mut replay)) = kept_frames.next(&mut ws_event_rx) => {
+            Some((ws_event, mut replay)) = kept_frames.next(&mut frame_budget.limiter, &mut ws_event_rx) => {
                 use super::ws_client::WsEvent;
                 arm_started = Some(("ws", ws_event.kind(), std::time::Instant::now()));
                 match ws_event {
@@ -5988,17 +5989,18 @@ async fn run_event_loop(
                         link_handler::on_resolved(&mut link, &ws_cmd_tx, &code, &peer_id);
                     }
                     ws_frame @ (WsEvent::Message { .. } | WsEvent::DirectMessage { .. }) => {
-                        let direct = matches!(ws_frame, WsEvent::DirectMessage { .. });
-                        let (WsEvent::Message { room, from, data } | WsEvent::DirectMessage { room, from, data }) = ws_frame else {
-                            continue;
+                        let mut frame = match ws_frame {
+                            WsEvent::Message { room, from, topic, data } => super::frame_hold::PeerFrame { room, from, topic, data, direct: false },
+                            WsEvent::DirectMessage { room, from, data } => super::frame_hold::PeerFrame { room, from, topic: None, data, direct: true },
+                            _ => continue,
                         };
                         // A copy our push fetch saved is taken here, not under the Olm arm,
                         // where restoring its pickle overran a debug worker's stack.
                         olm.take_newer_if_answered();
                         // The relay never hands a device its own frames; one that does is
                         // echoing a genuine seal back to us.
-                        if from == device_peer_id {
-                            hollow_log!("[HOLLOW-SECURITY] Dropped a frame stamped with our own device in {room}");
+                        if frame.from == device_peer_id {
+                            hollow_log!("[HOLLOW-SECURITY] Dropped a frame stamped with our own device in {}", frame.room);
                             continue;
                         }
                         // Before the seal check, so a frame past the bucket costs a lookup
@@ -6006,26 +6008,16 @@ async fn run_event_loop(
                         // sibling's first sync is a legitimate burst far past the bucket,
                         // and every frame lost there is state the new device never gets.
                         // Our bare master id is no device (G1), so it pays like anyone.
-                        // A kept frame passed the relay once already, and its own caps bound it.
-                        let rate_ok = replay.is_some()
-                            || (!super::resolver::is_bare_master(&from)
-                            && super::resolver::same_identity(&from, &local_peer_str))
-                            || match frame_budget.limiter.admit(
-                                &from,
-                                if direct { super::frame_budget::Route::Direct } else { super::frame_budget::Route::Broadcast },
-                                std::time::Instant::now(),
-                            ) {
-                                super::frame_budget::Admission::Admitted => true,
-                                super::frame_budget::Admission::Dropped { first } => {
-                                    if first {
-                                        hollow_log!("[HOLLOW-SECURITY] Rate limited WS peer {from}: dropping its frames past the bucket");
-                                    }
-                                    false
-                                }
-                            };
-                        if !rate_ok {
-                            continue;
+                        // A kept frame passed the relay once already, and its own caps bound it;
+                        // one that waited its turn paid as it left.
+                        let free = replay.is_some()
+                            || frame_budget.limiter.waited()
+                            || (!super::resolver::is_bare_master(&frame.from) && super::resolver::same_identity(&frame.from, &local_peer_str));
+                        if !free {
+                            let Some(taken) = frame_budget.limiter.take(frame, std::time::Instant::now()) else { continue };
+                            frame = taken;
                         }
+                        let super::frame_hold::PeerFrame { room, from, data, direct, .. } = frame;
                         let now_ms = super::frame_auth::now_ms();
                         let delivery = if direct {
                             super::frame_auth::Delivery::Direct { device: &device_peer_id, master: &local_peer_str }
@@ -7244,7 +7236,8 @@ async fn run_event_loop(
                     // No store, no ask: one built without it would name what a clear threw away.
                     let sync_store = crate::storage::MessageStore::lease(&db_path, &db_passphrase).ok();
                     let state = server_states.get(server_id);
-                    for (channel_id, _) in channels {
+                    let (mut asked, mut in_the_way) = (false, Vec::new());
+                    for (channel_id, newest) in channels {
                         let (Some(state), Some(store)) = (state, sync_store.as_ref()) else { continue };
                         // A channel taken from the top gets its tail instead (history_fill).
                         if !sync_handler::catch_up_wanted(store, &channel_asks, server_id, channel_id) {
@@ -7252,15 +7245,23 @@ async fn run_event_loop(
                         }
                         let holders = super::channel_asks::holders_among(state, peers.iter(), channel_id);
                         let Some(holder) = channel_asks.start_catch_up(server_id, channel_id, &holders, std::time::Instant::now()) else {
+                            if !holders.is_empty() {
+                                in_the_way.push((channel_id.clone(), *newest));
+                            }
                             continue;
                         };
                         // Over Olm rather than an MLS ChannelProbe: an MLS probe silently fails
                         // at a stale epoch after reconnection. One ask per channel, paced, as a
                         // server of many channels would overrun the peer's bucket.
-                        sync_handler::send_catch_up(
+                        asked |= sync_handler::send_catch_up(
                             &mut channel_asks, store, &ws_cmd_tx, &mut sync_handler::Via::Paced(&mut frame_budget, &device_peer_id),
                             server_id, channel_id, &holder, super::channel_asks::Slot::Catch,
                         );
+                    }
+                    let waits = !asked && !in_the_way.is_empty();
+                    sync_coordinator.put_back(server_id, in_the_way);
+                    if waits {
+                        continue;
                     }
 
                     let _ = event_tx.send(NetworkEvent::MessageSyncStarted {
@@ -7367,14 +7368,31 @@ async fn run_event_loop(
                 // been one of the dropped frames.
                 let now = std::time::Instant::now();
                 for (peer, lost) in frame_budget.limiter.due_repairs(now) {
+                    let wait = super::drop_repair::longest_wait(&server_states, &ws_room_peers, &peer);
+                    super::drop_repair::owe_all(&mut frame_budget.repairs, &peer, &lost, &server_states, &ws_room_peers, &local_peer_str, now);
+                    frame_budget.repairs.owe_servers(&peer, wait, now);
+                    hollow_log!("[HOLLOW-SECURITY] Rate limited WS peer {peer}: {} frame(s) dropped, asked again within {} s", lost.frames, wait.as_secs());
+                }
+                for peer in frame_budget.repairs.take_servers_due(now) {
                     let (servers, dm) = Box::pin(sync_handler::repair_after_drops(
-                        &peer, &ws_cmd_tx, &server_states, &ws_room_peers, &join_hold, &mut crdt_resync, &mut sync_coordinator,
+                        &peer, &ws_cmd_tx, &server_states, &ws_room_peers, &join_hold, &mut crdt_resync,
                         &mut frame_budget, mls.as_ref(), &local_peer_str, &db_path, &db_passphrase,
                     ))
                     .await;
-                    hollow_log!("[HOLLOW-SECURITY] Rate limited WS peer {peer}: {lost} frame(s) dropped, asked again ({servers} server(s), DM history: {dm})");
+                    hollow_log!("[HOLLOW-SYNC] Asked {peer} again after its dropped frames ({servers} server(s), DM history: {dm})");
                     frame_budget.send_now(&peer, Vec::new(), now);
                 }
+                if !frame_budget.early.is_empty() {
+                    let hands = super::early_changes::Hands {
+                        keypair: &bundle_keypair, server_states: &server_states, shown: &mut channel_asks.peeks.shown,
+                        local_master: &master_peer_str, db_path: &db_path, db_passphrase: &db_passphrase,
+                    };
+                    super::early_changes::release(&mut frame_budget, &event_tx, hands).await;
+                }
+                super::drop_repair::ask_owed(
+                    &mut frame_budget, &mut channel_asks, &server_states, &ws_room_peers, &ws_cmd_tx,
+                    &local_peer_str, &device_peer_id, &db_path, &db_passphrase, now,
+                );
                 super::frame_budget::pump(
                     &mut frame_budget, &mut olm, &crypto_store, &event_tx, &ws_cmd_tx, &ws_room_peers, &mut pending_messages,
                 )
@@ -11626,6 +11644,15 @@ async fn handle_incoming_request_inner(
                 hollow_log!("[HOLLOW-SECURITY] Dropped a live signal from {peer_str} that arrived too late");
                 return;
             }
+            if let Ok(env) = &envelope
+                && super::early_changes::keep(
+                    frame_budget, env, plaintext.len(),
+                    super::early_changes::Sender { device: peer_str, master: &super::resolver::resolve(peer_str) }, frame_ts_ms,
+                    server_states, &channel_asks.peeks.shown, master_peer_str, db_path, db_passphrase,
+                )
+            {
+                return;
+            }
             match envelope {
                 Ok(MessageEnvelope::ChannelMessage { inner }) => {
                     let ChannelMessagePayload { sid, cid, text, ts, sig, pk, mid, reply_to, file_id, link_preview, order_us, album, dev, blob_pin, msg_ext } = *inner;
@@ -11652,6 +11679,8 @@ async fn handle_incoming_request_inner(
                     ) else {
                         return;
                     };
+                    let follow = landed.next.as_ref().and_then(|_| channel_asks.aside_nonce(&sid, &cid, peer_str));
+                    frame_budget.repairs.heard(&sid, &cid, peer_str, ask, follow);
                     drop(store);
                     vault_ops::hear_handed_manifests_off_loop(
                         server_states.get(&sid), &sid, &cid, local_peer_str, peer_str, landed.handed, db_path, db_passphrase,
@@ -14085,6 +14114,18 @@ async fn handle_incoming_request_inner(
                             return;
                         }
 
+                        // Its Olm copy came straight to us: a join taken after its leave would
+                        // list somebody who is gone. A meeting's signals have no such copy, and
+                        // all of them wait in the order they were sent.
+                        if frame_budget.limiter.waited()
+                            && envelope.live_only()
+                            && !matches!(envelope, MessageEnvelope::ChannelHint { .. })
+                            && !super::conference::is_conference_sid(&server_id)
+                        {
+                            hollow_log!("[HOLLOW-SECURITY] Dropped a live signal in {group_key} from leaf {sender_peer_id} that waited behind a burst");
+                            return;
+                        }
+
                         // Target filtering: if this envelope has a target and it's not us, discard.
                         // The ratchet already advanced by decrypting — that's the point.
                         let local_peer = local_peer_str.to_string();
@@ -14114,6 +14155,14 @@ async fn handle_incoming_request_inner(
                         }
                         let sender_master = sender.master.clone();
 
+                        if super::early_changes::keep(
+                            frame_budget, &envelope, plaintext.len(),
+                            super::early_changes::Sender { device: &sender_peer_id, master: &sender_master }, frame_ts_ms,
+                            server_states, &channel_asks.peeks.shown, master_peer_str, db_path, db_passphrase,
+                        ) {
+                            return;
+                        }
+
                         match envelope {
                             MessageEnvelope::ChannelMessage { inner } => {
                                 let ChannelMessagePayload { sid, cid, text, ts, sig, pk, mid, reply_to, file_id, link_preview, order_us, album, dev, blob_pin, msg_ext } = *inner;
@@ -14122,12 +14171,21 @@ async fn handle_incoming_request_inner(
                                     return;
                                 };
                                 let read = mid.clone();
+                                let early = read.as_deref().map(|mid| frame_budget.early.take_of(&sid, mid, &sender_master)).unwrap_or_default();
+                                let own = (!early.is_empty()).then(|| mpsc::channel(4));
                                 message_ops::handle_envelope_channel_message(
-                                    event_tx, bundle_keypair, Some(state), slow_mode_clock, &local_peer,
+                                    own.as_ref().map_or(event_tx, |(tx, _)| tx), bundle_keypair, Some(state), slow_mode_clock, &local_peer,
                                     sender_master.clone(), sid, cid, text, ts,
                                     sig, pk, mid, reply_to, file_id, link_preview, order_us, album, dev, (blob_pin, msg_ext),
                                     db_path, db_passphrase,
                                 ).await;
+                                if let Some((_, post)) = own {
+                                    let hands = super::early_changes::Hands {
+                                        keypair: bundle_keypair, server_states, shown: &mut channel_asks.peeks.shown,
+                                        local_master: master_peer_str, db_path, db_passphrase,
+                                    };
+                                    super::early_changes::land(early, post, event_tx, hands).await;
+                                }
                                 // Only a phone is woken for the relay's copy of it later.
                                 if cfg!(test) || super::call_book::own_device_kind() == "phone" {
                                     super::fetch::note_post_read(db_path, db_passphrase, read.as_deref(), &ciphertext);

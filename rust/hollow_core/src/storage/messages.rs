@@ -6683,6 +6683,24 @@ impl MessageStore {
             .collect())
     }
 
+    /// The newest row of each sender [`Self::get_per_sender_timestamps`] names.
+    pub(crate) fn newest_per_sender(&self, server_id: &str, channel_id: &str) -> Result<HashMap<String, i64>, String> {
+        self.channel_ask_spans(server_id, channel_id)
+    }
+
+    /// When the newest row of `sender` dated at or before `at` is from, if we hold one.
+    pub(crate) fn newest_channel_row_by(&self, server_id: &str, channel_id: &str, sender: &str, at: i64) -> Option<i64> {
+        self.conn
+            .query_row(
+                "SELECT MAX(timestamp) FROM channel_messages
+                 WHERE server_id = ?1 AND channel_id = ?2 AND sender_id = ?3 AND timestamp <= ?4",
+                params![server_id, channel_id, sender, at],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .ok()
+            .flatten()
+    }
+
     /// Every sender of one channel with its oldest and newest row. Two index seeks per
     /// sender on `idx_channel_msgs_sender_ts`, never a pass over the channel's rows:
     /// sync asks this once per page.

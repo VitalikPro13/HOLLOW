@@ -1,20 +1,28 @@
 //! Per-peer frame budgets. Every node takes a sender device's frames through a bucket
-//! per [`Route`]; what a bucket drops is asked for again from that sender once its
-//! buckets have refilled. Our own catch-up bulk to one device goes paced against the same
-//! numbers, so a well-behaved sender stays inside the receiver's bucket.
+//! per [`Route`]. A broadcast past it waits (`frame_hold`) and leaves at the same rate; what
+//! is dropped all the same is asked for again from that sender once its buckets have
+//! refilled. Our own catch-up bulk to one device goes paced against the same numbers, so a
+//! well-behaved sender stays inside the receiver's bucket.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use super::drop_repair::{Lost, person};
+use super::frame_hold::{FrameHold, PeerFrame};
 use super::types::{HavenMessage, MessageEnvelope};
+use super::ws_client::WsEvent;
 
 /// Frames one sender device may put in at once, and per second after: the same on
 /// both ends.
 const BURST: u32 = 100;
 const REFILL_PER_SEC: u32 = 20;
+/// Between two tokens, a little long so the refill is never rounded down to none.
+const TOKEN_EVERY: Duration = Duration::from_millis(1_000 / REFILL_PER_SEC as u64 + 1);
 /// A sender is repaired at most this often, however long it floods.
 const REPAIR_COOLDOWN: Duration = Duration::from_secs(30);
-/// Senders waiting for a repair; past it the oldest wait is forgotten.
+/// Senders waiting for a repair; past it one of the identity with the most is forgotten.
 const MAX_PENDING_REPAIRS: usize = 1024;
 /// A device back from away gets our DM copies only once its bucket has refilled
 /// (BURST / REFILL_PER_SEC = 5 s) from the relay replaying those same copies.
@@ -23,6 +31,13 @@ const HOLD: Duration = Duration::from_secs(6);
 /// leaves room for its live traffic and the answers to its asks.
 const PACE_BURST: f64 = (BURST / 5) as f64;
 const PACE_PER_SEC: f64 = (REFILL_PER_SEC / 2) as f64;
+/// Bytes of answers waiting for their turn, over every device: a room that asks at once
+/// never has us keep a page for each of its members.
+const MAX_ANSWER_BYTES: usize = if cfg!(any(target_os = "android", target_os = "ios")) { 16 << 20 } else { 64 << 20 };
+/// Bytes of answers handed to the relay client and not written yet: our posts, DMs and
+/// call signals queue behind them, so on a slow line this is what a crowd of askers can
+/// delay them by.
+const MAX_ANSWERS_UNWRITTEN: usize = 1 << 20;
 
 /// Which of a sender's two buckets a frame takes from. A room or topic broadcast (a
 /// ring replay of a busy channel among them) never empties the bucket that frames
@@ -85,7 +100,9 @@ impl Bucket {
         let refill = self.whole_refill(sender, now);
         if refill > 0 {
             self.tokens = self.tokens.saturating_add(refill).min(BURST);
-            self.last = now;
+            // The part of a token gained so far is kept, or a queue looked at often would
+            // leave slower than the rate.
+            self.last = if self.tokens == BURST { now } else { self.last + Duration::from_millis(1_000 / u64::from(REFILL_PER_SEC)) * refill };
         }
     }
 }
@@ -95,43 +112,150 @@ impl Bucket {
 #[derive(Default)]
 pub(crate) struct Limiter {
     buckets: HashMap<(String, Route), Bucket>,
-    /// Sender -> (first drop, frames dropped) since its last repair.
-    dropped: HashMap<String, (Instant, u32)>,
+    /// Sender -> what it lost since its last repair.
+    dropped: HashMap<String, Lost>,
+    chance: std::hash::RandomState,
     repaired_at: HashMap<String, Instant>,
+    hold: FrameHold,
+    /// The event handed out last had waited in `hold`.
+    waited: bool,
     #[cfg(test)]
     dropped_total: HashMap<String, u64>,
 }
 
 impl Limiter {
-    /// Take one frame from `from` on `route`, or drop it and remember that it was dropped.
-    pub(crate) fn admit(&mut self, from: &str, route: Route, now: Instant) -> Admission {
+    /// The bucket of `from` on `route`, refilled to `now`.
+    fn bucket(&mut self, from: &str, route: Route, now: Instant) -> &mut Bucket {
         let bucket = self.buckets.entry((from.to_string(), route)).or_insert(Bucket { tokens: BURST, last: now });
         bucket.refill(from, now);
+        bucket
+    }
+
+    /// Take one frame from `from` on `route`, or drop it and remember that it was dropped.
+    pub(crate) fn admit(&mut self, from: &str, route: Route, now: Instant) -> Admission {
+        let bucket = self.bucket(from, route, now);
         if bucket.tokens > 0 {
             bucket.tokens -= 1;
             return Admission::Admitted;
         }
+        Admission::Dropped { first: self.lose(from) }
+    }
+
+    /// Remember a dropped frame of `from`; whether it is the first since its last repair.
+    fn lose(&mut self, from: &str) -> bool {
         #[cfg(test)]
         {
             *self.dropped_total.entry(from.to_string()).or_default() += 1;
         }
-        if let Some((_, n)) = self.dropped.get_mut(from) {
-            *n = n.saturating_add(1);
-            return Admission::Dropped { first: false };
+        if let Some(lost) = self.dropped.get_mut(from) {
+            lost.frames = lost.frames.saturating_add(1);
+            return false;
         }
-        if self.dropped.len() >= MAX_PENDING_REPAIRS
-            && let Some(oldest) = self.dropped.iter().min_by_key(|(_, (at, _))| *at).map(|(p, _)| p.clone())
+        self.dropped.insert(from.to_string(), Lost { person: person(from), frames: 1, ..Lost::default() });
+        if self.dropped.len() > MAX_PENDING_REPAIRS
+            && let Some(gone) = super::drop_repair::heaviest(self.dropped.iter().map(|(p, l)| (p, l.person.as_str())), &self.chance).cloned()
         {
-            self.dropped.remove(&oldest);
+            self.dropped.remove(&gone);
         }
-        self.dropped.insert(from.to_string(), (now, 1));
-        Admission::Dropped { first: true }
+        true
     }
 
-    /// Senders to ask again now, with how many frames each lost: one entry per sender
-    /// however much it sent, only once both its buckets are full again (it stopped
-    /// flooding), and never within [`REPAIR_COOLDOWN`] of its last repair.
-    pub(crate) fn due_repairs(&mut self, now: Instant) -> Vec<(String, u32)> {
+    /// `frame` when it may be handled now. A broadcast past the bucket, or behind one that
+    /// waits, waits for [`Self::next_event`]; a direct one never does, so a burst delays no
+    /// call, key exchange or answer.
+    pub(crate) fn take(&mut self, frame: PeerFrame, now: Instant) -> Option<PeerFrame> {
+        if frame.direct {
+            return match self.admit(&frame.from, Route::Direct, now) {
+                Admission::Admitted => Some(frame),
+                Admission::Dropped { first } => {
+                    self.note_lost(&frame, first);
+                    None
+                }
+            };
+        }
+        if !self.hold.has(&frame.from) {
+            let bucket = self.bucket(&frame.from, Route::Broadcast, now);
+            if bucket.tokens > 0 {
+                bucket.tokens -= 1;
+                return Some(frame);
+            }
+        }
+        let whose = person(&frame.from);
+        for lost in self.hold.push(frame, &whose) {
+            let first = self.lose(&lost.from);
+            self.note_lost(&lost, first);
+        }
+        None
+    }
+
+    /// What `frame`, just dropped, may have carried: its room, its topic, when it says it
+    /// was sealed.
+    fn note_lost(&mut self, frame: &PeerFrame, first: bool) {
+        if let Some(lost) = self.dropped.get_mut(&frame.from) {
+            lost.note(&frame.room, frame.topic.as_deref(), frame.direct, super::frame_auth::claimed_ts(&frame.data));
+        }
+        if first {
+            hollow_log!("[HOLLOW-SECURITY] Rate limited WS peer {}: dropping its frames past the bucket", frame.from);
+        }
+    }
+
+    /// The waiting frame whose turn it is, or when to look again (`None` = nothing waits).
+    fn next_waiting(&mut self, now: Instant) -> Result<PeerFrame, Option<Instant>> {
+        let Some(device) = self.hold.front().map(str::to_string) else { return Err(None) };
+        let bucket = self.bucket(&device, Route::Broadcast, now);
+        if bucket.tokens == 0 {
+            let at = bucket.last + TOKEN_EVERY;
+            return Err(Some(if at > now { at } else { now + TOKEN_EVERY }));
+        }
+        bucket.tokens -= 1;
+        self.hold.pop(&device).ok_or(None)
+    }
+
+    /// The relay's next event, or a frame that waited and whose turn it is. Never two of
+    /// those in a row while the relay has brought something, whoever flooded.
+    /// Safe to drop while it waits: nothing is taken before it is returned.
+    pub(crate) async fn next_event(&mut self, rx: &mut tokio::sync::mpsc::UnboundedReceiver<WsEvent>) -> Option<WsEvent> {
+        if std::mem::take(&mut self.waited)
+            && let Ok(event) = rx.try_recv()
+        {
+            return Some(event);
+        }
+        loop {
+            match self.next_waiting(Instant::now()) {
+                Ok(PeerFrame { room, from, topic, data, .. }) => {
+                    self.waited = true;
+                    return Some(WsEvent::Message { room, from, topic, data });
+                }
+                Err(None) => return rx.recv().await,
+                Err(Some(at)) => tokio::select! {
+                    event = rx.recv() => return event,
+                    _ = tokio::time::sleep_until(at.into()) => {}
+                },
+            }
+        }
+    }
+
+    /// Whether the event being handled waited here: it paid its token on leaving, and a
+    /// voice or typing signal in it is over.
+    pub(crate) fn waited(&self) -> bool {
+        self.waited
+    }
+
+    /// The broadcasts waiting for their turn.
+    pub(crate) fn hold(&self) -> &FrameHold {
+        &self.hold
+    }
+
+    /// The event being handled came past [`Self::next_event`].
+    pub(crate) fn not_waited(&mut self) {
+        self.waited = false;
+    }
+
+    /// Senders to ask again now, with what each lost: one entry per sender
+    /// however much it sent, only once both its buckets are full again and none of its
+    /// frames waits (it stopped flooding), and never within [`REPAIR_COOLDOWN`] of its last
+    /// repair.
+    pub(crate) fn due_repairs(&mut self, now: Instant) -> Vec<(String, Lost)> {
         let due: Vec<String> = self
             .dropped
             .keys()
@@ -145,13 +269,13 @@ impl Limiter {
                     .repaired_at
                     .get(*peer)
                     .is_none_or(|at| now.saturating_duration_since(*at) >= REPAIR_COOLDOWN);
-                refilled && cooled
+                refilled && cooled && !self.hold.has(peer)
             })
             .cloned()
             .collect();
         due.into_iter()
             .filter_map(|peer| {
-                let (_, lost) = self.dropped.remove(&peer)?;
+                let lost = self.dropped.remove(&peer)?;
                 self.repaired_at.insert(peer.clone(), now);
                 Some((peer, lost))
             })
@@ -245,14 +369,42 @@ impl Paced {
 
 struct Lane {
     items: VecDeque<Paced>,
+    /// Answers to its asks: they go after everything else of the lane.
+    answers: VecDeque<String>,
     tokens: f64,
     last: Instant,
 }
 
-/// Our queued bulk per device and the pace each device's goes out at.
+/// Bytes of one answer on its way to the socket, given back once it is written or dropped.
+#[derive(Debug)]
+pub struct AnswerShare {
+    bytes: usize,
+    unwritten: Arc<AtomicUsize>,
+}
+
+impl AnswerShare {
+    fn new(bytes: usize, unwritten: &Arc<AtomicUsize>) -> Self {
+        unwritten.fetch_add(bytes, Ordering::Relaxed);
+        Self { bytes, unwritten: unwritten.clone() }
+    }
+}
+
+impl Drop for AnswerShare {
+    fn drop(&mut self) {
+        self.unwritten.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
+/// Our queued bulk per device and the pace each device's goes out at. The answers of all
+/// lanes share one bounded way out, taken in turns by person.
 #[derive(Default)]
 struct Outbox {
     lanes: HashMap<String, Lane>,
+    /// Bytes of every answer waiting.
+    answer_bytes: usize,
+    /// When each person was last answered, counted in answers, while any wait.
+    served: HashMap<String, u64>,
+    answered: u64,
 }
 
 impl Outbox {
@@ -264,13 +416,43 @@ impl Outbox {
         let lane = self
             .lanes
             .entry(device.to_string())
-            .or_insert_with(|| Lane { items: VecDeque::new(), tokens: PACE_BURST, last: now });
-        lane.items.extend(items);
+            .or_insert_with(|| Lane { items: VecDeque::new(), answers: VecDeque::new(), tokens: PACE_BURST, last: now });
+        for item in items {
+            match item {
+                Paced::Answer(json) => {
+                    self.answer_bytes += json.len();
+                    lane.answers.push_back(json);
+                }
+                other => lane.items.push_back(other),
+            }
+        }
     }
 
-    /// What each device may be sent now. A lane outlives its queue until its budget is
-    /// whole again, so a second drain right after the first gets no second burst.
-    fn ready(&mut self, now: Instant) -> Vec<(String, Vec<Paced>)> {
+    /// Past `max` bytes of answers waiting, the person with the most of them loses its
+    /// newest until they fit; one answer always stays. Its device asks again.
+    fn bound_answers(&mut self, max: usize) {
+        while self.answer_bytes > max {
+            let mut held: HashMap<String, usize> = HashMap::new();
+            let mut waiting: Vec<(String, usize, String)> = Vec::new();
+            for (device, lane) in self.lanes.iter().filter(|(_, lane)| !lane.answers.is_empty()) {
+                let (who, bytes) = (person(device), lane.answers.iter().map(String::len).sum::<usize>());
+                *held.entry(who.clone()).or_default() += bytes;
+                waiting.push((who, bytes, device.clone()));
+            }
+            if self.lanes.values().map(|lane| lane.answers.len()).sum::<usize>() <= 1 {
+                return;
+            }
+            let Some((who, _, device)) = waiting.into_iter().max_by_key(|(who, bytes, _)| (held[who], who.clone(), *bytes)) else { return };
+            let Some(gone) = self.lanes.get_mut(&device).and_then(|lane| lane.answers.pop_back()) else { return };
+            self.answer_bytes -= gone.len();
+            hollow_log!("[HOLLOW-SYNC] Too many answers wait to go out: one for {who} dropped, asked again");
+        }
+    }
+
+    /// What each device may be sent now, with `unwritten` bytes of earlier answers not yet
+    /// on the wire. A lane outlives its queue until its budget is whole again, so a second
+    /// drain right after the first gets no second burst.
+    fn ready(&mut self, now: Instant, unwritten: usize) -> Vec<(String, Vec<Paced>)> {
         let mut out = Vec::new();
         self.lanes.retain(|device, lane| {
             let elapsed = now.saturating_duration_since(lane.last).as_secs_f64();
@@ -281,17 +463,65 @@ impl Outbox {
                 lane.tokens -= n as f64;
                 out.push((device.clone(), lane.items.drain(..n).collect()));
             }
-            !lane.items.is_empty() || lane.tokens < PACE_BURST
+            !lane.items.is_empty() || !lane.answers.is_empty() || lane.tokens < PACE_BURST
         });
+        self.ready_answers(unwritten, &mut out);
         out
+    }
+
+    /// The answers that fit [`MAX_ANSWERS_UNWRITTEN`], one a person each round, whoever was
+    /// answered longest ago first: one that asks without end never keeps another waiting. One
+    /// bigger than the bound goes once nothing else is on its way.
+    fn ready_answers(&mut self, mut unwritten: usize, out: &mut Vec<(String, Vec<Paced>)>) {
+        if self.answer_bytes == 0 {
+            self.served.clear();
+            return;
+        }
+        let mut waiting: Vec<(u64, String, String)> = self
+            .lanes
+            .iter()
+            .filter(|(_, lane)| !lane.answers.is_empty())
+            .map(|(device, _)| {
+                let who = person(device);
+                (self.served.get(&who).copied().unwrap_or(0), who, device.clone())
+            })
+            .collect();
+        waiting.sort();
+        loop {
+            let mut went: std::collections::HashSet<&str> = std::collections::HashSet::new();
+            for (_, who, device) in &waiting {
+                let Some(lane) = self.lanes.get_mut(device).filter(|lane| lane.tokens >= 1.0) else { continue };
+                let Some(size) = lane.answers.front().map(String::len) else { continue };
+                if went.contains(who.as_str()) {
+                    continue;
+                }
+                if unwritten > 0 && unwritten + size > MAX_ANSWERS_UNWRITTEN {
+                    return;
+                }
+                let Some(json) = lane.answers.pop_front() else { continue };
+                lane.tokens -= 1.0;
+                (unwritten, self.answer_bytes) = (unwritten + size, self.answer_bytes - size);
+                self.answered += 1;
+                self.served.insert(who.clone(), self.answered);
+                out.push((device.clone(), vec![Paced::Answer(json)]));
+                went.insert(who);
+            }
+            if went.is_empty() {
+                return;
+            }
+        }
     }
 
     /// What waits for `device`; with `sealed_only`, plain frames keep their place.
     fn take(&mut self, device: &str, sealed_only: bool) -> Vec<Paced> {
         let Some(lane) = self.lanes.get_mut(device) else { return Vec::new() };
-        let (taken, kept): (VecDeque<Paced>, VecDeque<Paced>) =
+        let (mut taken, kept): (VecDeque<Paced>, VecDeque<Paced>) =
             lane.items.drain(..).partition(|item| !sealed_only || item.needs_session());
         lane.items = kept;
+        for json in lane.answers.drain(..) {
+            self.answer_bytes -= json.len();
+            taken.push_back(Paced::Answer(json));
+        }
         taken.into()
     }
 }
@@ -301,7 +531,13 @@ impl Outbox {
 #[derive(Default)]
 pub(crate) struct FrameBudget {
     pub(crate) limiter: Limiter,
+    /// The channels the limiter's drops are still owed for.
+    pub(crate) repairs: Box<super::drop_repair::DropRepairs>,
+    /// Changes to posts that still wait for their turn.
+    pub(crate) early: super::early_changes::EarlyChanges,
     outbox: Outbox,
+    /// Bytes of answers handed to the relay client and not written yet.
+    unwritten: Arc<AtomicUsize>,
     /// Device -> (when its DM copies go, the copies).
     held: HashMap<String, (Instant, Vec<String>)>,
     /// Every Olm-lane message aimed at a device, carried or paced, in order.
@@ -344,6 +580,7 @@ impl FrameBudget {
             self.note_carried(device, json);
         }
         self.outbox.push(device, [item], now);
+        self.outbox.bound_answers(MAX_ANSWER_BYTES);
     }
 
     /// An ask to `device` carrying an epoch hint for `server_id` is on its way.
@@ -366,7 +603,9 @@ impl FrameBudget {
         self.epoch_hints.drain().collect()
     }
 
-    /// Whether our paced bulk to `device` still holds anything.
+    /// Whether our paced bulk to `device` still holds anything of ours. Its answers do not
+    /// count: they leave behind our asks and wait on our whole line, so an ask already sent
+    /// would never be called unanswered while a crowd is served.
     pub(crate) fn lane_holds(&self, device: &str) -> bool {
         self.outbox.lanes.get(device).is_some_and(|lane| !lane.items.is_empty())
     }
@@ -379,7 +618,7 @@ impl FrameBudget {
                 self.outbox.push(&device, copies.into_iter().map(Paced::Kept), now);
             }
         }
-        self.outbox.ready(now)
+        self.outbox.ready(now, self.unwritten.load(Ordering::Relaxed))
     }
 
     /// Everything not yet sent to `device`, held copies first; with `sealed_only`, what
@@ -537,11 +776,20 @@ async fn pump_inner(
         if room.is_some() && olm.has_session(&device) {
             for item in items {
                 match item {
-                    Paced::Kept(text) | Paced::Answer(text) => {
+                    Paced::Kept(text) => {
                         super::crypto_handler::send_encrypted_message(
                             olm, crypto_store, &device, &text, event_tx, ws_cmd_tx, ws_room_peers,
                         )
                         .await;
+                    }
+                    Paced::Answer(text) => {
+                        let share = AnswerShare::new(text.len(), &budget.unwritten);
+                        super::crypto_handler::send_encrypted_message(
+                            olm, crypto_store, &device, &text, event_tx, ws_cmd_tx, ws_room_peers,
+                        )
+                        .await;
+                        // Queued behind the answer, so it is dropped once that is written.
+                        let _ = ws_cmd_tx.send(super::ws_client::WsCommand::AnswerWritten(Arc::new(share)));
                     }
                     Paced::Plain(data) => send_plain(ws_cmd_tx, room.as_deref(), &device, data),
                 }
@@ -702,9 +950,296 @@ mod tests {
         assert!(l.due_repairs(at(t0, 12_000)).is_empty(), "two seconds of quiet refill 40 of 100");
         let due = l.due_repairs(at(t0, 15_100));
         assert_eq!(due.len(), 1, "a full bucket asks once");
-        assert!(due[0].1 >= 50, "the count names every dropped frame: {}", due[0].1);
+        assert!(due[0].1.frames >= 50, "the count names every dropped frame: {}", due[0].1.frames);
         assert!(l.due_repairs(at(t0, 16_000)).is_empty(), "the repair is not repeated");
         assert!(l.due_repairs(at(t0, 50_000)).is_empty(), "nothing dropped since, nothing asked past the cooldown");
+    }
+
+    /// Frame `n` of `from` for topic `c1`, sealed at `sealed_ms` by its own word.
+    fn post(from: &str, n: u32, sealed_ms: i64) -> PeerFrame {
+        let mut data = super::super::frame_auth::MAGIC.to_vec();
+        data.extend_from_slice(&sealed_ms.to_be_bytes());
+        data.extend_from_slice(&n.to_be_bytes());
+        PeerFrame { room: "s".into(), from: from.into(), topic: Some("c1".into()), data, direct: false }
+    }
+
+    fn number(f: &PeerFrame) -> u32 {
+        u32::from_be_bytes(f.data[f.data.len() - 4..].try_into().unwrap())
+    }
+
+    /// 225 posts at once, two frames each: all come, in order, at the bucket's own rate, and
+    /// nothing is owed; the sender's directs pass them.
+    #[test]
+    fn a_burst_waits_and_leaves_in_order_at_the_rate() {
+        let t0 = Instant::now();
+        let mut l = Limiter::default();
+        let mut out: Vec<(u64, u32)> = (0..450).filter_map(|n| l.take(post("p", n, 1), t0)).map(|f| (0, number(&f))).collect();
+        assert_eq!(out.len(), BURST as usize, "handled at once");
+        for ms in (0..30_000).step_by(10) {
+            if ms == 5_000 {
+                let direct = PeerFrame { direct: true, topic: None, ..post("p", 0, 1) };
+                assert!(l.take(direct, at(t0, ms)).is_some(), "a direct frame waited behind the burst");
+                assert!(l.take(post("p", 450, 1), at(t0, ms)).is_none(), "a later post passed the burst");
+            }
+            while let Ok(f) = l.next_waiting(at(t0, ms)) {
+                out.push((ms, number(&f)));
+            }
+            assert!(l.due_repairs(at(t0, ms)).is_empty(), "a repair for a burst that all came");
+        }
+        assert_eq!(out.iter().map(|(_, n)| *n).collect::<Vec<_>>(), (0..=450).collect::<Vec<_>>());
+        assert!(l.dropped_total.is_empty());
+        for second in 0..17u64 {
+            let n = out.iter().filter(|(ms, _)| *ms > 0 && ms / 1_000 == second).count();
+            assert!((18..=21).contains(&n), "{n} frames left in second {second}");
+        }
+        assert!(out.last().unwrap().0 < 18_500, "the last left after {} ms", out.last().unwrap().0);
+        assert!(matches!(l.next_waiting(at(t0, 30_000)), Err(None)));
+    }
+
+    /// What waits overflows into the repair: one stretch, named by its topic and its first
+    /// lost frame, asked for only once everything kept has left.
+    #[test]
+    fn past_the_hold_one_stretch_is_owed() {
+        let t0 = Instant::now();
+        let mut l = Limiter::default();
+        let kept: u32 = 100 + 1_024;
+        for n in 0..1_500u32 {
+            assert_eq!(l.take(post("p", n, 5_000 + i64::from(n)), t0).is_some(), n < BURST);
+        }
+        assert_eq!(l.dropped_total["p"], u64::from(1_500 - kept));
+        let (mut left, mut due) = (Vec::new(), None);
+        for ms in (0..120_000u64).step_by(100) {
+            while let Ok(f) = l.next_waiting(at(t0, ms)) {
+                left.push(number(&f));
+                // The sender goes on meanwhile: kept now, that post would hide the stretch lost.
+                if left.len() < 1_024 {
+                    assert!(l.take(post("p", 9_000, 9_000), at(t0, ms)).is_none());
+                }
+            }
+            if let Some(found) = l.due_repairs(at(t0, ms)).pop() {
+                due = Some((ms, found.1));
+                break;
+            }
+        }
+        assert_eq!(left, (100..kept).collect::<Vec<_>>());
+        let (ms, lost) = due.expect("the overflow was never owed");
+        assert!((56_000..58_000).contains(&ms), "asked for {ms} ms after the burst: 51 s of waiting frames, then a full bucket");
+        let named = super::super::drop_repair::LostTopic { room: "s".into(), topic: "c1".into(), sealed_ms: Some(5_000 + i64::from(kept)) };
+        assert_eq!((lost.topics, lost.unnamed), (vec![named], false));
+    }
+
+    /// Whoever floods, what the relay brings goes on between two waiting frames.
+    #[tokio::test]
+    async fn waiting_frames_never_hold_up_the_relays_events() {
+        let mut l = Limiter::default();
+        let t0 = Instant::now() - Duration::from_secs(10);
+        for sender in ["p", "q", "r"] {
+            for n in 0..140 {
+                let _ = l.take(post(sender, n, 1), t0);
+            }
+        }
+        // Ten seconds later every token is back: all of it may leave at once.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        for _ in 0..50 {
+            tx.send(WsEvent::Flushed).unwrap();
+        }
+        let mut order = Vec::new();
+        while order.len() < 170 {
+            let event = l.next_event(&mut rx).await.unwrap();
+            assert_eq!(l.waited(), matches!(event, WsEvent::Message { .. }));
+            order.push(l.waited());
+        }
+        assert_eq!(order[..100].chunks(2).filter(|two| **two == [true, false]).count(), 50, "{order:?}");
+        assert!(order[100..].iter().all(|waited| *waited));
+        // A frame still short of its token comes when it has it, though the relay is silent.
+        let _ = (0..=BURST).map(|n| l.take(post("late", n, 1), Instant::now())).count();
+        tx.send(WsEvent::Flushed).unwrap();
+        let mut seen = [l.next_event(&mut rx).await.unwrap(), l.next_event(&mut rx).await.unwrap()].map(|e| matches!(e, WsEvent::Message { .. }));
+        seen.sort();
+        assert_eq!(seen, [false, true]);
+    }
+
+    fn answer(n: usize) -> Paced {
+        Paced::Answer("x".repeat(n))
+    }
+
+    #[test]
+    fn answers_past_their_bytes_go_from_the_identity_waiting_for_the_most() {
+        super::super::resolver::update("ans-small-dev", "ans-small");
+        super::super::resolver::update("ans-big-dev", "ans-big");
+        let (small, big) = ("ans-small-dev", "ans-big-dev");
+        let t0 = Instant::now();
+        let mut o = Outbox::default();
+        o.push(small, [answer(10)], t0);
+        o.push(big, [answer(40), Paced::Kept("kept".into()), answer(41), answer(42)], t0);
+        o.bound_answers(133);
+        assert_eq!(o.lanes[big].answers.len(), 3, "dropped inside the bound");
+        o.bound_answers(100);
+        assert_eq!(o.lanes[big].answers.iter().map(String::len).collect::<Vec<_>>(), [40, 41], "its newest answer goes");
+        assert_eq!(o.lanes[small].answers.len(), 1);
+        o.bound_answers(5);
+        assert_eq!(o.lanes.values().map(|l| l.answers.len()).sum::<usize>(), 1, "one always goes out");
+        assert_eq!(o.lanes[big].items, [Paced::Kept("kept".into())], "only answers are dropped");
+        // Through the way every answer takes.
+        let mut b = FrameBudget::default();
+        for i in 0..80 {
+            b.pace(&format!("d{i}"), answer(1 << 20), t0);
+        }
+        let waiting: usize = b.outbox.lanes.values().flat_map(|l| &l.answers).map(String::len).sum();
+        for d in [small, big] {
+            super::super::resolver::forget(d);
+        }
+        assert_eq!((waiting, b.outbox.answer_bytes), (MAX_ANSWER_BYTES, MAX_ANSWER_BYTES));
+    }
+
+    /// A room that asks at once: little is on its way at any time, each person gets one
+    /// answer before anyone gets two, and everything else of a lane goes ahead of them.
+    #[test]
+    fn answers_leave_a_few_at_a_time_and_in_turns() {
+        const PEOPLE: usize = 8;
+        let mut devices: Vec<String> = (0..PEOPLE).map(|i| format!("turn-dev-{i}")).collect();
+        for (i, d) in devices.iter().enumerate() {
+            super::super::resolver::update(d, &format!("turn-{i}"));
+        }
+        // The first person asks from a second device as well.
+        devices.push("turn-dev-0b".into());
+        super::super::resolver::update("turn-dev-0b", "turn-0");
+        let t0 = Instant::now();
+        let mut b = FrameBudget::default();
+        let page = MAX_ANSWERS_UNWRITTEN / 2;
+        // The first and the last ask over and over.
+        let again = [0, 0, 7, 7, 7].map(|i| devices[i].clone());
+        for d in devices.iter().chain(&again) {
+            b.pace(d, answer(page), t0);
+        }
+        b.pace(&devices[7], Paced::Kept("ask".into()), t0);
+        let sent = |out: Vec<(String, Vec<Paced>)>| -> (Vec<String>, bool) {
+            let answered = out.iter().filter(|(_, items)| matches!(items[..], [Paced::Answer(_)])).map(|(d, _)| person(d)).collect();
+            (answered, out.iter().any(|(_, items)| items.contains(&Paced::Kept("ask".into()))))
+        };
+        b.unwritten.store(MAX_ANSWERS_UNWRITTEN, Ordering::Relaxed);
+        assert_eq!(sent(b.ready(t0)), (vec![], true), "an ask waited for answers, or answers piled up");
+        b.unwritten.store(0, Ordering::Relaxed);
+        let mut order: Vec<String> = Vec::new();
+        for _ in 0..7 {
+            let (now, _) = sent(b.ready(t0));
+            assert!(now.len() <= 2, "{} pages on their way at once", now.len());
+            order.extend(now);
+        }
+        let first: std::collections::HashSet<&String> = order[..PEOPLE].iter().collect();
+        assert_eq!((order.len(), first.len()), (PEOPLE + 6, PEOPLE), "one that asks a lot was answered twice before another: {order:?}");
+        assert_eq!(b.outbox.answer_bytes, 0);
+        b.ready(t0);
+        assert!(b.outbox.served.is_empty(), "turns are kept for nobody");
+        // A page past the whole bound goes once nothing else is on its way.
+        b.pace(&devices[1], answer(2 * MAX_ANSWERS_UNWRITTEN), t0);
+        b.unwritten.store(1, Ordering::Relaxed);
+        assert!(sent(b.ready(t0)).0.is_empty());
+        b.unwritten.store(0, Ordering::Relaxed);
+        assert_eq!(sent(b.ready(t0)).0.len(), 1);
+        for d in &devices {
+            super::super::resolver::forget(d);
+        }
+    }
+
+    /// The bound counts what the relay client has not written: a page's share comes back
+    /// when what follows it in the queue is taken off, not when it is handed over.
+    #[tokio::test]
+    async fn an_answer_counts_until_it_is_written() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let path = tmp.path().join("budget.db").to_string_lossy().into_owned();
+        let crypto_store = crate::crypto::CryptoStore::open(path, "ab".repeat(32)).unwrap();
+        let (mut olm, mut d) = (crate::crypto::OlmManager::new(), crate::crypto::OlmManager::new());
+        let key = d.generate_one_time_key();
+        olm.create_outbound_session("d", &d.identity_key_base64(), &key).unwrap();
+        let (event_tx, _event_rx) = tokio::sync::mpsc::channel(8);
+        let (ws_cmd_tx, mut ws_cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let rooms = HashMap::from([("room".to_string(), std::collections::HashSet::from(["d".to_string()]))]);
+        let mut b = FrameBudget::default();
+        let page = MAX_ANSWERS_UNWRITTEN * 3 / 4;
+        for _ in 0..2 {
+            b.pace("d", answer(page), Instant::now());
+        }
+        let mut pending = HashMap::new();
+        for _ in 0..2 {
+            pump(&mut b, &mut olm, &crypto_store, &event_tx, &ws_cmd_tx, &rooms, &mut pending).await;
+        }
+        assert_eq!((ws_cmd_rx.len(), b.unwritten.load(Ordering::Relaxed)), (2, page), "one page and its mark");
+        use super::super::ws_client::WsCommand;
+        assert!(matches!(ws_cmd_rx.try_recv(), Ok(WsCommand::AfterSave { .. })), "the page goes ahead of its mark");
+        assert_eq!(b.unwritten.load(Ordering::Relaxed), page);
+        assert!(matches!(ws_cmd_rx.try_recv(), Ok(WsCommand::AnswerWritten(_))));
+        assert_eq!(b.unwritten.load(Ordering::Relaxed), 0);
+        pump(&mut b, &mut olm, &crypto_store, &event_tx, &ws_cmd_tx, &rooms, &mut pending).await;
+        assert_eq!(b.unwritten.load(Ordering::Relaxed), page, "the next page follows");
+    }
+
+    /// The session is lost with one answer written and one still queued: every share comes
+    /// back, and the next device is answered.
+    #[tokio::test]
+    async fn a_lost_session_gives_every_answers_share_back() {
+        use super::super::relay_session::{Entry, Frame, Outbound};
+        use super::super::ws_client::WsCommand;
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let path = tmp.path().join("budget.db").to_string_lossy().into_owned();
+        let crypto_store = crate::crypto::CryptoStore::open(path, "ab".repeat(32)).unwrap();
+        let mut olm = crate::crypto::OlmManager::new();
+        for device in ["d", "e"] {
+            let mut them = crate::crypto::OlmManager::new();
+            let key = them.generate_one_time_key();
+            olm.create_outbound_session(device, &them.identity_key_base64(), &key).unwrap();
+        }
+        let (event_tx, _event_rx) = tokio::sync::mpsc::channel(8);
+        let (ws_cmd_tx, mut ws_cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let rooms = HashMap::from([("room".to_string(), std::collections::HashSet::from(["d".to_string(), "e".to_string()]))]);
+        let mut b = FrameBudget::default();
+        let page = MAX_ANSWERS_UNWRITTEN * 2 / 5;
+        for device in ["d", "d", "e"] {
+            b.pace(device, answer(page), Instant::now());
+        }
+        assert!(!b.lane_holds("d"), "answers alone hold up the clock of our own ask");
+        let mut pending = HashMap::new();
+        pump(&mut b, &mut olm, &crypto_store, &event_tx, &ws_cmd_tx, &rooms, &mut pending).await;
+        assert_eq!((ws_cmd_rx.len(), b.unwritten.load(Ordering::Relaxed)), (4, 2 * page), "SETUP two pages are handed over");
+
+        let mut out: Outbound<WsCommand> = Outbound::default();
+        while let Ok(cmd) = ws_cmd_rx.try_recv() {
+            let cmd = match cmd {
+                WsCommand::AfterSave { frame, .. } => *frame,
+                other => other,
+            };
+            assert_eq!(out.push(cmd, 0), 0);
+        }
+        assert!(matches!(out.pop(), Some(Entry::Command(WsCommand::SendDirect { .. }))));
+        out.record(Frame::Binary(vec![0x04; 8].into()), false);
+        assert!(out.resume(0).is_some_and(|again| again.len() == 1), "SETUP the resume writes the first page again");
+        assert_eq!(b.unwritten.load(Ordering::Relaxed), 2 * page, "a share came back before its mark's turn");
+        out.lose_session();
+        while out.pop().is_some() {}
+        assert_eq!(b.unwritten.load(Ordering::Relaxed), 0);
+        pump(&mut b, &mut olm, &crypto_store, &event_tx, &ws_cmd_tx, &rooms, &mut pending).await;
+        assert_eq!((ws_cmd_rx.len(), b.unwritten.load(Ordering::Relaxed)), (2, page), "the next device is not answered");
+        b.pace("e", Paced::Kept("ask".into()), Instant::now());
+        assert!(b.lane_holds("e"), "an ask that still waits here has not left");
+    }
+
+    #[test]
+    fn a_crowd_of_one_persons_devices_never_pushes_another_senders_drop_out() {
+        let t0 = Instant::now();
+        let mut l = Limiter::default();
+        let drop = |l: &mut Limiter, p: &str| (0..101).for_each(|_| { l.admit(p, Route::Broadcast, t0); });
+        drop(&mut l, "honest");
+        let crowd: Vec<String> = (0..MAX_PENDING_REPAIRS + 50).map(|i| format!("crowd-dev-{i}")).collect();
+        super::super::resolver::update_many("crowd-master", crowd.iter().map(String::as_str));
+        for d in &crowd {
+            drop(&mut l, d);
+        }
+        let due = l.due_repairs(at(t0, 6_000));
+        for d in &crowd {
+            super::super::resolver::forget(d);
+        }
+        assert_eq!(due.len(), MAX_PENDING_REPAIRS);
+        assert!(due.iter().any(|(p, _)| p == "honest"), "the oldest drop went for a crowd of one person's");
     }
 
     #[test]
@@ -908,10 +1443,10 @@ mod tests {
                 sent.push(data[0]);
             }
         }
-        assert_eq!(sent, (0..18).collect::<Vec<u8>>(), "the plain frames of the first burst, nothing past it");
+        assert_eq!(sent, (0..19).collect::<Vec<u8>>(), "the plain frames of the first burst, nothing past it");
         assert_eq!(pending["d"], vec!["ask 0".to_string()], "the ask waits for a session");
         let rest: Vec<Paced> = b.take_back("d", false);
-        assert_eq!(rest, (18..40).map(|n| Paced::Plain(vec![n])).collect::<Vec<_>>(), "the rest keep their place");
+        assert_eq!(rest, (19..40).map(|n| Paced::Plain(vec![n])).collect::<Vec<_>>(), "the rest keep their place");
     }
 
     /// HOL-SEC-209: a paced ask carrying an epoch hint is kept, as its (device, server)

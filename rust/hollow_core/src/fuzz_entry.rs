@@ -116,7 +116,7 @@ pub fn relay_frames(data: &[u8]) {
     for event in crate::node::ws_client::fuzz_hooks::relay_frames(&frames) {
         use crate::node::ws_client::WsEvent;
         match event {
-            WsEvent::Message { room, from, data } => {
+            WsEvent::Message { room, from, data, .. } => {
                 for delivery in [Delivery::Room, Delivery::Direct { device: &me.id, master: &me.id }] {
                     if let Ok(opened) = frame_auth::open(&data, &from, &room, delivery, now_ms()) {
                         haven_body(opened.body);
