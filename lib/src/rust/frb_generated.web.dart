@@ -117,10 +117,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   AudioWaveform dco_decode_audio_waveform(dynamic raw);
 
   @protected
+  BackgroundArt dco_decode_background_art(dynamic raw);
+
+  @protected
   bool dco_decode_bool(dynamic raw);
 
   @protected
   AfkVoiceFfi dco_decode_box_autoadd_afk_voice_ffi(dynamic raw);
+
+  @protected
+  BackgroundArt dco_decode_box_autoadd_background_art(dynamic raw);
 
   @protected
   bool dco_decode_box_autoadd_bool(dynamic raw);
@@ -568,6 +574,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   AfkVoiceFfi? dco_decode_opt_box_autoadd_afk_voice_ffi(dynamic raw);
 
   @protected
+  BackgroundArt? dco_decode_opt_box_autoadd_background_art(dynamic raw);
+
+  @protected
   bool? dco_decode_opt_box_autoadd_bool(dynamic raw);
 
   @protected
@@ -1013,10 +1022,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   AudioWaveform sse_decode_audio_waveform(SseDeserializer deserializer);
 
   @protected
+  BackgroundArt sse_decode_background_art(SseDeserializer deserializer);
+
+  @protected
   bool sse_decode_bool(SseDeserializer deserializer);
 
   @protected
   AfkVoiceFfi sse_decode_box_autoadd_afk_voice_ffi(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  BackgroundArt sse_decode_box_autoadd_background_art(
     SseDeserializer deserializer,
   );
 
@@ -1600,6 +1617,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  BackgroundArt? sse_decode_opt_box_autoadd_background_art(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   bool? sse_decode_opt_box_autoadd_bool(SseDeserializer deserializer);
 
   @protected
@@ -2143,11 +2165,20 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_audio_waveform(AudioWaveform self, SseSerializer serializer);
 
   @protected
+  void sse_encode_background_art(BackgroundArt self, SseSerializer serializer);
+
+  @protected
   void sse_encode_bool(bool self, SseSerializer serializer);
 
   @protected
   void sse_encode_box_autoadd_afk_voice_ffi(
     AfkVoiceFfi self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_background_art(
+    BackgroundArt self,
     SseSerializer serializer,
   );
 
@@ -2913,6 +2944,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_opt_box_autoadd_afk_voice_ffi(
     AfkVoiceFfi? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_background_art(
+    BackgroundArt? self,
     SseSerializer serializer,
   );
 

@@ -457,18 +457,17 @@ the **animation** becomes a 64-hex hash on `AssetKind::Profile` — the same spl
   `social::sanitize_incoming_anim` is the SOLE validator — same reasoning as
   `sanitize_incoming_frame`: the field is plaintext on the fallback path AND it keys a network
   PULL, so an unvalidated string would be a request-anything primitive. Rides the LIGHT announce
-  (it is an ID, not art). Deliberately NOT inside `profile_signing_payload`, matching
-  `avatar_frame` — a rewritten hash swaps decoration the rewriter already holds, and the still
-  the signature DOES cover keeps rendering underneath.
+  (it is an ID, not art). Since 0.12 both hashes sit INSIDE the profile signature
+  (`hollow-profile2`) with every other field, like `avatar_frame`.
 - **Storage** `user_profiles.avatar_anim` / `banner_anim` (additive migrations, default `''`).
   `StoredProfile` + the FFI `UserProfile` carry both; the LIGHT profile loaders carry them too,
   because every list that renders an avatar needs to know whether an animated variant exists.
 - **Processing** `image_convert::process_user_avatar_anim` / `process_user_banner_anim` return
-  `(animated, still)` off ONE decode. Avatar = square crop, `AVATAR_DIM` (184) ceiling; banner =
-  3:1 crop, `BANNER_W` (600x200) ceiling. **Ceilings never upscale** (`fit_dims` only shrinks):
+  `(animated, still)` off ONE decode. Avatar = square crop, `AVATAR_DIM` (512) ceiling; banner =
+  2.5:1 crop, `BANNER_W` x `BANNER_H` (1200x480) ceiling. **Ceilings never upscale** (`fit_dims` only shrinks):
   a 300x120 banner stays 300x120, because upscaling invents no detail and multiplies the decoded
   RGBA every viewer holds. Quality ladder 85 -> 80 -> 75 -> one step down in size, with cropped
-  frames reused across rungs that share a ceiling. `MAX_PROFILE_DECODED_BYTES` (48 MB of
+  frames reused across rungs that share a ceiling. `MAX_PROFILE_DECODED_BYTES` (128 MB of
   `frames × w × h × 4`) refuses a screen-recording-as-banner with "about Ns fits at WxH" rather
   than silently decimating it. The still comes from decoded frame 0, NOT
   `image::load_from_memory` — that reports alpha 255 for every pixel of an ANMF WebP and would
@@ -498,6 +497,23 @@ the **animation** becomes a 64-hex hash on `AssetKind::Profile` — the same spl
   converges, bytes stay OFF the push, rail pull byte-exact, no-touch preserves, `""` clears);
   widget `test/widget/profile_anim_rail_test.dart` (both render-precedence failure directions);
   probe scenario `scripts/probe_scenarios/profile_media_rail.json`.
+
+### Profile background (#187)
+
+Both halves ride the rail, the still too: a card is opened far less often than a profile is announced. The
+profile carries `background`, a value naming both hashes under its own signature
+(`node/profile_background.rs`). 16:10; still at most 1600x1000 and 500 KB, animation at most 960x600 and 2 MB.
+
+**Fetched when a card opens, by PERSON** (`node/background_asks.rs`, FFI `request_profile_background`): not the
+`PendingAsk` table above but one ask a person, which reads the value from the stored profile. It asks our own
+other devices, the owner, online friends, then other members at random in servers that seat us and the owner,
+one holder at a time and the same one for both pictures, at most twelve members for one opening of the card
+(a lost connection starts no new twelve). **Whoever is asked learns that we are opening that
+person's card now**, so Dart calls it only for a picture about to be drawn. Its kinds `BackgroundStill` and
+`BackgroundAnimation` (stored as `background`) have their own caps, and `request_assets` refuses the word. The
+wire is the rail's own `EmoteRequest`/`EmoteAssets`: a holder serves by hash, so older clients help too.
+Our own picture is the exception to "when a card opens": it is pulled and pinned as soon as another device of
+ours announces it. Rules and tests: `security_write_gates` §118.
 
 ## APNG, actually end to end (2026-08-22)
 

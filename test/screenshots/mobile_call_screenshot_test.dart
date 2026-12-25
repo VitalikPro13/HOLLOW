@@ -473,6 +473,7 @@ storage_api.UserProfile _profile(String id, String name) =>
       bannerAnim: '',
       supportCreds: '',
       nameColor: '',
+      background: '',
     );
 
 class _Profiles extends ProfileNotifier {

@@ -15,8 +15,6 @@
 //! has moved on from the colour we hold. Motion, when it comes, belongs in a field of
 //! its own, with this one kept as its static fallback.
 
-use base64::Engine;
-
 use crate::identity::native_identity::NativeKeypair;
 
 /// Stops a version 1 gradient may hold.
@@ -75,18 +73,11 @@ pub(crate) fn valid_own(value: &str) -> bool {
     value.is_empty() || parse_v1(value).is_some()
 }
 
-/// The bytes the field signature covers: length-prefixed, so one segment can never
-/// impersonate the next boundary. `profile_sig` is the `hollow-profile2` signature of
-/// the profile the colour rides with, so a colour belongs to exactly one profile.
+/// The bytes the field signature covers ([`super::signed_field`]). `profile_sig` is the
+/// `hollow-profile2` signature of the profile the colour rides with.
+#[cfg(test)]
 pub(crate) fn sig_payload(master: &str, updated_at: i64, profile_sig: &str, value: &str) -> Vec<u8> {
-    use sha2::{Digest, Sha256};
-    let mut h = Sha256::new();
-    h.update(updated_at.to_le_bytes());
-    for part in [master, profile_sig, value] {
-        h.update((part.len() as u64).to_le_bytes());
-        h.update(part.as_bytes());
-    }
-    format!("{SIG_DOMAIN}:{}", hex::encode(h.finalize())).into_bytes()
+    super::signed_field::payload(SIG_DOMAIN, master, updated_at, profile_sig, value)
 }
 
 /// Sign OUR field for the announce stamped `updated_at` whose profile signature is
@@ -99,14 +90,11 @@ pub(crate) fn sign(
     profile_sig: Option<&str>,
     value: Option<&str>,
 ) -> Option<String> {
-    let (value, profile_sig) = (value?, profile_sig?);
-    let sig = master_keypair.sign(&sig_payload(master, updated_at, profile_sig, value));
-    Some(base64::engine::general_purpose::STANDARD.encode(sig))
+    Some(super::signed_field::sign(SIG_DOMAIN, master_keypair, master, updated_at, profile_sig?, value?))
 }
 
 /// `true` = `value` is the field `master` itself signed for the profile stamped
-/// `updated_at` and signed `profile_sig`. `pk_b64` must derive `master`: a real
-/// signature by someone else is not this identity's.
+/// `updated_at` and signed `profile_sig`.
 pub(crate) fn verify(
     master: &str,
     updated_at: i64,
@@ -115,17 +103,7 @@ pub(crate) fn verify(
     sig_b64: Option<&str>,
     pk_b64: Option<&str>,
 ) -> bool {
-    let (Some(sig), Some(pk)) = (sig_b64, pk_b64) else {
-        return false;
-    };
-    let b64 = base64::engine::general_purpose::STANDARD;
-    let (Ok(pk), Ok(sig)) = (b64.decode(pk), b64.decode(sig)) else {
-        return false;
-    };
-    if NativeKeypair::peer_id_from_pubkey_protobuf(&pk).as_deref() != Some(master) {
-        return false;
-    }
-    NativeKeypair::verify_peer_signature(&pk, &sig, &sig_payload(master, updated_at, profile_sig, value)).unwrap_or(false)
+    super::signed_field::verify(SIG_DOMAIN, master, updated_at, profile_sig, value, sig_b64, pk_b64)
 }
 
 /// Masters already complained about once, so a reconnect storm is one log line.
@@ -180,6 +158,7 @@ pub(crate) fn gated(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine;
 
     fn keys(seed: u8) -> (NativeKeypair, String, String) {
         let kp = NativeKeypair::from_secret_bytes(&[seed; 32]);

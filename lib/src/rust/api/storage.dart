@@ -1498,6 +1498,10 @@ class UserProfile {
   /// leniently and fall back on anything else.
   final String nameColor;
 
+  /// The person's profile background, already through the receive gate: `""` = none,
+  /// else the value [`crate::api::network::get_profile_background`] turns into pictures.
+  final String background;
+
   const UserProfile({
     required this.peerId,
     required this.displayName,
@@ -1513,6 +1517,7 @@ class UserProfile {
     required this.bannerAnim,
     required this.supportCreds,
     required this.nameColor,
+    required this.background,
   });
 
   @override
@@ -1530,7 +1535,8 @@ class UserProfile {
       avatarAnim.hashCode ^
       bannerAnim.hashCode ^
       supportCreds.hashCode ^
-      nameColor.hashCode;
+      nameColor.hashCode ^
+      background.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -1550,7 +1556,8 @@ class UserProfile {
           avatarAnim == other.avatarAnim &&
           bannerAnim == other.bannerAnim &&
           supportCreds == other.supportCreds &&
-          nameColor == other.nameColor;
+          nameColor == other.nameColor &&
+          background == other.background;
 }
 
 @freezed

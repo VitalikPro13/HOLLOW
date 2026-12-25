@@ -533,6 +533,7 @@ storage_api.UserProfile _profile(
   bannerAnim: '',
   supportCreds: '',
   nameColor: '',
+  background: '',
 );
 
 const _miraStatus = 'Painting frames tonight';

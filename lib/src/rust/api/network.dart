@@ -723,7 +723,8 @@ Future<void> requestOlderChannelHistory({
 /// be passed as the matching `avatar_bytes` / `banner_bytes`. A still-only pick must
 /// pass `Some("")` so a previous animation is dropped.
 /// `name_color` is `""` (the hashed colour) or a version 1 field, `1:` and one to
-/// three lowercase `rrggbb` stops (`node::name_color`).
+/// three lowercase `rrggbb` stops (`node::name_color`). `background` is `""` or the value
+/// [`process_and_store_background`] answered.
 Future<void> updateProfile({
   required String displayName,
   required String status,
@@ -738,6 +739,7 @@ Future<void> updateProfile({
   String? bannerAnim,
   String? supportCreds,
   String? nameColor,
+  String? background,
 }) => RustLib.instance.api.crateApiNetworkUpdateProfile(
   displayName: displayName,
   status: status,
@@ -752,6 +754,7 @@ Future<void> updateProfile({
   bannerAnim: bannerAnim,
   supportCreds: supportCreds,
   nameColor: nameColor,
+  background: background,
 );
 
 /// Process a raw image into a person's avatar (512x512 WebP — see
@@ -793,6 +796,35 @@ Future<ProcessedProfileMedia> processAndStoreBannerAnim({
   required List<int> rawBytes,
 }) => RustLib.instance.api.crateApiNetworkProcessAndStoreBannerAnim(
   rawBytes: rawBytes,
+);
+
+/// Process a picked image into a profile BACKGROUND (16:10) and cache its blobs. Answers
+/// the value to name in `update_profile(background: ...)`.
+Future<String> processAndStoreBackground({required List<int> rawBytes}) =>
+    RustLib.instance.api.crateApiNetworkProcessAndStoreBackground(
+      rawBytes: rawBytes,
+    );
+
+/// The pictures of a stored background value, each past the image check and within what
+/// we author ourselves; `None` while the still is not held or was refused.
+///
+/// Reads only what this device holds; [`request_profile_background`] asks for the rest.
+Future<BackgroundArt?> getProfileBackground({required String value}) =>
+    RustLib.instance.api.crateApiNetworkGetProfileBackground(value: value);
+
+/// Pull what this device lacks of `peer_id`'s background, for a card on screen: from our
+/// other devices, the owner, online friends, then others in `server_ids`, one at a time.
+/// Fire-and-forget; pictures arrive as `EmoteAssetsReceived`, the still first, and asking
+/// again while it waits costs nothing.
+///
+/// PRIVACY: whoever is asked learns that this device is opening that card, so call it
+/// only for a picture about to be drawn, never for a list or a blocked person.
+Future<void> requestProfileBackground({
+  required String peerId,
+  required List<String> serverIds,
+}) => RustLib.instance.api.crateApiNetworkRequestProfileBackground(
+  peerId: peerId,
+  serverIds: serverIds,
 );
 
 /// Import a `.hollowpack` bought from the artist shop: verify it whole, put its
@@ -1247,6 +1279,27 @@ Future<void> peekClosed({
 
 abstract class EventSink {
   Future<bool> push({required NetworkEvent event});
+}
+
+/// The pictures behind a `UserProfile.background` value.
+class BackgroundArt {
+  final Uint8List still;
+
+  /// Present once held; the still shows until then.
+  final Uint8List? animation;
+
+  const BackgroundArt({required this.still, this.animation});
+
+  @override
+  int get hashCode => still.hashCode ^ animation.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is BackgroundArt &&
+          runtimeType == other.runtimeType &&
+          still == other.still &&
+          animation == other.animation;
 }
 
 /// A local human label for a device (Step 8 Devices panel).

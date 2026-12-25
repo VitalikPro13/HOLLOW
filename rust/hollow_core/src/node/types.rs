@@ -193,6 +193,20 @@ pub(crate) struct OverlayField {
     pub pk: String,
 }
 
+/// The `background` profile field (#187, `node::profile_background`): a version 1 value or
+/// `""`, with its OWN master signature for exactly the profile it rides with. `at` is the
+/// `updated_at` of the edit that CHOSE the value: a profile that carries an old choice on
+/// must not pass for a new one.
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub(crate) struct BackgroundField {
+    #[serde(default)]
+    pub value: String,
+    #[serde(default)]
+    pub at: i64,
+    #[serde(default)]
+    pub sig: String,
+}
+
 /// A [`SignedCard`] and a thumbnail of its avatar, sealed to one friend-request target
 /// under a key only the two identities can derive (`profile_card::seal_for`): the
 /// relay that carries the request never reads the name or sees the face.
@@ -1273,6 +1287,10 @@ pub(crate) enum NodeCommand {
         server_id: Option<String>,
         peer_hint: Option<String>,
     },
+    /// Pull the pictures of the background `owner`'s stored profile names, for a card that
+    /// is being opened. `server_ids` are where helpers may be looked for
+    /// (`node::background_asks`, which checks each itself).
+    RequestProfileBackground { owner: String, server_ids: Vec<String> },
     /// Images whose check had to wait for a slot are now judged: Dart re-reads them
     /// (`EmoteAssetsReceived`), instead of an FFI call parking a pool thread (AR-28).
     ImagesRechecked { hashes: Vec<String> },
@@ -1280,7 +1298,7 @@ pub(crate) enum NodeCommand {
     SetTwitchUsername { server_id: String, peer_id: String, twitch_username: String },
     NotifyShutdown,
     // -- Profile commands --
-    UpdateProfile { display_name: String, status: String, about_me: String, avatar_bytes: Option<Vec<u8>>, banner_bytes: Option<Vec<u8>>, twitch_username: String, showcase_board: Option<String>, showcase_assets: Option<Vec<u8>>, avatar_frame: Option<String>, avatar_anim: Option<String>, banner_anim: Option<String>, support_creds: Option<String>, name_color: Option<String> },
+    UpdateProfile { display_name: String, status: String, about_me: String, avatar_bytes: Option<Vec<u8>>, banner_bytes: Option<Vec<u8>>, twitch_username: String, showcase_board: Option<String>, showcase_assets: Option<Vec<u8>>, avatar_frame: Option<String>, avatar_anim: Option<String>, banner_anim: Option<String>, support_creds: Option<String>, name_color: Option<String>, background: Option<String> },
     // -- Message editing --
     EditChannelMessage { server_id: String, channel_id: String, message_id: String, new_text: String },
     EditDmMessage { peer_id: String, message_id: String, new_text: String },
@@ -1720,6 +1738,7 @@ impl NodeCommand {
             Self::AddServerSticker { .. } => "AddServerSticker",
             Self::RemoveServerSticker { .. } => "RemoveServerSticker",
             Self::RequestEmotes { .. } => "RequestEmotes",
+            Self::RequestProfileBackground { .. } => "RequestProfileBackground",
             Self::ImagesRechecked { .. } => "ImagesRechecked",
             Self::SetNickname { .. } => "SetNickname",
             Self::SetTwitchUsername { .. } => "SetTwitchUsername",
@@ -2742,6 +2761,11 @@ pub(crate) enum HavenMessage {
         /// `name_color` is `Some`, including `Some("")`. REQUIRED on ingest.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name_color_sig: Option<String>,
+        /// The person's profile background (#187, `node::profile_background`) under its
+        /// own master signature. `None` from clients that predate it and receivers
+        /// PRESERVE it; so does a field whose signature fails.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        background: Option<Box<BackgroundField>>,
         /// Owner's signature over the relayable subset of this profile
         /// (`crypto_handler::profile_signing_payload`). REQUIRED on ingest; receivers
         /// store it so they can forward it in a `ProfileRelay`, which is what stops a
@@ -3345,6 +3369,10 @@ pub(crate) enum HavenMessage {
         name_color: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name_color_sig: Option<String>,
+        /// The owner's profile background (#187) exactly as signed for this profile,
+        /// forwarded verbatim; receivers run `profile_background::gated` on it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        background: Option<Box<BackgroundField>>,
     },
 
     /// Our name and avatar for someone we are not close to (A28): a pending friend
@@ -4124,6 +4152,9 @@ pub(crate) enum MessageEnvelope {
         name_color: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name_color_sig: Option<String>,
+        /// The profile background; see `HavenMessage::ProfileUpdate`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        background: Option<Box<BackgroundField>>,
         /// Owner's profile signature — see HavenMessage::ProfileUpdate.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         profile_sig: Option<String>,

@@ -40,6 +40,12 @@ class ProfileDraftState {
   final String? nameColor;
   final bool nameColorChanged;
 
+  /// Pending background value (#187): `''` clears. Its pictures are stored as soon
+  /// as they are made, so only the value is pending.
+  final String? background;
+  final bool backgroundChanged;
+  final bool backgroundBusy;
+
   const ProfileDraftState({
     this.dirty = false,
     this.saving = false,
@@ -53,6 +59,9 @@ class ProfileDraftState {
     this.frameChanged = false,
     this.nameColor,
     this.nameColorChanged = false,
+    this.background,
+    this.backgroundChanged = false,
+    this.backgroundBusy = false,
   });
 
   ProfileDraftState copyWith({
@@ -68,6 +77,9 @@ class ProfileDraftState {
     bool? frameChanged,
     Object? nameColor = _keep,
     bool? nameColorChanged,
+    Object? background = _keep,
+    bool? backgroundChanged,
+    bool? backgroundBusy,
   }) =>
       ProfileDraftState(
         dirty: dirty ?? this.dirty,
@@ -88,6 +100,11 @@ class ProfileDraftState {
             ? this.nameColor
             : nameColor as String?,
         nameColorChanged: nameColorChanged ?? this.nameColorChanged,
+        background: identical(background, _keep)
+            ? this.background
+            : background as String?,
+        backgroundChanged: backgroundChanged ?? this.backgroundChanged,
+        backgroundBusy: backgroundBusy ?? this.backgroundBusy,
       );
 
   /// The pending frame as the renderers take it, or null when unchanged.
@@ -96,6 +113,10 @@ class ProfileDraftState {
   /// The pending name colour field, or null when unchanged.
   String? get effectiveNameColor =>
       nameColorChanged ? (nameColor ?? '') : null;
+
+  /// The pending background value, or null when unchanged.
+  String? get effectiveBackground =>
+      backgroundChanged ? (background ?? '') : null;
 
   ProfileDraftState _withSlot(
     bool avatar, {
@@ -139,6 +160,10 @@ class ProfileDraftNotifier extends Notifier<ProfileDraftState> {
   // Any newer pick, clear or reset bumps the generation, so a late processing
   // result cannot clobber it.
   final Map<bool, int> _gen = {true: 0, false: 0};
+
+  // The background's own in-flight processing and generation.
+  Future<void>? _backgroundProcessing;
+  int _backgroundGen = 0;
 
   bool _syncing = false;
   _Texts _lastTexts = (name: '', status: '', about: '');
@@ -303,6 +328,37 @@ class ProfileDraftNotifier extends Notifier<ProfileDraftState> {
         state.copyWith(nameColor: field, nameColorChanged: true, dirty: true);
   }
 
+  /// Stages a background from a cropped still or an animated file as picked. Rust
+  /// tells them apart, crops to 16:10 and stores the pictures; the one showing stays
+  /// until the new one is ready.
+  void stageBackground(Uint8List bytes) {
+    final gen = ++_backgroundGen;
+    state = state.copyWith(backgroundBusy: true, dirty: true);
+    _backgroundProcessing = () async {
+      try {
+        final value =
+            await network_api.processAndStoreBackground(rawBytes: bytes);
+        if (gen != _backgroundGen) return;
+        state = state.copyWith(
+            background: value, backgroundChanged: true, backgroundBusy: false);
+      } catch (e) {
+        if (gen != _backgroundGen) return;
+        state = state.copyWith(backgroundBusy: false);
+        _toast('$e');
+      }
+    }();
+  }
+
+  /// Clears the background on the next save.
+  void clearBackground() {
+    _backgroundGen++;
+    state = state.copyWith(
+        background: '',
+        backgroundChanged: true,
+        backgroundBusy: false,
+        dirty: true);
+  }
+
   /// Commits the draft. Rethrows on failure with the edits intact.
   Future<void> save() async {
     if (state.saving) return;
@@ -314,10 +370,13 @@ class ProfileDraftNotifier extends Notifier<ProfileDraftState> {
       if (avatarWait != null) await avatarWait;
       final bannerWait = _processing[false];
       if (bannerWait != null) await bannerWait;
+      final backgroundWait = _backgroundProcessing;
+      if (backgroundWait != null) await backgroundWait;
 
       final sent = _texts();
       final s = state;
       final gens = {true: _gen[true]!, false: _gen[false]!};
+      final backgroundGen = _backgroundGen;
       final me = ref.read(identityProvider).peerId ?? '';
 
       // The legacy `twitch_username` is carried through UNCHANGED: it is a
@@ -343,7 +402,14 @@ class ProfileDraftNotifier extends Notifier<ProfileDraftState> {
             avatarAnim: s.avatarChanged ? (_anim[true] ?? '') : null,
             bannerAnim: s.bannerChanged ? (_anim[false] ?? '') : null,
             nameColor: s.effectiveNameColor,
+            background: s.effectiveBackground,
           );
+      // The saved row comes back later: until then it would show the old picture.
+      if (s.backgroundChanged) {
+        ref
+            .read(profileProvider.notifier)
+            .patchMyMedia(background: s.effectiveBackground);
+      }
 
       _baseline = sent;
       // Anything edited while the save was in flight stays pending.
@@ -351,6 +417,8 @@ class ProfileDraftNotifier extends Notifier<ProfileDraftState> {
       final bannerLater = _gen[false] != gens[false];
       final frameLater = state.frameId != s.frameId;
       final colorLater = state.nameColor != s.nameColor;
+      final backgroundLater = _backgroundGen != backgroundGen;
+      if (!backgroundLater) _backgroundProcessing = null;
       if (!avatarLater) _dropSlot(true);
       if (!bannerLater) _dropSlot(false);
       final now = state;
@@ -359,7 +427,8 @@ class ProfileDraftNotifier extends Notifier<ProfileDraftState> {
             avatarLater ||
             bannerLater ||
             frameLater ||
-            colorLater,
+            colorLater ||
+            backgroundLater,
         avatarBytes: avatarLater ? now.avatarBytes : null,
         avatarChanged: avatarLater && now.avatarChanged,
         avatarBusy: avatarLater && now.avatarBusy,
@@ -370,6 +439,9 @@ class ProfileDraftNotifier extends Notifier<ProfileDraftState> {
         frameChanged: frameLater && now.frameChanged,
         nameColor: colorLater ? now.nameColor : null,
         nameColorChanged: colorLater && now.nameColorChanged,
+        background: backgroundLater ? now.background : null,
+        backgroundChanged: backgroundLater && now.backgroundChanged,
+        backgroundBusy: backgroundLater && now.backgroundBusy,
       );
     } catch (e) {
       state = state.copyWith(saving: false);
@@ -390,6 +462,8 @@ class ProfileDraftNotifier extends Notifier<ProfileDraftState> {
       _gen[avatar] = _gen[avatar]! + 1;
       _dropSlot(avatar);
     }
+    _backgroundGen++;
+    _backgroundProcessing = null;
     final me = ref.read(identityProvider).peerId;
     final p = me == null ? null : ref.read(profileProvider)[me];
     // A newer row than the one last synced wins over what we last saved.

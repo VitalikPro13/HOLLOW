@@ -259,6 +259,7 @@ storage_api.UserProfile _profile(String id, String name) =>
       bannerAnim: '',
       supportCreds: '',
       nameColor: '',
+      background: '',
     );
 
 const _noPassword = identity_api.ProtectionStatus(

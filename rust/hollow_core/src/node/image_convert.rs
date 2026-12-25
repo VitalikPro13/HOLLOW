@@ -1680,6 +1680,46 @@ mod tests {
     }
 
     #[test]
+    fn a_background_is_cropped_to_16_by_10_and_only_ever_shrunk() {
+        for ((w, h), want) in [((3200, 1000), (1600, 1000)), ((1000, 3200), (1000, 625)), ((320, 200), (320, 200))] {
+            let (still, animation) = process_profile_background(&make_test_png(w, h)).expect("still");
+            assert_eq!(get_image_dimensions(&still).unwrap(), want, "{w}x{h}");
+            assert!(animation.is_none() && received_background_fits(&still, false));
+        }
+        let (still, animation) = process_profile_background(&make_test_gif(1920, 1200)).expect("animation");
+        let animation = animation.expect("a source that moves keeps moving");
+        assert!(is_animated_webp(&animation) && !is_animated_image(&still));
+        assert_eq!(get_image_dimensions(&animation).unwrap(), (960, 600));
+        assert_eq!(get_image_dimensions(&still).unwrap(), (960, 600));
+        assert!(received_background_fits(&animation, true) && received_background_fits(&still, false));
+        assert!(process_profile_background(b"not an image at all").is_err());
+        assert!(process_profile_background(&vec![0u8; MAX_PROFILE_SOURCE_BYTES + 1]).is_err());
+    }
+
+    /// A hostile owner's blob is held to what we author, per part: a still that moves
+    /// would play for a person who asked for reduced motion.
+    #[test]
+    fn a_received_background_is_held_to_the_authoring_budget() {
+        let (still, animation) = process_profile_background(&make_test_gif(320, 200)).unwrap();
+        let animation = animation.unwrap();
+        assert!(!received_background_fits(&animation, false), "a still that moves");
+        assert!(!received_background_fits(&still, true), "an animation that does not");
+        // `anmf_container` draws a square canvas: 960 on a side holds 36 frames.
+        let at_budget = MAX_PROFILE_DECODED_BYTES / (960 * 960 * 4);
+        assert!(received_background_fits(&anmf_container(960, at_budget), true), "CONTROL: at the budget");
+        assert!(!received_background_fits(&anmf_container(960, at_budget + 1), true), "one frame over");
+        assert!(!received_background_fits(&anmf_container(961, 1), true), "an animation's canvas over the ceiling");
+        let big = encode_lossy_webp_still(&vec![9u8; 1601 * 10 * 4], 1601, 10, 80.0).unwrap();
+        assert!(!received_background_fits(&big, false), "a still over the ceiling");
+        let mut fat = anmf_container(64, 1);
+        fat.resize(MAX_PROFILE_ANIM_BYTES + 1, 0);
+        assert!(!received_background_fits(&fat, true), "over the size cap");
+        let mut fat = still.clone();
+        fat.resize(MAX_BACKGROUND_STILL_BYTES + 1, 0);
+        assert!(!received_background_fits(&fat, false), "a still over the size cap");
+    }
+
+    #[test]
     fn an_overlay_source_that_is_not_an_image_is_refused() {
         assert!(process_overlay_image(b"not an image at all").is_err());
         assert!(process_overlay_image(&vec![0u8; MAX_PROFILE_SOURCE_BYTES + 1]).is_err());
@@ -2213,6 +2253,17 @@ const MAX_SERVER_ICON_STILL_BYTES: usize = 100_000;
 /// that refusing on the first try would read as "Hollow won't take my avatar".
 const STILL_QUALITY_LADDER: [f32; 3] = [80.0, 75.0, 70.0];
 
+/// A profile background is 16:10 and its still at most this wide, a CEILING like
+/// [`BANNER_W`]. Drawn around a whole card, so larger than a banner.
+pub const BACKGROUND_STILL_W: u32 = 1600;
+
+/// Width ceiling of an ANIMATED profile background: 960x600 is what a 1200x480 banner
+/// costs a viewer, frame for frame.
+pub const BACKGROUND_ANIM_W: u32 = 960;
+
+/// Byte ceiling on a background's still.
+pub const MAX_BACKGROUND_STILL_BYTES: usize = 500_000;
+
 /// Decoded-RGBA budget for one animated profile asset (`frames x w x h x 4`).
 ///
 /// What matters for animation is not the stored bytes but what a viewer holds
@@ -2250,6 +2301,16 @@ fn crop_rect_5to2(w: u32, h: u32) -> (u32, u32, u32, u32) {
         ((h * 5 / 2).max(1), h)
     } else {
         (w, (w * 2 / 5).max(1))
+    };
+    ((w - cw) / 2, (h - ch) / 2, cw, ch)
+}
+
+/// Largest centred 16:10 window of a `(w, h)` canvas.
+fn crop_rect_16to10(w: u32, h: u32) -> (u32, u32, u32, u32) {
+    let (cw, ch) = if 10 * u64::from(w) >= 16 * u64::from(h) {
+        ((u64::from(h) * 8 / 5).max(1) as u32, h)
+    } else {
+        (w, (u64::from(w) * 5 / 8).max(1) as u32)
     };
     ((w - cw) / 2, (h - ch) / 2, cw, ch)
 }
@@ -3075,7 +3136,63 @@ pub fn process_user_banner_anim(data: &[u8]) -> Result<(Vec<u8>, Vec<u8>), Strin
     )
 }
 
-/// The one animated path behind both profile media kinds: decode ONCE, crop
+/// Process a picked image into a profile BACKGROUND (#187), returned as `(still,
+/// animation)`: a 16:10 centre crop within [`BACKGROUND_STILL_W`], and for a source that
+/// moves its animation within [`BACKGROUND_ANIM_W`]. Both ride the asset rail.
+pub fn process_profile_background(data: &[u8]) -> Result<(Vec<u8>, Option<Vec<u8>>), String> {
+    if data.len() > MAX_PROFILE_SOURCE_BYTES {
+        return Err("That background file is too big to convert (16MB max)".into());
+    }
+    if is_animated_image(data) {
+        const LADDER: [(u32, f32); 4] = [
+            (BACKGROUND_ANIM_W, 85.0),
+            (BACKGROUND_ANIM_W, 80.0),
+            (BACKGROUND_ANIM_W, 75.0),
+            (BACKGROUND_ANIM_W * 3 / 4, 80.0),
+        ];
+        let (animation, still) =
+            process_profile_anim(data, crop_rect_16to10, &LADDER, MAX_BACKGROUND_STILL_BYTES, "background")?;
+        return Ok((still, Some(animation)));
+    }
+    let img = load_bounded(data).map_err(|e| format!("Failed to decode image: {e}"))?;
+    let (w, h) = (img.width(), img.height());
+    if w == 0 || h == 0 {
+        return Err("Image has zero dimensions".into());
+    }
+    let (x, y, cw, ch) = crop_rect_16to10(w, h);
+    let frame = [(img.crop_imm(x, y, cw, ch).to_rgba8(), 0)];
+    // Quality first, then size: a detailed photo fills the cap at full width.
+    for (ceiling, quality) in [
+        (BACKGROUND_STILL_W, 80.0),
+        (BACKGROUND_STILL_W, 75.0),
+        (BACKGROUND_STILL_W, 70.0),
+        (BACKGROUND_STILL_W * 3 / 4, 75.0),
+        (BACKGROUND_STILL_W / 2, 75.0),
+    ] {
+        let (dw, dh) = fit_dims(cw, ch, ceiling);
+        let sized = crop_resize_frames(&frame, (0, 0, cw, ch), dw, dh);
+        let still = encode_lossy_webp_still(sized[0].0.as_raw(), dw, dh, quality)?;
+        if still.len() <= MAX_BACKGROUND_STILL_BYTES {
+            return Ok((still, None));
+        }
+    }
+    Err("That picture is too detailed for a background. Try a simpler one".into())
+}
+
+/// Whether a background blob someone else made stays within what we author, for the part
+/// it is named as: a still that does not move, or an animation. Read from the container
+/// alone, before anything paints it. SECURITY: the rail checks bytes, not frames or
+/// canvas; an owner picks what a card costs its viewers only within this budget.
+pub(crate) fn received_background_fits(data: &[u8], animation: bool) -> bool {
+    if animation {
+        is_animated_webp(data) && webp_fits(data, MAX_PROFILE_ANIM_BYTES, BACKGROUND_ANIM_W, MAX_PROFILE_DECODED_BYTES)
+    } else {
+        !is_animated_image(data)
+            && webp_fits(data, MAX_BACKGROUND_STILL_BYTES, BACKGROUND_STILL_W, MAX_PROFILE_DECODED_BYTES)
+    }
+}
+
+/// The one animated path behind the profile media kinds: decode ONCE, crop
 /// every frame at native resolution, walk a `(ceiling, quality)` ladder until
 /// the encode fits [`MAX_PROFILE_ANIM_BYTES`], and encode frame 0 as the still
 /// companion off the same decode.
@@ -3171,11 +3288,17 @@ const MAX_OVERLAY_DECODED_BYTES: usize = 128 * 1024 * 1024;
 /// frames at that canvas within [`MAX_OVERLAY_DECODED_BYTES`]. Read from the
 /// container alone, before anything decodes it.
 pub(crate) fn received_overlay_image_fits(data: &[u8]) -> bool {
-    if data.len() > MAX_OVERLAY_IMAGE_BYTES {
+    webp_fits(data, MAX_OVERLAY_IMAGE_BYTES, OVERLAY_DIM, MAX_OVERLAY_DECODED_BYTES)
+}
+
+/// A WebP of at most `max_bytes`, its canvas within `max_side`, its frames at that canvas
+/// within `max_decoded` bytes of RGBA, by its container.
+fn webp_fits(data: &[u8], max_bytes: usize, max_side: u32, max_decoded: usize) -> bool {
+    if data.len() > max_bytes {
         return false;
     }
     let Some((w, h)) = webp_header_dimensions(data) else { return false };
-    if w == 0 || h == 0 || w.max(h) > OVERLAY_DIM {
+    if w == 0 || h == 0 || w.max(h) > max_side {
         return false;
     }
     let frames = if is_animated_webp(data) {
@@ -3186,7 +3309,7 @@ pub(crate) fn received_overlay_image_fits(data: &[u8]) -> bool {
     } else {
         1
     };
-    frames.saturating_mul(w as usize * h as usize * 4) <= MAX_OVERLAY_DECODED_BYTES
+    frames.saturating_mul(w as usize * h as usize * 4) <= max_decoded
 }
 
 /// The animation frames (`ANMF` chunks) of a WebP container; `None` when a chunk

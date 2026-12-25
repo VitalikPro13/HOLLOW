@@ -48,6 +48,7 @@ import 'package:hollow/src/core/providers/server_strip_layout_provider.dart';
 import 'package:hollow/src/core/providers/service_providers.dart';
 import 'package:hollow/src/core/providers/shell_tab.dart';
 import 'package:hollow/src/core/providers/profile_anim_provider.dart';
+import 'package:hollow/src/core/providers/profile_background_provider.dart';
 import 'package:hollow/src/core/providers/profile_provider.dart';
 import 'package:hollow/src/core/providers/dm_older_progress_provider.dart';
 import 'package:hollow/src/core/providers/sync_progress_provider.dart';
@@ -853,6 +854,7 @@ class EventStreamNotifier extends Notifier<bool> {
         ref.read(serverAvatarAnimProvider.notifier).onAssetsReceived(hashes);
         ref.read(avatarFrameProvider.notifier).onAssetsReceived(hashes);
         ref.read(profileAnimProvider.notifier).onAssetsReceived(hashes);
+        ref.read(openBackgroundsProvider).onAssetsReceived(hashes);
         // GIF-sized blobs grow the asset cache fast, so the cap applies here too.
         _enforceStorageCaps();
 

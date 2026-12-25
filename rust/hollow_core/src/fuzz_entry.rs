@@ -696,6 +696,8 @@ pub fn peer_images(data: &[u8]) {
         }
         3 => {
             let _ = ic::received_overlay_image_fits(bytes);
+            let _ = ic::received_background_fits(bytes, true);
+            let _ = ic::received_background_fits(bytes, false);
         }
         _ => {
             let _ = ic::reencode_peer_thumb(bytes, 64, 70.0);

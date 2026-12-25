@@ -37,6 +37,7 @@ import 'package:hollow/src/ui/components/hollow_sheet.dart';
 import 'package:hollow/src/ui/components/hollow_toast.dart';
 import 'package:hollow/src/ui/components/label_visuals.dart';
 import 'package:hollow/src/ui/components/overlay_anchor.dart';
+import 'package:hollow/src/ui/components/profile_backdrop.dart';
 import 'package:hollow/src/ui/components/profile_card_body.dart';
 import 'package:hollow/src/ui/components/status_dot.dart';
 import 'package:hollow/src/ui/components/support_glyph.dart';
@@ -195,13 +196,32 @@ class _ProfileIdentityColumnState extends ConsumerState<ProfileIdentityColumn> {
     final aboutMe = profile?.aboutMe ?? '';
 
     // Over a flat surface a control needs no scrim: it would read as a hole.
-    final onArt = _bannerBytes(ref, peerId) != null;
+    final hasBanner = _bannerBytes(ref, peerId) != null;
+    // Framed by their background picture, the controls always sit on art and the text
+    // on a panel [edge] inside it.
+    final framed = ProfileBackdrop.on(context);
+    final onArt = hasBanner || framed;
+    final edge = framed ? profileBackdropEdge(widget.density) : 0.0;
+    // Room for the sheet's handle, clear of the banner.
+    final topEdge = framed && _touch ? HollowSpacing.xl : edge;
+    final width = widget.width - edge * 2;
+    // On a phone the text lines up with the showcase panels below.
+    final hPad = framed && _touch ? HollowSpacing.md : _hPad;
     // Without art the band only holds the top controls and the avatar's
     // overlap; a picture-sized empty band reads as something failed to load.
-    final bannerHeight = onArt ? widget.width / 2.5 : _flatBannerHeight;
+    final bannerHeight = onArt ? width / 2.5 : _flatBannerHeight;
     Widget overBanner(IconData icon, String label, double size,
             VoidCallback onPressed) =>
-        onArt
+        // Over a stranger's picture at full strength a scrim can drown: solid.
+        framed && !hasBanner
+            ? HollowIconButton(
+                icon: icon,
+                label: label,
+                size: size,
+                fill: hollow.overlay,
+                border: Border.all(color: hollow.border),
+                onPressed: onPressed)
+            : onArt
             ? MediaScrimIconButton(
                 icon: icon, label: label, size: size, onPressed: onPressed)
             : HollowIconButton(
@@ -211,14 +231,25 @@ class _ProfileIdentityColumnState extends ConsumerState<ProfileIdentityColumn> {
     final hasBoard =
         _compact && !ShowcaseBoard.decode(profile?.showcaseBoard).isEmpty;
 
-    return Column(
+    final column = Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         Stack(
           clipBehavior: Clip.none,
           children: [
-            _Banner(peerId: peerId, width: widget.width, height: bannerHeight),
+            if (!framed)
+              _Banner(peerId: peerId, width: width, height: bannerHeight)
+            else if (hasBanner)
+              ClipRRect(
+                borderRadius: BorderRadius.vertical(
+                  top: Radius.circular(hollow.radiusMd),
+                ),
+                child: _Banner(
+                    peerId: peerId, width: width, height: bannerHeight),
+              )
+            else
+              SizedBox(width: width, height: bannerHeight),
             if (widget.onClose != null)
               Positioned(
                 top: HollowSpacing.md,
@@ -234,7 +265,7 @@ class _ProfileIdentityColumnState extends ConsumerState<ProfileIdentityColumn> {
                     32, widget.onExpand!),
               ),
             Positioned(
-              left: _hPad,
+              left: hPad,
               bottom: -(avatarBox - _avatarOverlap),
               child: Container(
                 decoration: BoxDecoration(
@@ -258,7 +289,7 @@ class _ProfileIdentityColumnState extends ConsumerState<ProfileIdentityColumn> {
         SizedBox(
           height: avatarBox - _avatarOverlap,
           child: Padding(
-            padding: EdgeInsets.only(right: _hPad, bottom: HollowSpacing.xs),
+            padding: EdgeInsets.only(right: hPad, bottom: HollowSpacing.xs),
             child: Align(
               alignment: Alignment.bottomRight,
               child: _cornerMarks(),
@@ -267,9 +298,9 @@ class _ProfileIdentityColumnState extends ConsumerState<ProfileIdentityColumn> {
         ),
         Padding(
           padding: EdgeInsets.fromLTRB(
-            _hPad,
+            hPad,
             HollowSpacing.md,
-            _hPad,
+            hPad,
             _compact ? HollowSpacing.lg : _hPad,
           ),
           child: Column(
@@ -383,6 +414,39 @@ class _ProfileIdentityColumnState extends ConsumerState<ProfileIdentityColumn> {
             ],
           ),
         ),
+      ],
+    );
+    if (!framed) return column;
+    // The panel starts at the banner, or under the open picture when there is none.
+    final radius = BorderRadius.circular(hollow.radiusMd);
+    Widget panel(BoxDecoration decoration) => Positioned(
+      left: edge,
+      right: edge,
+      top: topEdge + (hasBanner ? 0 : bannerHeight),
+      bottom: edge,
+      child: IgnorePointer(child: DecoratedBox(decoration: decoration)),
+    );
+    return Stack(
+      children: [
+        panel(BoxDecoration(color: hollow.overlay, borderRadius: radius)),
+        // The hairline goes over the banner too.
+        if (hasBanner)
+          Padding(
+            padding: EdgeInsets.fromLTRB(edge, topEdge, edge, edge),
+            child: column,
+          ),
+        panel(
+          BoxDecoration(
+            border: Border.all(color: hollow.border),
+            borderRadius: radius,
+          ),
+        ),
+        // The avatar crosses the panel's edge when the picture is open above it.
+        if (!hasBanner)
+          Padding(
+            padding: EdgeInsets.fromLTRB(edge, topEdge, edge, edge),
+            child: column,
+          ),
       ],
     );
   }
@@ -954,6 +1018,10 @@ class _SheetRow extends StatelessWidget {
     );
   }
 }
+
+/// How much of a background picture shows around the text at [density].
+double profileBackdropEdge(ProfileCardDensity density) =>
+    density == ProfileCardDensity.full ? HollowSpacing.lg : HollowSpacing.md;
 
 /// The banner at a true 2.5:1 for [width], or a flat surface without one.
 /// The animated variant off the asset rail when we hold it, else the still

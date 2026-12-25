@@ -3412,7 +3412,8 @@ pub fn request_older_channel_history(server_id: String, channel_id: String) -> R
 /// be passed as the matching `avatar_bytes` / `banner_bytes`. A still-only pick must
 /// pass `Some("")` so a previous animation is dropped.
 /// `name_color` is `""` (the hashed colour) or a version 1 field, `1:` and one to
-/// three lowercase `rrggbb` stops (`node::name_color`).
+/// three lowercase `rrggbb` stops (`node::name_color`). `background` is `""` or the value
+/// [`process_and_store_background`] answered.
 #[frb]
 #[allow(clippy::too_many_arguments)]
 pub fn update_profile(
@@ -3429,6 +3430,7 @@ pub fn update_profile(
     banner_anim: Option<String>,
     support_creds: Option<String>,
     name_color: Option<String>,
+    background: Option<String>,
 ) -> Result<(), String> {
     // Every receiver refuses a profile over these whole, so it would go nowhere.
     if node::social::profile_text_oversized(&display_name, &status, &about_me, &twitch_username) {
@@ -3436,6 +3438,17 @@ pub fn update_profile(
     }
     if name_color.as_deref().is_some_and(|c| !node::name_color::valid_own(c)) {
         return Err("That name colour can't be used".into());
+    }
+    if let Some(value) = background.as_deref() {
+        let usable = node::profile_background::valid_own(value) && {
+            let store = super::storage::get_store();
+            let guard = store.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
+            let ms = guard.as_ref().ok_or("Message store is not open")?;
+            node::profile_background::may_publish(ms, value)
+        };
+        if !usable {
+            return Err("That background can't be used".into());
+        }
     }
     let node = get_node();
     let guard = node.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
@@ -3508,6 +3521,7 @@ pub fn update_profile(
             banner_anim,
             support_creds,
             name_color,
+            background,
         }),
     )
     .map_err(|e| format!("Failed to send command: {e}"))?;
@@ -3605,6 +3619,65 @@ fn store_profile_media(bytes: Vec<u8>, still: Vec<u8>) -> Result<ProcessedProfil
         ms.save_asset_blob(&hash, &bytes, true, "profile")?;
     }
     Ok(ProcessedProfileMedia { hash, bytes, still })
+}
+
+/// Process a picked image into a profile BACKGROUND (16:10) and cache its blobs. Answers
+/// the value to name in `update_profile(background: ...)`.
+#[frb]
+pub fn process_and_store_background(raw_bytes: Vec<u8>) -> Result<String, String> {
+    let (still, animation) = crate::node::image_convert::process_profile_background(&raw_bytes)?;
+    let hash = crate::node::image_gate::digest;
+    let (still_hash, animation) = (hash(&still), animation.map(|a| (hash(&a), a)));
+    let store = super::storage::get_store();
+    let guard = store.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
+    let ms = guard.as_ref().ok_or("Message store is not open")?;
+    let kind = node::assets::AssetKind::BackgroundStill.db_kind();
+    ms.save_asset_blob(&still_hash, &still, false, kind)?;
+    if let Some((h, bytes)) = &animation {
+        ms.save_asset_blob(h, bytes, true, kind)?;
+    }
+    Ok(node::profile_background::encode_v1(&still_hash, animation.as_ref().map(|(h, _)| h.as_str())))
+}
+
+/// The pictures behind a `UserProfile.background` value.
+pub struct BackgroundArt {
+    pub still: Vec<u8>,
+    /// Present once held; the still shows until then.
+    pub animation: Option<Vec<u8>>,
+}
+
+/// The pictures of a stored background value, each past the image check and within what
+/// we author ourselves; `None` while the still is not held or was refused.
+///
+/// Reads only what this device holds; [`request_profile_background`] asks for the rest.
+#[frb]
+pub fn get_profile_background(value: String) -> Result<Option<BackgroundArt>, String> {
+    let Some(art) = node::profile_background::parse_v1(&value) else { return Ok(None) };
+    let part = |hash: &str, animation: bool| -> Result<Option<Vec<u8>>, String> {
+        let bytes = crate::node::image_gate::rail_blob_shown(hash)?;
+        Ok(bytes.filter(|b| crate::node::image_convert::received_background_fits(b, animation)))
+    };
+    let Some(still) = part(&art.still, false)? else { return Ok(None) };
+    let animation = art.animation.map(|h| part(&h, true)).transpose()?.flatten();
+    Ok(Some(BackgroundArt { still, animation }))
+}
+
+/// Pull what this device lacks of `peer_id`'s background, for a card on screen: from our
+/// other devices, the owner, online friends, then others in `server_ids`, one at a time.
+/// Fire-and-forget; pictures arrive as `EmoteAssetsReceived`, the still first, and asking
+/// again while it waits costs nothing.
+///
+/// PRIVACY: whoever is asked learns that this device is opening that card, so call it
+/// only for a picture about to be drawn, never for a list or a blocked person.
+#[frb]
+pub fn request_profile_background(peer_id: String, server_ids: Vec<String>) -> Result<(), String> {
+    let node = get_node();
+    let guard = node.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
+    let cmd_tx = guard.as_ref().ok_or("Node is not running")?.cmd_tx.clone();
+    drop(guard);
+    get_runtime()
+        .block_on(cmd_tx.send(node::NodeCommand::RequestProfileBackground { owner: peer_id, server_ids }))
+        .map_err(|e| format!("Failed to send command: {e}"))
 }
 
 // ── Artist shop: `.hollowpack` import ─────────────────────────────────
@@ -3869,6 +3942,7 @@ pub fn migrate_profile_media_once() -> Result<bool, String> {
         None,
         migrated_avatar.map(|(hash, _)| hash),
         migrated_banner.map(|(hash, _)| hash),
+        None,
         None,
         None,
     )?;
@@ -4921,16 +4995,32 @@ mod tests_t17_name_color {
         for bad in ["1:FF0000", "2:later", "red", "1:ff0000,", "1:ff0000,00ff00,0000ff,ffffff"] {
             let refused = super::update_profile(
                 "Ada".into(), String::new(), String::new(), None, None, String::new(),
-                None, None, None, None, None, None, Some(bad.into()),
+                None, None, None, None, None, None, Some(bad.into()), None,
             );
             assert_eq!(refused, Err("That name colour can't be used".to_string()), "{bad}");
         }
         // A valid one passes this gate and stops only at the missing node.
         let ok = super::update_profile(
             "Ada".into(), String::new(), String::new(), None, None, String::new(),
-            None, None, None, None, None, None, Some("1:ff0000,00ff00".into()),
+            None, None, None, None, None, None, Some("1:ff0000,00ff00".into()), None,
         );
         assert_ne!(ok, Err("That name colour can't be used".to_string()));
+    }
+
+    /// #187: the same for a background, and a value we cannot read shows nothing.
+    #[test]
+    fn background_our_own_update_refuses_a_malformed_value() {
+        let send = |value: &str| {
+            super::update_profile(
+                "Ada".into(), String::new(), String::new(), None, None, String::new(),
+                None, None, None, None, None, None, None, Some(value.into()),
+            )
+        };
+        let hash = "ab".repeat(32);
+        for bad in ["1:".to_string(), hash.clone(), format!("1:{hash}:{hash}"), format!("2:{hash}")] {
+            assert_eq!(send(&bad), Err("That background can't be used".to_string()), "{bad}");
+            assert!(matches!(super::get_profile_background(bad), Ok(None)));
+        }
     }
 }
 

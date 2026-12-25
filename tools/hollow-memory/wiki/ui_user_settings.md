@@ -76,15 +76,15 @@ One row for every page, desktop and phone:
 
 ## Pages (`settings/pages/*_page.dart`, via `settingsPageFor(category)`)
 
-- **Profile** (`pages/profile_page.dart`): Avatar / Banner / Frame rows (48 slot, banner
-  2.5:1), Display name (hint "Enter a display name"), Status, About me, and a 220 live
+- **Profile** (`pages/profile_page.dart`): Avatar / Banner / Background / Frame rows (48 slot, banner
+  2.5:1, background 16:10, #187), Display name (hint "Enter a display name"), Status, About me, and a 220 live
   preview card (`ProfilePreviewCard`, above the rows on touch); Presence (Appear invisible);
   Connections (Twitch); Your art (`OwnedArtPanel`: Wear / Worn, More > Remove from Your art
   with a confirm, Rust `remove_owned_art` local only); Support marks
   (`SupportMarksSection`: two toggles, marks, codes waiting; the verified Twitch account is
   NOT listed there, Connections' Disconnect is its one control). The last two are absent on
   store builds. All edits live in `profileDraftProvider` (text controllers, staged
-  images with pick generations, frame), which survives leaving the page.
+  images with pick generations, frame, background value), which survives leaving the page.
 - **Security**: App lock (desktop password or phone PIN/biometric), Recovery (phrase, backup
   file export with its options inside the export dialog; while a phrase recovery's restore is
   pending, a row that reopens the restore chooser, 0.14), Privacy, People (verified,

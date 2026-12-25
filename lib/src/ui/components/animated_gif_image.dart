@@ -82,6 +82,9 @@ class AnimatedGifImage extends StatefulWidget {
   /// watched. Reduce motion is enforced internally whatever this says.
   final bool animate;
 
+  /// Called once the first frame can paint. Nothing is drawn before it.
+  final VoidCallback? onReady;
+
   const AnimatedGifImage({
     super.key,
     required this.bytes,
@@ -90,6 +93,7 @@ class AnimatedGifImage extends StatefulWidget {
     this.fit = BoxFit.cover,
     this.errorWidget,
     this.animate = true,
+    this.onReady,
   });
 
   @override
@@ -228,18 +232,21 @@ class _AnimatedGifImageState extends State<AnimatedGifImage> {
           delay = const Duration(milliseconds: 100);
         }
         frames.add(_GifFrame(image: frame.image, duration: delay));
+        // Per frame: a whole decode can take 128 MB, and quick opens and closes
+        // would stack them.
+        if (!mounted) {
+          for (final f in frames) {
+            f.image.dispose();
+          }
+          codec.dispose();
+          return;
+        }
       }
 
       codec.dispose();
 
-      if (!mounted) {
-        for (final f in frames) {
-          f.image.dispose();
-        }
-        return;
-      }
-
       setState(() => _frames = frames);
+      widget.onReady?.call();
 
       if (frames.length > 1 && _shouldPlay) {
         _scheduleNext();
