@@ -1187,7 +1187,7 @@ async fn admin_claim(State(node): State<Shared>, ctx: Ctx, req: Request) -> Resp
         Err(r) => return r,
     };
     ctx.flag.0.store(true, Ordering::Relaxed);
-    crate::info!("node claimed");
+    crate::info!("box claimed");
     json(StatusCode::OK, serde_json::json!({ "digest": outcome.digest }))
 }
 

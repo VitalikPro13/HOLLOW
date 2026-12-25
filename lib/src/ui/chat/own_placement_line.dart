@@ -127,7 +127,7 @@ class _PlacementStatusLine extends StatelessWidget {
   final String progressLabel;
 
   const _PlacementStatusLine(this.status,
-      {this.onTryAgain, this.progressLabel = 'Storage node copy'});
+      {this.onTryAgain, this.progressLabel = 'Storage box copy'});
 
   @override
   Widget build(BuildContext context) {

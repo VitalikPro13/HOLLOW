@@ -17,7 +17,7 @@ typedef KeepAliveView = ({
 /// What keeps the process alive while a node-only upload or a large send's
 /// pass runs with the app in the background (D15). The upload itself stays in
 /// Rust; a binding only holds the process and shows the progress notification
-/// ("Preparing to send" or "Copying to your storage node", "{file}, {percent}%").
+/// ("Preparing to send" or "Copying to your storage box", "{file}, {percent}%").
 abstract class KeepAliveBinding {
   void start(KeepAliveView view);
   void update(KeepAliveView view);

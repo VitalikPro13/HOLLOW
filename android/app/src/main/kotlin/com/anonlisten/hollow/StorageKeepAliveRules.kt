@@ -34,7 +34,7 @@ object StorageKeepAliveRules {
     fun title(hidden: Boolean, preparing: Boolean): String = when {
         hidden -> "Hollow"
         preparing -> "Preparing to send"
-        else -> "Copying to your storage node"
+        else -> "Copying to your storage box"
     }
 
     /**

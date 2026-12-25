@@ -208,7 +208,7 @@ pub fn mint_setup_token(store: &Store, node_pub: &[u8; 32]) -> Result<(String, S
     })
     .map_err(|e| format!("cannot update the index: {}", e.describe()))?;
     if !minted {
-        return Err("this node is already set up. To connect it from another device of yours, compare the fingerprint node-key prints. To set it up again from scratch, run release-owner first".into());
+        return Err("this box is already set up. To connect it from another device of yours, compare the fingerprint node-key prints. To set it up again from scratch, run release-owner first".into());
     }
     Ok((hex::encode(&token[..]), crate::node::hbp_auth::node_fingerprint(node_pub)))
 }

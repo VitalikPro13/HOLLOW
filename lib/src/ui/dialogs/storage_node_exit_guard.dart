@@ -71,7 +71,7 @@ StorageExitWarning? storageExitWarning(
       body = "It can't be downloaded until the copy is done.";
     }
     return StorageExitWarning(
-        'Hollow is still copying a file to your storage node', body);
+        'Hollow is still copying a file to your storage box', body);
   }
   return null;
 }

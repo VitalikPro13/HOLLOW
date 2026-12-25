@@ -917,8 +917,8 @@ void main() {
 
     test('both say it in the same words', () {
       for (final MapEntry(key: error, value: why) in {
-        kRefusedNode: "Your storage node couldn't take this.",
-        kRefusedNodeFriend: "Ada couldn't get this from your storage node.",
+        kRefusedNode: "Your storage box couldn't take this.",
+        kRefusedNodeFriend: "Ada couldn't get this from your storage box.",
         kRefusedNoSpace: "This device didn't have enough free space.",
         kRefusedSourceChanged: 'The file changed before Hollow could send it.',
         kRefusedSourceGone: "Hollow can't find the file any more.",

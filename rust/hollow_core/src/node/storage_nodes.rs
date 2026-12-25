@@ -181,11 +181,11 @@ pub(crate) enum StatusFault {
 impl std::fmt::Display for StatusFault {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            StatusFault::NotOk(code) => write!(f, "The storage node answered {code}"),
-            StatusFault::Unsigned => f.write_str("The storage node status is not signed"),
-            StatusFault::NotOurs => f.write_str("The storage node status is not signed by this node for our challenge"),
-            StatusFault::KeyChanged => f.write_str("The storage node now answers with another key"),
-            StatusFault::Unreadable => f.write_str("The storage node status does not read"),
+            StatusFault::NotOk(code) => write!(f, "The storage box answered {code}"),
+            StatusFault::Unsigned => f.write_str("The storage box's status is not signed"),
+            StatusFault::NotOurs => f.write_str("The storage box's status is not signed by this box for our challenge"),
+            StatusFault::KeyChanged => f.write_str("The storage box now answers with another key"),
+            StatusFault::Unreadable => f.write_str("The storage box's status can't be read"),
         }
     }
 }
@@ -250,7 +250,7 @@ pub(crate) fn status_challenge() -> Result<[u8; 16], String> {
 /// GET /status with a fresh challenge, judged by [`judge_status`].
 pub(crate) async fn fresh_status(t: &dyn NodeTransport, node: &NodeAddr, own: bool) -> Result<FreshStatus, String> {
     if node.key_bytes().is_none() {
-        return Err("The storage node key is not valid".into());
+        return Err("The storage box's key is not valid".into());
     }
     let challenge = status_challenge()?;
     let sent = local_ms();
@@ -276,7 +276,7 @@ async fn node_time(t: &dyn NodeTransport, node: &NodeAddr, own: bool) -> Result<
         return Ok(now);
     }
     fresh_status(t, node, own).await?;
-    node_now_s(node).ok_or_else(|| "The storage node clock is unknown".into())
+    node_now_s(node).ok_or_else(|| "The storage box's clock is unknown".into())
 }
 
 // -- Passes (A4, A5): self-issued, RAM only --
@@ -359,7 +359,7 @@ pub(crate) async fn write_headers(
     query: &str,
     content_length: u64,
 ) -> Result<Vec<(String, String)>, String> {
-    let key = node.key_bytes().ok_or("The storage node key is not valid")?;
+    let key = node.key_bytes().ok_or("The storage box's key is not valid")?;
     let now = node_time(t, node, own).await?;
     let pass = pass_for(device, scope, &key, now)?;
     signed_headers(device, &key, &pass, method, path, query, content_length, None, now)
@@ -377,7 +377,7 @@ async fn admin_request(
     path: &str,
     body: Vec<u8>,
 ) -> Result<NodeReply, String> {
-    let key = node.key_bytes().ok_or("The storage node key is not valid")?;
+    let key = node.key_bytes().ok_or("The storage box's key is not valid")?;
     let binding = (method == "POST").then(|| <[u8; 32]>::from(Sha256::digest(&body)));
     for attempt in 0..2 {
         let now = node_time(t, node, true).await?;
@@ -404,12 +404,12 @@ async fn admin_request(
         }
         return Ok(reply);
     }
-    Err("The storage node refused it twice".into())
+    Err("The storage box refused it twice".into())
 }
 
 fn refused(reply: &NodeReply) -> String {
     let code: String = String::from_utf8_lossy(&reply.body).chars().filter(|c| c.is_ascii_graphic()).take(40).collect();
-    format!("The storage node refused it ({} {code})", reply.status)
+    format!("The storage box refused it ({} {code})", reply.status)
 }
 
 // -- Claim, push, pull (A2, A3) --
@@ -418,7 +418,7 @@ fn refused(reply: &NodeReply) -> String {
 /// proves it with [`fresh_status`] and the person compares its fingerprint (Q12).
 pub(crate) async fn named_key(t: &dyn NodeTransport, endpoint: &str) -> Result<NodeAddr, String> {
     if super::node_addr::endpoint_canonical(endpoint, false).as_deref() != Ok(endpoint) {
-        return Err("This storage node address is not valid".into());
+        return Err("This storage box address is not valid".into());
     }
     let reply = t
         .send(NodeRequest {
@@ -432,10 +432,10 @@ pub(crate) async fn named_key(t: &dyn NodeTransport, endpoint: &str) -> Result<N
         })
         .await?;
     if reply.status != 200 || reply.body.len() > MAX_STATUS_BYTES {
-        return Err("The storage node did not answer with its status".into());
+        return Err("The storage box did not answer with its status".into());
     }
-    let shown: serde_json::Value = serde_json::from_slice(&reply.body).map_err(|_| "The storage node status does not read")?;
-    let key = shown.get("node").and_then(|v| v.as_str()).and_then(lower_hex::<32>).ok_or("The storage node sent no key")?;
+    let shown: serde_json::Value = serde_json::from_slice(&reply.body).map_err(|_| "The storage box's status can't be read")?;
+    let key = shown.get("node").and_then(|v| v.as_str()).and_then(lower_hex::<32>).ok_or("The storage box sent no key")?;
     Ok(NodeAddr { key: hex::encode(key), endpoint: endpoint.to_string() })
 }
 
@@ -445,7 +445,7 @@ pub(crate) async fn named_key(t: &dyn NodeTransport, endpoint: &str) -> Result<N
 pub(crate) async fn claim_key(t: &dyn NodeTransport, device: &NativeKeypair, node: &NodeAddr, token_hex: &str, roster: &Roster) -> Result<(), String> {
     let mut token = zeroize::Zeroizing::new([0u8; 32]);
     hex::decode_to_slice(token_hex, &mut token[..]).map_err(|_| "That setup token isn't valid")?;
-    let key = node.key_bytes().ok_or("The storage node key is not valid")?;
+    let key = node.key_bytes().ok_or("The storage box's key is not valid")?;
     fresh_status(t, node, true).await?;
     let proof = hbp_auth::claim_proof(&token, &key, &device.peer_id(), &roster.master);
     let body = serde_json::to_vec(&serde_json::json!({ "proof": hex::encode(proof), "roster": roster })).map_err(|e| e.to_string())?;
@@ -515,7 +515,7 @@ pub(crate) async fn show_device(t: &dyn NodeTransport, device: &NativeKeypair, n
 async fn post_roster(t: &dyn NodeTransport, device: &NativeKeypair, node: &NodeAddr, roster: &Roster) -> Result<NodeReply, String> {
     let body = serde_json::to_vec(roster).map_err(|e| e.to_string())?;
     if body.len() > MAX_ROSTER_BYTES {
-        return Err("Our roster is over the size a node takes".into());
+        return Err("Our roster is over the size a box takes".into());
     }
     admin_request(t, device, &hbp_auth::personal_scope(&roster.master), node, "POST", "/admin/roster", body).await
 }
@@ -526,8 +526,8 @@ pub(crate) async fn push_roster(t: &dyn NodeTransport, device: &NativeKeypair, n
     if reply.status != 200 {
         return Err(refused(&reply));
     }
-    let v: serde_json::Value = serde_json::from_slice(&reply.body).map_err(|_| "The storage node answer does not read")?;
-    v.get("digest").and_then(|d| d.as_str()).map(str::to_string).ok_or_else(|| "The storage node sent no digest".into())
+    let v: serde_json::Value = serde_json::from_slice(&reply.body).map_err(|_| "The storage box's answer can't be read")?;
+    v.get("digest").and_then(|d| d.as_str()).map(str::to_string).ok_or_else(|| "The storage box sent no digest".into())
 }
 
 /// The roster our node holds, at most once per node per [`PULL_EVERY_MS`] (N8).
@@ -547,9 +547,9 @@ pub(crate) async fn pull_roster(t: &dyn NodeTransport, device: &NativeKeypair, m
         return Err(refused(&reply));
     }
     if reply.body.len() > MAX_ROSTER_BYTES {
-        return Err("The storage node's roster is over the size we read".into());
+        return Err("The storage box's roster is over the size we read".into());
     }
-    serde_json::from_slice(&reply.body).map(Some).map_err(|_| "The storage node's roster does not read".into())
+    serde_json::from_slice(&reply.body).map(Some).map_err(|_| "The storage box's roster can't be read".into())
 }
 
 /// A roster our node served, merged as an own-roster carry with no transport sender

@@ -4,45 +4,45 @@ import 'package:hollow/src/core/models/storage_node_view.dart';
 /// Every word the storage node screens say, in one place so the surfaces never
 /// drift apart (and the copy test reads them all).
 
-// -- Settings > Storage node --
+// -- Settings > Storage box --
 
-const kNodePageTitle = 'Storage node';
+const kNodePageTitle = 'Storage box';
 const kNodeIntro =
-    'A storage node is a computer you run that keeps copies of your files. '
+    'A storage box is a computer you run that keeps copies of your files. '
     'Your other devices and the friends you choose can get them from it while '
     'this device is off.';
-const kNodeNotConnected = 'No node connected';
-const kNodeReadFailedTitle = "Couldn't read your node setting";
+const kNodeNotConnected = 'No box connected';
+const kNodeReadFailedTitle = "Couldn't read your box setting";
 const kNodeReadFailedNote =
     'Hollow may still be starting. Try again in a moment.';
-const kNodeAddressLabel = 'Node address';
-const kNodeAddressHint = 'https://node.example.org';
+const kNodeAddressLabel = 'Box address';
+const kNodeAddressHint = 'https://box.example.org';
 const kNodeTokenLabel = 'Setup token';
 const kNodeTokenHint = 'Printed by hollow-blobd setup-token';
 const kNodeSetupNote =
-    'Run hollow-blobd setup-token on the node. It prints the token and the '
-    "node's fingerprint, which Hollow asks you to compare next. If you set "
-    'this node up before, run hollow-blobd node-key instead. It prints the '
+    'Run hollow-blobd setup-token on the box. It prints the token and the '
+    "box's fingerprint, which Hollow asks you to compare next. If you set "
+    'this box up before, run hollow-blobd node-key instead. It prints the '
     'fingerprint, and you need no token.';
 const kNodeSetupLine =
-    "Set up hollow-blobd on the node's computer first, then connect to it here.";
+    'Set up hollow-blobd on your box first, then connect to it here.';
 const kNodeSetupInfo =
-    'Run hollow-blobd setup-token on the node. It prints a setup token and the '
-    "node's fingerprint. You type the token here and compare the fingerprint "
-    'before Hollow trusts the node. A node you set up before needs no token. '
+    'Run hollow-blobd setup-token on the box. It prints a setup token and the '
+    "box's fingerprint. You type the token here and compare the fingerprint "
+    'before Hollow trusts the box. A box you set up before needs no token. '
     'Run hollow-blobd node-key there to see its fingerprint.';
 const kNodeConnect = 'Connect';
-const kNodeConnectTitle = 'Connect a storage node';
-const kNodeChangeTitle = 'Change the node address';
+const kNodeConnectTitle = 'Connect a storage box';
+const kNodeChangeTitle = 'Change the box address';
 const kNodeNext = 'Next';
 const kNodeTryAgain = 'Try again';
 const kNodeAddressNote =
-    'Enter the address your node answers at. Hollow reads its fingerprint '
+    'Enter the address your box answers at. Hollow reads its fingerprint '
     'next, before anything is trusted.';
-const kNodePhoneNone = 'No storage node yet. Set one up in Hollow on a computer.';
-const kNodePhoneManage = 'Change or remove your node in Hollow on a computer.';
+const kNodePhoneNone = 'No storage box yet. Set one up in Hollow on a computer.';
+const kNodePhoneManage = 'Change or remove your box in Hollow on a computer.';
 
-const kNodeYourNode = 'Your node';
+const kNodeYourNode = 'Your box';
 const kNodeStatus = 'Status';
 const kNodeAddress = 'Address';
 const kNodeFingerprint = 'Fingerprint';
@@ -50,12 +50,12 @@ const kNodeSpace = 'Space';
 const kNodeFriendsUsing = 'Friends using it';
 const kNodeTest = 'Test connection';
 const kNodeChange = 'Change';
-const kNodeRemoveTitle = 'Remove this node';
+const kNodeRemoveTitle = 'Remove this box';
 const kNodeRemoveSubtitle =
     'Your devices stop using it, and friends who use it are told.';
 const kNodeRemove = 'Remove';
 const kNodeCheckKey = 'Check fingerprint';
-const kNodeLimitsNote = 'The node computer sets these limits.';
+const kNodeLimitsNote = 'The box sets these limits.';
 const kNodeHomeWarning = "Friends can't reach a home network address.";
 const kNodeHomeInfo =
     'This address leads to your home network, so only devices there can reach '
@@ -73,7 +73,7 @@ String nodeStatusText(OwnNodeView n, DateTime now) => switch (n.health) {
             '${_checked(n.checkedAt, now)}',
       OwnNodeHealth.keyChanged =>
         'This address now answers with a different key, so Hollow stopped '
-            'using it. Check the fingerprint on the node computer.',
+            "using it. Check the box's fingerprint before you use it again.",
     };
 
 String _checked(DateTime? at, DateTime now) {
@@ -114,13 +114,13 @@ String nodeFriendsUsingText(List<String> names) => switch (names.length) {
 
 // -- First trust (TOFU, Q12) --
 
-const kNodeTrustTitle = "Check the node's fingerprint";
+const kNodeTrustTitle = "Check the box's fingerprint";
 const kNodeTrustBody =
-    'Compare this with the fingerprint hollow-blobd printed on the node '
-    "computer. If they don't match, don't connect.";
+    'Compare this with the fingerprint hollow-blobd showed when you ran it on '
+    "the box. If they don't match, don't connect.";
 const kNodeTrustConfirm = 'They match';
 const kNodeTrustTokenNote =
-    'This node is new, so it also needs the setup token hollow-blobd printed.';
+    'This box is new, so it also needs the setup token hollow-blobd printed.';
 /// [fp] as two lines of four groups, so a narrow field never wraps inside a
 /// group (a split group reads as a mismatch when comparing); other shapes as is.
 String nodeFingerprintLines(String fp) {
@@ -131,19 +131,19 @@ String nodeFingerprintLines(String fp) {
 
 const kNodeFingerprintTrusted = 'Fingerprint you trusted';
 const kNodeFingerprintNew = 'New fingerprint';
-const kNodeKeyReading = 'Reading the key the node answers with...';
-const kNodeKeyReadFailed = "Couldn't read the key the node answers with.";
-const kNodeKeyChangedTitle = 'The node has a new key';
+const kNodeKeyReading = 'Reading the key the box answers with...';
+const kNodeKeyReadFailed = "Couldn't read the key the box answers with.";
+const kNodeKeyChangedTitle = 'The box has a new key';
 const kNodeKeyChangedBody =
     'This address answered with a different key than the one you trusted. '
-    'If you reinstalled the node, compare the new fingerprint with what '
+    'If you reinstalled the box, compare the new fingerprint with what '
     "hollow-blobd prints. If you didn't, someone else may be answering at "
     'this address.';
 const kNodeKeyChangedConfirm = 'Trust the new key';
 
 // -- Settings > Security > Privacy --
 
-const kNodeWhoTitle = 'Who may use my storage node';
+const kNodeWhoTitle = 'Who may use my storage box';
 const kNodeWhoOptions = [
   ('none', 'Nobody'),
   ('all', 'All friends'),
@@ -152,22 +152,22 @@ const kNodeWhoOptions = [
 String nodeWhoSubtitle(String mode, {int leftOut = 0}) => switch (mode) {
       'all' when leftOut > 0 =>
         "Friends you didn't leave out get an offer, which shows them your "
-            "node's address.",
+            "box's address.",
       'all' =>
-        "Every friend gets an offer, which shows them your node's address.",
+        "Every friend gets an offer, which shows them your box's address.",
       'picked' =>
-        "Friends you pick get an offer, which shows them your node's address.",
+        "Friends you pick get an offer, which shows them your box's address.",
       _ => 'Only your own devices use it.',
     };
 const kNodeWhoInfo =
     'Each friend decides whether to use it. One who accepts can download what '
-    'you send them from your node while your devices are off, and gets files '
-    'too big to send without a node. You can stop offering it to anyone later.';
-const kNodeWhoNoNode = 'Connect a storage node first.';
+    'you send them from your box while your devices are off, and gets files '
+    'too big to send without a box. You can stop offering it to anyone later.';
+const kNodeWhoNoNode = 'Connect a storage box first.';
 const kNodePickedTitle = 'Picked friends';
 const kNodePickedNone = 'No one picked yet.';
 const kNodeChoose = 'Choose';
-const kNodePickTitle = 'Who may use your storage node';
+const kNodePickTitle = 'Who may use your storage box';
 const kNodePickBody =
     'Each friend you pick gets an offer. Nothing of yours changes until '
     'they accept.';
@@ -195,27 +195,27 @@ String nodePickedText(List<String> names) => switch (names.length) {
       _ => '${names[0]}, ${names[1]} and ${names.length - 2} more',
     };
 
-const kNodeOffersTitle = 'Storage node offers from friends';
+const kNodeOffersTitle = 'Storage box offers from friends';
 const kNodeOffersOptions = [
   ('ask', 'Ask me'),
   ('always', 'Always accept'),
   ('never', 'Never'),
 ];
 String nodeOffersSubtitle(String value) => switch (value) {
-      'always' => "You use a friend's node as soon as they offer it, and its "
+      'always' => "You use a friend's box as soon as they offer it, and its "
           'host sees your IP address.',
       'never' => 'Offers are turned down for you, and your friend sees that.',
-      _ => 'You choose each time a friend offers their node.',
+      _ => 'You choose each time a friend offers their box.',
     };
 
 const kNodeOffersInfo =
-    "A friend's storage node keeps the files they send you, so you can download "
+    "A friend's storage box keeps the files they send you, so you can download "
     'them while your friend is offline. Its host sees your IP address when you '
     'download from it.';
 
 // -- The incoming offer --
 
-String nodeOfferTitle(String name) => '$name offers you their storage node';
+String nodeOfferTitle(String name) => '$name offers you their storage box';
 String nodeOfferBody(String name) =>
     "Files $name sends you stay available from it while $name is offline. "
     'Its host sees your IP address when you download.';
@@ -223,17 +223,17 @@ const kNodeOfferAccept = 'Accept';
 const kNodeOfferAccepted = 'You accepted. Change this in their profile.';
 const kNodeOfferDeclined = 'You said not now. Change this in their profile.';
 const kNodeOfferNotNow = 'Not now';
-const kNodeOfferNotificationBody = 'Offers you their storage node';
+const kNodeOfferNotificationBody = 'Offers you their storage box';
 
 String nodeForeignOfferText(String name) =>
-    "$name's app reported answering a storage node offer from you. Your "
+    "$name's app reported answering a storage box offer from you. Your "
     'devices have no record of that offer, so nothing changed.';
 const kNodeForeignDismiss = 'Dismiss';
 
 // -- The node link in a DM --
 
-const kNodeLinkSection = 'Storage node';
-String nodeTheirNode(String name) => "$name's node";
+const kNodeLinkSection = 'Storage box';
+String nodeTheirNode(String name) => "$name's box";
 const kNodeStopOffering = 'Stop offering';
 const kNodeOffer = kNodeOfferAction;
 String nodeNotOfferedLine(String name) => 'Not offered to $name.';
@@ -258,7 +258,7 @@ NodeLine nodeOwnerLine(NodeLinkView v, String name) {
     return NodeLine('$name said not now.', NodeTone.neutral);
   }
   if (v.ourNodeOk == false) {
-    return const NodeLine("Your node isn't answering.", NodeTone.problem);
+    return const NodeLine("Your box isn't answering.", NodeTone.problem);
   }
   if (v.theirFriendOk == false) {
     return NodeLine("$name can't reach it.", NodeTone.problem);
@@ -279,7 +279,7 @@ NodeLine nodeFriendLine(NodeLinkView v, String name) {
     return const NodeLine('You said not now.', NodeTone.neutral);
   }
   if (v.theirOwnerOk == false) {
-    return NodeLine("$name's node isn't working right now.", NodeTone.problem);
+    return NodeLine("$name's box isn't working right now.", NodeTone.problem);
   }
   if (v.weReachTheirs == false) {
     return v.theirNodeHome
@@ -298,7 +298,7 @@ String nodeFriendHomeLine(String name) =>
 
 /// What a screen reader hears after the profile button's own label while the
 /// link has a problem: the warning dot says it to the eye.
-const kNodeLinkProblemLabel = 'storage node not working';
+const kNodeLinkProblemLabel = 'storage box not working';
 
 /// Whether the profile button carries its warning dot.
 bool nodeLinkHasProblem(NodeLinkView v) =>

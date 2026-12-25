@@ -84,8 +84,8 @@ pub(crate) fn answer(
     db_path: &str,
     db_passphrase: &str,
 ) -> Result<Vec<Out>, String> {
-    let row = store.node_in_get(owner).ok_or("No storage node was offered")?;
-    let offer = row.offer().filter(|o| o.node.as_ref().and_then(|n| n.digest()).is_some()).ok_or("This storage node offer was withdrawn")?;
+    let row = store.node_in_get(owner).ok_or("No storage box was offered")?;
+    let offer = row.offer().filter(|o| o.node.as_ref().and_then(|n| n.digest()).is_some()).ok_or("This storage box offer was withdrawn")?;
     let held_at = row.choice().map_or(0, |c| c.at);
     let at = no::next_stamp(owner, held_at, db_path, db_passphrase);
     let stmt = no::sign_choice(device, local_master, owner, &offer, accept, at);
@@ -490,7 +490,7 @@ pub(crate) fn command_step<'a>(
                     (cmd_tx.clone(), device_peer_id.to_owned(), local_master.to_owned(), db_path.to_owned(), db_passphrase.to_owned());
                 tokio::spawn(async move {
                     let Some(send) = super::blob_place::probe_health(&device, &master, &p, &q).await else {
-                        let _ = reply.send(Err("No storage node is set".into()));
+                        let _ = reply.send(Err("No storage box is set".into()));
                         return;
                     };
                     if tell {
@@ -536,11 +536,11 @@ fn spawn_connect(
     let (cmd_tx, device) = (cmd_tx.clone(), device.clone());
     tokio::spawn(async move {
         let Some(roster) = roster else {
-            let _ = reply.send(Err("This device has no roster to show the node yet".into()));
+            let _ = reply.send(Err("This device has no roster to show the box yet".into()));
             return;
         };
         let Some(client) = connect_client(&device.peer_id()) else {
-            let _ = reply.send(Err("The storage node client is not running".into()));
+            let _ = reply.send(Err("The storage box client is not running".into()));
             return;
         };
         match super::node_connect::connect(&client, &device, &roster, &endpoint, &node_id, &token, super::types::now_ms()).await {
@@ -549,8 +549,8 @@ fn spawn_connect(
                 let body = no::OwnBody::Node { endpoint: addr.endpoint, key: addr.key, removed: false };
                 let (set_tx, set_rx) = tokio::sync::oneshot::channel();
                 let set = match cmd_tx.send(super::types::NodeCommand::NodeOwnSet { body, reply: set_tx }).await {
-                    Ok(()) => set_rx.await.unwrap_or_else(|_| Err("The node stopped before answering".into())),
-                    Err(_) => Err("The node stopped before answering".into()),
+                    Ok(()) => set_rx.await.unwrap_or_else(|_| Err("Hollow stopped before it got an answer".into())),
+                    Err(_) => Err("Hollow stopped before it got an answer".into()),
                 };
                 // The person compared this very key again: a flap of the address that
                 // marked it as changed no longer refuses it (F2), and Settings reads the

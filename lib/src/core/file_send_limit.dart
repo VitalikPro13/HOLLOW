@@ -25,7 +25,7 @@ String filesTooLargeNotice(int count) =>
 /// The notice for [count] files over the limit, in a DM where our storage
 /// node carries such files: no 34 MB claim, some may go through the node.
 String nodeFilesRefusedNotice(int count) =>
-    '$count files can\'t be sent through your storage node.';
+    '$count files can\'t be sent through your storage box.';
 
 /// The largest photo or raw the large send cleans (Rust's
 /// `strip_stream::WHOLE_MAX`); a video or a movie of sound of any size is
@@ -59,14 +59,14 @@ String largeFileRefusedNotice({
   switch (why) {
     case 'over_limit':
       if (limitBytes == null || limitBytes <= 0) break;
-      return '"$fileName" is too big to send. Your storage node takes files '
+      return '"$fileName" is too big to send. Your storage box takes files '
           'up to ${fileSizeLabel(limitBytes)}.';
     case 'node_down':
-      return '"$fileName" can\'t be sent right now because your storage node '
+      return '"$fileName" can\'t be sent right now because your storage box '
           'isn\'t answering.';
     case 'node_full':
     case 'too_big':
-      return '"$fileName" is too big for the space left on your storage node.';
+      return '"$fileName" is too big for the space left on your storage box.';
     case 'too_big_to_clean':
       return '"$fileName" is too big to send. ${tooBigToCleanReason(limitBytes)}';
     case 'no_space':
@@ -74,17 +74,17 @@ String largeFileRefusedNotice({
           'be sent.';
     case 'declined':
       return '"$fileName" is too big to send. $name doesn\'t use your storage '
-          'node.';
+          'box.';
     case 'not_offered' when nodeForNobody:
       return '"$fileName" is too big to send. To send it, let '
-          '${friendName.isEmpty ? 'them' : friendName} use your storage node '
+          '${friendName.isEmpty ? 'them' : friendName} use your storage box '
           'in Security settings.';
     case 'not_offered':
       return '"$fileName" is too big to send. $name can get big files once you '
-          'offer them your storage node.';
+          'offer them your storage box.';
     case 'home_only':
       return '"$fileName" is too big to send. $name can\'t reach your storage '
-          'node from outside your network.';
+          'box from outside your network.';
   }
   return fileTooLargeNotice(fileName);
 }
@@ -99,14 +99,14 @@ const kNodeOpenSettings = 'Open settings';
 /// What a screen reader hears for the two: the button alone names neither the
 /// friend nor the setting.
 String nodeOfferActionLabel(String friendName) =>
-    'Offer your storage node to ${friendName.isEmpty ? 'them' : friendName}';
+    'Offer your storage box to ${friendName.isEmpty ? 'them' : friendName}';
 const kNodeOpenSettingsLabel =
-    'Open settings to choose who may use your storage node';
+    'Open settings to choose who may use your storage box';
 
 /// After that Offer: the file still waits for the friend's accept.
 String nodeOfferedNotice(String friendName) =>
     'You offered ${friendName.isEmpty ? 'them' : friendName} your storage '
-    'node. Send the file again once they accept.';
+    'box. Send the file again once they accept.';
 
 /// Why a photo or raw over [limitBytes] (Rust's bound when it names one) is
 /// not sent through the node. It names only those kinds: a video or a movie of

@@ -341,7 +341,7 @@ object StorageKeepAlive {
     private fun notification(context: Context): Notification {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             context.getSystemService(NotificationManager::class.java)?.createNotificationChannel(
-                NotificationChannel(NOTIFICATION_CHANNEL_ID, "Storage node uploads", NotificationManager.IMPORTANCE_LOW))
+                NotificationChannel(NOTIFICATION_CHANNEL_ID, "Storage box uploads", NotificationManager.IMPORTANCE_LOW))
         }
         val title = StorageKeepAliveRules.title(hidden, preparing)
         val text = StorageKeepAliveRules.text(if (hidden) "" else name, percent)

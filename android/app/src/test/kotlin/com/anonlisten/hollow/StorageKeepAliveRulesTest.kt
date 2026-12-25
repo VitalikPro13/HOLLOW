@@ -86,7 +86,7 @@ class StorageKeepAliveRulesTest {
 
     @Test
     fun theTitleSaysCopyingOnlyWhileBytesGoToTheNode() {
-        assertEquals("Copying to your storage node", StorageKeepAliveRules.title(hidden = false, preparing = false))
+        assertEquals("Copying to your storage box", StorageKeepAliveRules.title(hidden = false, preparing = false))
         assertEquals("Preparing to send", StorageKeepAliveRules.title(hidden = false, preparing = true))
     }
 

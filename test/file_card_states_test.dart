@@ -708,7 +708,7 @@ void main() {
     });
 
     testWidgets(
-        'our storage node is not set: a tap opens Settings at it', (tester) async {
+        'our storage box is not set: a tap opens Settings at it', (tester) async {
       final handle = tester.ensureSemantics();
       await pumpCard(
         tester,
@@ -717,7 +717,7 @@ void main() {
               state: FileAvailabilityState.ownNodeUnset, peerId: holder),
         ),
       );
-      expect(find.text('Connect your storage node to download this file.'),
+      expect(find.text('Connect your storage box to download this file.'),
           findsOneWidget);
       final container =
           ProviderScope.containerOf(tester.element(find.text('report.pdf')));
@@ -741,18 +741,18 @@ void main() {
 
     // (state, control, caption, bar action)
     final rows = <(String, FileCardControl, String, FileBarAction)>[
-      ('node', FileCardControl.busy, "Downloading from probe-a's storage node", FileBarAction.stopWaiting),
-      ('own_node', FileCardControl.busy, 'Downloading from your storage node', FileBarAction.stopWaiting),
-      ('node_gone', FileCardControl.none, "probe-a's storage node no longer has this file", FileBarAction.tryAgain),
-      ('own_node_gone', FileCardControl.none, 'Your storage node no longer has this file', FileBarAction.tryAgain),
-      ('node_waiting', FileCardControl.none, "probe-a's storage node isn't answering. Hollow will try again.", FileBarAction.stopWaiting),
-      ('own_node_waiting', FileCardControl.none, "Your storage node isn't answering. Hollow will try again.", FileBarAction.stopWaiting),
-      ('node_unreachable', FileCardControl.retry, "probe-a's storage node isn't answering", FileBarAction.tryAgain),
-      ('own_node_unreachable', FileCardControl.retry, "Your storage node isn't answering", FileBarAction.tryAgain),
-      ('node_changed', FileCardControl.none, "probe-a's storage node has a new key. Hollow stopped downloading from it.", FileBarAction.none),
-      ('own_node_changed', FileCardControl.none, 'Your storage node has a new key. Check it in Settings.', FileBarAction.none),
-      ('own_node_unset', FileCardControl.nodeSettings, 'Connect your storage node to download this file.', FileBarAction.tryAgain),
-      ('node_offer', FileCardControl.none, "This file is on probe-a's storage node. To download it, accept their storage offer.", FileBarAction.none),
+      ('node', FileCardControl.busy, "Downloading from probe-a's storage box", FileBarAction.stopWaiting),
+      ('own_node', FileCardControl.busy, 'Downloading from your storage box', FileBarAction.stopWaiting),
+      ('node_gone', FileCardControl.none, "probe-a's storage box no longer has this file", FileBarAction.tryAgain),
+      ('own_node_gone', FileCardControl.none, 'Your storage box no longer has this file', FileBarAction.tryAgain),
+      ('node_waiting', FileCardControl.none, "probe-a's storage box isn't answering. Hollow will try again.", FileBarAction.stopWaiting),
+      ('own_node_waiting', FileCardControl.none, "Your storage box isn't answering. Hollow will try again.", FileBarAction.stopWaiting),
+      ('node_unreachable', FileCardControl.retry, "probe-a's storage box isn't answering", FileBarAction.tryAgain),
+      ('own_node_unreachable', FileCardControl.retry, "Your storage box isn't answering", FileBarAction.tryAgain),
+      ('node_changed', FileCardControl.none, "probe-a's storage box has a new key. Hollow stopped downloading from it.", FileBarAction.none),
+      ('own_node_changed', FileCardControl.none, 'Your storage box has a new key. Check it in Settings.', FileBarAction.none),
+      ('own_node_unset', FileCardControl.nodeSettings, 'Connect your storage box to download this file.', FileBarAction.tryAgain),
+      ('node_offer', FileCardControl.none, "This file is on probe-a's storage box. To download it, accept their storage offer.", FileBarAction.none),
       ('broken', FileCardControl.none, "This file is damaged, so Hollow won't download it", FileBarAction.none),
       ('no_space', FileCardControl.retry, 'Not enough free space to download this file', FileBarAction.tryAgain),
     ];

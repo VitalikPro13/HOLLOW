@@ -146,7 +146,7 @@ void main() {
     test('our own node down outranks what the friend says', () {
       const v = NodeLinkView(
           weOffer: true, theyAccepted: true, ourNodeOk: false, theirFriendOk: true);
-      expect(nodeOwnerLine(v, 'Maya').text, "Your node isn't answering.");
+      expect(nodeOwnerLine(v, 'Maya').text, "Your box isn't answering.");
     });
 
     test('no answer yet and not now are neutral, never a problem', () {
@@ -299,15 +299,15 @@ void main() {
       nodeWhoSubtitle('all', leftOut: 1),
       nodeWhoSubtitle('picked'),
     ]) {
-      expect(shared, contains("shows them your node's address"));
+      expect(shared, contains("shows them your box's address"));
     }
     expect(nodeWhoSubtitle('none'), isNot(contains('address')));
   });
 
   test('words behind a storage node "i" still find their row', () {
     const cases = {
-      'ip address': 'Storage node offers from friends',
-      'big files': 'Who may use my storage node',
+      'ip address': 'Storage box offers from friends',
+      'big files': 'Who may use my storage box',
       'home network': 'Test connection',
       'photos videos': 'Server media limit',
     };
@@ -321,9 +321,16 @@ void main() {
     final hits = settingsSearchHits('blobd', AgeGateMode.desktop);
     expect(hits.map((h) => h.category), contains(SettingsCategory.storageNode));
     expect(
-        settingsSearchHits('storage node', AgeGateMode.desktop)
+        settingsSearchHits('storage box', AgeGateMode.desktop)
             .map((h) => h.category),
         containsAll([SettingsCategory.storageNode, SettingsCategory.security]));
+    // The page says box; people who host other apps still type node.
+    for (final q in ['node', 'storage node', 'Storage Node']) {
+      expect(
+          settingsSearchHits(q, AgeGateMode.desktop).map((h) => h.category),
+          containsAll([SettingsCategory.storageNode, SettingsCategory.security]),
+          reason: q);
+    }
   });
 
   group('first trust of a node key (Q12), the Dart half', () {
@@ -594,7 +601,7 @@ void main() {
       expect(tester.widget<HollowButton>(useIt).loading, isFalse);
     });
 
-    testWidgets('a failed read is not "No node connected"', (tester) async {
+    testWidgets('a failed read is not "No box connected"', (tester) async {
       await tester.pumpWidget(_host(
           const SingleChildScrollView(child: StorageNodeSettingsPage()), [
         ownNodeViewProvider.overrideWithValue(null),
@@ -623,7 +630,7 @@ void main() {
               note: NodeOfferView(
                   owner: 'maya', host: 'n.example', at: DateTime(2026, 12, 1))),
           const []));
-      expect(find.bySemanticsLabel(RegExp(r'their storage node\. Files ')),
+      expect(find.bySemanticsLabel(RegExp(r'their storage box\. Files ')),
           findsOneWidget);
       handle.dispose();
     });
@@ -1021,7 +1028,7 @@ void main() {
       expect(
           tester.getSemantics(find.text(kNodeOffer)),
           isSemantics(
-              label: 'Offer your storage node to maya', isButton: true));
+              label: 'Offer your storage box to maya', isButton: true));
       semantics.dispose();
     });
 

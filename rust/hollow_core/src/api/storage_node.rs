@@ -84,7 +84,7 @@ fn ask_node(make: impl FnOnce(tokio::sync::oneshot::Sender<Result<(), String>>) 
     let (tx, rx) = tokio::sync::oneshot::channel();
     get_runtime().block_on(async move {
         cmd_tx.send(make(tx)).await.map_err(|e| format!("Failed to send command: {e}"))?;
-        rx.await.map_err(|_| "The node stopped before answering".to_string())?
+        rx.await.map_err(|_| "Hollow stopped before it got an answer".to_string())?
     })
 }
 

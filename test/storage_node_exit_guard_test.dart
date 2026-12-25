@@ -99,7 +99,7 @@ void main() {
     });
 
     test('a node-only copy names who waits', () {
-      const title = 'Hollow is still copying a file to your storage node';
+      const title = 'Hollow is still copying a file to your storage box';
       expect(
           w(const node_api.BusyFfi(
               sealing: 0, sealingLastTry: 0, waiting: 0, nodeOnlyCopying: 1, firstPeer: _friend)),
@@ -165,7 +165,7 @@ void main() {
         final pending = confirmExitWhileStorageBusy(host, restart: restart);
         await tester.pumpAndSettle();
         final name = displayNameFor(const {}, _friend);
-        expect(find.text('Hollow is still copying a file to your storage node'),
+        expect(find.text('Hollow is still copying a file to your storage box'),
             findsOneWidget);
         expect(find.text("$name can't get it until the copy is done."),
             findsOneWidget);

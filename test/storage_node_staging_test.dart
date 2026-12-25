@@ -109,19 +109,19 @@ void main() {
   final reasons = <String, (node_api.SendRouteFfi, String)>{
     'over_limit': (
       _route('refused', why: 'over_limit', limit: 100 * _mb),
-      '"Archive.zip" is too big to send. Your storage node takes files up to 100 MB.'
+      '"Archive.zip" is too big to send. Your storage box takes files up to 100 MB.'
     ),
     'node_down': (
       _route('refused', why: 'node_down'),
-      '"Archive.zip" can\'t be sent right now because your storage node isn\'t answering.'
+      '"Archive.zip" can\'t be sent right now because your storage box isn\'t answering.'
     ),
     'node_full': (
       _route('refused', why: 'node_full'),
-      '"Archive.zip" is too big for the space left on your storage node.'
+      '"Archive.zip" is too big for the space left on your storage box.'
     ),
     'too_big': (
       _route('refused', why: 'too_big'),
-      '"Archive.zip" is too big for the space left on your storage node.'
+      '"Archive.zip" is too big for the space left on your storage box.'
     ),
     'no_space': (
       _route('refused', why: 'no_space'),
@@ -129,15 +129,15 @@ void main() {
     ),
     'declined': (
       _route('refused', why: 'declined'),
-      '"Archive.zip" is too big to send. Ada doesn\'t use your storage node.'
+      '"Archive.zip" is too big to send. Ada doesn\'t use your storage box.'
     ),
     'not_offered': (
       _route('refused', why: 'not_offered'),
-      '"Archive.zip" is too big to send. Ada can get big files once you offer them your storage node.'
+      '"Archive.zip" is too big to send. Ada can get big files once you offer them your storage box.'
     ),
     'home_only': (
       _route('refused', why: 'home_only'),
-      '"Archive.zip" is too big to send. Ada can\'t reach your storage node from outside your network.'
+      '"Archive.zip" is too big to send. Ada can\'t reach your storage box from outside your network.'
     ),
     'too_big_to_clean': (
       _route('refused', why: 'too_big_to_clean', limit: 256 * _mb),
@@ -196,7 +196,7 @@ void main() {
     var out = await settle(tester, [big, big2]);
     expect(
         find.text('"Disk.iso" can\'t be sent right now because your storage '
-            'node isn\'t answering.'),
+            'box isn\'t answering.'),
         findsOneWidget);
     expect(out.map((a) => (a.name, a.viaNode)), [('Archive.zip', true)]);
     await clearToast(tester);
@@ -370,7 +370,7 @@ void main() {
       await admitWith(tester, null, openNodeSetting: () => opened++);
       expect(
           find.text('"Archive.zip" is too big to send. To send it, let Ada '
-              'use your storage node in Security settings.'),
+              'use your storage box in Security settings.'),
           findsOneWidget);
       expect(find.text(kNodeOfferAction), findsNothing);
       await tester.tap(find.text(kNodeOpenSettings));
@@ -388,13 +388,13 @@ void main() {
       await admitWith(tester, () async {});
       await tester.pump(const Duration(milliseconds: 400));
       expect(tester.getSemantics(find.text(kNodeOfferAction)),
-          isSemantics(label: 'Offer your storage node to Ada', isButton: true));
+          isSemantics(label: 'Offer your storage box to Ada', isButton: true));
       await admitWith(tester, null, openNodeSetting: () {});
       await tester.pump(const Duration(milliseconds: 400));
       expect(
           tester.getSemantics(find.text(kNodeOpenSettings)),
           isSemantics(
-              label: 'Open settings to choose who may use your storage node',
+              label: 'Open settings to choose who may use your storage box',
               isButton: true));
       semantics.dispose();
       await clear(tester);

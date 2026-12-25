@@ -382,8 +382,8 @@ String clearResultToast(int freed, int kept) {
   final freedLine = freed > 0 ? 'Freed ${formatBytes(freed)}' : null;
   if (kept <= 0) return freedLine ?? 'Nothing was cleared';
   final keptLine = kept == 1
-      ? 'Kept 1 file that is still being copied to your storage node.'
-      : 'Kept $kept files that are still being copied to your storage node.';
+      ? 'Kept 1 file that is still being copied to your storage box.'
+      : 'Kept $kept files that are still being copied to your storage box.';
   return freedLine == null ? keptLine : '$freedLine. $keptLine';
 }
 

@@ -128,15 +128,15 @@ pub(crate) enum HbpError {
 impl std::fmt::Display for HbpError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            HbpError::Refused(why) => write!(f, "The storage node was not contacted ({why})"),
-            HbpError::Unreachable(why) => write!(f, "The storage node did not answer ({why})"),
-            HbpError::Gone => f.write_str("The storage node does not hold this file"),
-            HbpError::WrongBytes(e) => write!(f, "The storage node served wrong bytes ({e:?})"),
+            HbpError::Refused(why) => write!(f, "The storage box was not contacted ({why})"),
+            HbpError::Unreachable(why) => write!(f, "The storage box did not answer ({why})"),
+            HbpError::Gone => f.write_str("The storage box does not hold this file"),
+            HbpError::WrongBytes(e) => write!(f, "The storage box served wrong bytes ({e:?})"),
             HbpError::BadRef(e) => write!(f, "The file's storage reference is wrong ({e:?})"),
-            HbpError::BadStatus => f.write_str("The storage node status is not signed by the node we trust"),
-            HbpError::KeyChanged => f.write_str("The storage node now answers with another key"),
-            HbpError::Denied { status, code } => write!(f, "The storage node refused it ({status} {code})"),
-            HbpError::BadAnswer(why) => write!(f, "The storage node answer is not valid ({why})"),
+            HbpError::BadStatus => f.write_str("The storage box's status is not signed by the box we trust"),
+            HbpError::KeyChanged => f.write_str("The storage box now answers with another key"),
+            HbpError::Denied { status, code } => write!(f, "The storage box refused it ({status} {code})"),
+            HbpError::BadAnswer(why) => write!(f, "The storage box's answer is not valid ({why})"),
             HbpError::Local(why) => write!(f, "The storage transfer failed here ({why})"),
         }
     }

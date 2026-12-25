@@ -37,14 +37,14 @@ pub(crate) enum ConnectRefused {
 impl std::fmt::Display for ConnectRefused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            ConnectRefused::NotChecked => "Check the node's fingerprint first.",
+            ConnectRefused::NotChecked => "Check the box's fingerprint first.",
             ConnectRefused::KeyMoved => {
-                "The node answered with a different key than the fingerprint you compared. Check it again."
+                "The box answered with a different key than the fingerprint you compared. Check it again."
             }
-            ConnectRefused::NeedsToken => "Enter the setup token hollow-blobd printed on the node computer.",
-            ConnectRefused::BadToken => "That setup token isn't valid. Copy it again from the node computer.",
+            ConnectRefused::NeedsToken => "Enter the setup token hollow-blobd printed when you ran it on the box.",
+            ConnectRefused::BadToken => "That setup token isn't valid. Copy it again as hollow-blobd printed it.",
             ConnectRefused::NotOurs => {
-                "This node doesn't accept this device. If the node is yours, approve this device on one you already use, then connect again. If it was set up for someone else, run hollow-blobd release-owner on the node computer first."
+                "This box doesn't accept this device. If it's yours, approve this device on one you already use. If it isn't, its owner must run hollow-blobd release-owner."
             }
             ConnectRefused::Failed(why) => why,
         })
@@ -97,7 +97,7 @@ pub(crate) fn compared(endpoint: &str, node_id: &str, now_ms: i64) -> Result<Nod
 
 /// Canonical form of an address the person typed (our own node: home networks too).
 pub(crate) fn typed_endpoint(typed: &str) -> Result<String, ConnectRefused> {
-    super::node_addr::normalize_typed(typed, false).map_err(|_| ConnectRefused::Failed("That is not a storage node address.".into()))
+    super::node_addr::normalize_typed(typed, false).map_err(|_| ConnectRefused::Failed("That is not a storage box address.".into()))
 }
 
 /// Reads the key the node at `typed` names, proves it with a status that key signs over
@@ -106,7 +106,7 @@ pub(crate) async fn probe(t: &dyn NodeTransport, typed: &str, now_ms: i64) -> Re
     let endpoint = typed_endpoint(typed)?;
     let addr = storage_nodes::named_key(t, &endpoint).await.map_err(ConnectRefused::Failed)?;
     let fresh = storage_nodes::fresh_status(t, &addr, true).await.map_err(ConnectRefused::Failed)?;
-    let key = addr.key_bytes().ok_or(ConnectRefused::Failed("The storage node sent no key".into()))?;
+    let key = addr.key_bytes().ok_or(ConnectRefused::Failed("The storage box sent no key".into()))?;
     note_probe(&endpoint, key, now_ms);
     let claimed = fresh.body.get("claimed").and_then(|c| c.as_bool()).unwrap_or(false);
     Ok(Probed { addr, claimed })

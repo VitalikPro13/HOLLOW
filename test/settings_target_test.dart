@@ -1,5 +1,5 @@
 // The refused-file toast's "Open settings" while nobody may use our storage
-// node: Settings opens with "Who may use my storage node" in view, on desktop
+// node: Settings opens with "Who may use my storage box" in view, on desktop
 // and on a phone, though the App lock rows above it load late and push it
 // down, and it never pulls the page back once the person moved it.
 import 'dart:async';

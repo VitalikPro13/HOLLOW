@@ -1,8 +1,8 @@
-# Hollow storage node (hollow-blobd): keeps encrypted file copies for one
+# Hollow storage box (hollow-blobd): keeps encrypted file copies for one
 # person's devices and the friends they offer it to. Holds no keys; sees blob
 # ids, padded sizes and the addresses that upload or download.
 #
-# Install (SELF_HOSTING.md, "Storage node"):
+# Install (SELF_HOSTING.md, "Storage box"):
 #   sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin hollow-blobd
 #   sudo install -m 0755 hollow-blobd /usr/local/bin/hollow-blobd
 #   sudo install -d -m 0750 -g hollow-blobd /etc/hollow-blobd
@@ -13,15 +13,15 @@
 #
 # blobd.env holds every setting (hollow-blobd.env.example); an unknown BLOBD_*
 # name refuses to start. BLOBD_DATA must be /var/lib/hollow-blobd, the
-# StateDirectory below. The node key (node.key there) is the node's identity:
+# StateDirectory below. The box key (node.key there) is the box's identity:
 # back it up; a new key makes every app that trusted the old one stop using the
-# node until its owner compares the new fingerprint.
+# box until its owner compares the new fingerprint.
 #
 # The setup token and the fingerprint come from the same binary as this user:
 #   sudo -u hollow-blobd sh -c 'set -a; . /etc/hollow-blobd/blobd.env; exec /usr/local/bin/hollow-blobd setup-token'
 
 [Unit]
-Description=Hollow storage node (hollow-blobd)
+Description=Hollow storage box (hollow-blobd)
 After=network-online.target
 Wants=network-online.target
 
@@ -39,7 +39,7 @@ RestartSec=3
 LimitNOFILE=65536
 LimitCORE=0
 MemorySwapMax=0
-# Lets the node listen on 443 when nothing else does; harmless on 8443.
+# Lets the box listen on 443 when nothing else does; harmless on 8443.
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 

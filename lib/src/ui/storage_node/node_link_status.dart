@@ -105,7 +105,7 @@ VoidCallback? openNodeSettingFrom(WidgetRef ref, String peerId,
       target: SettingsTarget.whoMayUseMyNode);
 }
 
-/// Settings > Storage node: the desktop's pane, or the phone's page over the chat.
+/// Settings > Storage box: the desktop's pane, or the phone's page over the chat.
 void openStorageNodeSettings(BuildContext context, WidgetRef ref) {
   // Where the shell is the phone's (a narrow desktop window too).
   if (isMobileMediaPlatform || HollowDialogSurface.isCompact(context)) {

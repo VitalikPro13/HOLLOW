@@ -136,17 +136,17 @@ void main() {
 
   group('own post line (strings 1-9, 18)', () {
     test('copying, with progress while bytes move', () {
-      expect(_status('queued')!.caption, 'Copying to your storage node');
+      expect(_status('queued')!.caption, 'Copying to your storage box');
       final up = _status('uploading', sent: 25, total: 100)!;
-      expect(up.caption, 'Copying to your storage node');
+      expect(up.caption, 'Copying to your storage box');
       expect(up.progress, 0.25);
       expect(_status('uploading', nodeOnly: true)!.caption,
-          "Copying to your storage node. Keep Hollow open until it's done.");
+          "Copying to your storage box. Keep Hollow open until it's done.");
     });
 
     test('placed is the settled state', () {
       final s = _status('placed')!;
-      expect(s.caption, 'On your storage node');
+      expect(s.caption, 'On your storage box');
       expect(s.settled, isTrue);
       expect(s.action, OwnPlacementAction.none);
     });
@@ -154,43 +154,43 @@ void main() {
     test('16: a node-only post waits for the friend to accept our node', () {
       final s = _status('placed', nodeOnly: true, unanswered: true)!;
       expect(s.caption,
-          'On your storage node. Ada gets this file once they accept your offer.');
+          'On your storage box. Ada gets this file once they accept your offer.');
       expect(s.settled, isFalse);
       expect(s.action, OwnPlacementAction.none);
       expect(_status('uploading', nodeOnly: true, unanswered: true)!.caption,
-          "Copying to your storage node. Keep Hollow open until it's done.",
+          "Copying to your storage box. Keep Hollow open until it's done.",
           reason: 'the copy comes first');
       expect(_status('placed', unanswered: true)!.caption,
-          'On your storage node',
+          'On your storage box',
           reason: 'a friend with their own copy needs no accept');
     });
 
     test('waiting names why and promises the retry', () {
       expect(_status('waiting', why: 'unreachable')!.caption,
-          "Your storage node isn't answering. Hollow will try again.");
+          "Your storage box isn't answering. Hollow will try again.");
       expect(_status('waiting', why: 'full')!.caption,
-          'Your storage node has no room right now. Hollow will try again.');
+          'Your storage box has no room right now. Hollow will try again.');
       expect(_status('waiting', why: 'daily')!.caption,
-          "Your storage node's daily upload limit is used up. Hollow will try again tomorrow.");
+          "Your storage box's daily upload limit is used up. Hollow will try again tomorrow.");
       expect(_status('waiting', why: 'something_new')!.caption,
-          'Copying to your storage node');
+          'Copying to your storage box');
     });
 
     test('dead ends: too big, refused, failed with Try again', () {
       final big = _status('failed', why: 'too_big')!;
-      expect(big.caption, 'This file is too big for your storage node');
+      expect(big.caption, 'This file is too big for your storage box');
       expect(big.action, OwnPlacementAction.none);
       expect(_status('waiting', why: 'refused')!.caption,
-          "Your storage node doesn't accept uploads from this device");
+          "Your storage box doesn't accept uploads from this device");
       final failed = _status('failed', why: 'local')!;
       expect(failed.caption,
-          "Hollow couldn't copy this file to your storage node");
+          "Hollow couldn't copy this file to your storage box");
       expect(failed.action, OwnPlacementAction.tryAgain);
     });
 
     test('a node-only dead end says why with no action', () {
       expect(_status('failed', why: 'too_big', nodeOnly: true)!.caption,
-          'This file is too big for your storage node');
+          'This file is too big for your storage box');
       for (final s in [
         _status('failed', why: 'too_big', nodeOnly: true)!,
         _status('failed', why: 'refused', nodeOnly: true)!,
@@ -206,22 +206,22 @@ void main() {
     test('a decline after the send (18) wins over the upload state', () {
       final s = _status('placed', nodeOnly: true, declined: true)!;
       expect(s.caption,
-          "Ada doesn't use your storage node, so they can't get this file");
+          "Ada doesn't use your storage box, so they can't get this file");
       expect(s.action, OwnPlacementAction.none);
       // A decline only matters for a node-only post.
-      expect(_status('placed', declined: true)!.caption, 'On your storage node');
+      expect(_status('placed', declined: true)!.caption, 'On your storage box');
     });
 
     test("a new node key says S6's words; dropped says nothing", () {
       expect(_status('waiting', why: 'key_changed')!.caption,
-          'Your storage node has a new key. Check it in Settings.');
+          'Your storage box has a new key. Check it in Settings.');
       expect(_status('dropped'), isNull);
       expect(_status('unknown_state'), isNull);
     });
 
     test('a dropped node-only post shows why', () {
       final s = _status('dropped', why: 'node_changed', nodeOnly: true)!;
-      expect(s.caption, "Hollow couldn't copy this file to your storage node");
+      expect(s.caption, "Hollow couldn't copy this file to your storage box");
       // A dropped job never resumes: no Try again.
       expect(s.action, OwnPlacementAction.none);
     });
@@ -243,16 +243,16 @@ void main() {
 
     test('not on the node yet, named or ours', () {
       expect(statusFor(FileAvailabilityState.nodePending).caption,
-          "Not on Ada's storage node yet. Hollow will try again.");
+          "Not on Ada's storage box yet. Hollow will try again.");
       expect(statusFor(FileAvailabilityState.ownNodePending).caption,
-          'Not on your storage node yet. Hollow will try again.');
+          'Not on your storage box yet. Hollow will try again.');
       expect(statusFor(FileAvailabilityState.nodePending).control,
           FileCardControl.none);
     });
 
     test("S9: a node on the author's home network says so, with Try again", () {
       expect(statusFor(FileAvailabilityState.nodeHome).caption,
-          "Ada's storage node is on their home network, so you can't reach it from here.");
+          "Ada's storage box is on their home network, so you can't reach it from here.");
       expect(statusFor(FileAvailabilityState.nodeHome).control,
           FileCardControl.retry);
     });
@@ -275,9 +275,9 @@ void main() {
     test('each large-path code has its words, and they are the card\'s', () {
       String t(String code) => notSentLine(code, friendName: () => 'Ada');
       expect(t(kRefusedNode),
-          "This file wasn't sent. Your storage node couldn't take this.");
+          "This file wasn't sent. Your storage box couldn't take this.");
       expect(t(kRefusedNodeFriend),
-          "This file wasn't sent. Ada couldn't get this from your storage node.");
+          "This file wasn't sent. Ada couldn't get this from your storage box.");
       expect(t(kRefusedNoSpace),
           "This file wasn't sent. This device didn't have enough free space.");
       expect(t(kRefusedSourceChanged),
@@ -318,7 +318,7 @@ void main() {
             FileAttachmentWidget(attachment: _attachment, isMine: true),
             FileAttachmentWidget(attachment: _attachment, isMine: true),
           ]));
-      expect(find.text('Copying to your storage node'), findsNWidgets(2));
+      expect(find.text('Copying to your storage box'), findsNWidgets(2));
       expect(api.placementReads, 1);
     });
 
@@ -326,14 +326,14 @@ void main() {
       api.rows = [_row('placed')];
       await pump(tester,
           const FileAttachmentWidget(attachment: _attachment, isMine: false));
-      expect(find.text('On your storage node'), findsNothing);
+      expect(find.text('On your storage box'), findsNothing);
       expect(api.placementReads, 0);
     });
 
     testWidgets('an event moves the line without a read', (tester) async {
       api.rows = [_row('queued')];
       final ref = await pump(tester, const OwnPlacementLine(attachment: _attachment));
-      expect(find.text('Copying to your storage node'), findsOneWidget);
+      expect(find.text('Copying to your storage box'), findsOneWidget);
       ref.read(ownPlacementsProvider.notifier).onEvent(
           fileId: _fid,
           state: 'placed',
@@ -341,7 +341,7 @@ void main() {
           total: BigInt.one,
           nodeOnly: false);
       await tester.pump();
-      expect(find.text('On your storage node'), findsOneWidget);
+      expect(find.text('On your storage box'), findsOneWidget);
       expect(api.placementReads, 1);
     });
 
@@ -352,7 +352,7 @@ void main() {
       await tester.tap(find.text('Try again'));
       await tester.pump();
       expect(api.retried, [_fid]);
-      expect(find.text('Copying to your storage node'), findsOneWidget);
+      expect(find.text('Copying to your storage box'), findsOneWidget);
     });
 
     testWidgets('a node-only local failure offers Try again alone',
@@ -373,7 +373,7 @@ void main() {
       final name = displayNameFor(const {}, _friend);
       expect(
           find.text(
-              "$name doesn't use your storage node, so they can't get this file"),
+              "$name doesn't use your storage box, so they can't get this file"),
           findsOneWidget);
       expect(find.byType(HollowTextLink), findsNothing,
           reason: 'nothing can bring it to them');

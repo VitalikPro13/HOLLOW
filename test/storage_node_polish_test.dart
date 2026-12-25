@@ -54,7 +54,7 @@ const _preparing = 'Preparing to send';
 const _waiting = 'Waiting to send';
 const _noSpace =
     "This file wasn't sent. This device didn't have enough free space.";
-const _placedLine = 'On your storage node';
+const _placedLine = 'On your storage box';
 const _mb = 1024 * 1024;
 
 class _Api implements RustLibApi {
@@ -317,7 +317,7 @@ class _Looks extends NodeActions {
   Future<void> test() async {
     looks++;
     await hold?.future;
-    if (fails) throw 'No storage node is set';
+    if (fails) throw 'No storage box is set';
     // As the real one: every action makes the views read again.
     ref.read(_own.notifier).state =
         _seen(answer ?? ref.read(_own)?.health ?? OwnNodeHealth.checking);
@@ -565,7 +565,7 @@ void main() {
               nodeOnly: true));
       await settle(tester);
       expect(find.text(_preparing), findsNothing);
-      expect(find.textContaining('Copying to your storage node'),
+      expect(find.textContaining('Copying to your storage box'),
           findsOneWidget);
       expect(c.read(chatProvider)[kFriendPeerId1], hasLength(1));
       expect(c.read(fileTransferProvider)['m1'], isNull,
@@ -831,7 +831,7 @@ void main() {
         await c.read(eventStreamProvider.notifier).settleInterruptedSends();
         await settle(tester);
         expect(find.text("This file wasn't sent."), findsNothing);
-        expect(find.textContaining('Copying to your storage node'),
+        expect(find.textContaining('Copying to your storage box'),
             findsOneWidget);
         expect(c.read(fileTransferProvider)['m1'], isNull);
         await done(tester);
@@ -1768,7 +1768,7 @@ void main() {
       expect(_Looks.looks, 1);
       expect(tester.takeException(), isNull);
       expect(find.text('Checking...'), findsOneWidget);
-      expect(find.text('No storage node is set'), findsNothing);
+      expect(find.text('No storage box is set'), findsNothing);
     });
 
     testWidgets('without a node nothing is looked at; one that arrives is',
@@ -1797,7 +1797,7 @@ void main() {
     final sharing = StateProvider<NodeSharingView>(
         (_) => const NodeSharingView(mode: 'all'));
     final name = RegExp('gets this file once they accept your offer');
-    final notOffered = RegExp("^You don't offer .* your storage node, "
+    final notOffered = RegExp("^You don't offer .* your storage box, "
         "so they can't get this file\$");
 
     Future<ProviderContainer> open(WidgetTester tester,
@@ -1834,7 +1834,7 @@ void main() {
       api.rows = {'f1': _row('f1', 'placed', declined: true)};
       moved(c);
       await settle(tester);
-      expect(find.textContaining("doesn't use your storage node"),
+      expect(find.textContaining("doesn't use your storage box"),
           findsOneWidget);
       api.rows = {'f1': _row('f1', 'placed')};
       moved(c);
@@ -1901,7 +1901,7 @@ void main() {
         'f1': _row('f1', 'uploading', sent: 5, total: 10, unanswered: true)
       };
       await open(tester, mode: const NodeSharingView());
-      expect(find.textContaining('Copying to your storage node'),
+      expect(find.textContaining('Copying to your storage box'),
           findsOneWidget);
     });
 

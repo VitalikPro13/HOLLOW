@@ -20,7 +20,7 @@ import 'package:hollow/src/ui/settings/settings_kit.dart';
 import 'package:hollow/src/ui/settings/settings_shared.dart';
 import 'package:hollow/src/ui/storage_node/storage_node_copy.dart';
 
-/// Settings > Storage node. A computer sets the node up and changes it; a
+/// Settings > Storage box. A computer sets the node up and changes it; a
 /// phone (touch density) shows how it is doing and can test it.
 class StorageNodeSettingsPage extends ConsumerStatefulWidget {
   /// The clock the "Checked ... ago" line reads; tests pin it.
@@ -187,7 +187,7 @@ class _StorageNodeSettingsPageState
                     danger: true,
                     onPressed: () => showHollowConfirm(
                       context: context,
-                      title: 'Remove your storage node?',
+                      title: 'Remove your storage box?',
                       message: kNodeRemoveSubtitle,
                       confirmLabel: kNodeRemove,
                       destructive: true,

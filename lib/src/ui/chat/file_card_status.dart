@@ -25,7 +25,7 @@ enum FileCardControl {
   /// Tap to try again: a storage-node fill that failed and may work now.
   retry,
 
-  /// Tap to open Settings > Storage node: only a node of ours brings the file.
+  /// Tap to open Settings > Storage box: only a node of ours brings the file.
   nodeSettings,
 }
 
@@ -75,34 +75,34 @@ String fileCardGoneCaption(String name) => '$name no longer has this file';
 
 /// Downloading from a storage node: named, since it is the honest half of
 /// "downloading" (shown with the progress).
-String fileCardNodeCaption(String name) => "Downloading from $name's storage node";
-const String kFileCardOwnNodeCaption = 'Downloading from your storage node';
+String fileCardNodeCaption(String name) => "Downloading from $name's storage box";
+const String kFileCardOwnNodeCaption = 'Downloading from your storage box';
 String fileCardNodeGoneCaption(String name) =>
-    "$name's storage node no longer has this file";
+    "$name's storage box no longer has this file";
 const String kFileCardOwnNodeGoneCaption =
-    'Your storage node no longer has this file';
+    'Your storage box no longer has this file';
 String fileCardNodeWaitingCaption(String name) =>
-    "$name's storage node isn't answering. Hollow will try again.";
+    "$name's storage box isn't answering. Hollow will try again.";
 const String kFileCardOwnNodeWaitingCaption =
-    "Your storage node isn't answering. Hollow will try again.";
+    "Your storage box isn't answering. Hollow will try again.";
 String fileCardNodeUnreachableCaption(String name) =>
-    "$name's storage node isn't answering";
+    "$name's storage box isn't answering";
 const String kFileCardOwnNodeUnreachableCaption =
-    "Your storage node isn't answering";
+    "Your storage box isn't answering";
 String fileCardNodeHomeCaption(String name) =>
-    "$name's storage node is on their home network, so you can't reach it from here.";
+    "$name's storage box is on their home network, so you can't reach it from here.";
 String fileCardNodeChangedCaption(String name) =>
-    "$name's storage node has a new key. Hollow stopped downloading from it.";
+    "$name's storage box has a new key. Hollow stopped downloading from it.";
 const String kFileCardOwnNodeChangedCaption =
-    'Your storage node has a new key. Check it in Settings.';
+    'Your storage box has a new key. Check it in Settings.';
 const String kFileCardOwnNodeUnsetCaption =
-    'Connect your storage node to download this file.';
+    'Connect your storage box to download this file.';
 String fileCardNodeOfferCaption(String name) =>
-    "This file is on $name's storage node. To download it, accept their storage offer.";
+    "This file is on $name's storage box. To download it, accept their storage offer.";
 String fileCardNodePendingCaption(String name) =>
-    "Not on $name's storage node yet. Hollow will try again.";
+    "Not on $name's storage box yet. Hollow will try again.";
 const String kFileCardOwnNodePendingCaption =
-    'Not on your storage node yet. Hollow will try again.';
+    'Not on your storage box yet. Hollow will try again.';
 const String kFileCardBrokenCaption =
     "This file is damaged, so Hollow won't download it";
 const String kFileCardNoSpaceCaption =
@@ -402,10 +402,10 @@ String? notSentReason(String error, {String Function()? friendName}) {
     kRefusedPosting => "You couldn't post in this channel.",
     kRefusedMuted => 'You were muted on this server.',
     kRefusedChatOff => 'Text chat was off in this voice room.',
-    kRefusedNode => "Your storage node couldn't take this.",
+    kRefusedNode => "Your storage box couldn't take this.",
     kRefusedNodeFriend =>
       "${friendName?.call() ?? 'Your friend'} couldn't get this from your "
-          'storage node.',
+          'storage box.',
     kRefusedNoSpace => "This device didn't have enough free space.",
     kRefusedSourceChanged => 'The file changed before Hollow could send it.',
     kRefusedSourceGone => "Hollow can't find the file any more.",
@@ -480,31 +480,31 @@ const String kOwnSendPreparing = 'Preparing to send';
 /// The same while nothing works on it: until the connection is back or, after a
 /// restart, until its turn comes.
 const String kOwnSendWaiting = 'Waiting to send';
-const String kOwnPlacementCopying = 'Copying to your storage node';
+const String kOwnPlacementCopying = 'Copying to your storage box';
 const String kOwnPlacementCopyingNodeOnly =
-    "Copying to your storage node. Keep Hollow open until it's done.";
-const String kOwnPlacementPlaced = 'On your storage node';
+    "Copying to your storage box. Keep Hollow open until it's done.";
+const String kOwnPlacementPlaced = 'On your storage box';
 const String kOwnPlacementUnreachable =
-    "Your storage node isn't answering. Hollow will try again.";
+    "Your storage box isn't answering. Hollow will try again.";
 const String kOwnPlacementFull =
-    'Your storage node has no room right now. Hollow will try again.';
+    'Your storage box has no room right now. Hollow will try again.';
 const String kOwnPlacementDaily =
-    "Your storage node's daily upload limit is used up. Hollow will try again tomorrow.";
-const String kOwnPlacementTooBig = 'This file is too big for your storage node';
+    "Your storage box's daily upload limit is used up. Hollow will try again tomorrow.";
+const String kOwnPlacementTooBig = 'This file is too big for your storage box';
 const String kOwnPlacementRefused =
-    "Your storage node doesn't accept uploads from this device";
+    "Your storage box doesn't accept uploads from this device";
 const String kOwnPlacementFailed =
-    "Hollow couldn't copy this file to your storage node";
+    "Hollow couldn't copy this file to your storage box";
 /// A node-only post on our node whose friend has not accepted our node yet.
 String ownPlacementUnansweredCaption(String name) =>
-    'On your storage node. $name gets this file once they accept your offer.';
+    'On your storage box. $name gets this file once they accept your offer.';
 
 String ownPlacementDeclinedCaption(String name) =>
-    "$name doesn't use your storage node, so they can't get this file";
+    "$name doesn't use your storage box, so they can't get this file";
 
 /// A node-only post on our node whose friend has no offer from us to accept.
 String ownPlacementNotOfferedCaption(String name) =>
-    "You don't offer $name your storage node, so they can't get this file";
+    "You don't offer $name your storage box, so they can't get this file";
 
 /// What the line under our own post offers.
 enum OwnPlacementAction {

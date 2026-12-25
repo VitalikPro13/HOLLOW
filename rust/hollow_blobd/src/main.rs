@@ -46,14 +46,14 @@ fn main() {
             let (token, fingerprint) =
                 hollow_blobd::mint_setup_token(&store, &key.verifying_key().to_bytes()).unwrap_or_else(|e| fail(&e));
             out(&format!("setup token: {token}"));
-            out(&format!("node fingerprint: {fingerprint}"));
+            out(&format!("box fingerprint: {fingerprint}"));
             return;
         }
         Some("release-owner") => {
             let key = load_or_create_node_key(&cfg.node_key_file).unwrap_or_else(|e| fail(&e));
             let store = offline_store(&cfg);
             hollow_blobd::release_owner(&store, &key.verifying_key().to_bytes()).unwrap_or_else(|e| fail(&e));
-            info!("owner released; mint a new setup token to claim the node again");
+            info!("owner released; mint a new setup token to claim the box again");
             return;
         }
         Some(_) => fail("unknown command (serve, check, node-key, setup-token, release-owner)"),

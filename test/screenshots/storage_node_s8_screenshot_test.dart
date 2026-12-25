@@ -47,7 +47,7 @@ import '../helpers/test_data.dart';
 
 /// Storage nodes S8 phase 1: mock-ups of every storage node screen for
 /// Vitalik to pick from, drawn by the real widgets in their real places:
-/// Settings > Storage node, Security > Privacy, the offer in a DM, the node
+/// Settings > Storage box, Security > Privacy, the offer in a DM, the node
 /// link (placement A in the profile panel, B in the chat header), and the
 /// node-backed file cards. Desktop and phone, dark and light.
 ///
@@ -299,7 +299,7 @@ class _Actions extends NodeActions {
 
   @override
   Future<NodeProbeView> probe(String endpoint) async {
-    if (unreachable) throw Exception('The storage node did not answer');
+    if (unreachable) throw Exception('The storage box did not answer');
     return NodeProbeView(
         endpoint: 'https://node.vitalii.example/',
         nodeId: _newNodeId,
@@ -551,7 +551,7 @@ void main() {
     await settle(t);
   }
 
-  // -- 1. Settings > Storage node --
+  // -- 1. Settings > Storage box --
 
   for (final light in [false, true]) {
     testWidgets('settings desktop, no node, ${theme(light)}', (t) async {
@@ -1030,7 +1030,7 @@ void main() {
       await t.tap(find.text('File'));
       await settle(t);
     }
-    expect(find.textContaining('use your storage node in Security'),
+    expect(find.textContaining('use your storage box in Security'),
         findsOneWidget);
     expect(find.text(kNodeOfferAction), findsNothing);
     expect(find.text(kNodeOpenSettings), findsOneWidget);

@@ -6,18 +6,18 @@ void main() {
     test('nothing kept reads as before', () {
       expect(clearResultToast(0, 0), 'Nothing was cleared');
       expect(clearResultToast(2048, 0), startsWith('Freed '));
-      expect(clearResultToast(2048, 0), isNot(contains('storage node')));
+      expect(clearResultToast(2048, 0), isNot(contains('storage box')));
     });
 
     test('a kept file is named, with or without bytes freed', () {
       expect(clearResultToast(0, 1),
-          'Kept 1 file that is still being copied to your storage node.');
+          'Kept 1 file that is still being copied to your storage box.');
       expect(clearResultToast(0, 3),
-          'Kept 3 files that are still being copied to your storage node.');
+          'Kept 3 files that are still being copied to your storage box.');
       final both = clearResultToast(2048, 2);
       expect(both, startsWith('Freed '));
       expect(both,
-          endsWith('. Kept 2 files that are still being copied to your storage node.'));
+          endsWith('. Kept 2 files that are still being copied to your storage box.'));
     });
   });
 }

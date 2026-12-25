@@ -258,7 +258,7 @@
               "text": "Drag a file into the chat, or use the attach button, to send it. Images show inline. Other files arrive as attachments the other person can download."
             },
             {
-              "text": "Files transfer peer-to-peer and encrypted, the same as your messages. Hollow sends files up to 34 MB. In a direct message a larger file can go through your own storage node (see 5.6)."
+              "text": "Files transfer peer-to-peer and encrypted, the same as your messages. Hollow sends files up to 34 MB. In a direct message a larger file can go through your own storage box (see 5.6)."
             }
           ]
         }
@@ -419,28 +419,28 @@
         },
         {
           "id": "5.5",
-          "title": "Your own storage node",
+          "title": "Your own storage box",
           "sections": [
             {
-              "text": "A storage node is a computer you run, at home or rented, with hollow-blobd on it. It keeps copies of the files you send in direct messages, so your other devices and the friends you choose can get them while your phone or computer is off. It also lets you send direct message files larger than 34 MB."
+              "text": "A storage box is a computer you run, at home or rented, with hollow-blobd on it. It keeps copies of the files you send in direct messages, so your other devices and the friends you choose can get them while your phone or computer is off. It also lets you send direct message files larger than 34 MB."
             },
             {
-              "text": "To connect one, open Settings, then Storage node, on a computer. First run hollow-blobd setup-token on the node computer. It prints a setup token and the node's fingerprint. Hollow reads the fingerprint from the node itself and shows it to you. Connect only if the two match. After restoring from your recovery phrase you connect the same node again without a token. Run hollow-blobd node-key there to see its fingerprint."
+              "text": "To connect one, open Settings, then Storage box, on a computer. First run hollow-blobd setup-token on the box. It prints a setup token and the box's fingerprint. Hollow reads the fingerprint from the box itself and shows it to you. Connect only if the two match. After restoring from your recovery phrase you connect the same box again without a token. Run hollow-blobd node-key there to see its fingerprint."
             },
             {
-              "text": "If the node later answers with a different key, Hollow stops using it and says so. Reinstalled it yourself? Compare the new fingerprint with what hollow-blobd node-key prints, then trust the new key. If you didn't, someone else may be answering at that address, so leave it."
+              "text": "If the box later answers with a different key, Hollow stops using it and says so. Reinstalled it yourself? Compare the new fingerprint with what hollow-blobd node-key prints, then trust the new key. If you didn't, someone else may be answering at that address, so leave it."
             },
             {
-              "text": "Settings, Storage node also shows whether the node answers, how full it is and the largest file it takes. Test connection checks it right away. On a phone you can read the same page, but connecting, changing and removing a node is done on a computer."
+              "text": "Settings, Storage box also shows whether the box answers, how full it is and the largest file it takes. Test connection checks it right away. On a phone you can read the same page, but connecting, changing and removing a box is done on a computer."
             },
             {
               "text": "An address that only works in your home network is fine for your own devices while they are at home. Friends can't reach it, and Hollow warns you when it sees such an address."
             },
             {
-              "text": "In Settings, Security, Privacy you choose which friends may use your node: nobody, all friends or the friends you pick. Each of them gets an offer in your conversation and decides. With all friends you can still leave someone out, there or in their profile. Offers from friends work the same way, and Hollow can ask you each time, accept them all or turn them all down. Whoever runs a node sees the IP address of anyone who downloads from it."
+              "text": "In Settings, Security, Privacy you choose which friends may use your box: nobody, all friends or the friends you pick. Each of them gets an offer in your conversation and decides. With all friends you can still leave someone out, there or in their profile. Offers from friends work the same way, and Hollow can ask you each time, accept them all or turn them all down. Whoever runs a box sees the IP address of anyone who downloads from it."
             },
             {
-              "text": "A friend's profile shows whether the node link between you works. Hollow learns that only from real downloads and from what your friend's app reports, and never checks a friend's node in the background."
+              "text": "A friend's profile shows whether your box works for them and theirs for you. Hollow learns that only from real downloads and from what your friend's app reports, and never checks a friend's box in the background."
             }
           ]
         },
@@ -449,19 +449,19 @@
           "title": "Sending large files",
           "sections": [
             {
-              "text": "Hollow sends files up to 34 MB. With your own storage node connected (see 5.5) you can send larger ones in direct messages and in Saved messages, up to the limit set on the node computer. Server channels stay at 34 MB."
+              "text": "Hollow sends files up to 34 MB. With your own storage box connected (see 5.5) you can send larger ones in direct messages and in Saved messages, up to the limit set on the box. Server channels stay at 34 MB."
             },
             {
-              "text": "Attach the file as usual. If it can't go, Hollow tells you why before anything is sent. A large file reaches a friend only through your node, so they have to accept your offer to use it first."
+              "text": "Attach the file as usual. If it can't go, Hollow tells you why before anything is sent. A large file reaches a friend only through your box, so they have to accept your offer to use it first."
             },
             {
-              "text": "Under the file you first see that Hollow is preparing it, then how much of it has been copied to your node. Keep Hollow open until the copy is done, because nobody can download the file before that. If you quit in the middle, Hollow asks first. The next time you open the app, a copy continues from where it stopped, and a file that was still being prepared starts over. Android keeps copying in the background and shows a notification. An iPhone copies only while Hollow is open, and a file you leave before Hollow has prepared it is sent the next time you open the app."
+              "text": "Under the file you first see that Hollow is preparing it, then how much of it has been copied to your box. Keep Hollow open until the copy is done, because nobody can download the file before that. If you quit in the middle, Hollow asks first. The next time you open the app, a copy continues from where it stopped, and a file that was still being prepared starts over. Android keeps copying in the background and shows a notification. An iPhone copies only while Hollow is open, and a file you leave before Hollow has prepared it is sent the next time you open the app."
             },
             {
               "text": "A call slows the copy down so that you can still hear each other. It speeds up again when the call ends."
             },
             {
-              "text": "Whoever gets the file taps it to download it, and can start watching a video before all of it has arrived. A full node drops its oldest copies. A large file that nobody downloaded in time has to be sent again."
+              "text": "Whoever gets the file taps it to download it, and can start watching a video before all of it has arrived. A full box drops its oldest copies. A large file that nobody downloaded in time has to be sent again."
             }
           ]
         }
