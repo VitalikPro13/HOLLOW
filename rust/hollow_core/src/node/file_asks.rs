@@ -745,9 +745,9 @@ mod tests {
         let mut pending = HashMap::new();
         let mut receipts = HashMap::new();
         let mut declined = super::super::file_handler::DeclinedFiles::default();
-        declined.insert("fid", "alice-dev");
+        declined.insert("fid", "alice-dev", Default::default());
         dispatch_one(&ws_cmd_tx, &event_tx, &mut pending, &mut receipts, &mut declined, "fid", "alice-dev", "room").await;
         assert!(!declined.contains("fid") && receipts.contains_key("fid"), "the retry left the push declined");
-        assert!(declined.take_lifted("fid", "alice-dev"), "the retry forgot that the declined push's bytes were still owed");
+        assert!(declined.take_lifted("fid", "alice-dev").is_some(), "the retry forgot that the declined push's bytes were still owed");
     }
 }

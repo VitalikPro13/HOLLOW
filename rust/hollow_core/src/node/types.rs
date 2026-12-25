@@ -5251,7 +5251,18 @@ pub(crate) struct PendingFileStream {
     pub reasks: u8,
     /// When this header came, or its file was last asked for again.
     pub since: std::time::Instant,
+    /// Its bytes came before it and we no longer have them.
+    pub lost: bool,
+    /// Somebody asked for the file while its bytes could still be coming: `push_repair`
+    /// asks for it as soon as they no longer can.
+    pub soon: bool,
+    /// The keys of its sender's headers this one replaced, newest first: bytes under them
+    /// may still be on their way (`file_handler::keys_before`).
+    pub old_keys: Vec<FileKey>,
 }
+
+/// The AES key and nonce of one header, as hex, kept past that header and wiped when let go.
+pub(crate) type FileKey = (zeroize::Zeroizing<String>, zeroize::Zeroizing<String>);
 
 /// A completed file stream whose FileHeader has not landed yet, held under its stream id.
 pub(crate) struct EarlyStream {
@@ -5262,6 +5273,8 @@ pub(crate) struct EarlyStream {
     /// These bytes took the place of other bytes parked under the same stream id, which
     /// may have been the ones a header names: never taken for a declined push's.
     pub displaced: bool,
+    /// A header came and its key did not open these bytes.
+    pub tried: bool,
 }
 
 /// Pending streamed shard transfer — metadata stored here until stream bytes arrive.

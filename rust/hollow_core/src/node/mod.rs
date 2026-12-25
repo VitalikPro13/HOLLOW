@@ -74,6 +74,7 @@ pub(crate) mod overlay;
 pub(crate) mod overlay_look;
 pub(crate) mod presence_audit;
 pub(crate) mod profile_card;
+pub(crate) mod push_repair;
 pub(crate) mod recovery_pool;
 #[cfg(debug_assertions)]
 pub(crate) mod fleet_relay_guard;
