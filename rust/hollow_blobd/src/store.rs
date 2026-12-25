@@ -5,12 +5,17 @@
 //! Layout: `blobs/ab/cd/<id>` and `<id>.idx`, uploads in `tmp/` until a rename
 //! publishes them. A row is the commit point: a file without a row is junk the
 //! reconcile removes, a row without its files is dropped by it.
+//!
+//! Every read of the node waits for the same lock, so nothing a request does here may
+//! take longer the more blobs the node holds: sums come from `totals`, evictions go in
+//! steps of [`EVICT_STEP`]. The weekly reconcile is the exception: it walks every blob in
+//! one hold.
 
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::blobfmt::BlobId;
 
@@ -24,6 +29,38 @@ pub const UPLOADER_COST: u64 = 64;
 pub const UPLOAD_IDLE_S: u64 = 6 * 3600;
 /// Every multipart upload is aborted this long after it started, active or not.
 pub const UPLOAD_LIFE_S: u64 = 48 * 3600;
+/// A single PUT's reservation is released this long after it was made: longer than any lives
+/// (its body has under half an hour), so what is left then is a request that was dropped.
+pub const SINGLE_LIFE_S: u64 = 2 * 3600;
+/// Blobs one hold of the store lock evicts at most, in one commit.
+pub const EVICT_STEP: usize = 64;
+/// Uploads one hold of the store lock aborts at most; the rest waits for the next pass.
+pub const ABORT_STEP: usize = 64;
+
+/// What the rows add up to. Triggers keep it, so every writer counts in its own
+/// transaction, also an older hollow-blobd that opens this index and knows nothing of it.
+/// A total of another kind is one more row and its triggers. `REPLACE` would skip the
+/// delete triggers: never use it on these tables.
+const TOTALS: &str = "
+    CREATE TABLE IF NOT EXISTS totals(k TEXT PRIMARY KEY, bytes INTEGER NOT NULL, items INTEGER NOT NULL) WITHOUT ROWID;
+    CREATE TRIGGER IF NOT EXISTS blobs_in AFTER INSERT ON blobs BEGIN
+      UPDATE totals SET bytes = bytes + NEW.size, items = items + 1 WHERE k = 'blobs'; END;
+    CREATE TRIGGER IF NOT EXISTS blobs_out AFTER DELETE ON blobs BEGIN
+      UPDATE totals SET bytes = bytes - OLD.size, items = items - 1 WHERE k = 'blobs'; END;
+    CREATE TRIGGER IF NOT EXISTS blobs_sized AFTER UPDATE OF size ON blobs BEGIN
+      UPDATE totals SET bytes = bytes + NEW.size - OLD.size WHERE k = 'blobs'; END;
+    CREATE TRIGGER IF NOT EXISTS reservations_in AFTER INSERT ON reservations BEGIN
+      UPDATE totals SET bytes = bytes + NEW.bytes, items = items + 1 WHERE k = 'reservations'; END;
+    CREATE TRIGGER IF NOT EXISTS reservations_out AFTER DELETE ON reservations BEGIN
+      UPDATE totals SET bytes = bytes - OLD.bytes, items = items - 1 WHERE k = 'reservations'; END;";
+
+/// Sets every total to the sum of its rows; changes nothing that is right already.
+const RECOUNT: &str = "
+    INSERT INTO totals(k, bytes, items)
+      SELECT 'blobs', COALESCE(SUM(size), 0), COUNT(*) FROM blobs
+      UNION ALL SELECT 'reservations', COALESCE(SUM(bytes), 0), COUNT(*) FROM reservations WHERE true
+    ON CONFLICT(k) DO UPDATE SET bytes = excluded.bytes, items = excluded.items
+      WHERE totals.bytes != excluded.bytes OR totals.items != excluded.items";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -85,6 +122,32 @@ pub enum Join {
     AlreadyIn,
     /// The blob left the node (deleted or evicted) since the request began.
     Gone,
+    /// One step of blobs was evicted to make room; ask again for the next.
+    MakingRoom,
+}
+
+/// One upload's claim on the node's space and on its writer's budgets.
+#[derive(Clone, Debug)]
+pub struct Ask {
+    pub upload: [u8; 16],
+    pub blob: BlobId,
+    pub uploader: [u8; 32],
+    /// Body and index.
+    pub files: u64,
+    pub kind: Kind,
+    /// The ciphertext length.
+    pub total: u64,
+    pub parts: usize,
+    pub now: u64,
+    pub budgets: Vec<Budget>,
+}
+
+/// What one hold of the store lock did for an [`Ask`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Step {
+    pub evicted: u64,
+    /// `false`: there is no room yet, ask again.
+    pub reserved: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -146,7 +209,9 @@ impl Store {
             fs::create_dir_all(&d)?;
             restrict(&d)?;
         }
-        let db = Connection::open(root.join("index.sqlite"))?;
+        let mut db = Connection::open(root.join("index.sqlite"))?;
+        // A write that starts by reading must not lose its turn to the operator CLI in between.
+        db.set_transaction_behavior(TransactionBehavior::Immediate);
         db.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=FULL;
@@ -156,6 +221,7 @@ impl Store {
                upload_day INTEGER NOT NULL, last_read_day INTEGER NOT NULL DEFAULT 0,
                uploader BLOB NOT NULL) WITHOUT ROWID;
              CREATE INDEX IF NOT EXISTS blobs_evict ON blobs(upload_day, last_read_day, uploaded_at, id);
+             CREATE INDEX IF NOT EXISTS blobs_age ON blobs(uploaded_at);
              CREATE TABLE IF NOT EXISTS uploaders(
                id BLOB NOT NULL, device BLOB NOT NULL, PRIMARY KEY(id, device)) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS reservations(
@@ -169,6 +235,15 @@ impl Store {
                PRIMARY KEY(key, day)) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v BLOB NOT NULL);",
         )?;
+        if !totals_whole(&db)? {
+            let tx = db.transaction()?;
+            // The CLI and the service may open an older index at the same moment.
+            if !totals_whole(&tx)? {
+                tx.execute_batch(TOTALS)?;
+                tx.execute(RECOUNT, [])?;
+            }
+            tx.commit()?;
+        }
         Ok(Store { db, root: root.to_path_buf(), ceiling })
     }
 
@@ -211,8 +286,7 @@ impl Store {
     }
 
     pub fn kv_set(&self, k: &str, v: &[u8]) -> Result<(), StoreErr> {
-        self.db.execute("INSERT INTO kv(k, v) VALUES(?1, ?2) ON CONFLICT(k) DO UPDATE SET v = excluded.v", params![k, v])?;
-        Ok(())
+        kv_put(&self.db, k, v)
     }
 
     pub fn kv_delete(&self, k: &str) -> Result<(), StoreErr> {
@@ -229,19 +303,20 @@ impl Store {
         Ok(self.kv_u64("quota")?.map_or(self.ceiling, |q| q.min(self.ceiling)))
     }
 
-    /// Sets the working quota (never above the ceiling) and evicts down to it.
+    /// Sets the working quota (never above the ceiling) and evicts down to it, all in one
+    /// hold of the lock: nothing a request may call.
     pub fn set_quota(&mut self, quota: u64) -> Result<u64, StoreErr> {
         let q = quota.min(self.ceiling);
         self.kv_set("quota", &q.to_le_bytes())?;
         let mut evicted = 0;
         loop {
             let (used, reserved) = self.used_reserved()?;
-            if used + reserved <= q || !self.evict_one(None)? {
-                break;
+            let (n, _) = self.evict(used.saturating_add(reserved).saturating_sub(q), None)?;
+            if n == 0 {
+                return Ok(evicted);
             }
-            evicted += 1;
+            evicted += n;
         }
-        Ok(evicted)
     }
 
     fn spent(&self, key: &str, day: u64) -> Result<(u64, u64), StoreErr> {
@@ -274,82 +349,128 @@ impl Store {
     }
 
     fn used_reserved(&self) -> Result<(u64, u64), StoreErr> {
-        let used: i64 = self.db.query_row("SELECT COALESCE(SUM(size), 0) FROM blobs", [], |r| r.get(0))?;
-        let reserved: i64 = self.db.query_row("SELECT COALESCE(SUM(bytes), 0) FROM reservations", [], |r| r.get(0))?;
-        Ok((used as u64, reserved as u64))
+        Ok((self.total("blobs")?.0, self.total("reservations")?.0))
     }
 
-    /// Evicts the next blob in eviction order (oldest upload day, then the least
-    /// recently read day, then the oldest upload, then id). False if none is left.
-    fn evict_one(&mut self, except: Option<&BlobId>) -> Result<bool, StoreErr> {
-        let skip = except.map(|b| b.0.to_vec()).unwrap_or_default();
-        let next: Option<Vec<u8>> = self
-            .db
-            .query_row(
-                "SELECT id FROM blobs WHERE id != ?1 ORDER BY upload_day ASC, last_read_day ASC, uploaded_at ASC, id ASC LIMIT 1",
-                [skip],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let Some(id) = next else { return Ok(false) };
-        let id = BlobId(arr(id)?);
-        self.remove_blob(&id)?;
-        let n = self.kv_u64("evicted")?.unwrap_or(0) + 1;
-        self.kv_set("evicted", &n.to_le_bytes())?;
-        Ok(true)
-    }
-
-    /// Reserve before write: evicts oldest first until `files` (body + index) and the
-    /// first uploader entry fit beside what is stored and reserved, and counts them
-    /// against the device's day.
-    #[allow(clippy::too_many_arguments)]
-    pub fn reserve(
-        &mut self,
-        upload: &[u8; 16],
-        blob: &BlobId,
-        uploader: &[u8; 32],
-        files: u64,
-        kind: Kind,
-        total: u64,
-        parts: usize,
-        now: u64,
-        budgets: &[Budget],
-    ) -> Result<u64, StoreErr> {
-        let bytes = files.saturating_add(UPLOADER_COST);
-        let quota = self.quota()?;
-        if bytes > quota {
-            return Err(StoreErr::TooLarge);
+    /// The bytes and rows of one running total. One that is missing or below zero was broken
+    /// by hand: counted again on the spot, since refusing would stop reads and writes alike.
+    fn total(&self, k: &str) -> Result<(u64, u64), StoreErr> {
+        for again in [false, true] {
+            if again {
+                self.recount()?;
+            }
+            let row: Option<(i64, i64)> = self
+                .db
+                .query_row("SELECT bytes, items FROM totals WHERE k = ?1", [k], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?;
+            if let Some((bytes, items)) = row
+                && let (Ok(bytes), Ok(items)) = (u64::try_from(bytes), u64::try_from(items))
+            {
+                return Ok((bytes, items));
+            }
         }
-        let (_, reserved) = self.used_reserved()?;
-        if reserved.saturating_add(bytes) > quota {
+        Err(StoreErr::Db("a total that cannot be counted".into()))
+    }
+
+    fn recount(&self) -> Result<(), StoreErr> {
+        if self.db.execute(RECOUNT, [])? > 0 {
+            crate::info!("the running totals were off and are counted again");
+        }
+        Ok(())
+    }
+
+    /// How much must be evicted before `bytes` more fit. Refused, before anything is
+    /// evicted, when that cannot be enough: uploads in flight and the blob `keep` stay.
+    fn short_by(&self, bytes: u64, keep: Option<&BlobId>) -> Result<u64, StoreErr> {
+        let quota = self.quota()?;
+        let (used, reserved) = self.used_reserved()?;
+        let kept = match keep {
+            Some(id) => self.blob(id)?.map_or(0, |b| b.size),
+            None => 0,
+        };
+        if reserved.saturating_add(kept).saturating_add(bytes) > quota {
             return Err(StoreErr::NoRoom);
         }
-        let day = day_of(now);
-        for b in budgets {
+        Ok(used.saturating_add(reserved).saturating_add(bytes).saturating_sub(quota))
+    }
+
+    /// One step towards `short` bytes of room: the blobs evicted, and whether that was enough.
+    fn make_room(&mut self, short: u64, keep: Option<&BlobId>) -> Result<(u64, bool), StoreErr> {
+        if short == 0 {
+            return Ok((0, true));
+        }
+        let (evicted, freed) = self.evict(short, keep)?;
+        if evicted == 0 {
+            return Err(StoreErr::NoRoom);
+        }
+        Ok((evicted, freed >= short))
+    }
+
+    /// Evicts until `short` bytes are free, at most [`EVICT_STEP`] blobs in one commit, in
+    /// eviction order (oldest upload day, then the least recently read day, then the oldest
+    /// upload, then id): the blobs and the bytes that went.
+    fn evict(&mut self, short: u64, keep: Option<&BlobId>) -> Result<(u64, u64), StoreErr> {
+        let keep = keep.map(|b| b.0.to_vec()).unwrap_or_default();
+        let before = self.kv_u64("evicted")?.unwrap_or(0);
+        let tx = self.db.transaction()?;
+        let (mut gone, mut freed) = (Vec::new(), 0u64);
+        {
+            let mut q = tx.prepare(
+                "SELECT id, size FROM blobs WHERE id != ?1
+                 ORDER BY upload_day ASC, last_read_day ASC, uploaded_at ASC, id ASC LIMIT ?2",
+            )?;
+            let mut rows = q.query(params![keep, EVICT_STEP as i64])?;
+            while freed < short
+                && let Some(r) = rows.next()?
+            {
+                gone.push(BlobId(arr(r.get(0)?)?));
+                freed = freed.saturating_add(r.get::<_, i64>(1)? as u64);
+            }
+        }
+        if gone.is_empty() {
+            return Ok((0, 0));
+        }
+        for id in &gone {
+            delete_blob_rows(&tx, id)?;
+        }
+        kv_put(&tx, "evicted", &(before + gone.len() as u64).to_le_bytes())?;
+        tx.commit()?;
+        // Every file is tried before the first failure is told.
+        let removed: Vec<Result<(), StoreErr>> = gone.iter().map(|id| self.remove_files(id)).collect();
+        removed.into_iter().collect::<Result<(), _>>()?;
+        Ok((gone.len() as u64, freed))
+    }
+
+    /// Reserve before write: room is made oldest first until the body, the index and the
+    /// first uploader entry fit beside what is stored and reserved, and they are counted
+    /// against the day of every budget. One call is one step: the caller lets the lock go
+    /// and asks again until `reserved`. Each step judges afresh, so another upload that
+    /// took the room meanwhile is seen, and a caller that stops leaves only free space.
+    pub fn reserve_step(&mut self, ask: &Ask) -> Result<Step, StoreErr> {
+        let bytes = ask.files.saturating_add(UPLOADER_COST);
+        if bytes > self.quota()? {
+            return Err(StoreErr::TooLarge);
+        }
+        let short = self.short_by(bytes, None)?;
+        let day = day_of(ask.now);
+        for b in &ask.budgets {
             if self.spent(&b.key, day)?.0.saturating_add(bytes) > b.bytes {
                 return Err(StoreErr::DailyBytes);
             }
         }
         // Across days too: what one device, lineage or scope holds in flight never
         // exceeds one day of its bytes, so reservations cannot pile up day after day.
-        for b in budgets {
+        for b in &ask.budgets {
             if self.held_by(&b.key)?.saturating_add(bytes) > b.bytes {
                 return Err(StoreErr::Outstanding);
             }
         }
-        let mut evicted = 0;
-        loop {
-            let (used, reserved) = self.used_reserved()?;
-            if used + reserved + bytes <= quota {
-                break;
-            }
-            if !self.evict_one(None)? {
-                return Err(StoreErr::NoRoom);
-            }
-            evicted += 1;
+        let (evicted, enough) = self.make_room(short, None)?;
+        if !enough {
+            return Ok(Step { evicted, reserved: false });
         }
         let tx = self.db.transaction()?;
-        for b in budgets {
+        for b in &ask.budgets {
             tx.execute(
                 "INSERT INTO usage(key, day, bytes, writes) VALUES(?1, ?2, ?3, 0)
                  ON CONFLICT(key, day) DO UPDATE SET bytes = bytes + excluded.bytes",
@@ -360,24 +481,24 @@ impl Store {
             "INSERT INTO reservations(upload, blob_id, uploader, bytes, kind, total, parts, created_at, last_activity)
              VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
             params![
-                upload.as_slice(),
-                blob.0.as_slice(),
-                uploader.as_slice(),
+                ask.upload.as_slice(),
+                ask.blob.0.as_slice(),
+                ask.uploader.as_slice(),
                 bytes as i64,
-                kind as i64,
-                total as i64,
-                vec![0u8; parts],
-                now as i64
+                ask.kind as i64,
+                ask.total as i64,
+                vec![0u8; ask.parts],
+                ask.now as i64
             ],
         )?;
-        for b in budgets {
+        for b in &ask.budgets {
             tx.execute(
                 "INSERT OR IGNORE INTO reservation_keys(key, upload) VALUES(?1, ?2)",
-                params![b.key, upload.as_slice()],
+                params![b.key, ask.upload.as_slice()],
             )?;
         }
         tx.commit()?;
-        Ok(evicted)
+        Ok(Step { evicted, reserved: true })
     }
 
     /// Bytes the uploads in flight charged to `key` hold right now.
@@ -439,22 +560,26 @@ impl Store {
 
     /// Releases a reservation and removes its temporary files.
     pub fn release(&mut self, upload: &[u8; 16]) -> Result<(), StoreErr> {
-        self.db.execute("DELETE FROM reservations WHERE upload = ?1", [upload.as_slice()])?;
-        self.db.execute("DELETE FROM reservation_keys WHERE upload = ?1", [upload.as_slice()])?;
+        let tx = self.db.transaction()?;
+        delete_reservation(&tx, upload)?;
+        tx.commit()?;
+        self.remove_tmp(upload)
+    }
+
+    fn remove_tmp(&self, upload: &[u8; 16]) -> Result<(), StoreErr> {
         for ext in ["part", "idx"] {
             remove_if_present(&self.tmp_path(upload, ext))?;
         }
         Ok(())
     }
 
-    /// Publishes an upload: renames its verified temp files into place and writes
-    /// the row, releasing the reservation. A blob already held keeps its files.
+    /// Publishes an upload: renames its verified temp files into place, then writes the
+    /// row and releases the reservation in one commit, so its bytes are counted once at
+    /// every moment. A blob already held keeps its files.
     pub fn commit(&mut self, upload: &[u8; 16], now: u64) -> Result<(), StoreErr> {
         let r = self.reservation(upload)?.ok_or(StoreErr::Db("no reservation".into()))?;
-        if self.blob(&r.blob)?.is_some() {
-            // Raced by an identical upload: this device joins the set on the space it reserved.
-            let _ = self.join_uploaders(&r.blob, &r.uploader)?;
-        } else {
+        let held = self.blob(&r.blob)?.is_some();
+        if !held {
             let dst = self.blob_path(&r.blob);
             let dir = dst.parent().ok_or(StoreErr::Io(std::io::ErrorKind::NotFound))?.to_path_buf();
             fs::create_dir_all(&dir)?;
@@ -462,7 +587,13 @@ impl Store {
             fs::rename(self.tmp_path(upload, "idx"), idx_path(&dst))?;
             fs::rename(self.tmp_path(upload, "part"), &dst)?;
             sync_dir(&dir)?;
-            self.db.execute(
+        }
+        let tx = self.db.transaction()?;
+        if held {
+            // Raced by an identical upload: this device joins the set on the space it reserved.
+            join_uploaders(&tx, &r.blob, &r.uploader)?;
+        } else {
+            tx.execute(
                 "INSERT OR IGNORE INTO blobs(id, size, files, uploaded_at, upload_day, last_read_day, uploader)
                  VALUES(?1, ?2, ?3, ?4, ?5, 0, ?6)",
                 params![
@@ -474,12 +605,14 @@ impl Store {
                     r.uploader.as_slice()
                 ],
             )?;
-            self.db.execute(
+            tx.execute(
                 "INSERT OR IGNORE INTO uploaders(id, device) VALUES(?1, ?2)",
                 params![r.blob.0.as_slice(), r.uploader.as_slice()],
             )?;
         }
-        self.release(upload)
+        delete_reservation(&tx, upload)?;
+        tx.commit()?;
+        self.remove_tmp(upload)
     }
 
     pub fn blob(&self, id: &BlobId) -> Result<Option<BlobRow>, StoreErr> {
@@ -500,35 +633,12 @@ impl Store {
         Ok(())
     }
 
-    fn uploader_count(&self, id: &BlobId) -> Result<u64, StoreErr> {
-        let n: i64 = self.db.query_row("SELECT COUNT(*) FROM uploaders WHERE id = ?1", [id.0.as_slice()], |r| r.get(0))?;
-        Ok(n as u64)
-    }
-
     pub fn is_uploader(&self, id: &BlobId, device: &[u8; 32]) -> Result<bool, StoreErr> {
-        let n: i64 = self.db.query_row(
-            "SELECT COUNT(*) FROM uploaders WHERE id = ?1 AND device = ?2",
-            params![id.0.as_slice(), device.as_slice()],
-            |r| r.get(0),
-        )?;
-        Ok(n > 0)
-    }
-
-    /// Adds `device` to the blob's uploader set without a quota check (its entry was reserved).
-    fn join_uploaders(&mut self, id: &BlobId, device: &[u8; 32]) -> Result<bool, StoreErr> {
-        if self.is_uploader(id, device)? {
-            return Ok(false);
-        }
-        if self.uploader_count(id)? >= MAX_UPLOADERS {
-            return Err(StoreErr::UploadersFull);
-        }
-        self.db.execute("INSERT INTO uploaders(id, device) VALUES(?1, ?2)", params![id.0.as_slice(), device.as_slice()])?;
-        self.db.execute("UPDATE blobs SET size = size + ?2 WHERE id = ?1", params![id.0.as_slice(), UPLOADER_COST as i64])?;
-        Ok(true)
+        is_uploader(&self.db, id, device)
     }
 
     /// A counted device re-uploaded a blob the node holds: the set GROWS by it (never
-    /// replaces anyone), paid like any write.
+    /// replaces anyone), paid like any write. Room is made as in [`Store::reserve_step`].
     pub fn add_uploader(&mut self, id: &BlobId, device: &[u8; 32]) -> Result<Join, StoreErr> {
         if self.blob(id)?.is_none() {
             return Ok(Join::Gone);
@@ -536,20 +646,16 @@ impl Store {
         if self.is_uploader(id, device)? {
             return Ok(Join::AlreadyIn);
         }
-        if self.uploader_count(id)? >= MAX_UPLOADERS {
+        if uploader_count(&self.db, id)? >= MAX_UPLOADERS {
             return Err(StoreErr::UploadersFull);
         }
-        let quota = self.quota()?;
-        loop {
-            let (used, reserved) = self.used_reserved()?;
-            if used + reserved + UPLOADER_COST <= quota {
-                break;
-            }
-            if !self.evict_one(Some(id))? {
-                return Err(StoreErr::NoRoom);
-            }
+        let short = self.short_by(UPLOADER_COST, Some(id))?;
+        if !self.make_room(short, Some(id))?.1 {
+            return Ok(Join::MakingRoom);
         }
-        self.join_uploaders(id, device)?;
+        let tx = self.db.transaction()?;
+        join_uploaders(&tx, id, device)?;
+        tx.commit()?;
         Ok(Join::Joined)
     }
 
@@ -561,33 +667,49 @@ impl Store {
         if !self.is_uploader(id, device)? {
             return Ok(Leave::NotAnUploader);
         }
-        self.db.execute("DELETE FROM uploaders WHERE id = ?1 AND device = ?2", params![id.0.as_slice(), device.as_slice()])?;
-        if self.uploader_count(id)? == 0 {
-            self.remove_blob(id)?;
-            return Ok(Leave::Deleted);
+        // One commit: a blob whose last uploader left without it could never be deleted.
+        let tx = self.db.transaction()?;
+        tx.execute("DELETE FROM uploaders WHERE id = ?1 AND device = ?2", params![id.0.as_slice(), device.as_slice()])?;
+        let last = uploader_count(&tx, id)? == 0;
+        if last {
+            delete_blob_rows(&tx, id)?;
+        } else {
+            tx.execute("UPDATE blobs SET size = size - ?2 WHERE id = ?1", params![id.0.as_slice(), UPLOADER_COST as i64])?;
         }
-        self.db.execute("UPDATE blobs SET size = size - ?2 WHERE id = ?1", params![id.0.as_slice(), UPLOADER_COST as i64])?;
-        Ok(Leave::Left)
+        tx.commit()?;
+        if !last {
+            return Ok(Leave::Left);
+        }
+        self.remove_files(id)?;
+        Ok(Leave::Deleted)
     }
 
     /// Removes a blob's row, uploader set and files.
     pub fn remove_blob(&mut self, id: &BlobId) -> Result<bool, StoreErr> {
-        self.db.execute("DELETE FROM uploaders WHERE id = ?1", [id.0.as_slice()])?;
-        let n = self.db.execute("DELETE FROM blobs WHERE id = ?1", [id.0.as_slice()])?;
-        let p = self.blob_path(id);
-        remove_if_present(&p)?;
-        remove_if_present(&idx_path(&p))?;
-        Ok(n > 0)
+        let tx = self.db.transaction()?;
+        let held = delete_blob_rows(&tx, id)?;
+        tx.commit()?;
+        self.remove_files(id)?;
+        Ok(held)
     }
 
-    /// Multipart uploads to abort at `now`: no verified part for six hours, or
-    /// started more than two days ago.
+    fn remove_files(&self, id: &BlobId) -> Result<(), StoreErr> {
+        let p = self.blob_path(id);
+        remove_if_present(&p)?;
+        remove_if_present(&idx_path(&p))
+    }
+
+    /// Uploads to abort at `now`, at most [`ABORT_STEP`]: a multipart one with no verified part
+    /// for six hours or started more than two days ago, a single PUT whose request was dropped.
     pub fn stale_uploads(&self, now: u64) -> Result<Vec<[u8; 16]>, StoreErr> {
         let idle = now.saturating_sub(UPLOAD_IDLE_S) as i64;
         let born = now.saturating_sub(UPLOAD_LIFE_S) as i64;
-        let mut q =
-            self.db.prepare("SELECT upload FROM reservations WHERE kind = 1 AND (last_activity < ?1 OR created_at < ?2)")?;
-        let rows: Vec<Vec<u8>> = q.query_map(params![idle, born], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        let single = now.saturating_sub(SINGLE_LIFE_S) as i64;
+        let mut q = self.db.prepare(
+            "SELECT upload FROM reservations
+             WHERE (kind = 1 AND (last_activity < ?1 OR created_at < ?2)) OR (kind = 0 AND created_at < ?3) LIMIT ?4",
+        )?;
+        let rows: Vec<Vec<u8>> = q.query_map(params![idle, born, single, ABORT_STEP as i64], |r| r.get(0))?.collect::<Result<_, _>>()?;
         rows.into_iter().map(arr).collect()
     }
 
@@ -598,14 +720,14 @@ impl Store {
     }
 
     pub fn totals(&self) -> Result<Totals, StoreErr> {
-        let (used, reserved) = self.used_reserved()?;
-        let blobs: i64 = self.db.query_row("SELECT COUNT(*) FROM blobs", [], |r| r.get(0))?;
+        let (used, blobs) = self.total("blobs")?;
+        let (reserved, _) = self.total("reservations")?;
         let oldest: Option<i64> = self.db.query_row("SELECT MIN(uploaded_at) FROM blobs", [], |r| r.get(0))?;
         Ok(Totals {
             quota: self.quota()?,
             used,
             reserved,
-            blobs: blobs as u64,
+            blobs,
             evicted: self.kv_u64("evicted")?.unwrap_or(0),
             oldest_upload: oldest.map(|v| v as u64),
         })
@@ -613,7 +735,9 @@ impl Store {
 
     /// Repairs the index against the disk: rows whose files are gone or the wrong
     /// size are dropped, files with no row (and temp files of no reservation) are removed.
+    /// The running totals are counted again first, so a walk that fails cannot keep that back.
     pub fn reconcile(&mut self) -> Result<(u64, u64), StoreErr> {
+        self.recount()?;
         let mut dropped_rows = 0;
         let rows: Vec<(Vec<u8>, i64)> = {
             let mut q = self.db.prepare("SELECT id, files FROM blobs")?;
@@ -676,6 +800,62 @@ impl Store {
         }
         Ok((dropped_rows, removed_files))
     }
+}
+
+/// The table and every trigger are there. A trigger goes with its table when a later build
+/// makes that anew, and the total it kept would stand still.
+fn totals_whole(db: &Connection) -> Result<bool, StoreErr> {
+    let n: i64 = db.query_row(
+        "SELECT COUNT(*) FROM sqlite_master
+         WHERE name IN ('totals', 'blobs_in', 'blobs_out', 'blobs_sized', 'reservations_in', 'reservations_out')",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(n == 6)
+}
+
+fn kv_put(db: &Connection, k: &str, v: &[u8]) -> Result<(), StoreErr> {
+    db.execute("INSERT INTO kv(k, v) VALUES(?1, ?2) ON CONFLICT(k) DO UPDATE SET v = excluded.v", params![k, v])?;
+    Ok(())
+}
+
+fn uploader_count(db: &Connection, id: &BlobId) -> Result<u64, StoreErr> {
+    let n: i64 = db.query_row("SELECT COUNT(*) FROM uploaders WHERE id = ?1", [id.0.as_slice()], |r| r.get(0))?;
+    Ok(n as u64)
+}
+
+fn is_uploader(db: &Connection, id: &BlobId, device: &[u8; 32]) -> Result<bool, StoreErr> {
+    let n: i64 = db.query_row(
+        "SELECT COUNT(*) FROM uploaders WHERE id = ?1 AND device = ?2",
+        params![id.0.as_slice(), device.as_slice()],
+        |r| r.get(0),
+    )?;
+    Ok(n > 0)
+}
+
+/// Adds `device` to the blob's uploader set without a quota check: its entry is paid for
+/// already. The caller holds the transaction.
+fn join_uploaders(tx: &Connection, id: &BlobId, device: &[u8; 32]) -> Result<(), StoreErr> {
+    if is_uploader(tx, id, device)? {
+        return Ok(());
+    }
+    if uploader_count(tx, id)? >= MAX_UPLOADERS {
+        return Err(StoreErr::UploadersFull);
+    }
+    tx.execute("INSERT INTO uploaders(id, device) VALUES(?1, ?2)", params![id.0.as_slice(), device.as_slice()])?;
+    tx.execute("UPDATE blobs SET size = size + ?2 WHERE id = ?1", params![id.0.as_slice(), UPLOADER_COST as i64])?;
+    Ok(())
+}
+
+fn delete_blob_rows(tx: &Connection, id: &BlobId) -> Result<bool, StoreErr> {
+    tx.execute("DELETE FROM uploaders WHERE id = ?1", [id.0.as_slice()])?;
+    Ok(tx.execute("DELETE FROM blobs WHERE id = ?1", [id.0.as_slice()])? > 0)
+}
+
+fn delete_reservation(tx: &Connection, upload: &[u8; 16]) -> Result<(), StoreErr> {
+    tx.execute("DELETE FROM reservations WHERE upload = ?1", [upload.as_slice()])?;
+    tx.execute("DELETE FROM reservation_keys WHERE upload = ?1", [upload.as_slice()])?;
+    Ok(())
 }
 
 pub fn blob_path(root: &Path, id: &BlobId) -> PathBuf {
@@ -794,6 +974,97 @@ pub(crate) mod tests {
 
     const DEV: [u8; 32] = [5; 32];
     const T0: u64 = 1_800_000_000;
+
+    impl Store {
+        /// Every step of one reservation in a row: the blobs it evicted.
+        #[allow(clippy::too_many_arguments)]
+        fn reserve(
+            &mut self,
+            upload: &[u8; 16],
+            blob: &BlobId,
+            uploader: &[u8; 32],
+            files: u64,
+            kind: Kind,
+            total: u64,
+            parts: usize,
+            now: u64,
+            budgets: &[Budget],
+        ) -> Result<u64, StoreErr> {
+            let ask =
+                Ask { upload: *upload, blob: *blob, uploader: *uploader, files, kind, total, parts, now, budgets: budgets.to_vec() };
+            let mut evicted = 0;
+            loop {
+                let step = self.reserve_step(&ask)?;
+                evicted += step.evicted;
+                if step.reserved {
+                    return Ok(evicted);
+                }
+            }
+        }
+    }
+
+    fn ask(n: u64, cost: u64) -> Ask {
+        let files = cost - UPLOADER_COST;
+        Ask {
+            upload: up(n),
+            blob: id(n),
+            uploader: DEV,
+            files,
+            kind: Kind::Single,
+            total: files,
+            parts: 0,
+            now: T0,
+            budgets: Vec::new(),
+        }
+    }
+
+    /// `ids` as stored blobs costing `bytes` each, a second apart from T0: rows alone, whose
+    /// missing files evict like any.
+    fn fill(s: &mut Store, ids: std::ops::Range<u64>, bytes: u64) {
+        let tx = s.db.transaction().unwrap();
+        for n in ids {
+            let at = T0 + n;
+            tx.execute(
+                "INSERT INTO blobs(id, size, files, uploaded_at, upload_day, last_read_day, uploader) VALUES(?1, ?2, ?3, ?4, ?5, 0, ?6)",
+                params![id(n).0.as_slice(), bytes as i64, (bytes - UPLOADER_COST) as i64, at as i64, day_of(at) as i64, DEV.as_slice()],
+            )
+            .unwrap();
+            tx.execute("INSERT INTO uploaders(id, device) VALUES(?1, ?2)", params![id(n).0.as_slice(), DEV.as_slice()]).unwrap();
+        }
+        tx.commit().unwrap();
+    }
+
+    /// The running totals are what the rows add up to, and every blob costs its files and its uploaders.
+    #[track_caller]
+    fn assert_counted(s: &Store) {
+        let sum = |sql: &str| {
+            s.db.query_row(sql, [], |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64))).unwrap()
+        };
+        assert_eq!(s.total("blobs").unwrap(), sum("SELECT COALESCE(SUM(size), 0), COUNT(*) FROM blobs"), "blobs");
+        assert_eq!(s.total("reservations").unwrap(), sum("SELECT COALESCE(SUM(bytes), 0), COUNT(*) FROM reservations"), "reservations");
+        let wrong = sum(
+            "SELECT COUNT(*), 0 FROM blobs b WHERE b.size != b.files + 64 * (SELECT COUNT(*) FROM uploaders u WHERE u.id = b.id)
+             OR NOT EXISTS (SELECT 1 FROM uploaders u WHERE u.id = b.id)",
+        );
+        assert_eq!(wrong.0, 0, "a blob costs its files and 64 bytes an uploader");
+    }
+
+    fn copy_dir(from: &Path, to: &Path) {
+        fs::create_dir_all(to).unwrap();
+        for e in fs::read_dir(from).unwrap() {
+            let e = e.unwrap();
+            let dst = to.join(e.file_name());
+            if e.file_type().unwrap().is_dir() {
+                copy_dir(&e.path(), &dst);
+            } else if !e.file_name().to_string_lossy().ends_with("-shm") {
+                fs::copy(e.path(), &dst).unwrap();
+            }
+        }
+    }
+
+    fn bytes_under(d: &Path) -> u64 {
+        fs::read_dir(d).unwrap().map(|e| e.unwrap().path()).map(|p| if p.is_dir() { bytes_under(&p) } else { fs::metadata(&p).unwrap().len() }).sum()
+    }
 
     /// Stores a blob costing `bytes` of quota (files plus its first uploader) uploaded at `at`.
     fn put(s: &mut Store, n: u64, bytes: u64, at: u64) -> Result<u64, StoreErr> {
@@ -1112,8 +1383,453 @@ pub(crate) mod tests {
         assert_eq!(names, vec![format!("{}.idx", hex::encode(up(3)))], "the temporary name is gone after the rename");
     }
 
+    /// What a full node does for one large upload: a bounded number of blobs and one commit
+    /// a step, the oldest first, never over the quota on the way.
+    #[test]
+    fn a_large_upload_makes_room_in_steps_of_one_commit_each() {
+        let mut s = Store::open(&test_root("steps"), 20_000).unwrap();
+        fill(&mut s, 0..200, 100);
+        let commits = Arc::new(AtomicU64::new(0));
+        let c = commits.clone();
+        s.db.commit_hook(Some(move || {
+            c.fetch_add(1, Ordering::Relaxed);
+            false
+        }))
+        .unwrap();
+        let a = ask(900, 19_000);
+        let mut steps = Vec::new();
+        loop {
+            commits.store(0, Ordering::Relaxed);
+            let step = s.reserve_step(&a).unwrap();
+            steps.push((step.evicted, commits.load(Ordering::Relaxed)));
+            assert_counted(&s);
+            let (used, reserved) = s.used_reserved().unwrap();
+            assert!(used + reserved <= 20_000);
+            if step.reserved {
+                break;
+            }
+        }
+        // The last step also writes the reservation.
+        assert_eq!(steps, [(64, 1), (64, 1), (62, 2)]);
+        let t = s.totals().unwrap();
+        assert_eq!((t.used, t.reserved, t.blobs, t.evicted, t.oldest_upload), (1_000, 19_000, 10, 190, Some(T0 + 190)));
+    }
+
+    /// Two uploads take turns at a full node: neither counts on room the other has taken, and
+    /// no more is evicted than the uploads that got in needed.
+    #[test]
+    fn two_uploads_making_room_at_once_never_pass_the_quota() {
+        for (each, evicted) in [(12_000, 120), (9_000, 180)] {
+            let mut s = Store::open(&test_root("race"), 20_000).unwrap();
+            fill(&mut s, 0..200, 100);
+            let asks = [ask(900, each), ask(901, each)];
+            let mut got: [Option<Result<(), StoreErr>>; 2] = [None, None];
+            while got.iter().any(Option::is_none) {
+                for (a, got) in asks.iter().zip(got.iter_mut()).filter(|(_, g)| g.is_none()) {
+                    match s.reserve_step(a) {
+                        Ok(Step { reserved: false, .. }) => {}
+                        r => *got = Some(r.map(|_| ())),
+                    }
+                    assert_counted(&s);
+                    let (used, reserved) = s.used_reserved().unwrap();
+                    assert!(used + reserved <= 20_000);
+                }
+            }
+            let fits = 2 * each <= 20_000;
+            assert_eq!(got.iter().filter(|g| **g == Some(Ok(()))).count(), if fits { 2 } else { 1 });
+            assert!(fits || got.contains(&Some(Err(StoreErr::NoRoom))));
+            assert_eq!(s.totals().unwrap().evicted, evicted);
+        }
+    }
+
+    /// A node killed after a step (its files gone or, killed before it removed them, still
+    /// there) counts right at its next start, holds no byte outside the quota, and the upload
+    /// asked for again gets its room.
+    #[test]
+    fn a_node_killed_between_two_steps_comes_back_counted_right() {
+        for files_gone in [true, false] {
+            let mut s = Store::open(&test_root("kill"), 10_000).unwrap();
+            for n in 0..100 {
+                put(&mut s, n, 100, T0 + n).unwrap();
+            }
+            let killed = test_root("killed");
+            if !files_gone {
+                copy_dir(&s.root().join("blobs"), &killed.join("blobs"));
+            }
+            let a = ask(900, 9_000);
+            assert_eq!(s.reserve_step(&a).unwrap(), Step { evicted: 64, reserved: false });
+            let index: Vec<_> = read_dir_names(s.root()).unwrap().into_iter().filter(|n| n.starts_with("index.sqlite") && !n.ends_with("-shm")).collect();
+            for n in &index {
+                fs::create_dir_all(&killed).unwrap();
+                fs::copy(s.root().join(n), killed.join(n)).unwrap();
+            }
+            if files_gone {
+                copy_dir(&s.root().join("blobs"), &killed.join("blobs"));
+            }
+            let mut s = Store::open(&killed, 10_000).unwrap();
+            assert_counted(&s);
+            assert_eq!(s.startup().unwrap(), (0, if files_gone { 0 } else { 128 }));
+            assert_counted(&s);
+            assert_eq!(s.used_reserved().unwrap(), (3_600, 0));
+            assert_eq!(bytes_under(&killed.join("blobs")), 3_600 - 36 * UPLOADER_COST);
+            while !s.reserve_step(&a).unwrap().reserved {}
+            assert_eq!(s.used_reserved().unwrap(), (1_000, 9_000));
+        }
+    }
+
+    /// The index as hollow-blobd made it before the totals.
+    const OLD_INDEX: &str = "PRAGMA journal_mode=WAL;
+         CREATE TABLE IF NOT EXISTS blobs(
+           id BLOB PRIMARY KEY, size INTEGER NOT NULL, files INTEGER NOT NULL, uploaded_at INTEGER NOT NULL,
+           upload_day INTEGER NOT NULL, last_read_day INTEGER NOT NULL DEFAULT 0,
+           uploader BLOB NOT NULL) WITHOUT ROWID;
+         CREATE INDEX IF NOT EXISTS blobs_evict ON blobs(upload_day, last_read_day, uploaded_at, id);
+         CREATE TABLE IF NOT EXISTS uploaders(
+           id BLOB NOT NULL, device BLOB NOT NULL, PRIMARY KEY(id, device)) WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS reservations(
+           upload BLOB PRIMARY KEY, blob_id BLOB NOT NULL, uploader BLOB NOT NULL,
+           bytes INTEGER NOT NULL, kind INTEGER NOT NULL, total INTEGER NOT NULL,
+           parts BLOB NOT NULL, created_at INTEGER NOT NULL, last_activity INTEGER NOT NULL) WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS reservation_keys(
+           key TEXT NOT NULL, upload BLOB NOT NULL, PRIMARY KEY(key, upload)) WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS usage(
+           key TEXT NOT NULL, day INTEGER NOT NULL, bytes INTEGER NOT NULL, writes INTEGER NOT NULL,
+           PRIMARY KEY(key, day)) WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v BLOB NOT NULL);";
+
+    /// An index without totals is counted once as it opens; the older build that made it still
+    /// opens it afterwards, and what that build writes is counted too.
+    #[test]
+    fn an_older_index_opens_counted_and_stays_counted_under_the_older_build() {
+        let root = test_root("oldindex");
+        fs::create_dir_all(&root).unwrap();
+        let old = |sql: &str| {
+            let db = Connection::open(root.join("index.sqlite")).unwrap();
+            db.execute_batch(OLD_INDEX).unwrap();
+            db.execute_batch(sql).unwrap();
+        };
+        old("INSERT INTO blobs VALUES(x'01', 164, 100, 5, 0, 0, x'05'), (x'02', 228, 100, 6, 0, 0, x'05');
+             INSERT INTO uploaders VALUES(x'01', x'05'), (x'02', x'05'), (x'02', x'06');
+             INSERT INTO reservations VALUES(x'09', x'03', x'05', 300, 1, 236, x'00', 7, 7);");
+        let s = Store::open(&root, 10_000).unwrap();
+        assert_eq!(s.used_reserved().unwrap(), (392, 300));
+        assert_eq!(s.totals().unwrap().blobs, 2);
+        assert_counted(&s);
+        drop(s);
+        old("INSERT INTO reservations VALUES(x'0a', x'04', x'05', 264, 0, 200, x'', 8, 8), (x'0b', x'08', x'05', 90, 0, 26, x'', 8, 8);
+             INSERT OR IGNORE INTO blobs VALUES(x'04', 264, 200, 8, 0, 0, x'05');
+             INSERT OR IGNORE INTO blobs VALUES(x'04', 999, 935, 8, 0, 0, x'05');
+             INSERT INTO uploaders VALUES(x'04', x'05'), (x'01', x'07');
+             DELETE FROM reservations WHERE upload = x'0a';
+             UPDATE blobs SET size = size + 64 WHERE id = x'01';
+             UPDATE blobs SET last_read_day = 3 WHERE id = x'01';
+             DELETE FROM uploaders WHERE id = x'02';
+             DELETE FROM blobs WHERE id = x'02';");
+        let s = Store::open(&root, 10_000).unwrap();
+        assert_eq!(s.used_reserved().unwrap(), (492, 390), "not counted again at open, and right all the same");
+        assert_eq!(s.totals().unwrap().blobs, 2);
+        assert_counted(&s);
+    }
+
+    /// Totals that are off (a repair by hand) are set right by the reconcile, and at once where
+    /// they cannot be a sum at all.
+    #[test]
+    fn the_reconcile_corrects_the_running_totals() {
+        let mut s = Store::open(&test_root("drift"), 10_000).unwrap();
+        put(&mut s, 1, 100, T0).unwrap();
+        s.reserve(&up(2), &id(2), &DEV, 200, Kind::Multipart, 200, 1, T0, &[]).unwrap();
+        for broken in [
+            "UPDATE totals SET bytes = 7, items = 9",
+            "UPDATE totals SET items = 0 WHERE k = 'blobs'",
+            "UPDATE totals SET bytes = 0 WHERE k = 'reservations'",
+            "DELETE FROM totals",
+        ] {
+            s.db.execute_batch(broken).unwrap();
+            assert_eq!(s.reconcile().unwrap(), (0, 0));
+            assert_counted(&s);
+        }
+        for broken in ["UPDATE totals SET bytes = -1 WHERE k = 'blobs'", "UPDATE totals SET items = -1", "DELETE FROM totals"] {
+            s.db.execute_batch(broken).unwrap();
+            assert_eq!(s.used_reserved().unwrap(), (100, 264), "{broken}");
+            assert_counted(&s);
+        }
+    }
+
+    /// A later build that makes a table anew loses its triggers: the next open puts them back
+    /// and counts what they missed.
+    #[test]
+    fn an_index_that_lost_its_triggers_is_whole_again_at_the_next_open() {
+        for lost in ["blobs_in", "blobs_out", "blobs_sized", "reservations_in", "reservations_out"] {
+            let root = test_root("lost");
+            let mut s = Store::open(&root, 10_000).unwrap();
+            fill(&mut s, 0..3, 100);
+            s.reserve_step(&ask(10, 100)).unwrap();
+            s.db.execute_batch(&format!("DROP TRIGGER {lost}")).unwrap();
+            let write = |s: &mut Store, n: u64| {
+                fill(s, n..n + 2, 100);
+                s.leave_uploaders(&id(n), &DEV).unwrap();
+                s.add_uploader(&id(n + 1), &[9; 32]).unwrap();
+                s.reserve_step(&ask(n + 5, 100)).unwrap();
+                s.release(&up(n)).unwrap();
+            };
+            write(&mut s, 10);
+            drop(s);
+            let mut s = Store::open(&root, 10_000).unwrap();
+            assert_counted(&s);
+            write(&mut s, 15);
+            assert_counted(&s);
+        }
+    }
+
+    /// An upload its writer's budget refuses costs nobody a file, on a full node too.
+    #[test]
+    fn a_writer_over_its_budget_evicts_nobody() {
+        let mut s = Store::open(&test_root("spent"), 20_000).unwrap();
+        let dev = budget("d:a", 1_000, 100);
+        s.reserve(&up(300), &id(300), &DEV, 600, Kind::Multipart, 600, 1, T0, &[dev.clone()]).unwrap();
+        fill(&mut s, 0..193, 100);
+        assert_eq!(s.used_reserved().unwrap(), (19_300, 664), "premise: 36 bytes free");
+        for (now, refused) in [(T0, StoreErr::DailyBytes), (T0 + DAY, StoreErr::Outstanding)] {
+            let a = Ask { now, budgets: vec![dev.clone()], ..ask(301, 500) };
+            assert_eq!(s.reserve_step(&a), Err(refused));
+            let t = s.totals().unwrap();
+            assert_eq!((t.blobs, t.evicted), (193, 0), "nothing of anyone's went");
+        }
+    }
+
+    /// One change is one commit, so no crash finds half of it.
+    #[test]
+    fn every_change_of_the_store_is_one_commit() {
+        let mut s = Store::open(&test_root("commits"), 10_000).unwrap();
+        let commits = Arc::new(AtomicU64::new(0));
+        let c = commits.clone();
+        s.db.commit_hook(Some(move || {
+            c.fetch_add(1, Ordering::Relaxed);
+            false
+        }))
+        .unwrap();
+        let one = |what: &str, s: &mut Store, f: &dyn Fn(&mut Store)| {
+            commits.store(0, Ordering::Relaxed);
+            f(s);
+            assert_eq!(commits.load(Ordering::Relaxed), 1, "{what}");
+        };
+        let keyed = |n: u64| Ask { budgets: vec![budget("s", 100_000, 9)], ..ask(n, 100) };
+        let temps = |s: &Store, n: u64| {
+            fs::write(s.tmp_path(&up(n), "part"), [0u8; 35]).unwrap();
+            fs::write(s.tmp_path(&up(n), "idx"), [0u8]).unwrap();
+        };
+        one("a reservation", &mut s, &|s| assert!(s.reserve_step(&keyed(1)).unwrap().reserved));
+        temps(&s, 1);
+        one("a commit", &mut s, &|s| s.commit(&up(1), T0).unwrap());
+        one("another uploader", &mut s, &|s| assert_eq!(s.add_uploader(&id(1), &[9; 32]).unwrap(), Join::Joined));
+        one("one that leaves", &mut s, &|s| assert_eq!(s.leave_uploaders(&id(1), &[9; 32]).unwrap(), Leave::Left));
+        s.reserve_step(&Ask { blob: id(1), uploader: [8; 32], ..keyed(2) }).unwrap();
+        temps(&s, 2);
+        one("a commit that joins", &mut s, &|s| s.commit(&up(2), T0).unwrap());
+        s.leave_uploaders(&id(1), &DEV).unwrap();
+        one("the last that leaves", &mut s, &|s| assert_eq!(s.leave_uploaders(&id(1), &[8; 32]).unwrap(), Leave::Deleted));
+        s.reserve_step(&keyed(3)).unwrap();
+        one("a release", &mut s, &|s| s.release(&up(3)).unwrap());
+    }
+
+    /// A commit the disk refuses changes nothing: rows, totals and files are all still there.
+    #[test]
+    fn a_change_that_fails_to_commit_removes_no_file() {
+        let mut s = Store::open(&test_root("rollback"), 300).unwrap();
+        for n in 0..3 {
+            put(&mut s, n, 100, T0 + n).unwrap();
+        }
+        let files = bytes_under(&s.root().join("blobs"));
+        s.db.commit_hook(Some(|| true)).unwrap();
+        assert!(matches!(s.reserve_step(&ask(9, 200)), Err(StoreErr::Db(_))));
+        assert!(matches!(s.leave_uploaders(&id(2), &DEV), Err(StoreErr::Db(_))));
+        assert_eq!(bytes_under(&s.root().join("blobs")), files);
+        assert_eq!(s.used_reserved().unwrap(), (300, 0));
+        assert_counted(&s);
+        s.db.commit_hook(None::<fn() -> bool>).unwrap();
+        assert_eq!(s.leave_uploaders(&id(2), &DEV).unwrap(), Leave::Deleted, "and it works once the disk does");
+    }
+
+    /// One file that cannot be removed fails the step, and the others of the step still go.
+    #[test]
+    fn an_eviction_removes_every_file_it_can() {
+        let mut s = Store::open(&test_root("stuck"), 300).unwrap();
+        for n in 0..3 {
+            put(&mut s, n, 100, T0 + n).unwrap();
+        }
+        let stuck = s.blob_path(&id(0));
+        fs::remove_file(&stuck).unwrap();
+        fs::create_dir(&stuck).unwrap();
+        assert!(matches!(s.reserve_step(&ask(9, 300)), Err(StoreErr::Io(_))));
+        assert!(!s.blob_path(&id(1)).exists() && !s.blob_path(&id(2)).exists());
+        assert_counted(&s);
+    }
+
+    /// A single PUT whose request was dropped holds its space two hours, not until a restart.
+    #[test]
+    fn a_single_put_nobody_released_is_let_go_after_two_hours() {
+        let mut s = Store::open(&test_root("single"), 1_000).unwrap();
+        s.reserve_step(&ask(1, 100)).unwrap();
+        assert!(s.stale_uploads(T0 + SINGLE_LIFE_S).unwrap().is_empty());
+        let stale = s.stale_uploads(T0 + SINGLE_LIFE_S + 1).unwrap();
+        assert_eq!(stale, vec![up(1)]);
+        s.release(&stale[0]).unwrap();
+        assert_eq!(s.used_reserved().unwrap(), (0, 0));
+        let longest = crate::http::body_budget(crate::http::SINGLE_PUT_MAX, crate::http::BODY_IDLE).as_secs();
+        assert!(SINGLE_LIFE_S > 4 * longest, "a live one is never taken");
+    }
+
+    #[test]
+    fn stale_uploads_go_in_steps() {
+        let mut s = Store::open(&test_root("stalesteps"), 100_000).unwrap();
+        for n in 0..70 {
+            s.reserve_step(&ask(n, 100)).unwrap();
+        }
+        let first = s.stale_uploads(T0 + DAY).unwrap();
+        assert_eq!(first.len(), ABORT_STEP);
+        for u in &first {
+            s.release(u).unwrap();
+        }
+        assert_eq!(s.stale_uploads(T0 + DAY).unwrap().len(), 6);
+    }
+
+    /// The steps SQLite takes for `f`: the rows and statements it touches, never the time.
+    fn sqlite_steps<T>(s: &mut Store, f: impl FnOnce(&mut Store) -> T) -> u64 {
+        let n = Arc::new(AtomicU64::new(0));
+        let c = n.clone();
+        s.db.progress_handler(
+            1,
+            Some(move || {
+                c.fetch_add(1, Ordering::Relaxed);
+                false
+            }),
+        )
+        .unwrap();
+        f(s);
+        s.db.progress_handler(0, None::<fn() -> bool>).unwrap();
+        n.load(Ordering::Relaxed)
+    }
+
+    #[test]
+    fn a_request_costs_the_index_no_more_on_a_node_of_many_blobs() {
+        let cost = |blobs: u64| {
+            let mut s = Store::open(&test_root("cost"), blobs * 100).unwrap();
+            fill(&mut s, 0..blobs, 100);
+            let (new, held) = (1_000_000, blobs / 2);
+            let evicting = sqlite_steps(&mut s, |s| s.reserve_step(&ask(new, 100)).map(|r| assert_eq!((r.evicted, r.reserved), (1, true))).unwrap());
+            fs::write(s.tmp_path(&up(new), "part"), [0u8; 35]).unwrap();
+            fs::write(s.tmp_path(&up(new), "idx"), [0u8]).unwrap();
+            [
+                ("an upload that evicts one", evicting),
+                ("its commit", sqlite_steps(&mut s, |s| s.commit(&up(new), T0 + new).unwrap())),
+                ("a second uploader", sqlite_steps(&mut s, |s| assert_eq!(s.add_uploader(&id(held), &[9; 32]).unwrap(), Join::Joined))),
+                ("a delete", sqlite_steps(&mut s, |s| assert_eq!(s.leave_uploaders(&id(new), &DEV).unwrap(), Leave::Deleted))),
+                ("a read", sqlite_steps(&mut s, |s| s.touch_read(&id(held), T0).unwrap())),
+                ("a status", sqlite_steps(&mut s, |s| s.totals().unwrap())),
+                ("a reservation with room", sqlite_steps(&mut s, |s| assert!(s.reserve_step(&ask(new + 1, 100)).unwrap().reserved))),
+                ("its release", sqlite_steps(&mut s, |s| s.release(&up(new + 1)).unwrap())),
+            ]
+        };
+        for ((what, few), (_, many)) in cost(20).into_iter().zip(cost(3_000)) {
+            assert!(few > 0 && many <= few + few / 4, "{what}: {few} steps beside 20 blobs, {many} beside 3000");
+        }
+    }
+
+    /// After the operator lowered the quota: an entry that fits only without its own blob
+    /// is refused, and the others stay.
+    #[test]
+    fn a_join_that_cannot_fit_evicts_nobody() {
+        let root = test_root("joinfit");
+        let mut s = Store::open(&root, 1_000).unwrap();
+        put(&mut s, 1, 100, T0).unwrap();
+        put(&mut s, 2, 100, T0).unwrap();
+        drop(s);
+        let mut s = Store::open(&root, 150).unwrap();
+        assert_eq!(s.add_uploader(&id(1), &[9; 32]), Err(StoreErr::NoRoom));
+        assert!(s.blob(&id(2)).unwrap().is_some());
+    }
+
+    /// The operator lowered the quota under a full node: a join makes its room in steps too.
+    #[test]
+    fn a_join_makes_room_in_steps() {
+        let root = test_root("joinsteps");
+        let mut s = Store::open(&root, 20_000).unwrap();
+        fill(&mut s, 0..200, 100);
+        drop(s);
+        let mut s = Store::open(&root, 10_000).unwrap();
+        assert_eq!(s.add_uploader(&id(0), &[9; 32]).unwrap(), Join::MakingRoom);
+        assert_eq!(s.totals().unwrap().evicted, 64);
+        assert_eq!(s.add_uploader(&id(0), &[9; 32]).unwrap(), Join::Joined);
+        assert_eq!(s.totals().unwrap().evicted, 101);
+        assert!(s.is_uploader(&id(0), &[9; 32]).unwrap());
+        assert_counted(&s);
+    }
+
     proptest::proptest! {
         #![proptest_config(proptest::prelude::ProptestConfig::with_cases(24))]
+        /// Whatever the writers do in whatever order, the running totals are the sums of the
+        /// rows and stay inside the quota.
+        #[test]
+        fn the_running_totals_are_the_sums_after_any_run_of_writers(
+            ops in proptest::collection::vec((0u8..11, 0u64..6, 1u64..400), 1..60),
+        ) {
+            let root = test_root("totals");
+            let mut s = Store::open(&root, 1500).unwrap();
+            let (mut seq, mut open) = (100u64, Vec::<u64>::new());
+            for (i, (op, which, size)) in ops.into_iter().enumerate() {
+                let now = T0 + i as u64 * 3600;
+                let pick = which as usize % open.len().max(1);
+                match op {
+                    0..=3 => {
+                        seq += 1;
+                        let kind = if op == 0 { Kind::Single } else { Kind::Multipart };
+                        let a = Ask { upload: up(seq), blob: id(which), uploader: [size as u8; 32], files: size, kind, total: size, parts: 1, now, budgets: vec![budget("s", 100_000, 9)] };
+                        if s.reserve_step(&a).is_ok_and(|r| r.reserved) {
+                            fs::write(s.tmp_path(&up(seq), "part"), vec![0u8; size as usize - 1]).unwrap();
+                            fs::write(s.tmp_path(&up(seq), "idx"), [0u8]).unwrap();
+                            open.push(seq);
+                        }
+                    }
+                    4 | 5 if !open.is_empty() => {
+                        let u = open.remove(pick);
+                        if s.commit(&up(u), now).is_err() {
+                            s.release(&up(u)).unwrap();
+                        }
+                    }
+                    6 if !open.is_empty() => s.release(&up(open.remove(pick))).unwrap(),
+                    7 => { let _ = s.add_uploader(&id(which), &[size as u8; 32]); }
+                    8 => {
+                        let first = s.blob(&id(which)).unwrap().map_or(DEV, |b| b.uploader);
+                        s.leave_uploaders(&id(which), &first).unwrap();
+                    }
+                    9 => {
+                        for u in s.stale_uploads(now).unwrap() {
+                            s.release(&u).unwrap();
+                        }
+                    }
+                    10 if size % 3 == 0 => {
+                        remove_if_present(&s.blob_path(&id(which))).unwrap();
+                        s.reconcile().unwrap();
+                    }
+                    10 if size % 3 == 1 => {
+                        s.set_quota(size * 3).unwrap();
+                        s.set_quota(1500).unwrap();
+                    }
+                    10 => {
+                        drop(s);
+                        s = Store::open(&root, 1500).unwrap();
+                        assert_counted(&s);
+                        s.startup().unwrap();
+                    }
+                    _ => {}
+                }
+                open.retain(|u| s.reservation(&up(*u)).unwrap().is_some());
+                assert_counted(&s);
+                let (used, reserved) = s.used_reserved().unwrap();
+                proptest::prop_assert!(used + reserved <= 1500);
+            }
+        }
+
         /// Concurrent reserves from many threads never take the node past its quota,
         /// and every granted reservation is accounted.
         #[test]
@@ -1183,7 +1899,7 @@ pub(crate) mod tests {
             }
             model.sort();
             let mut order = Vec::new();
-            while s.evict_one(None).unwrap() {
+            while s.evict(1, None).unwrap().0 == 1 {
                 let left: Vec<u64> = (0..n).filter(|&i| s.blob(&id(i)).unwrap().is_some()).collect();
                 let gone = model.iter().map(|m| m.4).find(|i| !left.contains(i) && !order.contains(i)).unwrap();
                 order.push(gone);

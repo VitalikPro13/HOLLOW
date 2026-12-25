@@ -113,12 +113,22 @@ impl Blobd {
     /// Another uploader's reservation takes the whole quota: the node says `accepting: false`
     /// until it frees room.
     pub(crate) fn fill_with_reservations(&self) {
-        use hollow_blobd::store::{Kind, UPLOADER_COST};
+        use hollow_blobd::store::{Ask, Kind, UPLOADER_COST};
         let quota = self.node.cfg.quota_bytes;
         let files = quota - UPLOADER_COST;
-        let blob = hollow_blobd::blobfmt::BlobId([0x5c; 32]);
+        let ask = Ask {
+            upload: [0x5c; 16],
+            blob: hollow_blobd::blobfmt::BlobId([0x5c; 32]),
+            uploader: [0x5c; 32],
+            files,
+            kind: Kind::Multipart,
+            total: files,
+            parts: 1,
+            now: self.now_s(),
+            budgets: Vec::new(),
+        };
         let mut st = self.node.store.lock().unwrap();
-        st.reserve(&[0x5c; 16], &blob, &[0x5c; 32], files, Kind::Multipart, files, 1, self.now_s(), &[]).expect("reserved");
+        while !st.reserve_step(&ask).expect("room").reserved {}
         drop(st);
         *self.node.status_cache.lock().unwrap() = None;
     }

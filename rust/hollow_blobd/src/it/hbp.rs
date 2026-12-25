@@ -1,8 +1,8 @@
 //! HBP against a live, claimed node on a loopback port.
 
 use super::*;
-use crate::http::{PART_SIZE, abort_idle_uploads};
-use crate::store::UPLOADER_COST;
+use crate::http::{PART_SIZE, abort_idle_uploads, db, reserve};
+use crate::store::{Ask, Kind, SINGLE_LIFE_S, Store, UPLOADER_COST};
 
 fn status_numbers(r: &Resp) -> (u64, u64, u64) {
     let j = r.json();
@@ -29,7 +29,7 @@ async fn a_put_blob_reads_back_whole_and_by_range() {
     let g = n.get(&format!("/b/{}", b.id), &[]).await;
     assert_eq!(g.status, 200);
     assert_eq!(g.body, b.body);
-    assert_eq!(g.h("cache-control"), Some("public, max-age=31536000, immutable"));
+    assert_eq!(g.h("cache-control"), Some("private, no-store"), "a cache would outlive a delete");
     assert_eq!(g.h("accept-ranges"), Some("bytes"));
     assert_eq!(g.h("etag"), Some(format!("\"{}\"", b.id).as_str()));
 
@@ -717,5 +717,236 @@ async fn s7_only_its_opener_aborts_an_upload() {
         assert_eq!(put_part(&n, &dev, &pass, &b, &up, i, part(&b, i)).await.status, 200);
     }
     assert_eq!(done(&n, &dev, &pass, &b, &up).await.status, 201, "the opener's upload goes on untouched");
+    n.stop().await;
+}
+
+/// Whatever the node answers, on every route and to every refusal (the framework's own
+/// included), no cache in front of it may keep: an erased blob would live on there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_answer_of_any_route_may_be_cached() {
+    let n = TestNode::start(config("nocache")).await;
+    let dev = device(1);
+    let pass = n.pass(&dev);
+    let b = blob_of_plain(MIB, 130);
+    let m = blob_of_plain(20 * MIB, 131);
+    let blob = format!("/b/{}", b.id);
+    let mut seen: Vec<(String, u16, Resp)> =
+        vec![("PUT blob".into(), 201, n.put(&dev, &b).await), ("PUT blob again".into(), 200, n.put(&device(2), &b).await)];
+    let start = start_mp(&n, &dev, &pass, &m).await;
+    let up = start.json()["upload"].as_str().unwrap().to_string();
+    seen.push(("start".into(), 201, start));
+    seen.push(("part".into(), 200, put_part(&n, &dev, &pass, &m, &up, 0, part(&m, 0)).await));
+    seen.push(("done, parts missing".into(), 409, done(&n, &dev, &pass, &m, &up).await));
+    seen.push(("abort".into(), 200, abort_mp(&n, &dev, &pass, &m, &up).await));
+    seen.push(("abort again".into(), 404, abort_mp(&n, &dev, &pass, &m, &up).await));
+    let h = n.signed(&dev, &pass, "GET", "/admin/roster", 0);
+    seen.push(("roster".into(), 200, n.req("GET", "/admin/roster", &h, b"").await));
+    seen.push(("roster push".into(), 200, n.push(&dev, &owner_roster()).await));
+    seen.push(("claim".into(), 409, n.claim(&kp(3), &"0".repeat(64), &owner_roster()).await));
+    let opens: [(&str, &str, &[(&str, &str)], u16); 15] = [
+        ("GET", &blob, &[], 200),
+        ("HEAD", &blob, &[], 200),
+        ("GET", &format!("{blob}.idx"), &[], 200),
+        ("GET", &blob, &[("Range", "bytes=0-9")], 206),
+        ("GET", &blob, &[("Range", "bytes=9-0")], 416),
+        ("GET", &format!("/b/{}", "0".repeat(64)), &[], 404),
+        ("HEAD", &format!("/b/{}", "0".repeat(64)), &[], 404),
+        ("GET", "/b/%FF", &[], 400),
+        ("GET", "/status", &[], 200),
+        ("GET", "/status?c=x", &[], 400),
+        ("GET", "/nope", &[], 404),
+        ("POST", "/admin/config", &[], 404),
+        // Refused by the router itself, before any handler.
+        ("PATCH", &blob, &[], 405),
+        ("GET", &format!("/m/{}", b.id), &[], 405),
+        // No pass: refused in front of the write.
+        ("DELETE", &blob, &[], 401),
+    ];
+    for (method, path, extra, status) in opens {
+        let h: Vec<(String, String)> = extra.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        seen.push((format!("{method} {path} {extra:?}"), status, n.req(method, path, &h, b"").await));
+    }
+    for d in [&dev, &device(2)] {
+        let h = n.signed(d, &n.pass(d), "DELETE", &blob, 0);
+        seen.push(("DELETE".into(), 200, n.req("DELETE", &blob, &h, b"").await));
+    }
+    for (what, status, r) in seen {
+        assert_eq!(r.status, status, "{what}: {}", r.error());
+        assert_eq!(r.h("cache-control"), Some("private, no-store"), "{what}");
+    }
+    n.stop().await;
+}
+
+fn small_ask(n: u64, cost: u64) -> Ask {
+    let (mut upload, mut blob) = ([0u8; 16], [0u8; 32]);
+    upload[..8].copy_from_slice(&n.to_be_bytes());
+    blob[..8].copy_from_slice(&n.to_be_bytes());
+    let files = cost - UPLOADER_COST;
+    Ask {
+        upload,
+        blob: crate::blobfmt::BlobId(blob),
+        uploader: [5; 32],
+        files,
+        kind: Kind::Multipart,
+        total: files,
+        parts: 1,
+        now: T0 + n,
+        budgets: Vec::new(),
+    }
+}
+
+/// `count` whole blobs costing 100 bytes each, a second apart.
+fn store_small(s: &mut Store, count: u64) {
+    for i in 0..count {
+        let a = small_ask(i, 100);
+        assert!(s.reserve_step(&a).unwrap().reserved);
+        std::fs::write(s.tmp_path(&a.upload, "part"), [0u8; 35]).unwrap();
+        std::fs::write(s.tmp_path(&a.upload, "idx"), [0u8]).unwrap();
+        s.commit(&a.upload, a.now).unwrap();
+    }
+}
+
+/// A full node that evicts hundreds of blobs for one upload lets whoever waits for the store
+/// in between: one worker thread, so the order is the order asked.
+#[tokio::test]
+async fn reads_are_answered_while_a_large_upload_makes_room() {
+    let mut cfg = config("letin");
+    cfg.quota_bytes = 40_000;
+    let n = TestNode::start_unclaimed(cfg).await;
+    store_small(&mut n.node.store.lock().unwrap(), 400);
+    let node = n.node.clone();
+    let upload = tokio::spawn(async move { reserve(&node, small_ask(900, 39_000)).await });
+    let mut seen = Vec::new();
+    while !upload.is_finished() {
+        seen.push(db(&n.node, |s| s.totals().unwrap().evicted).await);
+    }
+    assert_eq!(upload.await.unwrap(), Ok(()));
+    // 390 blobs go in seven steps, and a read has its turn after each of the first six.
+    let between = seen.iter().filter(|&&e| e > 0 && e < 390).count();
+    assert!(between >= 6 && seen.windows(2).all(|w| w[1] - w[0] <= 64), "{seen:?}");
+    n.stop().await;
+}
+
+#[tokio::test]
+async fn the_store_is_handed_out_in_the_order_asked() {
+    let n = TestNode::start_unclaimed(config("order")).await;
+    let turn = n.node.store_turn.clone().lock_owned().await;
+    let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let asked: Vec<_> = (0..200)
+        .map(|i| {
+            let (node, order) = (n.node.clone(), order.clone());
+            tokio::spawn(async move { db(&node, move |_| order.lock().unwrap().push(i)).await })
+        })
+        .collect();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(order.lock().unwrap().is_empty(), "nobody passes the one whose turn it is");
+    drop(turn);
+    for a in asked {
+        a.await.unwrap();
+    }
+    assert_eq!(*order.lock().unwrap(), (0..200).collect::<Vec<_>>());
+    n.stop().await;
+}
+
+/// A connection that closes drops its request while it waits for the store: the release it
+/// asked for must still free the space.
+#[tokio::test]
+async fn what_a_dropped_request_asked_of_the_store_still_happens() {
+    let n = TestNode::start_unclaimed(config("dropped")).await;
+    let a = small_ask(1, 100);
+    let upload = a.upload;
+    assert_eq!(reserve(&n.node, a).await, Ok(()));
+    let turn = n.node.store_turn.clone().lock_owned().await;
+    let waiting = db(&n.node, move |s| s.release(&upload));
+    assert!(tokio::time::timeout(std::time::Duration::from_millis(50), waiting).await.is_err(), "dropped while it waits");
+    drop(turn);
+    // Behind the release in line.
+    assert_eq!(db(&n.node, |s| s.totals().unwrap().reserved).await, 0);
+    n.stop().await;
+}
+
+/// On a node whose operator lowered the quota, a second uploader's entry needs several steps
+/// of room: "stored" is answered only once the entry stands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reput_that_must_make_room_answers_once_it_has_joined() {
+    let mut cfg = config("joinroom");
+    let n = TestNode::start(cfg.clone()).await;
+    let b = blob_of_plain(10, 140);
+    assert_eq!(n.put(&device(1), &b).await.status, 201);
+    store_small(&mut n.node.store.lock().unwrap(), 200);
+    n.stop().await;
+    cfg.quota_bytes = 10_000;
+    let n = TestNode::start_unclaimed(cfg).await;
+    let r = n.put(&device(2), &b).await;
+    assert_eq!((r.status, r.json()["stored"].as_bool()), (200, Some(true)), "{}", r.error());
+    let id = crate::blobfmt::BlobId::parse(&b.id).unwrap();
+    let key = crate::crypto::safety_number::pubkey_from_peer_id(&device(2).peer_id()).unwrap();
+    {
+        let s = n.node.store.lock().unwrap();
+        assert!(s.is_uploader(&id, &key).unwrap(), "it may delete what it was told is stored");
+        let t = s.totals().unwrap();
+        assert!(t.evicted > crate::store::EVICT_STEP as u64 && t.used <= 10_000, "{t:?}");
+    }
+    n.stop().await;
+}
+
+/// A single PUT whose request is dropped while its body is on the way releases nothing by
+/// itself: the maintenance pass gives the space back two hours later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dropped_single_put_gives_its_space_back() {
+    use axum::body::Body;
+    use tower::ServiceExt;
+    let n = TestNode::start(config("droppedput")).await;
+    let b = blob_of_plain(MIB, 141);
+    let path = format!("/b/{}", b.id);
+    let mut req = axum::http::Request::builder().method("PUT").uri(&path).header("Content-Length", b.body.len().to_string());
+    for (k, v) in n.signed(&device(1), &n.pass(&device(1)), "PUT", &path, b.body.len() as u64) {
+        req = req.header(k, v);
+    }
+    let never = Body::from_stream(futures_util::stream::pending::<Result<bytes::Bytes, std::io::Error>>());
+    let req = req.header("Hbp-Index", b.index_b64()).body(never).unwrap();
+    let put = tokio::spawn(crate::http::router(n.node.clone()).oneshot(req));
+    let reserved = async || db(&n.node, |s| s.totals().unwrap().reserved).await;
+    for _ in 0..500 {
+        // Its index and its body file: past the reservation, waiting for bytes.
+        if tmp_files(&n) == 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    put.abort();
+    let _ = put.await;
+    assert!(reserved().await > 0, "premise: the dropped request released nothing");
+    n.set_now(T0 + SINGLE_LIFE_S);
+    assert_eq!(abort_idle_uploads(&n.node).await, 0);
+    n.set_now(T0 + SINGLE_LIFE_S + 1);
+    assert_eq!(abort_idle_uploads(&n.node).await, 1);
+    assert_eq!((reserved().await, tmp_files(&n)), (0, 0));
+    n.stop().await;
+}
+
+/// The start has just walked every blob; the first maintenance pass must not walk them again
+/// with the node already serving.
+#[test]
+fn a_start_counts_as_the_weekly_reconcile() {
+    let cfg = config("startwalk");
+    let key = crate::load_or_create_node_key(&cfg.node_key_file).unwrap();
+    let node = Node::open(cfg, key, Arc::new(|| T0)).unwrap();
+    let at = node.store.lock().unwrap().kv_get("reconciled_at").unwrap();
+    assert_eq!(at, Some(T0.to_le_bytes().to_vec()));
+}
+
+/// Another process holds the index (or the disk is full): the day of the read is lost, the
+/// bytes are served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_read_that_cannot_be_noted_is_still_served() {
+    let n = TestNode::start(config("readonly")).await;
+    let b = blob_of_plain(MIB, 142);
+    assert_eq!(n.put(&device(1), &b).await.status, 201);
+    let other = rusqlite::Connection::open(n.node.root.join("index.sqlite")).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let r = n.get(&format!("/b/{}", b.id), &[]).await;
+    assert!(r.status == 200 && r.body == b.body, "{} {}", r.status, r.error());
+    other.execute_batch("ROLLBACK").unwrap();
     n.stop().await;
 }

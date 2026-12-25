@@ -708,6 +708,99 @@ async fn e16s9_a_refused_status_is_not_a_silent_node() {
     assert!(!turned_away(&target), "silent now, whatever it said last");
 }
 
+/// A later node says 410 for a blob that was removed. Every read, the delete and the abort take
+/// it for "gone", exactly as a 404, so nothing retries it as if the node were down.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sn_a_410_reads_as_gone_like_a_404() {
+    let t = tls();
+    let lookup = Arc::new(MapLookup::default());
+    let c = client(&t, &lookup, quick());
+    let me = Ident::new(96, 1);
+    let w = writer(&me, 0);
+    let s = seal(2 * CHUNK_PLAIN + 9, 54);
+    let key = SigningKey::from_bytes(&[0x48; 32]);
+    let (_good, tg) = honest(&t, &s).await;
+    let opener = c.open(&tg, &s.m).await.expect("premise: the index is right");
+    for status in ["404 Not Found", "410 Gone"] {
+        // The node still answers its status and serves the index; the blob itself is gone.
+        let base = evil(key.clone(), &s, Evil::Honest);
+        let blob_only: Handler = Arc::new(move |head: &str| match head.split(' ').nth(1) {
+            Some(p) if p.starts_with("/status") || p.ends_with(".idx") => base(head),
+            _ => Raw::Answer(http(status, &[], br#"{"error":"removed"}"#)),
+        });
+        let raw = raw_server(&t, Some(blob_only)).await;
+        let target = evil_target(&key, raw.port);
+        assert_eq!(c.head(&target, &s.m.id).await, Ok(None), "{status}");
+        let fail = c.read_span(&target, &s.m, &opener, 0, 5, &mut |_: &[u8]| Ok(())).await.unwrap_err();
+        assert_eq!((fail.tried.clone(), fail.gone_everywhere()), (vec![HbpError::Gone], true), "{status}");
+        assert_eq!(c.delete(&target, &w, &s.m.id).await, Err(HbpError::Gone), "{status}");
+        assert_eq!(c.abort_multipart(&target, &w, &s.m.id, &"ab".repeat(16)).await, Ok(false), "{status}");
+        let look = c.probe_health(&target, &[(s.m.id, s.ct.len() as u64)]).await;
+        assert_eq!((look.answers, look.holds), (true, Some(false)), "{status}: the node works, the blob is not there");
+        // Another node that has it still serves it.
+        let (r, got) = read_all(&c, &[target, tg.clone()], &s.m).await;
+        assert!(r == Ok(sha(&s.plain)) && got == s.plain, "{status}: {r:?}");
+
+        let base = evil(key.clone(), &s, Evil::Honest);
+        let no_index: Handler = Arc::new(move |head: &str| {
+            if head.starts_with("GET /status") { base(head) } else { Raw::Answer(http(status, &[], b"")) }
+        });
+        let raw = raw_server(&t, Some(no_index)).await;
+        assert_eq!(c.open(&evil_target(&key, raw.port), &s.m).await.err(), Some(HbpError::Gone), "{status}");
+    }
+}
+
+/// An open upload is over only when the node says so by name: a 404 or 410 about anything else
+/// neither starts it again nor calls it stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sn_an_upload_starts_over_only_when_the_node_names_it_expired() {
+    let t = tls();
+    let lookup = Arc::new(MapLookup::default());
+    let c = client(&t, &lookup, quick());
+    let me = Ident::new(100, 1);
+    let w = writer(&me, 0);
+    let s = seal(16 * CHUNK_PLAIN + 5, 55);
+    let key = SigningKey::from_bytes(&[0x49; 32]);
+    let part = 16 * CHUNK_CIPHER;
+    let held = Multipart { upload: "ab".repeat(16), part_size: part, parts: 2 };
+    for (status, code, over) in [
+        ("404 Not Found", "no_upload", true),
+        ("410 Gone", "upload_expired", true),
+        ("404 Not Found", "removed", false),
+        ("410 Gone", "removed", false),
+    ] {
+        // `/done` or, with it asking for part 0, the part itself gets the answer.
+        for at_part in [false, true] {
+            let base = evil(key.clone(), &s, Evil::Honest);
+            let handler: Handler = Arc::new(move |head: &str| {
+                let line = head.lines().next().unwrap_or_default();
+                let refusal = || Raw::Answer(http(status, &[], serde_json::json!({ "error": code }).to_string().as_bytes()));
+                if line.contains("/done ") {
+                    if at_part { Raw::Answer(http("409 Conflict", &[], br#"{"error":"parts_missing","missing":[0]}"#)) } else { refusal() }
+                } else if line.starts_with("PUT /m/") {
+                    refusal()
+                } else if line.starts_with("POST /m/") {
+                    Raw::Answer(http("507 Insufficient Storage", &[], br#"{"error":"no_room"}"#))
+                } else {
+                    base(head)
+                }
+            });
+            let raw = raw_server(&t, Some(handler)).await;
+            let mut resume = Some(held.clone());
+            let r = c.put_multipart(&evil_target(&key, raw.port), &w, &s.index, src(&s), &mut resume).await;
+            let asked_again = raw.requests.lock().unwrap().iter().any(|l| l.contains("?size="));
+            assert_eq!(asked_again, over, "{status} {code} (part: {at_part})");
+            let want = if over {
+                HbpError::Denied { status: 507, code: "no_room".into() }
+            } else {
+                HbpError::Denied { status: status[..3].parse().unwrap(), code: code.into() }
+            };
+            assert_eq!(r, Err(want), "{status} {code} (part: {at_part})");
+            assert_eq!(resume, (!over).then(|| held.clone()), "{status} {code} (part: {at_part})");
+        }
+    }
+}
+
 // ── the real node (Unix) ────────────────────────────────────────────────────
 
 #[cfg(unix)]

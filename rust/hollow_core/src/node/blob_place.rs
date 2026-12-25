@@ -125,6 +125,8 @@ pub(crate) fn next_step(a: &NodeAnswer, node_now_s: Option<i64>, backoff_ms: i64
         // Our own request was malformed for this node (an index it refused, a length): it
         // would be refused again.
         NodeAnswer::Hbp(HbpError::Denied { status: 400 | 422, .. }) => Step::Fail(WHY_LOCAL),
+        // A later node's word that this blob was removed and is not taken back: the others go on.
+        NodeAnswer::Hbp(HbpError::Denied { status: 410, .. }) => Step::Fail(WHY_LOCAL),
         _ => backoff,
     }
 }

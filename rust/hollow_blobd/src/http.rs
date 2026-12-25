@@ -28,7 +28,7 @@ use crate::blobfmt::{self, BlobId, CHUNK_CT, HASH};
 use crate::envelope::{self, EnvRefusal, NonceErr};
 use crate::node::hbp_auth::{self, AdminOp, BudgetKey, Refusal, WriteAuthority};
 use crate::range::{self, RangeReq};
-use crate::store::{Budget, Join, Kind, Leave, Store, StoreErr, tmp_path};
+use crate::store::{Ask, Budget, Join, Kind, Leave, Store, StoreErr, tmp_path};
 
 /// Largest single PUT body (plan section 5): 95 MiB.
 pub const SINGLE_PUT_MAX: u64 = 95 * 1024 * 1024;
@@ -45,8 +45,9 @@ const ADMIN_SLOT_WAIT: Duration = Duration::from_secs(5);
 const MAX_INDEX_HEADER: usize = 8192;
 pub const IDLE_UPLOAD_SECS: u64 = crate::store::UPLOAD_IDLE_S;
 
+/// On every answer, blobs included ([`finish_answer`]): a cache in front of the node would go on
+/// serving a blob that was erased here.
 const NO_STORE: &str = "private, no-store";
-const IMMUTABLE: &str = "public, max-age=31536000, immutable";
 
 type Shared = Arc<Node>;
 
@@ -62,7 +63,7 @@ pub fn router(node: Shared) -> Router {
         // Personal scope has no remote configuration (A7): quota, limits and budgets are the operator's.
         .route("/admin/config", post(|| async { err(StatusCode::NOT_FOUND, "not_found") }))
         .fallback(|| async { err(StatusCode::NOT_FOUND, "not_found") })
-        .layer(axum::middleware::from_fn_with_state(node.clone(), tag_roster))
+        .layer(axum::middleware::from_fn_with_state(node.clone(), finish_answer))
         .with_state(node)
 }
 
@@ -74,7 +75,6 @@ fn json(status: StatusCode, v: serde_json::Value) -> Response {
     let mut r = (status, v.to_string()).into_response();
     let h = r.headers_mut();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static(NO_STORE));
     r
 }
 
@@ -152,10 +152,13 @@ impl<S: Send + Sync> axum::extract::FromRequestParts<S> for Ctx {
     }
 }
 
-async fn tag_roster(State(node): State<Shared>, mut req: Request, next: axum::middleware::Next) -> Response {
+/// Every answer of the router passes here last, a refusal by the framework itself included, so
+/// no route can forget what an answer must carry.
+async fn finish_answer(State(node): State<Shared>, mut req: Request, next: axum::middleware::Next) -> Response {
     let flag = AuthFlag::default();
     req.extensions_mut().insert(flag.clone());
     let mut r = next.run(req).await;
+    r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static(NO_STORE));
     if flag.0.load(Ordering::Relaxed)
         && let Some(d) = node.authority().digest()
         && let Ok(v) = HeaderValue::from_str(&d)
@@ -250,17 +253,37 @@ fn lineage_of(keys: &[BudgetKey], device: &str) -> String {
         .unwrap_or_else(|| device.to_string())
 }
 
-/// Runs a store operation on the blocking pool under the one store lock.
+/// Runs a store operation on the blocking pool under the one store lock, in the order asked:
+/// the lock alone could go to the same long job step after step while a read waits.
 pub async fn db<T: Send + 'static>(node: &Shared, f: impl FnOnce(&mut Store) -> T + Send + 'static) -> T {
-    let store = node.store.clone();
-    let task = tokio::task::spawn_blocking(move || {
-        let mut s = store.lock().unwrap_or_else(|e| e.into_inner());
-        f(&mut s)
+    let (store, turn) = (node.store.clone(), node.store_turn.clone());
+    // A task of its own: a release asked for by a request that is dropped while it waits
+    // still happens.
+    let task = tokio::spawn(async move {
+        let turn = turn.lock_owned().await;
+        tokio::task::spawn_blocking(move || {
+            let _turn = turn;
+            let mut s = store.lock().unwrap_or_else(|e| e.into_inner());
+            f(&mut s)
+        })
+        .await
     });
     match task.await {
-        Ok(v) => v,
+        Ok(Ok(v)) => v,
         // A panic inside a store call is a bug; the lock is poisoned-tolerant, the request fails.
-        Err(_) => std::panic::panic_any("store task failed"),
+        _ => std::panic::panic_any("store task failed"),
+    }
+}
+
+/// Reserves room for an upload. A full node makes that room in steps, and whoever waits for
+/// the store has a turn between them.
+pub(crate) async fn reserve(node: &Shared, ask: Ask) -> Result<(), StoreErr> {
+    let ask = Arc::new(ask);
+    loop {
+        let a = ask.clone();
+        if db(node, move |s| s.reserve_step(&a)).await?.reserved {
+            return Ok(());
+        }
     }
 }
 
@@ -498,7 +521,8 @@ async fn get_blob(State(node): State<Shared>, Path(name): Path<String>, method: 
     let row = match db(&node, move |s| {
         let row = s.blob(&id)?;
         if row.is_some() && !is_idx {
-            s.touch_read(&id, now)?;
+            // A disk too full to note the day still serves the bytes.
+            let _ = s.touch_read(&id, now);
         }
         Ok::<_, StoreErr>(row.map(|_| s.blob_path(&id)))
     })
@@ -546,7 +570,6 @@ async fn get_blob(State(node): State<Shared>, Path(name): Path<String>, method: 
     *r.status_mut() = status;
     let h = r.headers_mut();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static(IMMUTABLE));
     h.insert(header::ACCEPT_RANGES, HeaderValue::from_static(if is_idx { "none" } else { "bytes" }));
     h.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
     if let Ok(v) = HeaderValue::from_str(&etag) {
@@ -624,8 +647,18 @@ async fn put_blob(State(node): State<Shared>, Path(name): Path<String>, ctx: Ctx
     }
     let upload = random16();
     let bytes = cl + index.len() as u64;
-    let (dev, now, limit) = (who.key, (node.clock)(), who.budgets.clone());
-    if let Err(e) = db(&node, move |s| s.reserve(&upload, &id, &dev, bytes, Kind::Single, cl, 0, now, &limit)).await {
+    let ask = Ask {
+        upload,
+        blob: id,
+        uploader: who.key,
+        files: bytes,
+        kind: Kind::Single,
+        total: cl,
+        parts: 0,
+        now: (node.clock)(),
+        budgets: who.budgets.clone(),
+    };
+    if let Err(e) = reserve(&node, ask).await {
         return refused(&node, store_err(&e));
     }
     let outcome = receive_single(&node, &upload, body, cl, chunks, &index).await;
@@ -661,10 +694,13 @@ async fn join_held_blob(node: &Shared, who: &Authed, id: BlobId, body: Body, cl:
         return not_counted(node);
     }
     let dev = who.key;
-    match db(node, move |s| s.add_uploader(&id, &dev)).await {
-        Ok(Join::Joined | Join::AlreadyIn) => json(StatusCode::OK, serde_json::json!({ "stored": true })),
-        Ok(Join::Gone) => refused(node, err(StatusCode::CONFLICT, "gone")),
-        Err(e) => refused(node, store_err(&e)),
+    loop {
+        return match db(node, move |s| s.add_uploader(&id, &dev)).await {
+            Ok(Join::MakingRoom) => continue,
+            Ok(Join::Joined | Join::AlreadyIn) => json(StatusCode::OK, serde_json::json!({ "stored": true })),
+            Ok(Join::Gone) => refused(node, err(StatusCode::CONFLICT, "gone")),
+            Err(e) => refused(node, store_err(&e)),
+        };
     }
 }
 
@@ -752,12 +788,18 @@ async fn start_multipart(State(node): State<Shared>, Path(name): Path<String>, c
     };
     let upload = random16();
     let n_parts = size.div_ceil(PART_SIZE);
-    let (dev, now, limit) = (who.key, (node.clock)(), who.budgets.clone());
-    let bytes = size + cl;
-    if let Err(e) =
-        db(&node, move |s| s.reserve(&upload, &id, &dev, bytes, Kind::Multipart, size, n_parts as usize, now, &limit))
-            .await
-    {
+    let ask = Ask {
+        upload,
+        blob: id,
+        uploader: who.key,
+        files: size + cl,
+        kind: Kind::Multipart,
+        total: size,
+        parts: n_parts as usize,
+        now: (node.clock)(),
+        budgets: who.budgets.clone(),
+    };
+    if let Err(e) = reserve(&node, ask).await {
         return refused(&node, store_err(&e));
     }
     match receive_index(&node, &upload, &id, body, cl, size).await {
@@ -972,8 +1014,7 @@ async fn abort_multipart(
     }
 }
 
-/// Aborts multipart uploads with no verified part for six hours, or two days after
-/// they started, and releases what they reserved.
+/// Aborts the uploads [`Store::stale_uploads`] names and releases what they reserved.
 pub async fn abort_idle_uploads(node: &Shared) -> usize {
     let now = (node.clock)();
     db(node, move |s| {
@@ -1050,7 +1091,6 @@ async fn status(State(node): State<Shared>, uri: axum::http::Uri) -> Response {
     let mut r = Response::new(Body::from(body));
     let h = r.headers_mut();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static(NO_STORE));
     if let (Ok(t), Ok(s)) = (HeaderValue::from_str(&now.to_string()), HeaderValue::from_str(&hex::encode(sig))) {
         h.insert("hbp-time", t);
         h.insert("hbp-sig", s);
@@ -1283,7 +1323,6 @@ async fn read_roster(State(node): State<Shared>, ctx: Ctx, method: Method, heade
         Some(b) => {
             let mut r = (StatusCode::OK, b).into_response();
             r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
-            r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static(NO_STORE));
             r
         }
         None => err(StatusCode::FORBIDDEN, "unclaimed"),

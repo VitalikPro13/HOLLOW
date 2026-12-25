@@ -333,6 +333,7 @@ fn s7_every_node_answer_maps_to_one_step() {
     assert_eq!(next_step(&NodeAnswer::Hbp(HbpError::KeyChanged), None, 0, 0), Step::Park { why: WHY_KEY_CHANGED, wait_ms: None });
     assert_eq!(next_step(&NodeAnswer::Hbp(HbpError::Local("x".into())), None, 0, 0), Step::Fail(WHY_LOCAL));
     assert_eq!(next_step(&denied(422, "index_mismatch"), None, 0, 0), Step::Fail(WHY_LOCAL));
+    assert_eq!(next_step(&denied(410, "removed"), None, 0, 0), Step::Fail(WHY_LOCAL), "one removed blob never parks the node");
 }
 
 #[test]

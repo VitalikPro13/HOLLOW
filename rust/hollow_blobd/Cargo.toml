@@ -42,6 +42,8 @@ futures-util = { version = "0.3.34", default-features = false, features = ["std"
 zeroize = { version = "1.8", features = ["derive"] }
 
 [dev-dependencies]
+# Tests count the steps and commits SQLite makes.
+rusqlite = { version = "0.43.0", features = ["bundled", "hooks"] }
 proptest = "1.12"
 rcgen = { version = "0.14.10", default-features = false, features = ["ring", "pem"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }

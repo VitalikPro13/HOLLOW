@@ -174,7 +174,7 @@ Decrypted chunks are written through `at_rest::Writer` as the download progresse
 
 ## 5. HBP, the Hollow Blob Protocol
 
-HTTPS only. JSON errors. Every response carries `Cache-Control: private, no-store` except blob and index bodies, which are immutable (`Cache-Control: public, max-age=31536000, immutable`: a CDN caching ciphertext by id leaks nothing new).
+HTTPS only. JSON errors. Every response carries `Cache-Control: private, no-store`, blob and index bodies included: a cache in front of the node would go on serving a blob that was erased.
 
 | Method | Path | Auth | What |
 |---|---|---|---|
@@ -313,11 +313,11 @@ A volunteer stops donating from the Storage page:
 
 ### 7.1 Quota and eviction (both backends)
 
-- **Accounting:** a single authority per node (the Durable Object on Cloudflare, SQLite on blobd) holds `blobs(id, size, uploaded_at, uploader, last_read_day)` and `reservations(upload, bytes, expires_at)`.
-- **Reserve before write:** a write reserves its full size first. If `used + reserved + size > quota`, the node evicts oldest first until it fits, then reserves; if it still cannot fit (the blob is larger than the quota), 413.
+- **Accounting:** a single authority per node (the Durable Object on Cloudflare, SQLite on blobd) holds `blobs(id, size, uploaded_at, uploader, last_read_day)` and `reservations(upload, bytes, expires_at)`. blobd keeps their sums as running totals, changed with the rows in one transaction, so an upload costs the same on a node of a million files.
+- **Reserve before write:** a write reserves its full size first. If `used + reserved + size > quota`, the node evicts oldest first until it fits, then reserves; if it still cannot fit (the blob is larger than the quota), 413. blobd evicts at most 64 blobs at a time and answers waiting requests in between.
 - **Eviction order:** oldest `uploaded_at` first (what Vitalik asked for: new media replaces old). `last_read_day` is recorded at most once per day per blob and breaks ties, so a video watched today outlives an unwatched one uploaded the same day. On Cloudflare the day-bucket write is skipped when the Durable Object's write budget is under 20 percent.
 - **Multipart:** the declared total is reserved at start; a Durable Object alarm aborts uploads idle for 6 hours and releases their reservation (abort is free on R2).
-- **Reconciliation:** once a week the node lists its storage (R2 `list` pages, capped at 20 pages a run) and repairs the index.
+- **Reconciliation:** once a week the node lists its storage (R2 `list` pages, capped at 20 pages a run) and repairs the index, the running totals included.
 
 ### 7.2 Cloudflare billing guards (the zero-bill guarantee)
 

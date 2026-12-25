@@ -871,7 +871,8 @@ impl HbpClient {
 
     // ── reads (open) ────────────────────────────────────────────────────────
 
-    /// HEAD /b/<id>: the ciphertext length the node holds, or `None` for an honest 404.
+    /// HEAD /b/<id>: the ciphertext length the node holds, or `None` for an honest 404 (or 410,
+    /// a later node's word for a blob that was removed).
     pub(crate) async fn head(&self, target: &NodeTarget, id: &BlobId) -> Result<Option<u64>, HbpError> {
         self.ensure_fresh(target).await?;
         let path = format!("/b/{}", id.hex());
@@ -884,7 +885,7 @@ impl HbpClient {
             .await?;
         match resp.status().as_u16() {
             200 => single_header(&resp, "content-length").and_then(decimal).map(Some).ok_or(HbpError::BadAnswer("length")),
-            404 => Ok(None),
+            404 | 410 => Ok(None),
             s => Err(HbpError::Denied { status: s, code: "?".into() }),
         }
     }
@@ -905,7 +906,7 @@ impl HbpClient {
             .await?;
         match resp.status().as_u16() {
             200 => {}
-            404 => return Err(HbpError::Gone),
+            404 | 410 => return Err(HbpError::Gone),
             s => return Err(HbpError::Denied { status: s, code: "?".into() }),
         }
         let bytes = match read_bounded(resp, max, self.timeouts().idle).await {
@@ -966,7 +967,7 @@ impl HbpClient {
             }
             // A whole-blob answer stands for a range covering the whole blob only.
             200 if whole => {}
-            404 => return Err((from, HbpError::Gone)),
+            404 | 410 => return Err((from, HbpError::Gone)),
             416 => return Err((from, HbpError::WrongBytes(BlobError::BadCipherLen))),
             200 => return Err((from, HbpError::BadAnswer("range ignored"))),
             s => return Err((from, HbpError::Denied { status: s, code: "?".into() })),
@@ -1453,7 +1454,7 @@ impl HbpClient {
                 .ok()
                 .and_then(|v| v.get("deleted").and_then(|d| d.as_bool()))
                 .ok_or(HbpError::BadAnswer("json")),
-            404 => Err(HbpError::Gone),
+            404 | 410 => Err(HbpError::Gone),
             s => Err(HbpError::Denied { status: s, code: error_code(&answer) }),
         }
     }
@@ -1471,7 +1472,7 @@ impl HbpClient {
         let (status, answer) = self.signed(target, w, reqwest::Method::DELETE, &path, "", 0, &[], &body, self.timeouts().small, &NoObserver).await?;
         match status {
             200 => Ok(true),
-            404 => Ok(false),
+            404 | 410 => Ok(false),
             s => Err(HbpError::Denied { status: s, code: error_code(&answer) }),
         }
     }

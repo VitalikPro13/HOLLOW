@@ -57,6 +57,8 @@ pub struct Node {
     pub cfg: Config,
     pub root: PathBuf,
     pub store: Arc<Mutex<Store>>,
+    /// Whose turn at the store it is, first come first served ([`http::db`]).
+    pub store_turn: Arc<tokio::sync::Mutex<()>>,
     authority: std::sync::RwLock<Box<dyn WriteAuthority>>,
     /// The authority state last written to (or read from) the index. Held across every
     /// admin change (judge, apply, write, install) and every reload, so the live
@@ -85,6 +87,8 @@ impl Node {
         if rows + files > 0 {
             crate::info!("start: {rows} index rows and {files} files repaired");
         }
+        // The start walked everything: the weekly pass must not do it again while it serves.
+        store.kv_set("reconciled_at", &clock().to_le_bytes()).map_err(|e| format!("cannot write the index: {}", e.describe()))?;
         let persisted = store.kv_get("authority").map_err(|e| format!("cannot read the index: {}", e.describe()))?;
         let node_pub = *node_key.verifying_key().as_bytes();
         let authority = RosterAuthority::new(node_pub, persisted.as_deref());
@@ -95,6 +99,7 @@ impl Node {
             root: cfg.data.clone(),
             cfg,
             store: Arc::new(Mutex::new(store)),
+            store_turn: Default::default(),
             authority: std::sync::RwLock::new(Box::new(authority)),
             authority_saved: tokio::sync::Mutex::new(persisted.unwrap_or_default()),
             nonces: Default::default(),

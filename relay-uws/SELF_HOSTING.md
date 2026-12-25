@@ -1468,6 +1468,9 @@ a default you did not mean. `sudo journalctl -u hollow-blobd` says which one.
 Behind a reverse proxy that handles TLS, set `BLOBD_TLS=off`. The node then
 listens on `127.0.0.1:8090` and the proxy sends it the requests unchanged, with
 no path in front of them.
+Switch off the proxy's access log for this name: nginx otherwise writes down the
+address of everyone who fetches a file, and which file it was. Don't let the
+proxy cache answers either, or a file you delete stays in its cache.
 
 ### Connect your app
 
