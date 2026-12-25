@@ -7170,6 +7170,8 @@ impl MessageStore {
                  DELETE FROM channel_window_marks;
                  DELETE FROM app_settings WHERE key = 'history_window_days';
                  DELETE FROM app_settings WHERE key = 'unsent_files';
+                 DELETE FROM app_settings WHERE key = 'lock_due';
+                 DELETE FROM app_settings WHERE key >= 'lock_once:' AND key < 'lock_once;';
                  DELETE FROM app_settings WHERE key IN ('voice_chain', 'noise_suppress_ai', 'noise_suppress_engine', 'voice_enhance', 'voice_enhance_dynamic', 'voice_enhance_strength', 'mic_gain_v2');",
             )
             .map_err(|e| format!("Failed to scrub device secrets: {e}"))?;
@@ -11345,7 +11347,7 @@ impl MessageStore {
             .is_ok()
     }
 
-    /// Another process saw a recovery of `master` drop `devices`.
+    /// A recovery of `master` dropped `devices`, and no due join lock move names them yet.
     pub fn add_roster_dropped(&self, master: &str, devices: &[String]) -> Result<(), String> {
         for d in devices {
             self.conn
@@ -11355,15 +11357,26 @@ impl MessageStore {
         Ok(())
     }
 
-    /// Take the devices noted for `master` by [`Self::add_roster_dropped`].
-    pub fn take_roster_dropped(&self, master: &str) -> Vec<String> {
-        let taken: Vec<String> = self
-            .conn
-            .prepare("SELECT device_peer_id FROM roster_dropped WHERE master_peer_id = ?1 ORDER BY device_peer_id")
-            .and_then(|mut stmt| stmt.query_map(params![master], |row| row.get(0)).map(|rows| rows.flatten().collect()))
-            .unwrap_or_default();
-        let _ = self.conn.execute("DELETE FROM roster_dropped WHERE master_peer_id = ?1", params![master]);
-        taken
+    /// The (identity, device) pairs noted by [`Self::add_roster_dropped`], of `master`
+    /// only or of every identity.
+    pub fn roster_dropped(&self, master: Option<&str>) -> Vec<(String, String)> {
+        self.conn
+            .prepare(
+                "SELECT master_peer_id, device_peer_id FROM roster_dropped
+                 WHERE ?1 IS NULL OR master_peer_id = ?1 ORDER BY master_peer_id, device_peer_id",
+            )
+            .and_then(|mut stmt| stmt.query_map(params![master], |row| Ok((row.get(0)?, row.get(1)?))).map(|rows| rows.flatten().collect()))
+            .unwrap_or_default()
+    }
+
+    /// The due moves of these drops are stored.
+    pub fn clear_roster_dropped(&self, dropped: &[(String, String)]) -> Result<(), String> {
+        for (master, device) in dropped {
+            self.conn
+                .execute("DELETE FROM roster_dropped WHERE master_peer_id = ?1 AND device_peer_id = ?2", params![master, device])
+                .map_err(|e| format!("Failed to clear roster_dropped: {e}"))?;
+        }
+        Ok(())
     }
 
     /// Take the dirty marks, of `master` only or of every identity.
@@ -12918,12 +12931,16 @@ mod tests {
         store.save_setting("retire_held:dev", "one").unwrap();
         store.save_setting("retire_heldx", "kept").unwrap();
         store.save_setting("settle_owed:lost:dev", "{}").unwrap();
+        store.save_setting(crate::node::lock_keeper::DUE_SETTING, "{}").unwrap();
+        store.save_setting(&format!("{}srv", crate::node::lock_keeper::ONCE_PREFIX), "1").unwrap();
         store.save_setting("restore_witness:srv", "{}").unwrap();
         store.save_setting("restore_witness_cp:srv:cp", "{}").unwrap();
         store.save_setting("restore_witness_rec:srv:rec", "[]").unwrap();
         store.scrub_device_secrets().unwrap();
         assert_eq!(store.load_setting("retire_held:dev").unwrap(), None);
         assert_eq!(store.load_setting("settle_owed:lost:dev").unwrap(), None, "an owed settling is this device's own work too");
+        assert_eq!(store.load_setting(crate::node::lock_keeper::DUE_SETTING).unwrap(), None, "a copy holds no MLS group to judge a due lock move by");
+        assert_eq!(store.load_setting("lock_once:srv").unwrap(), None, "nor made its server's one move");
         assert_eq!(store.load_setting("restore_witness:srv").unwrap(), None, "witness answers to this device's asks are its own");
         assert_eq!(store.load_setting("restore_witness_cp:srv:cp").unwrap(), None, "so are the contents they carried");
         assert_eq!(store.load_setting("restore_witness_rec:srv:rec").unwrap(), None, "and the records they named");
@@ -12957,6 +12974,7 @@ mod tests {
             store.save_setting(key, "x").unwrap();
         }
         store.save_setting("theme", "dark").unwrap();
+        store.save_setting(crate::node::lock_keeper::DUE_SETTING, "{}").unwrap();
         store.record_image_verdict("h", 1, 1).unwrap();
         store.clear_history_in(Some("srv"), &[("srv".into(), "chan".into())], 1_000).unwrap();
         let floor = store.channel_floor("srv", "chan");
@@ -12973,6 +12991,7 @@ mod tests {
         }
         assert_eq!(store.image_verdict("h", 1), None);
         assert_eq!(store.load_setting("theme").unwrap().as_deref(), Some("dark"), "a setting of the database went");
+        assert!(store.load_setting(crate::node::lock_keeper::DUE_SETTING).unwrap().is_some(), "no other device of ours owes the lock moves noted here");
         assert_eq!(store.channel_floor("srv", "chan"), floor, "the floor this machine cleared to went");
     }
 

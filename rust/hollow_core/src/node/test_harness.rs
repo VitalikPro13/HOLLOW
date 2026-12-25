@@ -100475,3 +100475,278 @@ async fn loose_vault_pieces_are_settled_at_node_start() {
     assert_eq!(std::fs::read(&home).unwrap(), b"named");
     drop((p, relay));
 }
+
+// e16-lockdue
+
+/// A member removes a device while the owner, the only one who can move the lock, is
+/// away: the owner hears of it, the leaf stays in the group, and its app stops. Started
+/// again it moves the lock once the leaf is out, and the relay hides the room from the
+/// removed device. `noted` = the app wrote the due move down before it stopped; without,
+/// only the leaf and the mark in its own store still tell.
+async fn e16ld_a_restarted_owner_moves_the_lock(noted: bool) {
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    const O: u8 = 241;
+    const M: u8 = 242;
+    const MB: u8 = 243;
+    const MC: u8 = 244;
+    let m_master = NativeKeypair::from_secret_bytes(&seed_bytes(M)).peer_id();
+    let o_master = NativeKeypair::from_secret_bytes(&seed_bytes(O)).peer_id();
+    let mut o = spawn_node_with_friends(&relay, O, O, &[&m_master]).await;
+    let mut mb = spawn_node_full(&relay, M, MB, &[&o_master], Some(&[MB, MC])).await;
+    let mc = spawn_node_full(&relay, M, MC, &[&o_master], Some(&[MB, MC])).await;
+    expect_siblings_ready(&relay, &mb, &mc, 15).await;
+    expect_dm_pair_ready(&relay, &o, &mb, 15).await;
+    let server_id = create_server_and_wait(&mut o, "Due Move").await;
+    mb.cmd_tx.send(join_cmd(&server_id)).await.unwrap();
+    assert!(expect_joined(&mut mb, &server_id, 20).await, "M joins, a plain member");
+    let mc_id = mc.device_id.clone();
+    assert!(wait_until(40, async || o.mls_members(&server_id).await.contains(&mc_id)).await, "SETUP M's second device holds a leaf");
+    assert!(expect_sees_room(&relay, &server_id, &mc_id).await, "SETUP and proves the door");
+    let start = relay_tip(&relay, &server_id);
+
+    // Away, neither the owner nor the remover takes an MLS turn, so the leaf stays.
+    relay.set_background(&mb, true);
+    relay.set_background(&o, true);
+    // The removed device as a socket that hears nothing of it.
+    go_offline(&relay, &mc, &server_id).await;
+    drop(mc);
+    let (x_tx, _x_rx) = relay.attach_raw(&mc_id);
+    x_tx.send(WsCommand::JoinRoom { room_code: server_id.clone() }).unwrap();
+    assert!(wait_until(10, async || relay.sees_room(&server_id, &mc_id)).await, "SETUP it sees the room with the door it holds");
+
+    mb.cmd_tx.send(NodeCommand::RevokeDevice { device_peer_id: mc_id.clone(), mode: super::roster_book::RemoveMode::Retire, with_dependents: false }).await.unwrap();
+    assert!(
+        wait_until(40, async || super::roster_book::load(&o.store(), &m_master).is_some_and(|r| !r.authority().counts(&mc_id))).await,
+        "SETUP the owner hears of the removal",
+    );
+    let row = |n: &TestNode| n.store().load_setting(super::lock_keeper::DUE_SETTING).unwrap();
+    if noted {
+        assert!(wait_until(15, async || row(&o).is_some()).await, "SETUP the owner notes the due move");
+    }
+    assert!(o.mls_members(&server_id).await.contains(&mc_id), "SETUP the leaf is still in the group");
+    assert_eq!(relay_tip(&relay, &server_id), start, "SETUP no move while the leaf is listed");
+
+    let o = restart_node_with(&relay, o, O, O, |db, pass| {
+        if !noted {
+            crate::storage::MessageStore::open(db, pass).unwrap().delete_setting(super::lock_keeper::DUE_SETTING).unwrap();
+            // Harness nodes share the marks: only the starting node's own store may bring it back.
+            super::resolver::unmark_revoked_by(&m_master, std::slice::from_ref(&mc_id));
+        }
+    })
+    .await;
+    relay.set_background(&o, false);
+    assert!(
+        wait_until(60, async || relay_tip(&relay, &server_id).n > start.n).await,
+        "the restarted owner never moved the lock (leaf still listed: {})",
+        o.mls_members(&server_id).await.contains(&mc_id),
+    );
+    let tip = relay_tip(&relay, &server_id);
+    assert_eq!(super::join_lock::link_device(&server_id, &tip).map(|(_, d)| d), Some(o.device_id.clone()), "made by the owner");
+    assert!(!o.mls_members(&server_id).await.contains(&mc_id), "only once the leaf was out");
+    assert!(
+        wait_until(20, async || mb.live_server_state(&server_id).await.is_some_and(|s| s.join_lock.holds_door(&tip.door))).await,
+        "the member's other device gets the new door",
+    );
+    assert!(
+        super::lock_keeper::door_sends(&server_id, &tip.door).iter().all(|leaves| !leaves.contains(&mc_id)),
+        "no copy of it goes under a tree with the removed leaf",
+    );
+    assert!(wait_until(20, async || !relay.sees_room(&server_id, &mc_id)).await, "the removed device still sees the room");
+    assert!(relay.room_devices(&server_id).contains(&mc_id), "it is connected all along");
+    assert!(relay.sees_room(&server_id, &o.device_id), "the owner proved the new door");
+    assert!(wait_until(20, async || row(&o).is_none()).await, "a settled move leaves nothing due");
+    assert_eq!(relay_tip(&relay, &server_id).n, start.n + 1, "one move for one removal");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn e16ld_a_due_lock_move_survives_a_restart() {
+    let _g = test_guard();
+    e16ld_a_restarted_owner_moves_the_lock(true).await;
+}
+
+/// The app stopped between the removal's save and its next tick.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn e16ld_a_lock_move_nobody_noted_is_found_by_the_leaf() {
+    let _g = test_guard();
+    e16ld_a_restarted_owner_moves_the_lock(false).await;
+}
+
+/// A second removal inside `REMOVAL_GAP`: its leaf is out and its move waits for the gap
+/// when the owner's app stops. No leaf tells of it any more, only what the app wrote down.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn e16ld_a_move_the_gap_holds_back_survives_a_restart() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    const O: u8 = 241;
+    const M: u8 = 242;
+    const MB: u8 = 243;
+    const MC: u8 = 244;
+    const MD: u8 = 245;
+    let m_master = NativeKeypair::from_secret_bytes(&seed_bytes(M)).peer_id();
+    let o_master = NativeKeypair::from_secret_bytes(&seed_bytes(O)).peer_id();
+    let mut o = spawn_node_with_friends(&relay, O, O, &[&m_master]).await;
+    let mut mb = spawn_node_full(&relay, M, MB, &[&o_master], Some(&[MB, MC, MD])).await;
+    let mc = spawn_node_full(&relay, M, MC, &[&o_master], Some(&[MB, MC, MD])).await;
+    let md = spawn_node_full(&relay, M, MD, &[&o_master], Some(&[MB, MC, MD])).await;
+    expect_siblings_ready(&relay, &mb, &mc, 15).await;
+    expect_siblings_ready(&relay, &mb, &md, 15).await;
+    expect_dm_pair_ready(&relay, &o, &mb, 15).await;
+    let server_id = create_server_and_wait(&mut o, "Held Move").await;
+    mb.cmd_tx.send(join_cmd(&server_id)).await.unwrap();
+    assert!(expect_joined(&mut mb, &server_id, 20).await, "M joins, a plain member");
+    let (mc_id, md_id) = (mc.device_id.clone(), md.device_id.clone());
+    assert!(
+        wait_until(40, async || {
+            let leaves = o.mls_members(&server_id).await;
+            leaves.contains(&mc_id) && leaves.contains(&md_id)
+        })
+        .await,
+        "SETUP both of M's other devices hold a leaf",
+    );
+    let start = relay_tip(&relay, &server_id).n;
+    let remove = |device: &str| NodeCommand::RevokeDevice { device_peer_id: device.to_string(), mode: super::roster_book::RemoveMode::Retire, with_dependents: false };
+    let row = |n: &TestNode| n.store().load_setting(super::lock_keeper::DUE_SETTING).unwrap();
+    mb.cmd_tx.send(remove(&mc_id)).await.unwrap();
+    assert!(wait_until(40, async || relay_tip(&relay, &server_id).n > start).await, "SETUP the first removal moves the lock");
+    assert!(wait_until(15, async || row(&o).is_none()).await, "SETUP and settles, which opens the gap");
+    let first = relay_tip(&relay, &server_id).n;
+
+    mb.cmd_tx.send(remove(&md_id)).await.unwrap();
+    assert!(
+        wait_until(15, async || {
+            let left_at: Option<u64> = row(&o).and_then(|r| {
+                let due: serde_json::Value = serde_json::from_str(&r).ok()?;
+                due[&server_id]["devices"][&md_id].as_u64()
+            });
+            left_at == Some(first)
+        })
+        .await,
+        "SETUP the second one's leaf is out and noted so",
+    );
+    let o = restart_node_with(&relay, o, O, O, |_, _| {
+        assert_eq!(relay_tip(&relay, &server_id).n, first, "SETUP the gap still held the move back when the app stopped");
+    })
+    .await;
+    assert!(!o.mls_members(&server_id).await.contains(&md_id), "SETUP no leaf tells of it");
+    assert!(wait_until(40, async || relay_tip(&relay, &server_id).n > first).await, "the restarted owner forgot the move the gap held back");
+    assert!(wait_until(20, async || row(&o).is_none()).await, "and then nothing is due");
+    assert_eq!(relay_tip(&relay, &server_id).n, first + 1, "one move for it");
+    drop((mb, mc, md));
+}
+
+/// Two devices of a moderator removed each other. The resolver marks both, the authority
+/// still counts one and every new lock grants it the change key: the owner moves the lock
+/// for the removal, then leaves it alone, after a restart too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn e16ld_a_mutual_removal_lets_the_lock_rest() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    const O: u8 = 241;
+    const M: u8 = 242;
+    const MB: u8 = 243;
+    const MC: u8 = 244;
+    let m_master = NativeKeypair::from_secret_bytes(&seed_bytes(M)).peer_id();
+    let o_master = NativeKeypair::from_secret_bytes(&seed_bytes(O)).peer_id();
+    let mut o = spawn_node_with_friends(&relay, O, O, &[&m_master]).await;
+    let mut mb = spawn_node_full(&relay, M, MB, &[&o_master], Some(&[MB, MC])).await;
+    let mc = spawn_node_full(&relay, M, MC, &[&o_master], Some(&[MB, MC])).await;
+    expect_siblings_ready(&relay, &mb, &mc, 15).await;
+    expect_dm_pair_ready(&relay, &o, &mb, 15).await;
+    let server_id = create_server_and_wait(&mut o, "Lock At Rest").await;
+    mb.cmd_tx.send(join_cmd(&server_id)).await.unwrap();
+    assert!(expect_joined(&mut mb, &server_id, 20).await, "M joins");
+    o.cmd_tx
+        .send(NodeCommand::ChangeRole { server_id: server_id.clone(), peer_id: m_master.clone(), new_role: "moderator".into() })
+        .await
+        .unwrap();
+    assert!(
+        wait_until(20, async || o.live_server_state(&server_id).await.is_some_and(|s| s.holds_moderation(&m_master))).await,
+        "SETUP M is a moderator",
+    );
+    let start = relay_tip(&relay, &server_id).n;
+
+    let (b_kp, c_kp) = (relay.device_kp(&mb.device_id), relay.device_kp(&mc.device_id));
+    let mut roster = super::roster_book::load(&mb.store(), &m_master).expect("M's roster");
+    let base = roster.base();
+    roster.add_removal(crate::identity::roster::sign_removal(&b_kp, &m_master, &base, &c_kp.peer_id(), &[]));
+    roster.add_removal(crate::identity::roster::sign_removal(&c_kp, &m_master, &base, &b_kp.peer_id(), &[]));
+    assert_eq!(roster.authority().counted.len(), 1, "SETUP the authority still counts one of them");
+    let kept = roster.authority().counted.iter().next().cloned().unwrap();
+    let notice = serde_json::to_vec(&super::types::HavenMessage::RosterNotice { roster }).unwrap();
+    relay.inject(&server_id, &mb.device_id, &o.device_id, notice);
+    drop((mb, mc));
+
+    assert!(wait_until(40, async || relay_tip(&relay, &server_id).n > start).await, "the removal moves the lock");
+    let row = |n: &TestNode| n.store().load_setting(super::lock_keeper::DUE_SETTING).unwrap();
+    assert!(wait_until(30, async || row(&o).is_none()).await, "the removal never settles");
+    let rest = relay_tip(&relay, &server_id);
+    let state = o.live_server_state(&server_id).await.unwrap();
+    assert!(
+        !state.join_lock.grants_for(&rest.change, &super::join_lock::grant_key(&m_master, &kept)).is_empty(),
+        "SETUP the newest lock grants the device the authority counts",
+    );
+    // An ABSENCE: two gaps of the shortened clock.
+    let gaps = super::lock_keeper::REMOVAL_GAP.as_secs() * 2 + 2;
+    assert!(!wait_until(gaps, async || relay_tip(&relay, &server_id).n > rest.n).await, "the lock keeps moving with nothing due");
+    let o = restart_node(&relay, o, O, O).await;
+    assert!(expect_sees_room(&relay, &server_id, &o.device_id).await, "the owner is back");
+    assert!(!wait_until(gaps, async || relay_tip(&relay, &server_id).n > rest.n).await, "nor does a restart start it again");
+}
+
+/// A server whose lock never moved for a device removed under an older build: the owner's
+/// first start on this one moves it once, and no other server's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn e16ld_an_older_door_moves_once_where_a_member_lost_a_device() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    const O: u8 = 241;
+    const M: u8 = 242;
+    const MB: u8 = 243;
+    const MC: u8 = 244;
+    let m_master = NativeKeypair::from_secret_bytes(&seed_bytes(M)).peer_id();
+    let o_master = NativeKeypair::from_secret_bytes(&seed_bytes(O)).peer_id();
+    let mut o = spawn_node_with_friends(&relay, O, O, &[&m_master]).await;
+    let mut mb = spawn_node_full(&relay, M, MB, &[&o_master], Some(&[MB])).await;
+    expect_dm_pair_ready(&relay, &o, &mb, 15).await;
+    let hurt = create_server_and_wait(&mut o, "Older Door").await;
+    let healthy = create_server_and_wait(&mut o, "Never Hurt").await;
+    mb.cmd_tx.send(join_cmd(&hurt)).await.unwrap();
+    assert!(expect_joined(&mut mb, &hurt, 20).await, "M joins one of them");
+    expect_mls_group(&[&o, &mb], &hurt, 25).await;
+    for sid in [&hurt, &healthy] {
+        assert!(expect_sees_room(&relay, sid, &o.device_id).await, "SETUP the owner holds its lock");
+    }
+    let (door, other) = (relay_tip(&relay, &hurt).n, relay_tip(&relay, &healthy).n);
+
+    // Every door reads as an old one for good, the one the owner is about to set too.
+    super::lock_keeper::ONCE_FROM_FOR_TEST.store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
+    let gone = tag_kp(MC).peer_id();
+    let o = restart_node_with(&relay, o, O, O, |db, pass| {
+        // What an older build left: the removal, and no move for it.
+        crate::storage::MessageStore::open(db, pass).unwrap().record_revoked_devices(&m_master, &[gone]).unwrap();
+    })
+    .await;
+    let moved = wait_until(60, async || relay_tip(&relay, &hurt).n > door).await;
+    let o = restart_node(&relay, o, O, O).await;
+    let back = expect_sees_room(&relay, &hurt, &o.device_id).await;
+    // An ABSENCE: the wait's shortened spread and several ticks.
+    let again = wait_until(10, async || relay_tip(&relay, &hurt).n > door + 1).await;
+    let spared = relay_tip(&relay, &healthy).n == other;
+    super::lock_keeper::ONCE_FROM_FOR_TEST.store(0, std::sync::atomic::Ordering::Relaxed);
+    assert!(moved, "the older door never moved");
+    assert!(back && !again, "a second start moves it again");
+    assert!(spared, "nobody in the other server lost a device");
+}

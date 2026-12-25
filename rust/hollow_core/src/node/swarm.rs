@@ -1187,6 +1187,7 @@ async fn run_event_loop(
     // completed, whose later answers still merge (`RecentJoin`).
     let mut lock_keeper = super::lock_keeper::LockKeeper::default();
     lock_keeper.read_rosters(&db_path, &db_passphrase);
+    lock_keeper.resume_due(&server_states, &local_peer_str, &|sid| super::lock_keeper::server_leaves(mls.as_ref(), server_states.get(sid), &local_peer_str));
     // The door each server room's join proves to the relay (`door_room`).
     let mut door_rooms = super::door_room::DoorRooms::default();
     // Our leaves still on their way, and our identity's leaves held against a late join.
@@ -1638,6 +1639,7 @@ async fn run_event_loop(
                 &gossip_overlays, &event_tx, &local_peer_str, &device_peer_id,
             ).await;
         }
+        lock_keeper.note_now(&server_states);
         // A server that lives on another relay sends nothing here, from this turn on.
         for event in super::home_relay::sync(&server_states, &local_peer_str, &mut mls, &ws_cmd_tx) {
             let _ = event_tx.send(event).await;
@@ -5743,7 +5745,7 @@ async fn run_event_loop(
                                 .filter(|_| counted)
                                 .and_then(|state| {
                                     let keys = super::lock_keeper::LockKeys { master: &master_keypair, device: &device_keypair };
-                                    let leaves = |s: &str| super::lock_keeper::server_leaves(mls.as_ref(), s);
+                                    let leaves = |s: &str| super::lock_keeper::server_leaves(mls.as_ref(), server_states.get(s), &local_peer_str);
                                     lock_keeper.tick_one(&server, state, keys, &ws_room_peers, &ws_cmd_tx, &leaves)
                                 });
                             if let Some(payload) = next {
@@ -6501,7 +6503,7 @@ async fn run_event_loop(
                 );
                 // The join lock: made, moved, put back, compacted and granted where due.
                 let keys = super::lock_keeper::LockKeys { master: &master_keypair, device: &device_keypair };
-                let leaves = |s: &str| super::lock_keeper::server_leaves(mls.as_ref(), s);
+                let leaves = |s: &str| super::lock_keeper::server_leaves(mls.as_ref(), server_states.get(s), &local_peer_str);
                 // A completed sync re-entry counts until its witness restore opens (that
                 // registers on a later tick, and holds the wait from then) or a settling is held.
                 let witness = &crdt_resync.witness;
@@ -6519,6 +6521,11 @@ async fn run_event_loop(
                         .chain(reentered)
                         .collect(),
                 );
+                lock_keeper.look_once(&server_states, &local_peer_str, &|sid| {
+                    sync_handler::caught_up_on_screen(
+                        sid, &join_hold, &pending_server_joins, &crdt_resync, &server_states, &ws_room_peers, &device_peer_id,
+                    ) && super::lock_keeper::groups_settled(mls.as_ref(), server_states.get(sid), &local_peer_str)
+                });
                 let due_ops = lock_keeper.tick(&server_states, keys, &ws_room_peers, &ws_cmd_tx, &leaves);
                 lock_keeper.read_in_question(&server_states, crdt_resync.settled.asking(), &local_peer_str, &ws_cmd_tx);
                 for (server_id, payload) in due_ops {

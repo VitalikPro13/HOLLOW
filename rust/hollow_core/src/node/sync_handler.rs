@@ -542,15 +542,25 @@ fn our_caught_up_device(
     local_master: &str,
     local_device: &str,
 ) -> bool {
-    if super::ws_client::backgrounded() || pending_server_joins.contains_key(server_id) || crdt_resync.whole_log_due(server_id) {
-        return false;
-    }
     let lower_sibling = ws_room_peers.get(server_id).is_some_and(|peers| {
         peers.iter().any(|d| {
             d.as_str() < local_device && super::resolver::is_device_of(d, local_master) && !super::resolver::is_revoked(d)
         })
     });
-    if lower_sibling {
+    !lower_sibling && caught_up_on_screen(server_id, join_hold, pending_server_joins, crdt_resync, server_states, ws_room_peers, local_device)
+}
+
+/// Whether this app is on screen and caught up in `server_id`.
+pub(crate) fn caught_up_on_screen(
+    server_id: &str,
+    join_hold: &super::join_hold::JoinHold,
+    pending_server_joins: &HashMap<String, PendingJoin>,
+    crdt_resync: &super::crdt_resync::CrdtResync,
+    server_states: &ServerStates,
+    ws_room_peers: &WsRoomPeers,
+    local_device: &str,
+) -> bool {
+    if super::ws_client::backgrounded() || pending_server_joins.contains_key(server_id) || crdt_resync.whole_log_due(server_id) {
         return false;
     }
     let others: Vec<String> = super::join_hold::visible_members(server_id, server_states, ws_room_peers)
