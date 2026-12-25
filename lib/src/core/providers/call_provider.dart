@@ -1496,7 +1496,7 @@ class CallNotifier extends Notifier<CallState> {
       }
 
       await _closeShareLeg(_takeOutgoingScreenShare());
-      await _closeShareLeg(_takeIncomingScreenShare());
+      await _closeWatchedLeg(_takeIncomingScreenShare());
 
       await _service.endCall();
       await _cleanup();
@@ -1896,8 +1896,9 @@ class CallNotifier extends Notifier<CallState> {
     await _closeShareLeg(_takeOutgoingScreenShare());
     // Meanwhile another offer may have built the leg, or the share or its
     // watch ended: a leg put here now would never be closed.
-    if (_outgoingScreenShare != null) return;
-    if (!_dmShareWanted(callId)) return _releaseDmRedirect();
+    if (_outgoingScreenShare != null || !_dmShareWanted(callId)) {
+      return _releaseDmRedirect();
+    }
 
     final leg = debugDmShareLegFactory?.call() ??
         ScreenShareService(
@@ -1968,7 +1969,7 @@ class CallNotifier extends Notifier<CallState> {
 
       // The share may have changed source at any step so far, and the switch
       // leaves a leg in build alone: neither the old picture nor the old sound
-      // may leave.
+      // may leave, nor a redirect armed for it stay.
       while (true) {
         final now = _dmScreenStream;
         if (now != null && !identical(now, shown)) {
@@ -1979,6 +1980,8 @@ class CallNotifier extends Notifier<CallState> {
             // Closes this leg and offers another without the track.
             return _giveUpDmSound(leg);
           }
+        } else if (_dmRedirectDone) {
+          await _releaseDmRedirect();
         } else {
           break;
         }
@@ -1998,10 +2001,7 @@ class CallNotifier extends Notifier<CallState> {
       _dmLegInBuild = null;
       gathered.forEach(sendIce);
 
-      if (!leg.carriesSound) {
-        await _releaseDmRedirect();
-        await _startDmShareAudio(leg, peerId, callId);
-      }
+      if (!leg.carriesSound) await _startDmShareAudio(leg, peerId, callId);
     } catch (e) {
       debugPrint('[HOLLOW-CALL] Failed to send screen share offer: $e');
       if (identical(leg, _outgoingScreenShare)) _outgoingScreenShare = null;
@@ -2083,22 +2083,30 @@ class CallNotifier extends Notifier<CallState> {
     }
   }
 
-  /// Disarms the voice redirect once our share no longer wants it and nothing
-  /// captures the whole computer any more, else the call's voices would leave
-  /// inside it. Whoever ends the last such capture asks again.
+  /// Whether an armed voice redirect may go: our share no longer wants it and
+  /// nothing captures the whole computer any more, else the call's voices would
+  /// leave inside it.
+  bool get _dmRedirectDone =>
+      _voiceRedirectActive &&
+      _dmCaptureSteps == 0 &&
+      !_dmShareWantsRedirect() &&
+      !_dmSounds.any((s) => s.live && (s.capture?.wholeComputer ?? false));
+
+  /// Disarms the voice redirect when it is done. Whoever ends a capture of our
+  /// share asks, so the last one to end finds it so.
   Future<void> _releaseDmRedirect() async {
-    if (_dmCaptureSteps > 0 ||
-        _dmShareWantsRedirect() ||
-        _dmSounds.any((s) => s.live && (s.capture?.wholeComputer ?? false))) {
-      return;
-    }
-    await _disarmVoiceRedirect();
+    if (_dmRedirectDone) await _disarmVoiceRedirect();
   }
 
-  ShareSoundCapture get _dmSoundCapture => ShareSoundCapture(
-      pid: _dmSharePid,
-      windowHwnd: _dmShareHwnd,
-      excludePid: _voiceRedirectActive ? _dmExcludePid : 0);
+  /// Only a whole screen leaves the redirect's child out, so a window's capture
+  /// stays the same one when the redirect goes.
+  ShareSoundCapture get _dmSoundCapture {
+    final source =
+        ShareSoundCapture(pid: _dmSharePid, windowHwnd: _dmShareHwnd);
+    return source.wholeComputer && _voiceRedirectActive
+        ? ShareSoundCapture(excludePid: _dmExcludePid)
+        : source;
+  }
 
   /// The sound track of [leg] is silent for good: the share is offered again
   /// without one, which tells the peer to take the sound over the data channel.
@@ -2180,6 +2188,9 @@ class CallNotifier extends Notifier<CallState> {
         Platform.isAndroid ||
         Platform.isIOS ||
         (Platform.isMacOS && MacOsScreenAudioSupport.hasSckAudio);
+    // Before the token: a start for a leg already gone must not take it from
+    // the leg that plays now.
+    if (!identical(leg, _outgoingScreenShare)) return _releaseDmRedirect();
     if (!_dmShareAudio || !dcAudio) return;
     final token = Object();
     _dmShareAudioToken = token;
@@ -2440,7 +2451,12 @@ class CallNotifier extends Notifier<CallState> {
     try {
       // Stop the capturer FIRST, then disarm: otherwise the window where the
       // remote voice's in-process volume is restored gets captured (echo blip).
-      await _closeShareLeg(_takeOutgoingScreenShare());
+      try {
+        await _closeShareLeg(_takeOutgoingScreenShare());
+      } catch (e) {
+        // The capture below ends whatever became of the leg.
+        _callLog('[HOLLOW-CALL] Our share\'s leg did not close cleanly: $e');
+      }
       await _endDmSounds();
       await _releaseDmRedirect();
       await _teardownDmShareCapture();
@@ -2450,6 +2466,8 @@ class CallNotifier extends Notifier<CallState> {
           clearScreenShareLabel: true);
     } finally {
       _dmShareStopping = false;
+      // A watch that came meanwhile asked for the share that just ended.
+      _dmPeerWantsShare = false;
     }
 
     final peerId = state.peerId;
@@ -2567,13 +2585,18 @@ class CallNotifier extends Notifier<CallState> {
 
     final incoming = _takeIncomingScreenShare();
     ref.read(callShareRouteProvider.notifier).clear();
-    await _closeShareLeg(incoming);
 
+    // Before the close: a Watch pressed during it must not be taken back.
     final peerId = state.peerId;
     final callId = state.callId;
-    if (peerId != null && callId != null) {
-      _sendSignal(peerId, 'screen_watch',
-          jsonEncode({'call_id': callId, 'want': false}));
+    try {
+      if (peerId != null && callId != null) {
+        _sendSignal(peerId, 'screen_watch',
+            jsonEncode({'call_id': callId, 'want': false}));
+      }
+    } finally {
+      // Whatever the signal did: no field holds the leg any more.
+      await _closeWatchedLeg(incoming);
     }
   }
 
@@ -3081,7 +3104,7 @@ class CallNotifier extends Notifier<CallState> {
     debugPrint('[HOLLOW-CALL] Call ended by $peerId');
     await _endOnce(CallEndCause.remoteEnd, () async {
       await _closeShareLeg(_takeOutgoingScreenShare());
-      await _closeShareLeg(_takeIncomingScreenShare());
+      await _closeWatchedLeg(_takeIncomingScreenShare());
       await _service.endCall();
       await _cleanup();
     });
@@ -3368,7 +3391,7 @@ class CallNotifier extends Notifier<CallState> {
       // racing a new offer's close() corrupts the PC's threads.
       final incoming = _takeIncomingScreenShare();
       ref.read(callShareRouteProvider.notifier).clear();
-      await _closeShareLeg(incoming);
+      await _closeWatchedLeg(incoming);
       _dmWatchConnectTimer?.cancel();
       _dmWatchConnectTimer = null;
     }
@@ -3410,7 +3433,7 @@ class CallNotifier extends Notifier<CallState> {
 
     final iceConfig = legIceConfig(peerId);
 
-    await _closeShareLeg(_takeIncomingScreenShare());
+    await _closeWatchedLeg(_takeIncomingScreenShare());
 
     ref.read(callShareRouteProvider.notifier).clear();
     final incoming = debugDmShareLegFactory?.call() ??
@@ -3494,7 +3517,7 @@ class CallNotifier extends Notifier<CallState> {
         ? await _shareCryptor()
         : null;
     if (lost()) {
-      await _closeShareLeg(incoming);
+      await _closeWatchedLeg(incoming);
       return;
     }
     final answerSdp = await incoming.handleOffer(sdp,
@@ -3505,7 +3528,7 @@ class CallNotifier extends Notifier<CallState> {
                 cryptors: () => opener,
                 watched: () => !lost() && state.watchingRemoteShare));
     if (lost()) {
-      await _closeShareLeg(incoming);
+      await _closeWatchedLeg(incoming);
       return;
     }
 
@@ -3514,7 +3537,7 @@ class CallNotifier extends Notifier<CallState> {
     final opened = await _openShareLeg(incoming, peerId, seals,
         oldSharerHeld: heldBefore);
     if (lost()) {
-      await _closeShareLeg(incoming);
+      await _closeWatchedLeg(incoming);
       return;
     }
     if (!opened) {
@@ -3522,7 +3545,7 @@ class CallNotifier extends Notifier<CallState> {
       // so the watch times out instead of freezing.
       _callLog('[HOLLOW-CALL] Share leg from $peerId not answered: its '
           'decryptor could not be made');
-      await _closeShareLeg(_takeIncomingScreenShare());
+      await _closeWatchedLeg(_takeIncomingScreenShare());
       return;
     }
 
@@ -3728,7 +3751,7 @@ class CallNotifier extends Notifier<CallState> {
     // Phase 6.25: Dispose screen share services to prevent GPU/memory leaks.
     await _closeShareLeg(_takeOutgoingScreenShare());
     await _endDmSounds();
-    await _closeShareLeg(_takeIncomingScreenShare());
+    await _closeWatchedLeg(_takeIncomingScreenShare());
     // Opt-in watching (issue #38): call over = capture + watch state over.
     _dmPeerWantsShare = false;
     _dmViewerWidth = 0;
@@ -3981,11 +4004,17 @@ class CallNotifier extends Notifier<CallState> {
     return true;
   }
 
-  /// Closes a DM share leg, then drops the cryptors only it used: after the
-  /// close, so no frame of it leaves unsealed.
+  /// Closes the leg of our own DM share. The voice redirect waits for it: the
+  /// leg may end a capture of the whole computer.
   Future<void> _closeShareLeg(ScreenShareService? leg) =>
       _dmCapturing(() => _endShareLeg(leg));
 
+  /// Closes the leg of the share we watch, which holds no redirect: nobody
+  /// would ask for that again once it closed.
+  Future<void> _closeWatchedLeg(ScreenShareService? leg) => _endShareLeg(leg);
+
+  /// Closes a DM share leg, then drops the cryptors only it used: after the
+  /// close, so no frame of it leaves unsealed.
   Future<void> _endShareLeg(ScreenShareService? leg) async {
     if (leg == null) return;
     final filed = _shareLegSounds[leg];

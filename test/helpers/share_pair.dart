@@ -127,6 +127,9 @@ class FakeShareSound extends ShareSound {
   /// The next [play] fails.
   bool refuses = false;
 
+  /// The next [stop] lands only once this opens.
+  Completer<void>? stopGate;
+
   static String where(ShareSoundCapture c) => c.windowHwnd != 0
       ? 'window ${c.windowHwnd}'
       : 'screen${c.excludePid == 0 ? '' : ' without ${c.excludePid}'}';
@@ -155,6 +158,9 @@ class FakeShareSound extends ShareSound {
   Future<void> stop() async {
     playing = false;
     log.add('sound stop');
+    final gate = stopGate;
+    stopGate = null;
+    await gate?.future;
     await Future<void>.delayed(const Duration(milliseconds: 2));
     log.add('sound stopped');
   }

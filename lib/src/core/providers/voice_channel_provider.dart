@@ -3072,7 +3072,11 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       service.onDisconnected = () {
         if (_incomingScreenShares[originPeer] != service) return;
         if ((_fwdFallbackCount[originPeer] ?? 0) >= 2) {
-          _replaceFailedShareLeg(originPeer);
+          // Only suspected dead, it may still take a fresh watch, but never
+          // ends ours: one that truly is dead fails by itself soon after.
+          if (service.failed || (_shareRewatches[originPeer] ?? 0) < 3) {
+            _replaceFailedShareLeg(originPeer);
+          }
           return;
         }
         _vcLog('[HOLLOW-VC] Forwarder leg for $originPeer disconnected — '
@@ -4804,19 +4808,24 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     }
 
     // Detaches from a forwarder that served it and withdraws our forwarding
-    // offer for that origin.
-    await _releaseWatch(peerId);
-
-    if (state.isInVoiceChannel) {
-      network_api
-          .voiceChannelSendSignal(
-            serverId: state.currentServerId!,
-            channelId: state.currentChannelId!,
-            peerId: peerId,
-            signalType: 'screen_watch',
-            payload: jsonEncode({'want': false}),
-          )
-          .catchError((_) {});
+    // offer for that origin. Its close is awaited only after the signal below:
+    // a Watch pressed during it must not be taken back.
+    final released = _releaseWatch(peerId);
+    try {
+      if (state.isInVoiceChannel) {
+        network_api
+            .voiceChannelSendSignal(
+              serverId: state.currentServerId!,
+              channelId: state.currentChannelId!,
+              peerId: peerId,
+              signalType: 'screen_watch',
+              payload: jsonEncode({'want': false}),
+            )
+            .catchError((_) {});
+      }
+    } finally {
+      // Whatever the signal did, or a failed release would reach nobody.
+      await released;
     }
     if (keyless) _reofferAfterOldDrop(peerId);
   }

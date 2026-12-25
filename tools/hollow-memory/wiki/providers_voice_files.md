@@ -211,7 +211,7 @@ Incoming screen share offer handler:
 
 **`_cleanupAllScreenShares()`** -- closes all outgoing and incoming services, disposes preview renderer, stops capture stream, clears early ICE queue, resets screen share state.
 
-**`_releaseWatch(origin)`** (#194) -- the ONE release of a watch, shared by `stopWatchingScreenShare` (which adds focus and the `screen_watch{want:false}`) and `_endWatchOfShare`: timers and counters, early ICE, self-attach retry, the forwarder assignment (`fwd_detach`, room release), the incoming leg; its receiver drop is queued BEFORE the close's await. **Mixed rooms with 0.15.0** (which drops both directions): `_shareMarks` (from direct offers and answers, `s=hollow-share-sframe1`), `_reofferAfterOldDrop(viewer)`, `_rewatchShare(origin)` (3 per share, focus kept), both after `oldPeerDropSettle`. `_onShareCryptorState`: share cryptors stay off the MLS heal ladder; a decryptor failing past `shareDecryptGrace` re-watches.
+**`_releaseWatch(origin)`** (#194) -- the ONE release of a watch, shared by `stopWatchingScreenShare` (which adds focus and the `screen_watch{want:false}`, sent before the close is awaited) and `_endWatchOfShare`: timers and counters, early ICE, self-attach retry, the forwarder assignment (`fwd_detach`, room release), the incoming leg; its receiver drop is queued BEFORE the close's await. **Mixed rooms with 0.15.0** (which drops both directions): `_shareMarks` (from direct offers and answers, `s=hollow-share-sframe1`), `_reofferAfterOldDrop(viewer)`, `_rewatchShare(origin)` (3 per share, focus kept), both after `oldPeerDropSettle`. `_onShareCryptorState`: share cryptors stay off the MLS heal ladder; a decryptor failing past `shareDecryptGrace` re-watches.
 
 **`_dropShareSenders(peerId)` / `_dropShareReceivers(peerId)`** (#194) -- `frameCryptor.disableSendersFor` / `disableReceiversFor('screen:$peerId')`; called at EVERY share-service close/replace path, BY DIRECTION: a leg we send (direct, ingest, forwarder-bound) drops senders, a leg that brings a share to us drops receivers. Both legs between two people sharing to each other carry the SAME name (`screen:<peer>`, kind `screen_video`; sender and receiver maps are separate), so the old both-ways `_dropShareCryptors` on stopping our share took the decryptor of the share we still watched (frozen), and an unwatch took the encryptor of our share to them. enableFor* is idempotent per (participant, kind): without the drop a RESTARTED share keeps cryptors bound to the dead PC and the new tracks go untransformed. `_dropShareCryptors` (both) is only for the all-shares cleanup.
 
@@ -401,7 +401,7 @@ The `_service` getter lazily creates `VoiceService` with `localPeerId` and `iceC
 4. Creates offer from source, enables SFrame E2EE.
 5. Sends `screen_offer` and `screen_state(enabled: true)` signals.
 
-**`stopScreenShare()`** -- closes outgoing service, sends `screen_state(enabled: false)`.
+**`stopScreenShare()`** -- closes outgoing service (a close that throws is logged, the capture still ends), forgets a watch that came meanwhile, sends `screen_state(enabled: false)`.
 
 ### Signal Dispatch: handleCallSignal()
 

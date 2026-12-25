@@ -1007,8 +1007,15 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   second offer in that wait left a leg open after Stop sharing; on Windows and Linux a capture runs as
   long as any sender holds its track. A room opens its one sound at a time (`_startShareSound`) and
   stops the old source's sound BEFORE the legs move.
-- The voice redirect goes only through `_releaseDmRedirect` in a DM call: not while a capture of the
-  whole computer runs, starts or stops (`_dmCapturing`). Test helper `expectVoicesKeptOut`.
+- The voice redirect goes through `_releaseDmRedirect` in a DM call (only the hang-up and a failed
+  start disarm it directly): not while a capture of the whole computer runs, starts or stops
+  (`_dmCapturing`). A skipped ask is not remembered, so whoever ends such a step asks again. The share
+  we WATCH is closed by `_closeWatchedLeg`, which is no such step. The offer loop asks too: a source
+  picked while the redirect armed or an old leg closed left it armed until Dec 25, 2026. Test helper
+  `expectVoicesKeptOut`.
+- `screen_watch{want:false}` leaves BEFORE the viewer's leg closes (`stopWatchingRemoteScreenShare`,
+  `stopWatchingScreenShare`): behind the close it could land after the next Watch and take it back.
+  A watch that comes while the DM sharer stops is not kept for its next share.
 - Sound that does not decrypt never spends a re-watch: `_dropShareTrack` watches once more with
   `audio_track: false`, for the rest of that share, so it comes over `0x03` instead of ending silent.
 - While the Windows redirect is armed, a watched share's sound track joins it (`_redirectHeardSound`,
@@ -1178,8 +1185,9 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   the watch and says "Couldn't connect to the screen share" (`_replaceFailedShareLeg` in a room, the
   incoming leg's `onDisconnected` in a DM call). The re-watch says `want:false` first: a sharer that
   still holds its end takes a second watch for a cap change and offers nothing. The liveness
-  watchdog's `onDisconnected` is only a suspicion (`failed` false): a room asks again and keeps the
-  last picture, a DM leg is left alone, it often comes back. A failing try lasts about 23 s (15 s ICE
+  watchdog's `onDisconnected` is only a suspicion (`failed` false) and never ends a watch: a room asks
+  again and a direct leg keeps the last picture, a forwarder leg walks its ladder and then takes a
+  re-watch while one is left, a DM leg is left alone, it often comes back. A failing try lasts about 23 s (15 s ICE
   and 8 s grace), so the message comes after about 1.5 min. Groups "a share whose connection
   fails" in `share_sound_call_test.dart` and `share_sound_room_test.dart`.
 - A capture that fails for good (shared window closed) ends the share through the ONE existing

@@ -149,6 +149,35 @@ void main() {
     expect(b.hears(a), {'track'}, reason: 'a new share tries again');
   });
 
+  test('a track the viewer refused, still stopping, leaves its next leg the '
+      'data channel', () async {
+    await a.share();
+    await b.watch(settle: false);
+    wire.rewrite = (m) => m.type == 'screen_answer'
+        ? m.payload.replaceAll('a=recvonly', 'a=inactive')
+        : m.payload;
+    final stopping = Completer<void>();
+    final open = ShareSound.debugOpen!;
+    ShareSound.debugOpen = (c) async =>
+        (await open(c) as FakeShareSound)..stopGate = stopping;
+    await wire.flush();
+    expect(log, contains('sound stop'));
+    expect(log, isNot(contains('sound stopped')));
+    wire.rewrite = null;
+    final unwatched = a.call.handleCallSignal(
+        'bob', 'screen_watch', jsonEncode({'call_id': 'c1', 'want': false}));
+    await a.call.handleCallSignal(
+        'bob',
+        'screen_watch',
+        jsonEncode({'call_id': 'c1', 'want': true, 'audio_track': false}));
+    await wire.flush();
+    expect(b.hears(a), {'channel'});
+    stopping.complete();
+    await unwatched;
+    await wire.flush();
+    expect(b.hears(a), {'channel'}, reason: 'the refused leg is long gone');
+  });
+
   // Over the relay these are the only way to the sharer: a peer that holds none
   // of them watches a black picture.
   group('the peer holds every candidate of the leg it was offered', () {
@@ -343,6 +372,88 @@ void main() {
       expect(FakeShareSound.where(sounds.single.capture), 'screen without 77');
     });
 
+    test('one window picked while the redirect arms gives it back', () async {
+      await a.share();
+      final arming = _Voice.armGate = Completer<void>();
+      addTearDown(() => _Voice.armGate = null);
+      final offer = await offering();
+      expect(await toWindow(), isTrue);
+      arming.complete();
+      await offer();
+      await wire.flush();
+      onlyTheWindow();
+      expect(log.where((l) => l.startsWith('sound')), ['sound open window 7'],
+          reason: 'its helper runs once');
+    });
+
+    test('and one picked while an older leg closes', () async {
+      await a.share();
+      await b.watch();
+      final gate = a.pcs.single.closeGate = Completer<void>();
+      final again = a.run(() => a.call.handleCallSignal('bob', 'screen_watch',
+          jsonEncode({'call_id': 'c1', 'want': true, 'viewer_width': 800,
+            'viewer_height': 600, 'audio_track': true})));
+      await settleSound();
+      expect(await toWindow(), isTrue);
+      gate.complete();
+      await again;
+      await wire.flush();
+      onlyTheWindow();
+    });
+
+    test('also when another watch took over the offer meanwhile', () async {
+      await a.share();
+      await b.watch();
+      Future<void> asks(int width) => a.run(() => a.call.handleCallSignal(
+          'bob', 'screen_watch', jsonEncode({'call_id': 'c1', 'want': true,
+            'viewer_width': width, 'viewer_height': 600, 'audio_track': true})));
+      final gate = a.pcs.single.closeGate = Completer<void>();
+      final first = asks(800);
+      await settleSound();
+      expect(await toWindow(), isTrue);
+      await asks(640);
+      gate.complete();
+      await first;
+      await wire.flush();
+      onlyTheWindow();
+    });
+
+    test('Stop sharing gives it back, a refused track still stopping',
+        () async {
+      await a.share();
+      wire.rewrite = (m) => m.type == 'screen_answer'
+          ? m.payload.replaceAll('a=recvonly', 'a=inactive')
+          : m.payload;
+      final stopping = Completer<void>();
+      final open = ShareSound.debugOpen!;
+      ShareSound.debugOpen = (c) async =>
+          (await open(c) as FakeShareSound)..stopGate = stopping;
+      await b.watch();
+      await a.call.stopScreenShare();
+      expect(log, isNot(contains('redirect disarm')),
+          reason: 'its helper may still run');
+      stopping.complete();
+      await settleSound();
+      expect(log, contains('redirect disarm'));
+    });
+
+    test('Stop sharing gives it back while the share we watch still closes',
+        () async {
+      await a.share();
+      await b.share();
+      await b.watch();
+      await a.watch();
+      expect(log, isNot(contains('redirect disarm')));
+      final gate = a.pcs.last.closeGate = Completer<void>();
+      final unwatching = a.call.stopWatchingRemoteScreenShare();
+      await settleSound();
+      await a.call.stopScreenShare();
+      expect(log, contains('redirect disarm'));
+      gate.complete();
+      await unwatching;
+      await b.act(b.call.stopScreenShare);
+    });
+
     test('one with no sound to capture goes to the data channel', () async {
       await a.share();
       final gate = Completer<void>();
@@ -502,6 +613,63 @@ void main() {
         nothingLeft();
       });
     }
+  });
+
+  test('a watch that comes while Stop sharing runs asks for nothing later',
+      () async {
+    await a.share();
+    await b.watch();
+    final gate = a.pcs.single.closeGate = Completer<void>();
+    final stopping = a.call.stopScreenShare();
+    await settleSound();
+    await b.unwatch();
+    await b.watch();
+    gate.complete();
+    await stopping;
+    await wire.flush();
+    wire.offers.clear();
+    await a.share();
+    expect(a.call.state.peerWatchingMyShare, isFalse);
+    expect(wire.offers, isEmpty);
+    await b.watch();
+    expect(b.hears(a), {'track'});
+  });
+
+  test('Stop sharing ends the capture when its leg fails to close', () async {
+    final capture = FakeCapture('screen');
+    ShareCapture.debugOpen = () async => capture;
+    await a.share();
+    await b.watch();
+    (a.legs.single as _Leg).failsToClose = true;
+    await a.call.stopScreenShare();
+    expect(capture.stopped, isTrue);
+    expect(a.call.state.isScreenSharing, isFalse);
+    await wire.flush();
+    expect(b.call.state.remoteScreenSharing, isFalse);
+  });
+
+  test('a Watch pressed while the old leg still closes is answered', () async {
+    await a.share();
+    await b.watch();
+    final gate = b.pcs.single.closeGate = Completer<void>();
+    final stopping = b.call.stopWatchingRemoteScreenShare();
+    await pumpEventQueue();
+    await b.call.watchRemoteScreenShare();
+    gate.complete();
+    await stopping;
+    await wire.flush();
+    expect(b.call.state.watchingRemoteShare, isTrue);
+    expect(a.pcs.where((pc) => !pc.closed), hasLength(1));
+    expect(b.hears(a), {'track'});
+  });
+
+  test('the leg we watched closes though the signal cannot leave', () async {
+    await a.share();
+    await b.watch();
+    wire.down = true;
+    await expectLater(b.call.stopWatchingRemoteScreenShare(), throwsStateError);
+    wire.down = false;
+    expect(b.pcs.single.closed, isTrue);
   });
 
   test('a call that ends leaves neither capture nor sound', () async {
@@ -704,6 +872,9 @@ class _Call {
   final sent = <_Msg>[];
   String Function(_Msg m)? rewrite;
 
+  /// The node is gone: sending throws.
+  bool down = false;
+
   /// Types that never arrive.
   Set<String> drop = {};
 
@@ -854,6 +1025,13 @@ class _Leg extends ScreenShareService {
   _Leg(String id) : super(localPeerId: id, iceServers: const {});
   @override
   Future<bool> updateResolutionCap(int maxWidth, int maxHeight) async => false;
+
+  bool failsToClose = false;
+  @override
+  Future<void> close() async {
+    await super.close();
+    if (failsToClose) throw StateError('native: its sound did not stop');
+  }
 }
 
 class _Channel implements ShareAudioCapture {
@@ -890,8 +1068,12 @@ class _InCall extends CallNotifier {
 class _Voice extends VoiceService {
   _Voice(this.log) : super(localPeerId: 'me');
   final List<String> log;
+
+  /// The redirect arms only once this opens.
+  static Completer<void>? armGate;
   @override
   Future<int> startVoiceRedirect() async {
+    await armGate?.future;
     log.add('redirect arm');
     return 77;
   }
@@ -959,8 +1141,10 @@ class _Api implements RustLibApi {
     required String peerId,
     required String signalType,
     required String payload,
-  }) async =>
-      wire.post(peerId, signalType, payload);
+  }) {
+    if (wire.down) throw StateError('no node');
+    return Future.sync(() => wire.post(peerId, signalType, payload));
+  }
   @override
   dynamic noSuchMethod(Invocation invocation) =>
       invocation.memberName.toString().contains('crateApi')

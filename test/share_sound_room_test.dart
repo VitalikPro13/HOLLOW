@@ -226,6 +226,24 @@ void main() {
     expect(b.pcs.single.loudest, 0);
   });
 
+  test('a Watch pressed while the old leg still closes is answered', () async {
+    final a = await room.sharer('alice');
+    final b = await room.member('bob');
+    await b.watch('alice');
+    final gate = b.pcs.single.closeGate = Completer<void>();
+    await b.run(() async {
+      final stopping = b.vc.stopWatchingScreenShare('alice');
+      await pumpEventQueue();
+      await b.vc.watchScreenShare('alice');
+      gate.complete();
+      await stopping;
+    });
+    await room.flush();
+    expect(b.vc.state.watchingScreenShares, {'alice'});
+    expect(a.pcs.where((pc) => !pc.closed), hasLength(1));
+    expect(b.hears(a), {'track'});
+  });
+
   test('a watch while the sound has no source gets the data channel', () async {
     final a = await room.sharer('alice');
     final b = await room.member('bob');
@@ -629,6 +647,42 @@ void main() {
       await c.fail();
       expect(c.pcs.length, greaterThan(before));
       expect(c.hears(a), isNotEmpty);
+    });
+
+    testWidgets('is never given up on a suspicion, behind a forwarder either',
+        (tester) async {
+      await showApp(tester);
+      late _Member c;
+      await tester.runAsync(() async {
+        await room.sharer('alice');
+        final b = await room.member('bob')
+          ..route = 'direct';
+        c = await room.member('carol')
+          ..route = 'relay';
+        // Her own asks name the same way.
+        room.rewrite = (m) =>
+            m.from == 'carol' && m.payload.contains('"want":true')
+                ? jsonEncode(
+                    {...(jsonDecode(m.payload) as Map), 'route': 'relay'})
+                : m.payload;
+        await b.watch('alice');
+        await c.watch('alice');
+        // Two requests for another way are lost, then a fresh watch, until
+        // every try is spent and once more.
+        for (var i = 0; i < 12; i++) {
+          room.hold = i % 3 != 2;
+          await c.act(() => c.legs.last.onDisconnected!());
+          room.hold = false;
+          await room.flush();
+        }
+        expect(c.legs, hasLength(4), reason: 'three fresh watches');
+        expect(c.legs.last.failed, isFalse);
+      });
+      expect(c.vc.state.watchingScreenShares, {'alice'});
+      expect(await toldOfFailedShare(tester), isFalse);
+      await tester.runAsync(c.fail);
+      expect(c.vc.state.watchingScreenShares, isEmpty);
+      expect(await toldOfFailedShare(tester), isTrue);
     });
   });
 
