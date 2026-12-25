@@ -7,6 +7,7 @@ import 'package:hollow/src/core/services/voice_channel_service.dart';
 import 'package:hollow/src/core/services/voice_service.dart';
 import 'package:hollow/src/rust/frb_generated.dart';
 
+import 'helpers/fake_frame_cryptor.dart';
 import 'helpers/fake_jsep.dart';
 import 'helpers/vc_pair.dart';
 
@@ -45,11 +46,13 @@ void main() {
       wire.sent.clear();
       built.clear();
       wire.fromOf = (to) => to == 'a' ? 'b' : 'a';
-      a = newMember('a', built);
-      b = newMember('b', built);
+      a = newMember('a', built)..debugCryptorFactory = FakeFrameCryptorFactory();
+      b = newMember('b', built)..debugCryptorFactory = FakeFrameCryptorFactory();
       members = {'a': a, 'b': b};
       await a.startAudio('srv', 'vc');
       await b.startAudio('srv', 'vc');
+      await a.setSframeKey(1, Uint8List(32));
+      await b.setSframeKey(1, Uint8List(32));
       await a.connectToPeer('b');
       await pump(wire, members);
     });
@@ -160,14 +163,16 @@ void main() {
     });
 
     Future<(VoiceService, FakeJsepPc)> end(String id) async {
-      final svc = VoiceService(localPeerId: id, iceServers: const {});
+      final svc = VoiceService(localPeerId: id, iceServers: const {})
+        ..debugCryptorFactory = FakeFrameCryptorFactory();
       final pc = FakeJsepPc(id);
       final stream = await navigator.mediaDevices.getUserMedia({
         'audio': true,
         'video': false,
       });
       await pc.addTrack(stream.getAudioTracks().first, stream);
-      svc.debugAdoptPeerConnection(pc, callId: 'c1', localStream: stream);
+      svc.debugAdoptPeerConnection(pc,
+          callId: 'c1', localStream: stream, peerId: id == 'a' ? 'b' : 'a');
       return (svc, pc);
     }
 
@@ -225,6 +230,8 @@ void main() {
       final answer = await pb.createAnswer();
       await pb.setLocalDescription(answer);
       await pa.setRemoteDescription(answer);
+      await sa.setSframeKey('b', Uint8List(32));
+      await sb.setSframeKey('a', Uint8List(32));
       return (sa, pa, sb, pb);
     }
 

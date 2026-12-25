@@ -7,6 +7,8 @@ import 'package:hollow/src/core/services/overlay_mic.dart';
 import 'package:hollow/src/core/services/voice_channel_service.dart';
 import 'package:hollow/src/rust/frb_generated.dart';
 
+import 'helpers/fake_frame_cryptor.dart';
+
 import 'helpers/fake_mic.dart';
 
 /// Turning noise suppression off and on quickly re-captures the mic twice.
@@ -138,7 +140,7 @@ void main() {
         start: (_) async => Object(),
         stop: (_) async {},
       ),
-    );
+    )..debugCryptorFactory = FakeFrameCryptorFactory();
   });
 
   tearDown(() {

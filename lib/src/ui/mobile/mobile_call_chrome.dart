@@ -65,8 +65,16 @@ abstract final class MobileCallMetrics {
   static const double barAvatar = 36;
   static const double incomingAvatar = 128;
   static const double incomingButton = 72;
-  static const double pipWidth = 90;
-  static const double pipHeight = 120;
+
+  /// The corner box for our own picture, in the picture's shape so it has no
+  /// bars: 9:16 upright or 16:9 wide, 3:4 and 4:3 for a camera that gives
+  /// those. Upright until the first frame says.
+  static Size pipFor(double? aspectRatio) {
+    final ratio = aspectRatio ?? 9 / 16;
+    final wide = ratio > 1;
+    final long = (wide ? ratio : 1 / ratio) > 1.55 ? 160.0 : 120.0;
+    return wide ? Size(long, 90) : Size(90, long);
+  }
 }
 
 /// Route names, so the call's surfaces can tell whether they are showing.

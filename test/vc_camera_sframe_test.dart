@@ -377,10 +377,10 @@ void main() {
       await connect();
       await a.startCamera();
       await pump(wire, members);
-      expect(nativeA.seals(camOf(legOf('a')).sender), isFalse,
-          reason: 'a cryptor made before any key');
+      expect(camsOn(legOf('a')), isEmpty, reason: 'no key, no camera');
       await a.setSframeKey(1, Uint8List(32));
       await b.setSframeKey(1, Uint8List(32));
+      await pump(wire, members);
       expectSealed(a, 'a', b, 'b', 'once the key landed');
     });
 

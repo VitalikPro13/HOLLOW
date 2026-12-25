@@ -44,6 +44,9 @@ class FakeFrameCryptorFactory implements FrameCryptorFactory {
   /// Sender cryptors for the senders it names fail to create.
   bool Function(RTCRtpSender sender)? failSender;
 
+  /// Runs before a sender cryptor is made (a test holds one there).
+  Future<void> Function(RTCRtpSender sender)? beforeSender;
+
   /// Receiver cryptors fail to create.
   bool failReceivers = false;
 
@@ -55,9 +58,14 @@ class FakeFrameCryptorFactory implements FrameCryptorFactory {
   bool nativeTrackRule = true;
   final nativeCrashes = <String>[];
 
-  /// Whether a live cryptor was made on this very sender object.
+  /// Cryptors are made and then refuse to be switched on: native attached one
+  /// that lets every frame through as it is.
+  bool failEnable = false;
+
+  /// Whether a live cryptor that is on was made on this very sender object.
+  /// With no key in its slot it drops every frame (`encryptFrame`, m150).
   bool seals(RTCRtpSender sender) =>
-      made.any((c) => identical(c.sender, sender) && !c.disposed);
+      made.any((c) => identical(c.sender, sender) && !c.disposed && c.on);
 
   /// Whether a live decryptor was made on this very receiver object.
   bool opens(RTCRtpReceiver receiver) =>
@@ -81,6 +89,7 @@ class FakeFrameCryptorFactory implements FrameCryptorFactory {
       nativeCrashes.add('sender ${sender.senderId}');
       throw StateError('native crash: a sender cryptor without a track');
     }
+    await beforeSender?.call(sender);
     if (failSenders || (failSender?.call(sender) ?? false)) {
       throw StateError('no sender cryptor');
     }
@@ -105,6 +114,7 @@ class FakeFrameCryptorFactory implements FrameCryptorFactory {
   }
 
   FakeFrameCryptor _keep(FakeFrameCryptor c) {
+    c.failEnable = failEnable;
     made.add(c);
     return c;
   }
@@ -154,6 +164,10 @@ class FakeFrameCryptor extends FrameCryptor {
   RTCRtpReceiver? receiver;
   bool disposed = false;
 
+  /// Whether it is switched on; off, native passes frames on untouched.
+  bool on = false;
+  bool failEnable = false;
+
   /// Native refuses to move it to another key.
   bool stuck = false;
 
@@ -165,6 +179,8 @@ class FakeFrameCryptor extends FrameCryptor {
 
   @override
   Future<bool> setEnabled(bool enabled) async {
+    if (enabled && failEnable) throw StateError('not switched on');
+    on = enabled;
     calls.add('$name.setEnabled:$enabled');
     return true;
   }

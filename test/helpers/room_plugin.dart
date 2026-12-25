@@ -90,6 +90,16 @@ class RoomPlugin {
         final id = 'k${++_n}';
         _open[id] = 'keys';
         return {'keyProviderId': id};
+      case 'frameCryptorFactoryCreateFrameCryptor':
+        final id = 'c${++_n}';
+        m.setMockMethodCallHandler(
+            MethodChannel('FlutterWebRTC/frameCryptorEvent$id'),
+            (_) async => null);
+        return {'frameCryptorId': id};
+      case 'frameCryptorSetKeyIndex' ||
+            'frameCryptorSetEnabled' ||
+            'removeTrack':
+        return {'result': true};
       case 'keyProviderDispose':
         _open.remove('${a['keyProviderId']}');
       case 'keyProviderSetSharedKey':

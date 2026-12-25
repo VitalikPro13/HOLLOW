@@ -11,6 +11,7 @@ import 'package:hollow/src/core/services/sound_service.dart';
 import 'package:hollow/src/core/services/voice_service.dart';
 import 'package:hollow/src/rust/frb_generated.dart';
 
+import 'helpers/fake_frame_cryptor.dart';
 import 'helpers/fake_jsep.dart';
 import 'helpers/test_app.dart';
 
@@ -141,16 +142,17 @@ void main() {
 
   group('the service', () {
     late VoiceService s;
-    setUp(() => s = VoiceService(localPeerId: 'me'));
+    setUp(() => s = VoiceService(localPeerId: 'me')
+      ..debugCryptorFactory = FakeFrameCryptorFactory());
 
     Future<Object?> outcome(Future<Object?> f) =>
         f.then<Object?>((_) => null, onError: (Object e) => e);
 
     final builds = <String, Future<String> Function(VoiceService, String)>{
-      'createOffer': (s, id) => s.createOffer('peer', id, withVideo: true),
+      'createOffer': (s, id) => s.createOffer('peer', id),
       'handleOffer': (s, id) async {
         await s.handleIceCandidate(id, 'candidate', '0', 0);
-        return s.handleOffer('peer', id, 'v=0\r\n', withVideo: true);
+        return s.handleOffer('peer', id, 'v=0\r\n');
       },
     };
     for (final MapEntry(key: name, value: build) in builds.entries) {
@@ -158,11 +160,8 @@ void main() {
         'setVoiceChain',
         'getUserMedia',
         'setInputGate',
-        'getUserMedia video',
         'createPeerConnection',
         'addTrack',
-        'addTrack 2',
-        'createVideoRenderer',
         if (name == 'createOffer') 'createOffer' else 'createAnswer',
         'setLocalDescription',
         if (name == 'handleOffer') ...['setRemoteDescription', 'addCandidate'],
@@ -204,7 +203,7 @@ void main() {
               reason: 'the older build touches nothing of the newer one');
           expect(s.activeCallId, 'c2');
           expect(plugin.open,
-              unorderedEquals(['stream', 'stream', 'pc', 'renderer']));
+              unorderedEquals(['stream', 'pc']));
           await s.endCall();
           expect(plugin.open, isEmpty);
         });
@@ -280,6 +279,7 @@ void main() {
       test('a camera still opening ($step) as the call ends is closed',
           () async {
         await s.createOffer('peer', 'c1');
+        await s.setSframeKey('peer', Uint8List(32));
         final gate = plugin.hold(step);
         final toggled = s.toggleVideo();
         await settle();
@@ -298,6 +298,7 @@ void main() {
       test('a camera still being switched ($step) as the call ends is closed',
           () async {
         await s.createOffer('peer', 'c1');
+        await s.setSframeKey('peer', Uint8List(32));
         expect(await s.toggleVideo(), isTrue);
         final gate = plugin.hold(step);
         final switched = s.setCameraDevice('another');
@@ -339,7 +340,7 @@ void main() {
 
     test('a build that fails on its own still frees everything', () async {
       plugin.fail = 'createOffer';
-      expect(await outcome(s.createOffer('peer', 'c1', withVideo: true)),
+      expect(await outcome(s.createOffer('peer', 'c1')),
           isNot(isA<MediaSuperseded>()));
       expect(plugin.open, isEmpty);
       expect(s.hasActiveCall, isFalse);

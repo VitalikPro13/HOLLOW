@@ -642,23 +642,6 @@ File: `lib/src/ui/components/active_call_bar.dart`
 **Drag:** `GestureDetector.onPanUpdate` accumulates delta into `_dragOffset`. `MouseRegion` shows move cursor.
 
 
-## CallVideoView
-
-File: `lib/src/ui/components/call_video_view.dart`
-
-`ConsumerStatefulWidget`. Floating draggable video panel during active calls.
-
-**Visibility:** Only shown when `callProvider.status == active` AND either local or remote video is enabled.
-
-**Layout:** `Positioned` at `_position` (default Offset(20, 80)), draggable via `GestureDetector.onPanUpdate`.
-
-**Container:** 320x240, `radiusLg` corners, elevated background, border, heavy shadow (30% black, 24px blur).
-
-**Content Stack:**
-- Remote video (full): `RTCVideoView(remoteRenderer)` with cover fit, wrapped in `RepaintBoundary`. Fallback when no remote video: centered `HollowAvatar` (64px) + display name + "Camera off" indicator.
-- Local video (PiP): 96x72, positioned bottom-right (8px inset), `RTCVideoView(localRenderer, mirror: true)`, border + shadow, wrapped in `RepaintBoundary`.
-
-
 ## NotificationOverlay
 
 File: `lib/src/ui/components/notification_overlay.dart`

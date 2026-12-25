@@ -498,14 +498,17 @@ typedef void (^NavigatorUserMediaSuccessCallback)(RTCMediaStream* mediaStream);
       
     AVCaptureDeviceFormat* selectedFormat = [self selectFormatForDevice:videoDevice
                                                             targetWidth:targetWidth
-                                                           targetHeight:targetHeight];
+                                                           targetHeight:targetHeight
+                                                              targetFps:targetFps];
 
     CMVideoDimensions selectedDimension = CMVideoFormatDescriptionGetDimensions(selectedFormat.formatDescription);
     NSInteger selectedWidth = (NSInteger) selectedDimension.width;
     NSInteger selectedHeight = (NSInteger) selectedDimension.height;
     NSInteger selectedFps = [self selectFpsForFormat:selectedFormat targetFps:targetFps];
 
-    self._lastTargetFps = selectedFps;
+    // Hollow fork: the rate ASKED for, as with the size. Keeping what this lens
+    // could do held a flip to a faster one at its rate.
+    self._lastTargetFps = targetFps;
     self._lastTargetWidth = targetWidth;
     self._lastTargetHeight = targetHeight;
     
@@ -977,13 +980,18 @@ typedef void (^NavigatorUserMediaSuccessCallback)(RTCMediaStream* mediaStream);
   return nil;
 }
 
+// Hollow fork: a camera lists one size several times at different rates, so among
+// the formats of the nearest size one that reaches targetFps comes first. Kept
+// alike in FlutterRTCMediaStream.m and CameraUtils.m.
 - (AVCaptureDeviceFormat*)selectFormatForDevice:(AVCaptureDevice*)device
                                     targetWidth:(NSInteger)targetWidth
-                                   targetHeight:(NSInteger)targetHeight {
+                                   targetHeight:(NSInteger)targetHeight
+                                      targetFps:(NSInteger)targetFps {
   NSArray<AVCaptureDeviceFormat*>* formats =
       [RTCCameraVideoCapturer supportedFormatsForDevice:device];
   AVCaptureDeviceFormat* selectedFormat = nil;
   long currentDiff = INT_MAX;
+  BOOL selectedFast = NO;
   for (AVCaptureDeviceFormat* format in formats) {
     CMVideoDimensions dimension = CMVideoFormatDescriptionGetDimensions(format.formatDescription);
     FourCharCode pixelFormat = CMFormatDescriptionGetMediaSubType(format.formatDescription);
@@ -996,10 +1004,12 @@ typedef void (^NavigatorUserMediaSuccessCallback)(RTCMediaStream* mediaStream);
 #endif
     //NSLog(@"AVCaptureDeviceFormats,fps %d, dimension: %dx%d", format.videoSupportedFrameRateRanges, dimension.width, dimension.height);
     long diff = labs(targetWidth - dimension.width) + labs(targetHeight - dimension.height);
-    if (diff < currentDiff) {
+    BOOL fast = [self selectFpsForFormat:format targetFps:targetFps] >= targetFps - 1;
+    if (diff < currentDiff || (diff == currentDiff && fast && !selectedFast)) {
       selectedFormat = format;
       currentDiff = diff;
-    } else if (diff == currentDiff &&
+      selectedFast = fast;
+    } else if (diff == currentDiff && fast == selectedFast &&
                pixelFormat == [self.videoCapturer preferredOutputPixelFormat]) {
       selectedFormat = format;
     }

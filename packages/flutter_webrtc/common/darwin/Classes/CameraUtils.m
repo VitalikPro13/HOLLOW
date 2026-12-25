@@ -285,7 +285,8 @@
   AVCaptureDevice* videoDevice = [self findDeviceForPosition:position];
   AVCaptureDeviceFormat* selectedFormat = [self selectFormatForDevice:videoDevice
                                                           targetWidth:self._lastTargetWidth
-                                                         targetHeight:self._lastTargetHeight];
+                                                         targetHeight:self._lastTargetHeight
+                                                            targetFps:self._lastTargetFps];
   [self.videoCapturer startCaptureWithDevice:videoDevice
                                       format:selectedFormat
                                          fps:[self selectFpsForFormat:selectedFormat
@@ -315,22 +316,29 @@
   return captureDevices[0];
 }
 
+// Hollow fork: a camera lists one size several times at different rates, so among
+// the formats of the nearest size one that reaches targetFps comes first. Kept
+// alike in FlutterRTCMediaStream.m and CameraUtils.m.
 - (AVCaptureDeviceFormat*)selectFormatForDevice:(AVCaptureDevice*)device
                                     targetWidth:(NSInteger)targetWidth
-                                   targetHeight:(NSInteger)targetHeight {
+                                   targetHeight:(NSInteger)targetHeight
+                                      targetFps:(NSInteger)targetFps {
   NSArray<AVCaptureDeviceFormat*>* formats =
       [RTCCameraVideoCapturer supportedFormatsForDevice:device];
   AVCaptureDeviceFormat* selectedFormat = nil;
   long currentDiff = INT_MAX;
+  BOOL selectedFast = NO;
   for (AVCaptureDeviceFormat* format in formats) {
     CMVideoDimensions dimension = CMVideoFormatDescriptionGetDimensions(format.formatDescription);
     FourCharCode pixelFormat = CMFormatDescriptionGetMediaSubType(format.formatDescription);
     //NSLog(@"AVCaptureDeviceFormats,fps %d, dimension: %dx%d", format.videoSupportedFrameRateRanges, dimension.width, dimension.height);
       long diff = labs(targetWidth - dimension.width) + labs(targetHeight - dimension.height);
-    if (diff < currentDiff) {
+    BOOL fast = [self selectFpsForFormat:format targetFps:targetFps] >= targetFps - 1;
+    if (diff < currentDiff || (diff == currentDiff && fast && !selectedFast)) {
       selectedFormat = format;
       currentDiff = diff;
-    } else if (diff == currentDiff &&
+      selectedFast = fast;
+    } else if (diff == currentDiff && fast == selectedFast &&
                pixelFormat == [self.videoCapturer preferredOutputPixelFormat]) {
       selectedFormat = format;
     }

@@ -848,6 +848,7 @@ public class GetUserMediaImpl {
             if (sameCamera) {
                 Log.w(TAG, "getUserMedia(video): camera already active (track=" + entry.getKey()
                         + "), reusing VideoSource to prevent concurrent camera access");
+                growCapture(existing, videoConstraintsMap);
                 return buildSharedVideoTrack(existing, entry.getKey(), mediaStream);
             }
         }
@@ -919,6 +920,8 @@ public class GetUserMediaImpl {
         info.fps = targetFps;
         info.capturer = videoCapturer;
         info.cameraName = deviceId;
+        info.askedWidth = targetWidth;
+        info.askedHeight = targetHeight;
 
         // Find actual capture format.
         Size actualSize = null;
@@ -976,6 +979,31 @@ public class GetUserMediaImpl {
         trackParams.putMap("settings", settings.toMap());
 
         return trackParams;
+    }
+
+    /**
+     * Hollow fork: a reused source keeps running in the mode it was opened in, so a bigger ask
+     * would be lost in silence. Moves the running capture up to it; never down, since the first
+     * track may still need its size.
+     */
+    private void growCapture(VideoCapturerInfoEx running, ConstraintsMap video) {
+        Integer width = getConstrainInt(video, "width");
+        Integer height = getConstrainInt(video, "height");
+        Integer fps = getConstrainInt(video, "frameRate");
+        if (running.capturer == null || width == null || height == null || fps == null) return;
+        boolean larger = width * height > running.askedWidth * running.askedHeight;
+        if (!larger && fps <= running.fps) return;
+        if (larger) {
+            running.askedWidth = width;
+            running.askedHeight = height;
+            // What native picks is read from the stats; this is only the first guess.
+            running.width = width;
+            running.height = height;
+        }
+        running.fps = Math.max(running.fps, fps);
+        Log.i(TAG, "getUserMedia(video): moving the running camera to " + running.askedWidth + "x"
+                + running.askedHeight + "@" + running.fps);
+        running.capturer.changeCaptureFormat(running.askedWidth, running.askedHeight, running.fps);
     }
 
     /**
@@ -1293,6 +1321,9 @@ public class GetUserMediaImpl {
         public CameraEventsHandler cameraEventsHandler;
         /** The VideoSource used to create the VideoTrack for this capturer. */
         public VideoSource videoSource;
+        /** The size the capture was asked for; width and height are what the camera has nearest. */
+        public int askedWidth;
+        public int askedHeight;
         /**
          * Non-null when this is a shared (secondary) track that reuses an existing camera session.
          * Points to the trackId of the primary capturer entry. Null for primary entries.

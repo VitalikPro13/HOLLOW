@@ -6461,6 +6461,14 @@ the full suites.
 | Archive viewer | Where an imported archive's files are unpacked and for how long, what reaches a decoder | HOL-SEC-327, 330 | R-AR-19 |
 | WebRTC library, Windows and Linux | What the library's callbacks change while the plugin reads it | HOL-SEC-329 | R-ME-18 |
 
+#### The release after 0.15.3
+
+| Work | Examined | Found | Source |
+|---|---|---|---|
+| Camera in calls and rooms | Every path that puts our camera on a connection, and whether its frames are sealed first | HOL-SEC-331 | R-ME-13 |
+| Microphone in calls and rooms | Every path that puts our microphone on a connection, before the key too, and what follows a failed seal | HOL-SEC-332 | R-ME-28 |
+| Mute and push-to-talk while the microphone is switched | Which audio tracks a mute reaches during a switch, in a call and in a room | HOL-SEC-333 | R-ME-28 |
+
 #### Exit criteria against the record
 
 | Criterion (PLAN section 6) | State in the record |

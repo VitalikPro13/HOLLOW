@@ -569,6 +569,14 @@ Provider: `cameraDeviceProvider` -- `AsyncNotifierProvider<CameraDeviceNotifier,
 - Default: `null` (system default).
 - `setDevice(String? deviceId)` -- Persists empty string for null. Uses `sourceId` constraint.
 
+### Camera Resolution and Frame Rate
+File: `lib/src/core/providers/camera_quality_provider.dart`. Both local to this device.
+- `cameraResolutionProvider` (`AsyncNotifier<CameraResolution>`), key `'camera_resolution'`, stored `480` / `720` / `1080`. Default `cameraResolutionDefault`: 1080p on a computer, 720p on a phone or tablet (Vitalik, Dec 24).
+- `cameraFrameRateProvider` (`AsyncNotifier<CameraFrameRate>`), key `'camera_frame_rate'`, stored `30` / `60`. Default 30 everywhere.
+- An unknown stored value reads as the default. `choose(value)` saves first, then shows it, and rethrows a failed save.
+- `cameraModeProvider` (`Provider<CameraMode>`) joins them. It holds the DEFAULT while a stored value is still loading, so a capture asks `loadCameraMode(ref)`, which awaits both and reads again after a failure.
+- `CallNotifier` and `VoiceChannelNotifier` listen to it for a change during a call (`setCameraMode`). Ladders and the live change: `services_voice_webrtc` "Camera modes and their ladders".
+
 ### Image Quality
 Provider: `imageQualityProvider` -- `AsyncNotifierProvider<ImageQualityNotifier, ImageQuality>`
 - Key: `'image_quality'`

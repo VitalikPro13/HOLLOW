@@ -30,7 +30,7 @@ void main() {
     final body =
         _body(src, 'Future<void> _recaptureMicNow(String? deviceId, int seq) async {');
     final moved = body.indexOf('_reconcileAloneMeter()');
-    final dispose = body.indexOf('_disposeReplacedMicStream(oldStream)');
+    final dispose = body.indexOf('_freeKeptMic(oldStream)');
     expect(moved, isNonNegative);
     expect(dispose, greaterThan(moved));
   });
@@ -57,7 +57,7 @@ void main() {
       final body = _body(src, sig);
       final created = body.indexOf('await _createPeerConnection(peerId)');
       final waited = body.indexOf('await _awaitLocalAudio(peerId, pc)');
-      final tracks = body.indexOf('_addLocalAudioTracks(pc)');
+      final tracks = body.indexOf('_addLocalAudioTracks(peerId, pc)');
       expect(created, isNonNegative, reason: sig);
       expect(waited, greaterThan(created), reason: sig);
       expect(tracks, greaterThan(waited), reason: sig);

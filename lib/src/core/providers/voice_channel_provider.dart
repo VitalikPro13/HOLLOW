@@ -8,6 +8,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 
+import 'package:hollow/src/core/providers/camera_quality_provider.dart';
 import 'package:hollow/src/core/providers/relay_denial_provider.dart';
 import 'package:hollow/src/core/providers/sibling_call_provider.dart';
 import 'package:hollow/src/core/providers/audio_route_provider.dart';
@@ -1134,6 +1135,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
         await ref.read(audioOutputDeviceProvider.future);
     svc.preferredCameraDeviceId =
         await ref.read(cameraDeviceProvider.future);
+    svc.cameraModeFor = () => loadCameraMode(ref);
 
     final preset = await ref.read(audioQualityProvider.future);
     svc.opusBitrate = preset.bitrate;
@@ -1269,6 +1271,16 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
         unawaited(toggleCamera().catchError((_) {}));
       }
     };
+    svc.onCameraLost = svc.onCameraUnsealed;
+    // It reads as muted, so nobody talks into silence; an unmute tries again.
+    svc.onMicUnsealed = () {
+      if (identical(_service, svc) && !state.isMuted && !state.isDeafened) {
+        _setMic(_micModel.tapMute());
+      }
+    };
+    svc.onLocalCamera = (stream) {
+      if (identical(_service, svc)) _localCameraRenderer?.srcObject = stream;
+    };
 
     // Before the mic opens: a muted join opens its track off and never
     // records while alone (the meter loopback runs only while unmuted).
@@ -1338,6 +1350,11 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       ref.listen(cameraDeviceProvider, (prev, next) {
         if (prev?.valueOrNull == next.valueOrNull) return;
         unawaited(_applyCameraDevice(next.valueOrNull));
+      });
+      ref.listen(cameraModeProvider, (prev, next) {
+        if (prev == next) return;
+        unawaited(_service?.setCameraMode(next).catchError((_) {}) ??
+            Future.value());
       });
       ref.listen(audioOutputDeviceProvider, (prev, next) {
         if (prev?.valueOrNull == next.valueOrNull) return;
@@ -1874,12 +1891,16 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
 
       final renderer = RTCVideoRenderer();
       await renderer.initialize();
-      // Left meanwhile: the teardown closed the camera and knows no renderer.
-      if (_leaving || _teardownInFlight != null || !identical(_service, svc)) {
+      // Left or turned off meanwhile: whoever did it knows no renderer.
+      if (_leaving ||
+          _teardownInFlight != null ||
+          !identical(_service, svc) ||
+          !svc.isCameraOn) {
         await renderer.dispose();
         return;
       }
-      _localCameraRenderer = renderer..srcObject = stream;
+      // Not [stream]: a changed setting may have opened the camera again.
+      _localCameraRenderer = renderer..srcObject = svc.localVideoStream;
 
       state = state.copyWith(
         isCameraOn: true,

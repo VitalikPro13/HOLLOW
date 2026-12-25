@@ -63,6 +63,17 @@ audio such a connection receives starts at volume 0.
   `OrientationAwareScreenCapturer`'s delayed resize does nothing once the
   capture is stopping: waiting on that ended thread would freeze the app.
 
+## Ours: camera modes (all ports)
+
+- Darwin: `selectFormatForDevice:...targetFps:` (two copies, `FlutterRTCMediaStream.m` and
+  `CameraUtils.m`, keep them alike) prefers, among the formats of the nearest size, one that reaches
+  the asked rate; `_lastTargetFps` keeps the ASKED rate, so a flip to a faster lens gets it.
+- Android: `HighSpeedCamera2Capturer` asks `isSupported` for the camera it is about to open and runs a
+  normal `Camera2Session` where there is no high-speed size (a flip to such a front camera failed).
+  A reused camera source grows to a bigger ask (`growCapture`), never shrinks.
+- Windows and Linux: `GetUserVideo` returns no track when `StartCapture()` fails, so Dart sees "no
+  camera" and can try another mode, instead of a track that never sends a frame.
+
 ## Ours: silence that has landed (all ports)
 
 `silenceReceivers {peerConnectionId, mids}` (Dart `Helper.silenceReceivers`) sets whole audio sections to

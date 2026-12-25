@@ -406,15 +406,15 @@ void main() {
     for (final p in ['b', 'c']) {
       await s.handleSignal(p, 'sdp_offer', '{"sdp":"v=0\\r\\n"}', 'srv', 'vc');
     }
-    final gate = plugin.hold('getSenders');
+    final gate = plugin.hold('getTransceivers');
     final keying = s.setSframeKey(1, Uint8List(32));
     await settle();
-    expect(plugin.held, ['getSenders'], reason: 'control');
+    expect(plugin.held, ['getTransceivers'], reason: 'control');
     await s.closePeer('c');
     plugin.seen.clear();
     gate.complete();
     await keying;
-    expect(plugin.seen, isNot(contains('getSenders')));
+    expect(plugin.seen, isNot(contains('getTransceivers')));
   });
 
   group('someone who leaves while we dial them', () {

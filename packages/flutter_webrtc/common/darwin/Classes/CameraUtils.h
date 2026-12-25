@@ -35,7 +35,8 @@
 
 - (nullable AVCaptureDeviceFormat*)selectFormatForDevice:(nonnull AVCaptureDevice*)device
                                     targetWidth:(NSInteger)targetWidth
-                                   targetHeight:(NSInteger)targetHeight;
+                                   targetHeight:(NSInteger)targetHeight
+                                      targetFps:(NSInteger)targetFps;
 
 - (nullable AVCaptureDevice*)findDeviceForPosition:(AVCaptureDevicePosition)position;
 

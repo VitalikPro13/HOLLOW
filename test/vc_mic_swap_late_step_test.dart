@@ -7,6 +7,7 @@ import 'package:hollow/src/core/services/voice_channel_service.dart';
 import 'package:hollow/src/core/services/voice_service.dart';
 import 'package:hollow/src/rust/frb_generated.dart';
 
+import 'helpers/fake_frame_cryptor.dart';
 import 'helpers/fake_jsep.dart';
 import 'helpers/vc_pair.dart';
 
@@ -83,7 +84,7 @@ VoiceChannelService slowMember(String id, List<FakeJsepPc> built) {
       start: (_) async => Object(),
       stop: (_) async {},
     ),
-  );
+  )..debugCryptorFactory = FakeFrameCryptorFactory();
   svc.pcFactory = (_) async {
     final pc = SlowStepPc('$id#${built.length}');
     built.add(pc);
@@ -342,7 +343,8 @@ void main() {
       mockNativeMic();
       resent = 0;
       rebuilds = 0;
-      svc = VoiceService(localPeerId: 'a', iceServers: const {});
+      svc = VoiceService(localPeerId: 'a', iceServers: const {})
+        ..debugCryptorFactory = FakeFrameCryptorFactory();
       pc = SlowStepPc('a');
       final stream = await navigator.mediaDevices.getUserMedia({
         'audio': true,

@@ -387,7 +387,11 @@ void FlutterMediaStream::GetUserVideo(const EncodableMap& constraints,
   if (!video_capturer.get())
     return;
 
-  video_capturer->StartCapture();
+  // A camera that will not run in this mode, or is taken by another app, has to
+  // read as no camera: a track that never sends a frame leaves the caller with a
+  // black picture and no reason to try another mode.
+  if (!video_capturer->StartCapture())
+    return;
 
   const char* video_source_label = "video_input";
   scoped_refptr<RTCVideoSource> source = base_->factory_->CreateVideoSource(
