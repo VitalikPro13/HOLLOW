@@ -28002,7 +28002,10 @@ fn harness_fixed_sleep_budget_does_not_grow() {
     // 2026-12-24 (chat-hole): the newest-first return test added one spawn stagger (1.2 s).
     // 2026-12-24: the asked-file tests added one settle, a cancel that tells nobody, and two
     // absence proofs, a second copy of a file that must never leave (6.3 s).
-    const BUDGET_MS: u64 = 1_501_900;
+    // 2026-12-24 (album-files): one absence proof that a vaulted file is asked of nobody (3.0 s).
+    // 2026-12-25 (album-files): two proofs that a short outage brings no second copy (5.8 s),
+    // and one sender that stays silent (0.7 s).
+    const BUDGET_MS: u64 = 1_511_400;
 
     let src = include_str!("test_harness.rs");
     // Built from pieces so this scan does not count its own source text.
@@ -94184,12 +94187,15 @@ async fn an_asked_file_that_never_gets_through_is_asked_for_a_few_times() {
     let files = fac_files(&a, &[&b], None, "asked-lossy", 1, 2 * 1024 * 1024);
     super::ws_stream_transfer::DEAD_FILE_STREAM_IDLE_MS.store(1_000, std::sync::atomic::Ordering::Relaxed);
     let begun = || relay.stream_opens(&a.device_id, &b.device_id).len();
+    // Cut only once all of a stream is held: a tail sent after the cut would reach B in place
+    // of the next stream's first chunks.
+    let whole = super::ws_stream_transfer::file_stream_frames(files[0].1.len() as u64 + 16);
     let lose_each = async |most: usize| {
         relay.hold_streams(&a.device_id, &b.device_id);
         fac_download(&b, &a, &files).await;
         for _ in 0..most {
             // Quiet for longer than a dead stream is noticed: nobody asks any more.
-            if !wait_until(8, async || relay.held_stream_count(&a.device_id, &b.device_id) > 4).await {
+            if !wait_until(8, async || relay.held_stream_count(&a.device_id, &b.device_id) >= whole).await {
                 return;
             }
             relay.release_streams_part(&a.device_id, &b.device_id, 2);
@@ -94907,4 +94913,809 @@ async fn thirdv_an_older_viewers_feed_report_reaches_no_app() {
         assert_eq!(heard, ["screen_watch"], "a feed report reached the app (olm: {olm})");
     }
     drop((o, b, c));
+}
+
+// cards: photos sent while their reader is cut off stay on a card
+/// `n` files `from` sends `to`, in its DM or in the channel `(sid, cid)`, handed to the node one by one.
+async fn cards_send(from: &TestNode, to: &TestNode, channel: Option<(&str, &str)>, dir: &std::path::Path, n: usize) {
+    for i in 0..n {
+        let src = dir.join(format!("cards-{i}.bin"));
+        let bytes: Vec<u8> = (0..50_000usize).map(|b| ((b + i) % 239) as u8).collect();
+        std::fs::write(&src, &bytes).unwrap();
+        from.cmd_tx
+            .send(NodeCommand::SendFile(Box::new(super::types::SendFilePayload {
+                peer_id: channel.is_none().then(|| to.master_id.clone()),
+                server_id: channel.map(|(sid, _)| sid.to_string()),
+                channel_id: channel.map(|(_, cid)| cid.to_string()),
+                file_path: src.to_str().unwrap().to_string(),
+                message_id: format!("cards-{i}"),
+                message_text: String::new(),
+                vthumb: None,
+                override_width: None,
+                override_height: None,
+                voice: false,
+                poster: None,
+                album: None,
+                read: None,
+            })))
+            .await
+            .unwrap();
+    }
+}
+
+/// How many different files `node` is told of, and how many of them it completes, within `secs`.
+async fn cards_landed(node: &mut TestNode, n: usize, secs: u64) -> (usize, usize) {
+    let (mut told, mut done) = (HashSet::new(), HashSet::new());
+    wait_event(node, std::time::Duration::from_secs(secs), |ev| {
+        match ev {
+            NetworkEvent::FileHeaderReceived { file_id, .. } => drop(told.insert(file_id.clone())),
+            NetworkEvent::FileCompleted { file_id, .. } => drop(done.insert(file_id.clone())),
+            _ => {}
+        }
+        done.len() == n
+    })
+    .await;
+    (told.len(), done.len())
+}
+
+/// B's relay socket dies while its data channel with A lives on: the bytes of what A sends
+/// come, their headers only with the resume. Returns how many headers and files B got, and
+/// how often A was asked for one.
+async fn cards_relay_lost_channel_alive(relay: &MockRelay, a: &mut TestNode, b: &mut TestNode, channel: Option<(&str, &str)>, dir: &std::path::Path, n: usize) -> (usize, usize) {
+    a.cmd_tx.send(NodeCommand::WebRtcPeerConnected { peer_id: b.device_id.clone() }).await.unwrap();
+    b.cmd_tx.send(NodeCommand::WebRtcPeerConnected { peer_id: a.device_id.clone() }).await.unwrap();
+    relay.zombie(&b.device_id);
+    cards_send(a, b, channel, dir, n).await;
+    let mut sends = Vec::new();
+    wait_event(a, std::time::Duration::from_secs(30), |ev| {
+        if let NetworkEvent::WebRtcSendFile { transfer_id, file_path, .. } = ev {
+            sends.push((transfer_id.clone(), file_path.clone()));
+        }
+        sends.len() == n
+    })
+    .await;
+    assert_eq!(sends.len(), n, "SETUP A sends each over the data channel");
+    for (i, (id, path)) in sends.iter().enumerate() {
+        let bytes = std::fs::read(path).unwrap();
+        data_channel_delivers(b, id, &a.device_id, &format!(".webrtc_recv_cards_{i}.tmp"), &bytes).await;
+        a.cmd_tx.send(NodeCommand::WebRtcSendComplete { transfer_id: id.clone() }).await.unwrap();
+    }
+    assert!(b.debug_snapshot().await.is_some(), "SETUP B took all the bytes");
+    // The channel closes with B's session at A; what A sends from here rides the relay.
+    a.cmd_tx.send(NodeCommand::WebRtcPeerDisconnected { peer_id: b.device_id.clone() }).await.unwrap();
+    b.cmd_tx.send(NodeCommand::WebRtcPeerDisconnected { peer_id: a.device_id.clone() }).await.unwrap();
+    drain_events(b);
+    relay.zombie_noticed(&b.device_id);
+    cards_landed(b, n, 30).await
+}
+
+/// Every file comes whose bytes came before its header, however many there were, and only
+/// those thrown away are sent again: 20 files in a DM (the Olm header arm).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn cards_every_file_comes_whose_bytes_came_before_the_headers() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (mut a, mut b) = blip_pair(&relay, 227, 228).await;
+    let got = cards_relay_lost_channel_alive(&relay, &mut a, &mut b, None, global_tmp.path(), 20).await;
+    assert_eq!(got, (20, 20), "headers that came, files that came");
+    assert_eq!(relay.stream_opens(&a.device_id, &b.device_id).len(), 4, "files A sent again");
+    drop((a, b, relay, global_tmp));
+}
+
+/// The same in a channel on screen (the MLS header arm); in one that is not, the files
+/// thrown away stay on their cards and nobody asks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn cards_channel_files_whose_bytes_came_first_come_only_on_screen() {
+    let _g = test_guard();
+    let _screen = super::on_screen::OnScreenReset;
+    for (tag, on_screen) in [(202, true), (204, false)] {
+        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+        let relay = MockRelay::new();
+        let (mut o, mut j, server_id) = session_server_pair(&relay, tag, tag + 10).await;
+        let cid = format!("{}-general", &server_id[..8]);
+        super::on_screen::set_channels_on_screen(on_screen.then(|| (server_id.clone(), cid.clone())));
+        let (told, done) = if on_screen {
+            cards_relay_lost_channel_alive(&relay, &mut o, &mut j, Some((&server_id, &cid)), global_tmp.path(), 18).await
+        } else {
+            let run = cards_relay_lost_channel_alive(&relay, &mut o, &mut j, Some((&server_id, &cid)), global_tmp.path(), 18);
+            tokio::time::timeout(std::time::Duration::from_secs(60), run).await.expect("the run ends")
+        };
+        let asked = relay.stream_opens(&o.device_id, &j.device_id).len();
+        assert_eq!((told, done, asked), if on_screen { (18, 18, 2) } else { (18, 0, 0) }, "on screen {on_screen}: headers, files, files sent again");
+        drop((o, j, relay, global_tmp));
+    }
+}
+
+/// J is away when O posts in the channel J has on screen, and no data channel is up: O
+/// streams to nobody, and the headers come with J's resume. J gets each file by itself, once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn cards_channel_files_posted_while_we_were_away_come_on_the_resume() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (mut o, mut j, server_id) = session_server_pair(&relay, 202, 212).await;
+    const N: usize = 12;
+    relay.suspend(&j.device_id);
+    assert!(wait_until(10, async || !o.sees_peer(&j.device_id).await).await, "SETUP O never saw J go");
+    let channel = format!("{}-general", &server_id[..8]);
+    drain_events(&mut o);
+    cards_send(&o, &j, Some((&server_id, &channel)), global_tmp.path(), N).await;
+    let (_, kept) = cards_landed(&mut o, N, 20).await;
+    assert_eq!(kept, N, "SETUP O posted them");
+    drain_events(&mut j);
+    relay.resume(&j.device_id);
+    let (told, done) = cards_landed(&mut j, N, 30).await;
+    assert_eq!((told, done), (N, N), "headers that came, files that came");
+    assert_eq!(relay.stream_opens(&o.device_id, &j.device_id).len(), N, "streams O began");
+    drop((o, j, relay, global_tmp));
+}
+
+/// Both of B's lanes die: what A put on the data channel is lost on the way, A's fallback
+/// finds B away, and the headers come with the resume. Every file comes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn cards_files_lost_with_the_whole_network_come_on_the_resume() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (mut a, mut b) = blip_pair(&relay, 227, 228).await;
+    const N: usize = 10;
+    a.cmd_tx.send(NodeCommand::WebRtcPeerConnected { peer_id: b.device_id.clone() }).await.unwrap();
+    relay.zombie(&b.device_id);
+    cards_send(&a, &b, None, global_tmp.path(), N).await;
+    let mut sends = Vec::new();
+    wait_event(&mut a, std::time::Duration::from_secs(30), |ev| {
+        if let NetworkEvent::WebRtcSendFile { transfer_id, .. } = ev {
+            sends.push(transfer_id.clone());
+        }
+        sends.len() == N
+    })
+    .await;
+    assert_eq!(sends.len(), N, "SETUP A sends each over the data channel");
+    relay.relay_times_out(&b.device_id);
+    assert!(wait_until(10, async || !a.sees_peer(&b.device_id).await).await, "SETUP A never saw B go");
+    for id in sends {
+        a.cmd_tx
+            .send(NodeCommand::WebRtcTransferFailed { transfer_id: id, peer_id: b.device_id.clone(), error: "data channel closed".into() })
+            .await
+            .unwrap();
+    }
+    drain_events(&mut b);
+    relay.zombie_noticed(&b.device_id);
+    assert_eq!(cards_landed(&mut b, N, 40).await, (N, N), "headers that came, files that came");
+    drop((a, b, relay, global_tmp));
+}
+
+/// A tap on a card whose push still streams: the card says it is being fetched, no second
+/// copy leaves the sender, and the push completes the file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn cards_a_tap_on_a_push_under_way_asks_nobody() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (a, mut b) = blip_pair(&relay, 229, 230).await;
+    relay.hold_streams(&a.device_id, &b.device_id);
+    let (fid, contents) = blip_send(&a, &mut b, global_tmp.path(), "cards_tap").await;
+    b.cmd_tx.send(NodeCommand::RequestFile { file_id: fid.clone(), peer_id: a.master_id.clone(), chunks: Vec::new() }).await.unwrap();
+    let says = wait_event(&mut b, std::time::Duration::from_secs(5), |ev| {
+        matches!(ev, NetworkEvent::FileAvailability { file_id, state, .. } if *file_id == fid && state == "requesting")
+    })
+    .await;
+    assert!(says, "the card springs back");
+    relay.release_streams(&a.device_id, &b.device_id, true);
+    expect_file_lands(&mut b, &fid, &contents).await;
+    assert_eq!(relay.stream_opens(&a.device_id, &b.device_id).len(), 1, "A sent it twice");
+    drop((a, b, relay, global_tmp));
+}
+
+/// A tap while a push streams slowly over the relay: as long as its bytes come, at whatever
+/// pace, no second copy is asked for, which would start the file over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn cards_a_tap_on_a_slow_push_asks_nobody() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (a, mut b) = blip_pair(&relay, 229, 230).await;
+    relay.hold_streams(&a.device_id, &b.device_id);
+    let (fid, contents) = blip_send(&a, &mut b, global_tmp.path(), "cards_slow").await;
+    let held = || relay.held_stream_count(&a.device_id, &b.device_id);
+    let whole = super::ws_stream_transfer::file_stream_frames(contents.len() as u64 + 16);
+    assert!(wait_until(10, async || held() == whole).await, "SETUP A sends all of it");
+    relay.release_streams_first(&a.device_id, &b.device_id, 1);
+    let stream = super::file_handler::file_stream_id(&fid, &a.device_id, &b.device_id);
+    assert!(wait_until(10, async || stream_bytes_received(&stream) > 0).await, "SETUP its stream runs");
+    b.cmd_tx.send(NodeCommand::RequestFile { file_id: fid.clone(), peer_id: a.master_id.clone(), chunks: Vec::new() }).await.unwrap();
+    // Longer in all than an ask waits for a silent sender, and never silent for that long.
+    let mut pace = tokio::time::interval(std::time::Duration::from_millis(100));
+    while held() > 0 {
+        pace.tick().await;
+        relay.release_streams_first(&a.device_id, &b.device_id, 1);
+    }
+    expect_file_lands(&mut b, &fid, &contents).await;
+    assert_eq!(relay.stream_opens(&a.device_id, &b.device_id).len(), 1, "A sent it twice");
+    drop((a, b, relay, global_tmp));
+}
+
+/// The same tap when the push is dead: the node asks by itself a moment later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn cards_a_tap_on_a_dead_push_is_served() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (a, mut b) = blip_pair(&relay, 229, 230).await;
+    super::ws_stream_transfer::pause_relay_streams(&a.device_id, true);
+    let (fid, contents) = blip_send(&a, &mut b, global_tmp.path(), "cards_dead_tap").await;
+    super::ws_stream_transfer::pause_only_running_relay_streams(&a.device_id);
+    b.cmd_tx.send(NodeCommand::RequestFile { file_id: fid.clone(), peer_id: a.master_id.clone(), chunks: Vec::new() }).await.unwrap();
+    expect_file_lands(&mut b, &fid, &contents).await;
+    super::ws_stream_transfer::pause_relay_streams(&a.device_id, false);
+    drop((a, b, relay, global_tmp));
+}
+
+/// The holder no longer has a file whose header we hold with no bytes behind it: the card
+/// is told so, it does not stay on "Requesting...".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn cards_a_file_its_holder_lost_says_so() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (mut o, mut j, server_id) = session_server_pair(&relay, 202, 212).await;
+    relay.suspend(&j.device_id);
+    assert!(wait_until(10, async || !o.sees_peer(&j.device_id).await).await, "SETUP O never saw J go");
+    let channel = format!("{}-general", &server_id[..8]);
+    drain_events(&mut o);
+    cards_send(&o, &j, Some((&server_id, &channel)), global_tmp.path(), 1).await;
+    let mut kept = None;
+    wait_event(&mut o, std::time::Duration::from_secs(20), |ev| {
+        if let NetworkEvent::FileCompleted { file_id, disk_path } = ev {
+            kept = Some((file_id.clone(), disk_path.clone()));
+        }
+        kept.is_some()
+    })
+    .await;
+    let (fid, path) = kept.expect("SETUP O posted it");
+    std::fs::remove_file(path).expect("O's copy goes");
+    relay.resume(&j.device_id);
+    let told = wait_event(&mut j, std::time::Duration::from_secs(20), |ev| {
+        matches!(ev, NetworkEvent::FileAvailability { file_id, state, .. } if *file_id == fid && state == "gone")
+    })
+    .await;
+    assert!(told, "J never heard that O lost it");
+    drop((o, j, relay, global_tmp));
+}
+
+/// On a server of six a file that is no picture is left to the vault: its header comes with
+/// no bytes on purpose, and a member back from away never asks its sender for the whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn cards_a_vaulted_file_is_never_asked_for_on_the_resume() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (mut nodes, server_id) = vk_six(&relay, [211, 212, 213, 214, 215, 216]).await;
+    relay.suspend(&nodes[1].device_id);
+    let away = nodes[1].device_id.clone();
+    assert!(wait_until(10, async || !nodes[0].sees_peer(&away).await).await, "SETUP the author never saw the member go");
+    let channel = format!("{}-general", &server_id[..8]);
+    cards_send(&nodes[0], &nodes[1], Some((&server_id, &channel)), global_tmp.path(), 1).await;
+    drain_events(&mut nodes[1]);
+    relay.resume(&away);
+    let header = wait_event(&mut nodes[1], std::time::Duration::from_secs(20), |ev| matches!(ev, NetworkEvent::FileHeaderReceived { .. })).await;
+    assert!(header, "SETUP the card comes with the resume");
+    // An absence: past the window after which a file that should have come is asked for (counted in BUDGET_MS).
+    sleep_ms(3_000).await;
+    assert_eq!(relay.stream_opens(&nodes[0].device_id, &away).len(), 0, "the author was asked for the whole file");
+    drop((nodes, relay, global_tmp));
+}
+
+/// A file somebody asked for, whose bytes our own outage took, comes by itself: the session
+/// resumes past a gap that swallowed its first chunk, or a fresh one follows, before its
+/// stream opened or in the middle of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn cards_an_asked_file_cut_by_our_own_outage_comes() {
+    let _g = test_guard();
+    for (case, fresh, opened) in [("gap", false, 0), ("fresh", true, 0), ("fresh-open", true, 2)] {
+        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+        let relay = MockRelay::new();
+        let (a, mut b) = blip_pair(&relay, 221, 222).await;
+        let files = fac_files(&a, &[&b], None, case, 1, 2 * 1024 * 1024);
+        let whole = super::ws_stream_transfer::file_stream_frames(files[0].1.len() as u64 + 16);
+        let (from, to) = (a.device_id.clone(), b.device_id.clone());
+        relay.hold_streams(&from, &to);
+        fac_download(&b, &a, &files).await;
+        assert_eq!(fac_told(&mut b, 1).await, 1, "SETUP {case}: its header is here");
+        assert!(wait_until(10, async || relay.held_stream_count(&from, &to) == whole).await, "SETUP {case}: A sent all of it");
+        relay.release_streams_first(&from, &to, opened);
+        let stream = super::file_handler::file_stream_id(&files[0].0, &from, &to);
+        assert!(wait_until(10, async || (stream_bytes_received(&stream) > 0) == (opened > 0)).await, "SETUP {case}: how far it got");
+        if fresh {
+            relay.release_streams(&from, &to, false);
+            relay.set_online(&to, false);
+            assert!(wait_until(10, async || !a.sees_peer(&to).await).await, "SETUP {case}: A never saw B go");
+            relay.set_online(&to, true);
+        } else {
+            relay.suspend(&to);
+            relay.discard_streams_first(&from, &to, 1);
+            relay.resume(&to);
+            relay.release_streams(&from, &to, true);
+        }
+        let landed = fac_landed(&mut b, &files, 30).await;
+        assert_eq!(landed, 1, "{case}: the file never came");
+        assert_eq!(relay.stream_opens(&from, &to).len(), 2, "{case}: how often A sent it");
+        drop((a, b, relay, global_tmp));
+    }
+}
+
+/// An album is asked for while its holder sends nothing yet: eight files are answered, the
+/// rest wait at the holder. After a short outage of ours we may ask for some of them again,
+/// and each still comes once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn cards_asks_waiting_at_their_holder_across_our_outage_are_served_once() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (a, mut b) = blip_pair(&relay, 223, 224).await;
+    let files = fac_files(&a, &[&b], None, "cards-queue", 12, 300 * 1024);
+    super::ws_stream_transfer::pause_relay_streams(&a.device_id, true);
+    drain_events(&mut b);
+    fac_download(&b, &a, &files).await;
+    assert_eq!(fac_told(&mut b, 8).await, 8, "SETUP eight are answered, the rest wait");
+    relay.suspend(&b.device_id);
+    assert!(wait_until(10, async || !a.sees_peer(&b.device_id).await).await, "SETUP A never saw B go");
+    relay.resume(&b.device_id);
+    // Past the silence after which B asks again (counted in BUDGET_MS).
+    sleep_ms(3_000).await;
+    super::ws_stream_transfer::pause_relay_streams(&a.device_id, false);
+    assert_eq!(fac_landed(&mut b, &files, 40).await, 12, "files of the album that came");
+    let opens = relay.stream_opens(&a.device_id, &b.device_id);
+    let mut once = opens.clone();
+    once.sort();
+    once.dedup();
+    assert_eq!((opens.len(), once.len()), (12, 12), "streams A began, of how many files");
+    drop((a, b, relay, global_tmp));
+}
+
+/// A file whose header came long before our short outage, pushed or asked for, and whose
+/// bytes follow only a moment after our return is sent once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn cards_a_file_that_lands_across_a_short_outage_is_sent_once() {
+    let _g = test_guard();
+    for asked in [false, true] {
+        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+        let relay = MockRelay::new();
+        let (a, mut b) = blip_pair(&relay, 231, 232).await;
+        relay.hold_streams(&a.device_id, &b.device_id);
+        let (fid, contents) = if asked {
+            let files = fac_files(&a, &[&b], None, "cards-short", 1, 2 * 1024 * 1024);
+            fac_download(&b, &a, &files).await;
+            assert_eq!(fac_told(&mut b, 1).await, 1, "SETUP its header is here");
+            files.into_iter().next().unwrap()
+        } else {
+            blip_send(&a, &mut b, global_tmp.path(), "cards_short").await
+        };
+        let whole = super::ws_stream_transfer::file_stream_frames(contents.len() as u64 + 16);
+        assert!(wait_until(10, async || relay.held_stream_count(&a.device_id, &b.device_id) == whole).await, "SETUP A sent all of it");
+        relay.suspend(&b.device_id);
+        // The header ages past the silence B asks after (counted in BUDGET_MS).
+        sleep_ms(1_700).await;
+        relay.resume(&b.device_id);
+        // Two looks of the repair at a file that is silent since before our return.
+        sleep_ms(1_100).await;
+        relay.release_streams(&a.device_id, &b.device_id, true);
+        expect_file_lands(&mut b, &fid, &contents).await;
+        assert_eq!(relay.stream_opens(&a.device_id, &b.device_id).len(), 1, "asked {asked}: A sent it twice");
+        drop((a, b, relay, global_tmp));
+    }
+}
+
+/// O's next data channel send within `ms`, if any: (stream id, its bytes).
+async fn cards_channel_send(o: &mut TestNode, ms: u64) -> Option<(String, Vec<u8>)> {
+    let mut got = None;
+    wait_event(o, std::time::Duration::from_millis(ms), |ev| {
+        if let NetworkEvent::WebRtcSendFile { transfer_id, file_path, .. } = ev {
+            got = Some((transfer_id.clone(), std::fs::read(file_path).unwrap()));
+        }
+        got.is_some()
+    })
+    .await;
+    got
+}
+
+/// What is under way when J opens the channel of a photo.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum CardsUnderWay {
+    /// The push J declined while the channel was closed.
+    Push,
+    /// The answer to J's first look, its bytes told to the node as they come.
+    Answer,
+    /// The same, its sender silent for longer than an ask waits.
+    SilentAnswer,
+}
+
+/// O's photo goes over a live data channel while J looks elsewhere, and J opens its channel
+/// with `under_way`. `relay_first`: whether a copy on the relay finishes before those bytes.
+/// Returns how many copies O sent after the push, and whether J has the photo.
+async fn cards_opened_while_under_way(under_way: CardsUnderWay, relay_first: bool, seed: u8) -> (usize, bool) {
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (mut o, mut j, server_id) = session_server_pair(&relay, seed, seed + 10).await;
+    let cid = format!("{}-general", &server_id[..8]);
+    super::on_screen::set_channels_on_screen([]);
+    o.cmd_tx.send(NodeCommand::WebRtcPeerConnected { peer_id: j.device_id.clone() }).await.unwrap();
+    j.cmd_tx.send(NodeCommand::WebRtcPeerConnected { peer_id: o.device_id.clone() }).await.unwrap();
+    let src = global_tmp.path().join("photo.bin");
+    std::fs::write(&src, (0..3 * 1024 * 1024u32).map(|b| (b % 239) as u8).collect::<Vec<u8>>()).unwrap();
+    o.cmd_tx
+        .send(NodeCommand::SendFile(Box::new(super::types::SendFilePayload {
+            peer_id: None,
+            server_id: Some(server_id.clone()),
+            channel_id: Some(cid.clone()),
+            file_path: src.to_str().unwrap().to_string(),
+            message_id: "cards-open".into(),
+            message_text: String::new(),
+            vthumb: None,
+            override_width: None,
+            override_height: None,
+            voice: false,
+            poster: None,
+            album: None,
+            read: None,
+        })))
+        .await
+        .unwrap();
+    let (id, mut bytes) = cards_channel_send(&mut o, 20_000).await.expect("SETUP O pushes over the data channel");
+    let mut card = None;
+    wait_event(&mut j, std::time::Duration::from_secs(20), |ev| {
+        if let NetworkEvent::FileHeaderReceived { file_id, .. } = ev {
+            card = Some(file_id.clone());
+        }
+        card.is_some()
+    })
+    .await;
+    let fid = card.expect("SETUP J has the card");
+    let (to_j, holder, from) = (j.cmd_tx.clone(), o.master_id.clone(), o.device_id.clone());
+    let look = async || {
+        super::on_screen::set_channels_on_screen([(server_id.clone(), cid.clone())]);
+        to_j.send(NodeCommand::RequestFile { file_id: fid.clone(), peer_id: holder.clone(), chunks: Vec::new() }).await.unwrap();
+    };
+    // What the relay carries stays under way until it is let go.
+    super::ws_stream_transfer::pause_relay_streams(&o.device_id, true);
+    let mut copies = 0;
+    if under_way != CardsUnderWay::Push {
+        data_channel_delivers(&j, &id, &o.device_id, ".webrtc_recv_cards_push.tmp", &bytes).await;
+        o.cmd_tx.send(NodeCommand::WebRtcSendComplete { transfer_id: id.clone() }).await.unwrap();
+        assert!(o.debug_snapshot().await.is_some() && j.debug_snapshot().await.is_some(), "SETUP both are done with the push");
+        drain_events(&mut j);
+        look().await;
+        bytes = cards_channel_send(&mut o, 5_000).await.expect("SETUP O answers over the data channel").1;
+        copies = 1;
+        assert_eq!(fac_told(&mut j, 1).await, 1, "SETUP J has the answer's header");
+        super::on_screen::set_channels_on_screen([]);
+        if under_way == CardsUnderWay::SilentAnswer {
+            // Longer than an ask waits for a silent sender (counted in BUDGET_MS).
+            sleep_ms(700).await;
+        }
+    }
+    let tells = async || {
+        if under_way == CardsUnderWay::Answer {
+            let report = NodeCommand::WebRtcTransferProgress {
+                transfer_id: id.clone(), sender_peer_id: from.clone(), bytes_received: 1024, total_bytes: bytes.len() as u64,
+            };
+            to_j.send(report).await.unwrap();
+        }
+    };
+    tells().await;
+    look().await;
+    // The bytes under way take a while yet, and another answer's header may come meanwhile.
+    let mut told = 0;
+    for _ in 0..8 {
+        tells().await;
+        wait_event(&mut j, std::time::Duration::from_millis(150), |ev| {
+            told += usize::from(matches!(ev, NetworkEvent::FileHeaderReceived { .. }));
+            false
+        })
+        .await;
+    }
+    // A synced card counts too, so none of this says what O sent: `copies` does.
+    assert!(told > 0 || under_way == CardsUnderWay::Answer, "SETUP {under_way:?}: O's next header is here");
+    if relay_first {
+        super::ws_stream_transfer::pause_relay_streams(&o.device_id, false);
+        assert!(under_way == CardsUnderWay::Answer || wait_until(5, async || j.file_meta(&fid).is_some_and(|m| m.completed_at.is_some())).await, "{under_way:?}: the relay's copy");
+    }
+    data_channel_delivers(&j, &id, &o.device_id, ".webrtc_recv_cards_0.tmp", &bytes).await;
+    o.cmd_tx.send(NodeCommand::WebRtcSendComplete { transfer_id: id.clone() }).await.unwrap();
+    for n in 1..12 {
+        let Some((id, bytes)) = cards_channel_send(&mut o, 2_000).await else { break };
+        copies += 1;
+        data_channel_delivers(&j, &id, &o.device_id, &format!(".webrtc_recv_cards_{n}.tmp"), &bytes).await;
+        o.cmd_tx.send(NodeCommand::WebRtcSendComplete { transfer_id: id }).await.unwrap();
+    }
+    super::ws_stream_transfer::pause_relay_streams(&o.device_id, false);
+    let landed = wait_until(10, async || j.file_meta(&fid).is_some_and(|m| m.completed_at.is_some())).await;
+    while cards_channel_send(&mut o, 1_000).await.is_some() {
+        copies += 1;
+    }
+    copies += relay.stream_opens(&o.device_id, &j.device_id).len();
+    let mut written = 0;
+    wait_event(&mut j, std::time::Duration::from_millis(200), |ev| {
+        written += usize::from(matches!(ev, NetworkEvent::FileCompleted { .. }));
+        false
+    })
+    .await;
+    assert_eq!(written, 1, "{under_way:?}: how often it was written");
+    assert!(transfer_temps(".webrtc_recv_cards").is_empty(), "{under_way:?}: another copy stays on disk");
+    drop((o, j, relay, global_tmp));
+    (copies, landed)
+}
+
+/// A photo already on its way over the data channel when its channel is opened: it lands
+/// whichever copy finishes first, a declined push costs one copy, and an answer whose bytes
+/// come none beyond itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn cards_a_channel_opened_while_its_photo_is_under_way() {
+    let _g = test_guard();
+    let _screen = super::on_screen::OnScreenReset;
+    let mut got = Vec::new();
+    for (n, under_way) in [CardsUnderWay::Push, CardsUnderWay::Answer, CardsUnderWay::SilentAnswer].into_iter().enumerate() {
+        for relay_first in [true, false] {
+            let seed = 202 + 2 * (2 * n as u8 + u8::from(relay_first)) % 10;
+            let (copies, landed) = cards_opened_while_under_way(under_way, relay_first, seed).await;
+            got.push((under_way, relay_first, copies, landed));
+        }
+    }
+    let most = |under_way: CardsUnderWay| if under_way == CardsUnderWay::SilentAnswer { 2 } else { 1 };
+    assert!(got.iter().all(|(u, _, copies, landed)| *landed && *copies <= most(*u)), "under way, relay first, copies, landed: {got:?}");
+}
+
+/// J opens a channel while O pushes more photos than J's shelf keeps. O's answer for one must
+/// wait, its declined push is parked meanwhile and evicted: the answer's header is not one
+/// whose bytes were lost, so nothing asks again while its bytes are on their way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn cards_an_evicted_declined_push_does_not_mark_the_answer_lost() {
+    let _g = test_guard();
+    let _screen = super::on_screen::OnScreenReset;
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (mut o, mut j, server_id) = session_server_pair(&relay, 202, 212).await;
+    let cid = format!("{}-general", &server_id[..8]);
+    super::on_screen::set_channels_on_screen([]);
+    o.cmd_tx.send(NodeCommand::WebRtcPeerConnected { peer_id: j.device_id.clone() }).await.unwrap();
+    j.cmd_tx.send(NodeCommand::WebRtcPeerConnected { peer_id: o.device_id.clone() }).await.unwrap();
+    cards_send(&o, &j, Some((&server_id, &cid)), global_tmp.path(), 1).await;
+    let (id, push) = cards_channel_send(&mut o, 20_000).await.expect("SETUP O pushes over the data channel");
+    let mut card = None;
+    wait_event(&mut j, std::time::Duration::from_secs(20), |ev| {
+        if let NetworkEvent::FileHeaderReceived { file_id, .. } = ev {
+            card = Some(file_id.clone());
+        }
+        card.is_some()
+    })
+    .await;
+    let fid = card.expect("SETUP J has the card");
+    let places = super::ws_stream_transfer::hold_some_relay_places(&o.device_id, &j.device_id, 8);
+    super::on_screen::set_channels_on_screen([(server_id.clone(), cid.clone())]);
+    j.cmd_tx.send(NodeCommand::RequestFile { file_id: fid.clone(), peer_id: o.master_id.clone(), chunks: Vec::new() }).await.unwrap();
+    assert!(cards_channel_send(&mut o, 500).await.is_none(), "SETUP the ask waits at O");
+    data_channel_delivers(&j, &id, &o.device_id, ".webrtc_recv_cards_push.tmp", &push).await;
+    for n in 0..16u8 {
+        data_channel_delivers(&j, &hex::encode([n + 1; 32]), &o.device_id, &format!(".webrtc_recv_cards_o{n}.tmp"), &push).await;
+    }
+    assert!(j.debug_snapshot().await.is_some(), "SETUP J took them all");
+    o.cmd_tx.send(NodeCommand::WebRtcSendComplete { transfer_id: id.clone() }).await.unwrap();
+    drop(places);
+    let answer = cards_channel_send(&mut o, 5_000).await.expect("SETUP the waiting ask is answered").1;
+    let again = cards_channel_send(&mut o, 1_700).await.is_some();
+    let relayed = relay.stream_opens(&o.device_id, &j.device_id).len();
+    data_channel_delivers(&j, &id, &o.device_id, ".webrtc_recv_cards_a.tmp", &answer).await;
+    assert!(wait_until(10, async || j.file_meta(&fid).is_some_and(|m| m.completed_at.is_some())).await, "the answer never landed");
+    assert_eq!((again, relayed), (false, 0), "a second copy of a photo that was on its way");
+    drop((o, j, relay, global_tmp));
+}
+
+/// A sweep that asks for photos already here, as it does before Dart heard they landed:
+/// nothing is sent, and Dart is told where the bytes are. A copy cut short on disk, or one
+/// whose key is gone, is asked for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn cards_a_file_already_here_is_not_asked_for() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (a, mut b) = blip_pair(&relay, 225, 226).await;
+    let (fid, contents) = blip_send(&a, &mut b, global_tmp.path(), "cards_here").await;
+    expect_file_lands(&mut b, &fid, &contents).await;
+    let disk = b.file_meta(&fid).and_then(|m| m.disk_path).expect("SETUP it is on disk");
+    let sealed = std::fs::read(&disk).unwrap();
+    let press = async |b: &mut TestNode| {
+        drain_events(b);
+        b.cmd_tx.send(NodeCommand::RequestFile { file_id: fid.clone(), peer_id: a.master_id.clone(), chunks: Vec::new() }).await.unwrap();
+        let mut told = None;
+        wait_event(b, std::time::Duration::from_secs(5), |ev| {
+            told = match ev {
+                NetworkEvent::FileCompleted { file_id, disk_path } if *file_id == fid => Some(disk_path.clone()),
+                NetworkEvent::FileAvailability { file_id, state, .. } if *file_id == fid => Some(state.clone()),
+                _ => None,
+            };
+            told.is_some()
+        })
+        .await;
+        told
+    };
+    assert_eq!(press(&mut b).await.as_deref(), Some(disk.as_str()), "what Dart hears of a file that is here");
+    assert_eq!(file_asks_to(&b, &a.device_id, &fid).await, 0, "B asked for a file it holds");
+    std::fs::write(&disk, &sealed[..sealed.len() / 2]).unwrap();
+    assert_eq!(press(&mut b).await.as_deref(), Some("requesting"), "half a file");
+    let mut other_key = sealed.clone();
+    other_key[..32].iter_mut().skip(4).for_each(|x| *x ^= 0x55);
+    std::fs::write(&disk, &other_key).unwrap();
+    // The first ask is answered or timed out by now, or this one would only join it.
+    assert!(wait_until(10, async || press(&mut b).await.as_deref() == Some("requesting")).await, "a file nothing can read");
+    drop((a, b, relay, global_tmp));
+}
+
+/// On a server of six no file is pushed with its bytes, so every photo comes as the answer
+/// to an ask: a second ask waits for it, and our own outage does not lose it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn cards_an_answer_on_a_server_of_six_is_waited_for_and_repaired() {
+    let _g = test_guard();
+    let _screen = super::on_screen::OnScreenReset;
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (mut nodes, sid) = vk_six(&relay, [211, 212, 213, 214, 215, 216]).await;
+    let cid = format!("{}-general", &sid[..8]);
+    super::on_screen::set_channels_on_screen([(sid.clone(), cid.clone())]);
+    let mut o = nodes.remove(0);
+    let mut j = nodes.remove(0);
+    let files = fac_files(&o, &[&j], Some((&sid, &cid)), "cards-six", 2, 2 * 1024 * 1024);
+    let (from, to) = (o.device_id.clone(), j.device_id.clone());
+
+    // The channel is opened again while the answer comes over the data channel.
+    o.cmd_tx.send(NodeCommand::WebRtcPeerConnected { peer_id: to.clone() }).await.unwrap();
+    j.cmd_tx.send(NodeCommand::WebRtcPeerConnected { peer_id: from.clone() }).await.unwrap();
+    super::ws_stream_transfer::pause_relay_streams(&from, true);
+    drain_events(&mut j);
+    fac_download(&j, &o, &files[..1]).await;
+    let (id, bytes) = cards_channel_send(&mut o, 10_000).await.expect("SETUP O answers over the data channel");
+    assert_eq!(fac_told(&mut j, 1).await, 1, "SETUP the answer's header");
+    let report = || NodeCommand::WebRtcTransferProgress { transfer_id: id.clone(), sender_peer_id: from.clone(), bytes_received: 1024, total_bytes: bytes.len() as u64 };
+    j.cmd_tx.send(report()).await.unwrap();
+    fac_download(&j, &o, &files[..1]).await;
+    for _ in 0..8 {
+        j.cmd_tx.send(report()).await.unwrap();
+        wait_event(&mut j, std::time::Duration::from_millis(150), |_| false).await;
+    }
+    data_channel_delivers(&j, &id, &from, ".webrtc_recv_cards_six.tmp", &bytes).await;
+    o.cmd_tx.send(NodeCommand::WebRtcSendComplete { transfer_id: id.clone() }).await.unwrap();
+    super::ws_stream_transfer::pause_relay_streams(&from, false);
+    assert_eq!(fac_landed(&mut j, &files[..1], 10).await, 1, "the answer never landed");
+    assert_eq!(relay.stream_opens(&from, &to).len(), 0, "copies beside the one on the data channel");
+    o.cmd_tx.send(NodeCommand::WebRtcPeerDisconnected { peer_id: to.clone() }).await.unwrap();
+    j.cmd_tx.send(NodeCommand::WebRtcPeerDisconnected { peer_id: from.clone() }).await.unwrap();
+    assert!(o.debug_snapshot().await.is_some() && j.debug_snapshot().await.is_some(), "SETUP the data channel is gone");
+
+    // Our own outage takes the bytes of an answer whose header is here.
+    relay.hold_streams(&from, &to);
+    drain_events(&mut j);
+    fac_download(&j, &o, &files[1..]).await;
+    assert_eq!(fac_told(&mut j, 1).await, 1, "SETUP its header is here");
+    let whole = super::ws_stream_transfer::file_stream_frames(files[1].1.len() as u64 + 16);
+    assert!(wait_until(10, async || relay.held_stream_count(&from, &to) == whole).await, "SETUP O sent all of it");
+    relay.release_streams(&from, &to, false);
+    relay.set_online(&to, false);
+    assert!(wait_until(10, async || !o.sees_peer(&to).await).await, "SETUP O never saw J go");
+    relay.set_online(&to, true);
+    assert_eq!(fac_landed(&mut j, &files[1..], 30).await, 1, "a photo our outage cut never came");
+    drop((o, j, nodes, relay, global_tmp));
+}
+
+// cards: a photo whose bytes are gone for good says so
+/// J holds half of a photo O pushed when its channel leaves the screen, or stays on it, and
+/// then the stream dies: it falls silent, or J's own session is lost. Returns whether J's
+/// card was told that nothing will bring the photo, and whether the photo came.
+async fn cards_cut_half_way(on_screen: bool, session_lost: bool, seed: u8) -> (bool, bool) {
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, mut j, server_id) = session_server_pair(&relay, seed, seed + 10).await;
+    let cid = format!("{}-general", &server_id[..8]);
+    super::on_screen::set_channels_on_screen([(server_id.clone(), cid.clone())]);
+    relay.hold_streams(&o.device_id, &j.device_id);
+    let src = global_tmp.path().join("photo.bin");
+    std::fs::write(&src, (0..3 * 1024 * 1024u32).map(|b| (b % 239) as u8).collect::<Vec<u8>>()).unwrap();
+    o.cmd_tx
+        .send(NodeCommand::SendFile(Box::new(super::types::SendFilePayload {
+            peer_id: None,
+            server_id: Some(server_id.clone()),
+            channel_id: Some(cid.clone()),
+            file_path: src.to_str().unwrap().to_string(),
+            message_id: "cards-cut".into(),
+            message_text: String::new(),
+            vthumb: None,
+            override_width: None,
+            override_height: None,
+            voice: false,
+            poster: None,
+            album: None,
+            read: None,
+        })))
+        .await
+        .unwrap();
+    let whole = super::ws_stream_transfer::file_stream_frames(3 * 1024 * 1024 + 16);
+    assert!(wait_until(20, async || relay.held_stream_count(&o.device_id, &j.device_id) == whole).await, "SETUP O sent all of it");
+    let mut card = None;
+    wait_event(&mut j, std::time::Duration::from_secs(20), |ev| {
+        if let NetworkEvent::FileHeaderReceived { file_id, .. } = ev {
+            card = Some(file_id.clone());
+        }
+        card.is_some()
+    })
+    .await;
+    let fid = card.expect("SETUP J has the card");
+    let stream = super::file_handler::file_stream_id(&fid, &o.device_id, &j.device_id);
+    relay.release_streams_part(&o.device_id, &j.device_id, 3);
+    assert!(wait_until(10, async || stream_bytes_received(&stream) > 0).await, "SETUP J holds part of it");
+    if !on_screen {
+        super::on_screen::set_channels_on_screen([]);
+    }
+    drain_events(&mut j);
+    if session_lost {
+        relay.set_online(&j.device_id, false);
+        assert!(wait_until(10, async || !o.sees_peer(&j.device_id).await).await, "SETUP O never saw J go");
+        relay.set_online(&j.device_id, true);
+    } else {
+        super::ws_stream_transfer::DEAD_FILE_STREAM_IDLE_MS.store(1_000, std::sync::atomic::Ordering::Relaxed);
+    }
+    let (mut told, mut came) = (false, false);
+    wait_event(&mut j, std::time::Duration::from_secs(if on_screen { 20 } else { 8 }), |ev| {
+        told |= matches!(ev, NetworkEvent::FileAvailability { file_id, state, .. } if *file_id == fid && state == "cut");
+        came |= matches!(ev, NetworkEvent::FileCompleted { file_id, .. } if *file_id == fid);
+        told || came
+    })
+    .await;
+    super::ws_stream_transfer::DEAD_FILE_STREAM_IDLE_MS.store(150_000, std::sync::atomic::Ordering::Relaxed);
+    drop((o, j, relay, global_tmp));
+    (told, came)
+}
+
+/// A photo cut half way that nothing will ask for again says so, else its card waits for
+/// ever; one that is asked for again never does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn cards_a_photo_cut_for_good_says_so() {
+    let _g = test_guard();
+    let _screen = super::on_screen::OnScreenReset;
+    for (session_lost, seed) in [(false, 202), (true, 204)] {
+        assert_eq!(cards_cut_half_way(false, session_lost, seed).await, (true, false), "off screen, session lost {session_lost}: told, came");
+        assert_eq!(cards_cut_half_way(true, session_lost, seed + 4).await, (false, true), "on screen, session lost {session_lost}: told, came");
+    }
 }

@@ -788,7 +788,7 @@ async fn a_dropped_answer_waits_for_a_relay_place() {
         let mut sends = WebrtcSends::from([(id.to_string(), sent)]);
         crate::node::file_handler::handle_webrtc_transfer_failed(
             id.into(), bob.into(), "closed".into(), us, &mut set(&[bob]), &mut sends,
-            &HashMap::new(), &mut HashMap::new(), &ws_tx, &rooms(&[bob]), &event_tx, &mut waiting,
+            &mut HashMap::new(), &mut Default::default(), &ws_tx, &rooms(&[bob]), &event_tx, &mut waiting,
         )
         .await;
         assert!(sends.is_empty() && !path.exists(), "{id} outlived its data channel");
@@ -807,7 +807,7 @@ async fn a_dropped_answer_waits_for_a_relay_place() {
     let mut waiting = WaitingFileAsks::default();
     crate::node::file_handler::handle_webrtc_transfer_failed(
         "on".into(), bob.into(), "closed".into(), us, &mut set(&[bob]), &mut WebrtcSends::from([("on".to_string(), sent)]),
-        &HashMap::new(), &mut HashMap::new(), &ws_tx, &rooms(&[bob]), &event_tx, &mut waiting,
+        &mut HashMap::new(), &mut Default::default(), &ws_tx, &rooms(&[bob]), &event_tx, &mut waiting,
     )
     .await;
     assert!(waiting.is_empty() && relay_stream_rank(us, "on").is_some(), "it waits though there is room");

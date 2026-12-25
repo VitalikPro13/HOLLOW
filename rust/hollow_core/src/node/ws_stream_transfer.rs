@@ -859,6 +859,11 @@ fn abandon(pending: &mut HashMap<String, WsTransferState>, id: &str) {
     }
 }
 
+/// The id of the file stream this chunk opens, if it opens one.
+pub(crate) fn opens_file(data: &[u8]) -> Option<String> {
+    (data.first() == Some(&TYPE_FILE)).then(|| data.get(1..65).and_then(parse_id)).flatten()
+}
+
 /// Process a received WS binary chunk from `from`. Called from the swarm when
 /// BinaryDirect arrives. Returns `Some(StreamRequest)` when the transfer is complete
 /// (all bytes received).

@@ -181,9 +181,13 @@ class WebRtcService {
     String Function(String peerId)? resolveIdentity,
     Future<RTCPeerConnection> Function(Map<String, dynamic> config)?
         newPeerConnection,
+    DateTime Function()? now,
   })  : iceServers = iceServers ?? _defaultIceServers(domain: relayDomain),
         resolveIdentity = resolveIdentity ?? ((p) => p),
-        _newPeerConnection = newPeerConnection ?? createPeerConnection;
+        _newPeerConnection = newPeerConnection ?? createPeerConnection,
+        _now = now ?? DateTime.now;
+
+  final DateTime Function() _now;
 
   /// Whether we give way when our dial and [peerId]'s offer cross. The lower
   /// MASTER identity yields: the two ends must reach opposite answers, and a
@@ -1218,10 +1222,12 @@ class WebRtcService {
       final payload = data.sublist(65);
       transfer.sink.add(payload);
       transfer.bytesReceived += payload.length;
-      transfer.lastFrameAt = DateTime.now();
+      transfer.lastFrameAt = _now();
 
-      if (transfer.bytesReceived - transfer.lastProgressReport >= 512 * 1024
-          || transfer.bytesReceived >= transfer.totalSize) {
+      if (rtcProgressDue(
+              unreported: transfer.bytesReceived - transfer.lastProgressReport,
+              quietFor: transfer.lastFrameAt.difference(transfer.reportedAt)) ||
+          transfer.bytesReceived >= transfer.totalSize) {
         _reportProgress(transfer);
       }
 
@@ -1259,7 +1265,7 @@ class WebRtcService {
         return;
       }
 
-      final now = DateTime.now();
+      final now = _now();
       final open = rtcStreamOpen(_transfers,
           id: id,
           sender: sender,
@@ -1328,6 +1334,7 @@ class WebRtcService {
   /// stream id names; the id alone names no card.
   void _reportProgress(_IncomingTransfer transfer) {
     transfer.lastProgressReport = transfer.bytesReceived;
+    transfer.reportedAt = transfer.lastFrameAt;
     if (transfer.kind != 'file' && transfer.kind != 'shard') return;
     network_api
         .webrtcTransferProgress(
@@ -1506,6 +1513,7 @@ class _IncomingTransfer implements RtcIncomingStream {
   @override
   DateTime lastFrameAt;
   int lastProgressReport = 0;
+  DateTime reportedAt;
 
   _IncomingTransfer({
     required this.transferId,
@@ -1517,5 +1525,5 @@ class _IncomingTransfer implements RtcIncomingStream {
     required this.shardIndex,
     required this.tempPath,
     required this.sink,
-  });
+  }) : reportedAt = lastFrameAt;
 }

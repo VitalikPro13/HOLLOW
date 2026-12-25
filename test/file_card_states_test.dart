@@ -319,6 +319,71 @@ void main() {
     });
   });
 
+  group('a download that stops coming', () {
+    late ProviderContainer c;
+    late FileTransferNotifier n;
+    FileTransferState row() => c.read(fileTransferProvider)[fileId]!;
+    setUp(() {
+      c = ProviderContainer();
+      addTearDown(c.dispose);
+      n = c.read(fileTransferProvider.notifier);
+      n.onFileHeaderReceived(
+          fileId: fileId, fileName: 'report.pdf', sizeBytes: 620000,
+          isImage: false);
+      n.onFileProgress(fileId, 2, 4);
+      expect(row().isDownloading, isTrue);
+    });
+
+    for (final state in [
+      FileAvailabilityState.waiting,
+      FileAvailabilityState.gone,
+      FileAvailabilityState.expired,
+      FileAvailabilityState.cut,
+    ]) {
+      test('"$state" ends it, and bytes that come after all start it again', () {
+        n.onFileAvailability(fileId, state, '');
+        expect(row().isDownloading, isFalse);
+        expect(row().progress, 0);
+        expect(row().totalChunks, 0, reason: 'a video reads it as under way');
+        expect(row().fileName, 'report.pdf');
+
+        n.onFileProgress(fileId, 1, 8);
+        expect(row().isDownloading, isTrue);
+        expect(row().progress, 1 / 8);
+        expect(row().availability, isNull);
+      });
+
+      test('"$state" changes nothing for a file that landed', () {
+        n.onFileCompleted(fileId, '/files/report.pdf');
+        final landed = row();
+        n.onFileAvailability(fileId, state, '');
+        expect(row(), same(landed));
+      });
+    }
+
+    test('a request on its way keeps the download as it stands', () {
+      n.onFileAvailability(fileId, FileAvailabilityState.requesting, holder);
+      expect(row().isDownloading, isTrue);
+      expect(row().progress, 0.5);
+    });
+
+    test('a failure ends it', () {
+      n.onFileFailed(fileId, 'bad bytes');
+      expect(row().isDownloading, isFalse);
+      expect(row().totalChunks, 0, reason: 'a video reads it as under way');
+    });
+
+    test('one that was cut offers Download, on the card and in the bar', () {
+      n.onFileAvailability(fileId, FileAvailabilityState.cut, '');
+      final card = statusFor(row(),
+          nameOf: (_) => fail('nobody is behind a cut download'));
+      expect(card.control, FileCardControl.download);
+      expect(card.caption, isNull);
+      expect(fileBarAction(attachment: attachment(), transfer: row()),
+          FileBarAction.download);
+    });
+  });
+
   group('the hover bar mirrors the card', () {
     FileBarAction actionFor(FileTransferState? t, {int? expiredAt}) =>
         fileBarAction(
