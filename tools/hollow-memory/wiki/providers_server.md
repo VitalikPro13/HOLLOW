@@ -881,9 +881,9 @@ The Dart event handler (in `event_provider.dart`) dispatches Rust `NetworkEvent`
 | `ServerCreated` | `serverListProvider.onServerCreated()`, `serverStripLayoutProvider.onServerCreated()` |
 | `ServerUpdated` | `serverListProvider.onServerUpdated()`, invalidate `serverMembersProvider(id)`, `myRoleProvider(id)`, `myPermissionsProvider(id)`, `serverIsNsfwProvider(id)`, `serverAvatarProvider.loadAvatar()`; ramp-reload `channelListProvider`/`channelLayoutProvider` (selected server) + ramp-invalidate `serverChannelsProvider(id)` (any server, for mobile Chats-tab list) via `_reloadChannelsWithRetry` |
 | `ServerDeleted` | `serverListProvider.onServerDeleted()`, `serverStripLayoutProvider.onServerDeleted()` |
-| `ChannelAdded` | `channelListProvider.onChannelAdded()` |
-| `ChannelRemoved` | `channelListProvider.onChannelRemoved()` |
-| `ChannelRenamed` | `channelListProvider.onChannelRenamed()` |
+| `ChannelAdded` | `channelListProvider.onChannelAdded()` (selected server), invalidate `serverChannelsProvider(id)` (any server) |
+| `ChannelRemoved` | `channelListProvider.onChannelRemoved()` (selected server), invalidate `serverChannelsProvider(id)` (any server) |
+| `ChannelRenamed` | `channelListProvider.onChannelRenamed()` (selected server), invalidate `serverChannelsProvider(id)` (any server) |
 | `SyncStatus` changes | `syncStatusProvider.setStatus()` |
 | `SyncProgress` | `syncProgressProvider.updateProgress()`, `syncingPeersProvider.addPeer()` |
 | `SyncCompleted` | `syncProgressProvider.clearServer()`, `syncingPeersProvider.clearServer()`, `unreadProvider.recomputeServerUnread()` |

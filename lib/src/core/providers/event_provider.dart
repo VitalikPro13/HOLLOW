@@ -838,6 +838,9 @@ class EventStreamNotifier extends Notifier<bool> {
         ref
             .read(channelListProvider.notifier)
             .onChannelAdded(serverId, channelId, name, channelType: channelType);
+        // channelListProvider above is the selected server's only; a phone page and
+        // other servers' lists read this one. Rust sends the event once it is saved.
+        ref.invalidate(serverChannelsProvider(serverId));
         ref.read(serverListProvider.notifier).onServerUpdated(serverId);
 
       case NetworkEvent_ChannelOlderPage():
@@ -862,6 +865,7 @@ class EventStreamNotifier extends Notifier<bool> {
         ref
             .read(channelListProvider.notifier)
             .onChannelRemoved(serverId, channelId);
+        ref.invalidate(serverChannelsProvider(serverId));
         ref.read(serverListProvider.notifier).onServerUpdated(serverId);
 
       case NetworkEvent_ChannelRenamed(
@@ -871,6 +875,7 @@ class EventStreamNotifier extends Notifier<bool> {
         ref
             .read(channelListProvider.notifier)
             .onChannelRenamed(serverId, channelId, newName);
+        ref.invalidate(serverChannelsProvider(serverId));
         ref.read(serverListProvider.notifier).onServerUpdated(serverId);
 
       case NetworkEvent_ServerDeleted(:final serverId):
