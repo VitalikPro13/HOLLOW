@@ -1,7 +1,7 @@
 # HOLLOW: Project Instructions for Claude Code
 
 ## What Is This
-Distributed, encrypted Discord alternative; no central servers, members host it. `HOLLOW_PLAN.md` = architecture, phases, TODO.
+Distributed, encrypted Discord alternative; no central servers, members host it.
 
 ## Tech Stack
 - **UI:** Flutter 3.50.3 (Dart 3.14), 5 platforms, no web
@@ -28,6 +28,8 @@ cd rust/hollow_core && cargo check # + clippy
 
 cargo test --lib test_harness -- --nocapture
 cargo nextest run --lib
+# FULL suites = GitHub runners, leads only: `scripts/ci_remote.sh public <clean worktree> <run>`
+# public = PUBLISHED for good; security fixes + embargoed work = Mac + PC. `project_github_test_repos`
 
 # FRB codegen after Rust API changes
 flutter_rust_bridge_codegen generate --rust-input "crate::api" --rust-root "rust/hollow_core" --dart-output "lib/src/rust"
@@ -166,10 +168,10 @@ This file keeps rules that break SILENTLY ANYWHERE, NOT the full set: area traps
 - Dart `flutter_lints`, Rust `cargo clippy`, snake_case files; UI = Flutter only (no Electron/Node/web).
 - **CRITICAL: comments say WHAT and WHY, never HOW** (kernel style): only what code cannot show (constraint, trap, rejected alternative, invariant), 1-2 sentences, narrowest scope; doc comment = one summary line + what the signature omits; never restate code or tell history. Well under 10% of a file. `feedback_code_comments_what_why`.
 - **CRITICAL: fire-and-forget FFI needs `.catchError((_) {})`:** a sync try/catch catches NOTHING (rejections hit the zone handler). State-REGISTERING calls need a retry helper; subscribes ALWAYS via `subscribeChannelTopics()`. `feedback_ffi_fire_and_forget_catcherror`.
-- **Widget tests:** `pumpHollowMobile()` mocks FFI. **VERIFY UI BY DRIVING THE APP on THROWAWAY fleet peers** (`scripts/fleet.ps1`, iOS sims, Android emulators; NEVER `ui_probe.ps1`'s default = Vitalik's REAL identity; fleets run on the OFFICIAL relay by DEFAULT (`-AllowProduction`, real-world conditions, Dec 14), a test relay ONLY for an undeployed relay change; no floods; wiki `fleet_probe`). `feedback_probe_throwaway_identities_only`, `feedback_mobile_parity_always`.
+- **Widget tests:** `pumpHollowMobile()` mocks FFI. **VERIFY UI BY DRIVING THE APP on THROWAWAY fleet peers** (`scripts/fleet.ps1`, iOS sims, Android emulators; NEVER `ui_probe.ps1`'s default = Vitalik's REAL identity; fleets run on the OFFICIAL relay by DEFAULT (`-AllowProduction`), a test relay ONLY for an undeployed relay change; no floods; wiki `fleet_probe`). `feedback_probe_throwaway_identities_only`, `feedback_mobile_parity_always`.
 
 ## Search tools = THE dev workflow (hollow-memory MCP + LSP)
-- Every task/brief: `memory_search` (known) -> `code_search` (where) -> LSP callers -> Grep (floor) -> READ -> harness/fleet prove. Tools only point. `feedback_semantic_search_first`.
+- Every task/brief: `memory_search` (known) -> `code_search` (where) -> LSP callers -> Grep (floor) -> READ -> harness/fleet prove. `feedback_semantic_search_first`.
 - `memory_search` = memory+wiki+reports+plan/whitepaper/CLAUDE.md; ALWAYS before designing or re-investigating.
 - `code_search` LOCATES, never proves: "every call site" sweeps = Grep PLUS LSP `findReferences`/`incomingCalls` (misses code unresolved mid-edit). `reference_code_search_tooling`.
 
@@ -178,7 +180,6 @@ This file keeps rules that break SILENTLY ANYWHERE, NOT the full set: area traps
 - Rust: networking/crypto/CRDTs/storage; Dart: UI/app logic/state.
 - All crypto operations must use constant-time implementations.
 - **HOLLOW_PLAN.md is authoritative** for phases, checklists, completion (never duplicated here or in memory); ask before architecture it doesn't cover.
-- **HARD budget: 50,000 chars.** Entries = 1–3 lines: rule + memory pointer. This file keeps what breaks SILENTLY ANYWHERE; an area-only trap goes to its rule book, never dropped. Buy room by COMPRESSING prose or moving an area rule, NEVER by deleting a rule.
-- **SSH hosts (relay VPS, Mac, VM, Hostinger):** `BUILD_GUIDE.md` (gitignored); key-only, free for checks/logs/deploys.
-- **Local dev:** checks/tests/codegen free.
+- **HARD budget: 50,000 chars.** Entries = 1–3 lines: rule + memory pointer; area-only traps go to their rule book. Buy room by COMPRESSING, NEVER by deleting a rule.
+- **SSH hosts (relay VPS, Mac, VM, Hostinger):** `BUILD_GUIDE.md` (gitignored); key-only, free for checks/logs/deploys; local checks/tests/codegen free.
 - **Agent team (`.claude/agents/`, local):** `builder`/`builder-secure` (Opus high; -secure = security/crypto/identity/MLS/CRDT/relay/protocols) in own worktrees (Mac `~/dev/wt`, PC `D:\dev\wt`); long runs to a FRESH Haiku `runner` (never edits); `Explore` = Haiku scout; `reviewer` = hostile Opus high. NEVER a bare general-purpose builder; ~350k context = HANDOFF, never a stop; `feedback_agent_team_tiers`.

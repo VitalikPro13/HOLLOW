@@ -39,13 +39,15 @@ capacity_of() {
     case "$1" in
         mac-build) echo 2 ;;
         mac-ios-sims|mac-android|mac-desktop-app) echo 1 ;;
+        # Targeted flutter tests and analyze, so a ten-second test never queues behind Rust.
+        mac-light) echo 1 ;;
         # The PC idles otherwise: two Rust jobs at `-j 7` each leave it two threads.
         pc-build) echo 2 ;;
         pc-fleet|linux-vm|hollowsrv|vps-relay-tests) echo 1 ;;
         *) echo 0 ;;
     esac
 }
-KNOWN="mac-build mac-ios-sims mac-android mac-desktop-app pc-fleet pc-build linux-vm hollowsrv vps-relay-tests"
+KNOWN="mac-build mac-light mac-ios-sims mac-android mac-desktop-app pc-fleet pc-build linux-vm hollowsrv vps-relay-tests"
 
 die() { echo "lease: $*" >&2; exit 2; }
 now() { date +%s; }
@@ -123,6 +125,28 @@ hold_check() { # resource; refuses a held machine unless --force or a --tree the
     echo "lease: $1 is ON HOLD: $(cat "$f")" >&2
     echo "lease: run 'bash scripts/lease.sh pick rust --tree <worktree>' for another machine (or --force if you must)" >&2
     exit 5
+}
+
+# mac-light is extra load beside the two build slots: it stands back while a fleet, a
+# simulator or an emulator runs (they measure and make calls) and under 40% free memory.
+light_must_wait() {
+    local r f m
+    [ -n "${HOLLOW_LIGHT_ANYWAY:-}" ] && return 1
+    for r in mac-ios-sims mac-android mac-desktop-app; do
+        for f in "$LEASE_DIR/$r"/held/*; do [ -f "$f" ] && alive "$f" && return 0; done
+    done
+    m=$(memory_pressure -Q 2>/dev/null | sed -n 's/.*free percentage: \([0-9]*\)%.*/\1/p')
+    [ -n "$m" ] && [ "$m" -lt 40 ]
+}
+wait_for_light() { # wait in seconds, -1 = for ever
+    local t0 said=0
+    t0=$(now)
+    while light_must_wait; do
+        [ "$said" = 0 ] && echo "lease: mac-light stands back (a fleet or simulator runs, or memory is short)" >&2
+        said=1
+        if [ "$1" -ge 0 ] && [ $(( $(now) - t0 )) -ge "$1" ]; then echo "lease: gave up on mac-light after $1s" >&2; exit 3; fi
+        sleep 5
+    done
 }
 
 check_resource() {
@@ -309,6 +333,7 @@ case "$cmd" in
         hold_check "$r"
         [ ${#REST[@]} -gt 0 ] || die "run needs -- <command>"
         [ -n "$WHAT" ] || WHAT="${REST[*]}"
+        [ "$r" = mac-light ] && wait_for_light "$WAIT"
         id=$(do_acquire "$r" "$WHO" "$WHAT" "$WAIT" "$$" "$(proc_start $$)" "" "$SLOTSREQ") || exit $?
         trap 'lock; rm -f "$LEASE_DIR/$r/held/$id"; unlock' EXIT
         # What the command was granted, so it can size its threads to its share.

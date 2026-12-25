@@ -62,7 +62,9 @@ section after the Windows fleet); these rules hold for every command that runs O
 
 Every job on a shared machine runs inside a lease, taken on the Mac:
 `bash scripts/lease.sh run <resource> --who <your session/track> -- <command>`. Resources:
-`mac-build` (2 slots: cargo builds, nextest, flutter test, Xcode on the mini), `mac-ios-sims`,
+`mac-build` (2 slots: cargo builds, nextest, flutter test, Xcode on the mini), `mac-light` (1 slot:
+targeted flutter tests and analyze ONLY; it stands back by itself while a fleet, simulator or emulator
+lease is held or memory is under 40%), `mac-ios-sims`,
 `mac-android`, `mac-desktop-app`, `pc-fleet`, `pc-build` (2 slots: every Rust job on the PC),
 `linux-vm`, `hollowsrv`, `vps-relay-tests`. It waits its turn first-come-first-served; waiting is normal, never
 a reason to skip the lease or go around it. A job that must outlive one shell (a background fleet):
@@ -141,8 +143,44 @@ a reason to skip the lease or go around it. A job that must outlive one shell (a
 - On the relay box only read-only checks unless your job says deploy: `sudo bash
   relay-uws/deploy/check-host.sh` must print only ok lines; never print or copy a secret.
 
+## Full suites run on GitHub (Vitalik, Dec 25 2026)
+
+`bash scripts/ci_remote.sh public <clean worktree of a commit> <run name>` pushes one commit
+without history to a test repo and runs the full Rust and Dart suites there, with analyze, clippy
+and the forwarder tests: 11 minutes for the two suites on 32 free runners, while the Mac and the PC
+stay free. Defaults: public 20 Rust + 12 Dart, private 8 + 4.
+- **A green run is NOT a green CI**: relay, supply chain, voice chain, native tests and commit headers
+  run only in HOLLOW's own CI.
+- **Only a session's LEAD pushes.** A builder asks its lead; a runner may watch a run and digest it
+  (`gh run view <id> -R VitalikPro13/hollow-testing[-private]`; failures: `gh api
+  repos/VitalikPro13/<repo>/actions/jobs/<job>/logs`, then grep `TRY 3 FAIL` for Rust, the cross mark
+  for Dart).
+- **public is PUBLISHED for good**; a force-push erases nothing. Never there: a fix for a flaw a
+  release still has (numbered or not), a tree BASED on one, storage or other embargoed work, `.team`,
+  names. The script refuses unpublished HOL-SEC numbers and wants `--may-be-seen` for any
+  commits public main lacks: read the list it prints first. A tree with loose files is refused.
+- **Work that may not be public is tested on OUR machines** (Vitalik, Dec 25 2026: a private run took
+  $1.33 of the $18 a month): Rust on the PC (about 41 min at `-j 7`), Dart on the Mac. The private
+  repo stays for the rare case he asks for, or when both machines are taken before a release.
+- Push from a throwaway `git worktree add --detach <dir> <commit>`, never from a tree somebody writes in.
+- A test that fails there and passes here: run it alone on both before calling it flaky.
+- Linux only. Windows behaviour (stack size, paths, keystore) still needs ONE suite on the PC per
+  release, media and phones need the real machines.
+
 ## Mutation passes
 
+- **Rust builds ONCE** (Vitalik, Dec 25 2026; two passes of 62 and 71 rules took minutes instead of
+  3.5 to 5 h): the rules become switches in a COPY of the crate, never in the worktree:
+  `(!crate::mutant(12) && the_rule)`, where `mutant(n)` reads `HOLLOW_MUT` once. Build the one test
+  binary, run it with no switch first (it must be green), then once per rule, two at a time.
+  - A rule that is a type, a constant or a build flag cannot be a switch: it gets its own build.
+  - A switch whose text no longer matches the source stops the pass. A timeout is NAMED in the
+    report, not counted as caught, and run again alone.
+  - A survivor also runs against the wider test set. A test that fails only there is run alone with
+    and without the switch before it counts.
+  - Give the slot back between groups of 6 to 8 rules. Examples: `~/dev/wt/c-109/.team/mut_*.sh`
+    with `mut_apply.py`, `~/dev/wt/c-187/.team/scripts/sw_*.sh` with `switch.py`.
+  The rules below are for passes that must edit the source each time (Dart, scripts, constants).
 - ONE background script applies one mutation at a time, runs the named tests, expects FAIL, and
   restores the file in a `finally`/`trap`, then verifies the file's hash. Never hard-kill a running
   mutation script (it leaves the mutant in the source); if you must stop, let it restore first.
