@@ -141,6 +141,10 @@ with it before the peer's sender id is named (`remote_audio_guard.dart` in the a
 size and rate Dart asked for was ignored, in every release up to 0.15.3
 (`camera_filter_test.m`, `theChosenSizeReachesTheCamera`).
 
+`trackDispose` of a camera answers once the capture has stopped, after 2 s at the latest. Upstream
+answered at once, and a camera opened again right then froze an iPhone's app for 5 to 10 s
+(`aCameraIsClosedOnlyOnceItStopped`).
+
 ## Upstream changes taken with a change
 
 - **#2145** (Windows: AddTransceiver/AddTrack on a worker thread, so a first

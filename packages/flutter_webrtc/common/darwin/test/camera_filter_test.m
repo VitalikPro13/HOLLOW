@@ -154,6 +154,8 @@ static _Atomic int gStarts, gStops;
 static _Atomic BOOL gStartFails;
 // Closed = a capture start does not finish until the check says so.
 static dispatch_semaphore_t gStartGate;
+// The same for a stop.
+static dispatch_semaphore_t gStopGate;
 static NSString* gStartedOn;
 // The size and rate the format picker was asked for.
 static NSString* gAskedFormat;
@@ -209,6 +211,8 @@ static void replaceTheCamera(void) {
   replace(capturer, @selector(stopCaptureWithCompletionHandler:), ^(id self, void (^done)(void)) {
     gStops++;
     dispatch_async(gSession, ^{
+      dispatch_semaphore_t gate = gStopGate;
+      if (gate) dispatch_semaphore_wait(gate, DISPATCH_TIME_FOREVER);
       if (done) done();
     });
   });
@@ -840,6 +844,31 @@ static void nothingIsReallyNothing(void) {
         @"a track that is no camera is an error");
 }
 
+/** An iPhone's app froze for seconds when a camera was opened while the last one still stopped. */
+static void aCameraIsClosedOnlyOnceItStopped(void) {
+  for (NSNumber* stops in @[ @YES, @NO ]) {
+    Camera* camera = [Camera open:@NO];
+    dispatch_semaphore_t gate = dispatch_semaphore_create(0);
+    gStopGate = gate;
+    dispatch_group_t closing = dispatch_group_create();
+    __block BOOL answered = NO;
+    dispatch_group_async(closing, dispatch_get_global_queue(0, 0), ^{
+      answered = ask(@"trackDispose", @{@"trackId" : camera.track}, 10) != kNoReply;
+    });
+    usleep(400000);
+    check(!answered, @"closing: no answer while the camera still stops");
+    if (stops.boolValue) dispatch_semaphore_signal(gate);
+    const dispatch_time_t limit =
+        dispatch_time(DISPATCH_TIME_NOW, (stops.boolValue ? 0.5 : 2.5) * NSEC_PER_SEC);
+    check(dispatch_group_wait(closing, limit) == 0 && answered,
+          stops.boolValue ? @"closing: answered as it has stopped"
+                          : @"closing: one that never stops holds nobody for long");
+    gStopGate = nil;
+    if (!stops.boolValue) dispatch_semaphore_signal(gate);
+    ask(@"streamDispose", @{@"streamId" : camera.stream}, 10);
+  }
+}
+
 static void aClosedCameraSendsNothing(void) {
   Camera* camera = [Camera open:@YES];
   [camera shot];
@@ -969,6 +998,7 @@ int main(int argc, char** argv) {
         aChangedPictureGetsAFreshMask();
         everyPictureTheCameraCanGive();
         nothingIsReallyNothing();
+        aCameraIsClosedOnlyOnceItStopped();
         aClosedCameraSendsNothing();
         check(gCreates == gFrees, @"every filter was freed once");
         check(gMisused == 0, @"no handle was misused");

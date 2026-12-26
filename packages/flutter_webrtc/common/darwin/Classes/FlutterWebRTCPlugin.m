@@ -1508,6 +1508,9 @@ static __weak id<RTCAudioDeviceModuleDelegate> gAudioDeviceModuleObserver = nil;
     NSDictionary* argsMap = call.arguments;
     NSString* trackId = argsMap[@"trackId"];
     BOOL audioTrack = NO;
+    // Hollow fork: a camera is closed once it has stopped. Opening the next one while the
+    // last still stops freezes an iPhone's app for seconds.
+    dispatch_group_t cameraStops = self.cameras[trackId] ? dispatch_group_create() : nil;
     for (NSString* streamId in self.localStreams) {
       RTCMediaStream* stream = [self.localStreams objectForKey:streamId];
       for (RTCAudioTrack* track in stream.audioTracks) {
@@ -1528,8 +1531,10 @@ static __weak id<RTCAudioDeviceModuleDelegate> gAudioDeviceModuleObserver = nil;
           [stream removeVideoTrack:track];
           CapturerStopHandler stopHandler = self.videoCapturerStopHandlers[track.trackId];
           if (stopHandler) {
+            if (cameraStops) dispatch_group_enter(cameraStops);
             stopHandler(^{
               NSLog(@"video capturer stopped, trackID = %@", track.trackId);
+              if (cameraStops) dispatch_group_leave(cameraStops);
             });
             [self.videoCapturerStopHandlers removeObjectForKey:track.trackId];
           }
@@ -1557,7 +1562,20 @@ static __weak id<RTCAudioDeviceModuleDelegate> gAudioDeviceModuleObserver = nil;
     if(renderer != nil) {
       renderer.videoTrack = nil;
     }
-    result(nil);
+    if (cameraStops) {
+      __block BOOL answered = NO;
+      void (^answer)(void) = ^{
+        if (answered) return;
+        answered = YES;
+        result(nil);
+      };
+      dispatch_group_notify(cameraStops, dispatch_get_main_queue(), answer);
+      // One that hangs must not hold its owner's lock.
+      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(),
+                     answer);
+    } else {
+      result(nil);
+    }
   } else if ([@"restartIce" isEqualToString:call.method]) {
     NSDictionary* argsMap = call.arguments;
     NSString* peerConnectionId = argsMap[@"peerConnectionId"];
