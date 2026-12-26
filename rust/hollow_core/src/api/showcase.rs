@@ -222,15 +222,33 @@ pub fn get_showcase_assets(peer_id: String) -> Result<Vec<ShowcaseAsset>, String
         let ms = guard.as_ref().ok_or("Message store is not open")?;
         ms.load_showcase_assets(&peer_id)?
     };
-    // A refused image is left out, so its block shows the no-art placeholder (AR-28).
     Ok(match bundle {
-        Some(bytes) => decode_asset_bundle(&bytes)
-            .into_iter()
-            .filter(|(_, bytes)| crate::node::image_gate::judge_for_ffi(bytes) == crate::node::image_gate::Verdict::Pass)
-            .map(|(hash, bytes)| ShowcaseAsset { hash, bytes })
-            .collect(),
+        Some(bytes) => shown_assets(&bytes, |b| {
+            crate::node::image_gate::judge_for_ffi(b) == crate::node::image_gate::Verdict::Pass
+        }),
         None => vec![],
     })
+}
+
+/// The assets of a bundle a screen may have. A refused image is left out, so its block
+/// shows the no-art placeholder (AR-28).
+fn shown_assets(bundle: &[u8], image_passes: impl Fn(&[u8]) -> bool) -> Vec<ShowcaseAsset> {
+    decode_asset_bundle(bundle)
+        .into_iter()
+        .filter(|(_, bytes)| is_game_details(bytes) || image_passes(bytes))
+        .map(|(hash, bytes)| ShowcaseAsset { hash, bytes })
+        .collect()
+}
+
+/// The largest game details a screen gets; real ones take about 3 KB.
+const MAX_DETAILS: usize = 64 * 1024;
+
+/// A game's details, the one asset that is no image. Text that starts with a brace is no
+/// format an image decoder takes, so a board that names it as a picture reaches none.
+fn is_game_details(bytes: &[u8]) -> bool {
+    bytes.first() == Some(&b'{')
+        && bytes.len() <= MAX_DETAILS
+        && serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(bytes).is_ok()
 }
 
 // ── Bundle codec (JSON map hash → base64) ─────────────────────────────
@@ -293,5 +311,37 @@ mod tests {
         assert!(decode_asset_bundle(&tampered).is_empty());
         // Garbage decodes to empty, never errors.
         assert!(decode_asset_bundle(b"not json").is_empty());
+    }
+
+    #[test]
+    fn game_details_reach_the_screen_and_only_passed_images_do() {
+        let details = make_asset(br#"{"description":"Geralt","achievements":78}"#.to_vec());
+        let good = make_asset(vec![1, 2, 3]);
+        let shown = |assets: &[&ShowcaseAsset]| {
+            let bundle = encode_asset_bundle(
+                &assets.iter().map(|a| (a.hash.clone(), a.bytes.clone())).collect::<Vec<_>>(),
+            );
+            let mut hashes: Vec<_> =
+                shown_assets(&bundle, |b| b == [1, 2, 3]).into_iter().map(|a| a.hash).collect();
+            hashes.sort();
+            hashes
+        };
+        let mut both = vec![details.hash.clone(), good.hash.clone()];
+        both.sort();
+        assert_eq!(shown(&[&details, &good]), both);
+
+        let mut long = br#"{"description":""#.to_vec();
+        long.resize(MAX_DETAILS, b'a');
+        long.extend_from_slice(br#""}"#);
+        for refused in [
+            vec![9, 9, 9],
+            br#"["a list"]"#.to_vec(),
+            br#"{"cut": "#.to_vec(),
+            b"{}\x89PNG".to_vec(),
+            b" {}".to_vec(),
+            long,
+        ] {
+            assert!(shown(&[&make_asset(refused.clone())]).is_empty(), "{:?}", &refused[..refused.len().min(12)]);
+        }
     }
 }
