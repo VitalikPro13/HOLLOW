@@ -292,6 +292,13 @@ void main() {
     }
   }
 
+  /// [settle] counts turns of the event loop; real file work may take more of them.
+  Future<void> gone(String path) async {
+    for (var i = 0; i < 500 && File(path).existsSync(); i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+  }
+
   String file(String name, [String text = 'x']) =>
       (File(p.join(dir.path, name))..writeAsStringSync(text)).path;
 
@@ -889,6 +896,7 @@ void main() {
       final pick = file('pick.pdf');
       await send(pick);
       await settle();
+      await gone(pick);
       final at = c.read(unsentFilesProvider)['m1']!.path;
       expect(p.isWithin(kept, at), isTrue);
       expect(File(at).existsSync(), isTrue);
