@@ -51908,14 +51908,12 @@ async fn a_friend_backfill_event_reports_a_committed_row() {
     drop(b);
 }
 
-/// Both channel batch arms report a card only once its row is committed, the channel
-/// twin of the DM tests above: the card's message opens the page and the rest of the
-/// page keeps the batch transaction open behind it. The joiner's backfill rides Olm;
-/// the same page then comes again over MLS, which only an older or modified client sends.
+/// A channel page reports a card only once its row is committed, the channel twin of the
+/// DM tests above: the card's message opens the page and the rest of the page keeps the
+/// batch transaction open behind it. (A page sent over MLS lands nothing.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
 async fn a_channel_backfill_event_reports_a_committed_row() {
-    use super::types::HavenMessage;
     let _g = test_guard();
     let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
     unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
@@ -51993,31 +51991,6 @@ async fn a_channel_backfill_event_reports_a_committed_row() {
     assert!(
         row.as_ref().is_some_and(|r| r.link_preview.is_some()),
         "the Olm channel backfill reported the card before its row was committed"
-    );
-
-    // The joiner loses the rows, and the owner's leaf serves the page again over MLS.
-    assert!(reader.prune_channel_messages_in_range(&server_id, 0, i64::MAX).unwrap() > TRAILING as u32, "the joiner drops its rows");
-    drain_events(&mut j);
-    let batch = super::sync_handler::build_channel_sync_batch(&o.store(), &server_id, &general, 0, &HashMap::new(), None, false, None, Default::default())
-        .expect("a batch")
-        .0;
-    let mut hostile = hostile_mls_copy(&o, o_tag, &server_id).await;
-    let ct = hostile.encrypt(&server_id, serde_json::to_string(&batch).unwrap().as_bytes()).expect("encrypts");
-    relay.inject_direct(
-        &server_id, &o.device_id, &j.device_id,
-        frame(&HavenMessage::MlsChannelMessage { server_id: server_id.clone(), body: b64(&ct), channel_id: None }),
-    );
-    assert!(
-        wait_event(&mut j, std::time::Duration::from_secs(30), |ev| {
-            matches!(ev, NetworkEvent::ChannelLinkPreviewUpdated { message_id, .. } if message_id == MID)
-        })
-        .await,
-        "the joiner takes the card again over MLS"
-    );
-    let row = reader.get_channel_message_sig_row(MID);
-    assert!(
-        row.as_ref().is_some_and(|r| r.link_preview.is_some()),
-        "the MLS channel backfill reported the card before its row was committed"
     );
     drop(o);
 }
