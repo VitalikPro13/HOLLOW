@@ -109,7 +109,7 @@ Build the APK on macOS or Linux. OpenSSL's build scripts need a Unix perl, make 
 
 The Android build applies the Google Services plugin, so it fails until `android/app/google-services.json` exists. That file is gitignored. Create a Firebase project, add an Android app with the package name `com.anonlisten.hollow`, and save its `google-services.json` there. With your own project the app builds and runs. Only push notifications from the official relay won't reach it, since they go through Hollow's Firebase project.
 
-To build without Google altogether, copy the checkout, run `scripts/fdroid/prepare.sh` in the copy, and build with `flutter pub get --enforce-lockfile` and `flutter build apk --dart-define=HOLLOW_FDROID=true`. The script edits the tree, so don't run it where you work. That build needs no `google-services.json`, and a UnifiedPush app such as ntfy brings its notifications.
+To build without Google altogether, copy the checkout, run `scripts/fdroid/prepare.sh` in the copy, and build with `flutter pub get --enforce-lockfile` and `flutter build apk --dart-define=HOLLOW_FDROID=true`. The script edits the tree, so don't run it where you work. That build needs no `google-services.json`, and a UnifiedPush app such as ntfy brings its notifications. The APK it makes is unsigned, and Android won't install one until you sign it with your own key.
 
 ### Build
 

@@ -2005,9 +2005,40 @@ class PushNotificationService {
       debugPrint('[HOLLOW-PUSH] UnifiedPush init failed: $e');
     }
 
+    await startGoogleOrAsk(
+      google: fcmLink.available,
+      startGoogle: _startFirebase,
+      ask: requestMobileNotificationPermission,
+    );
+    await _deliverColdStartTaps();
+    if (Platform.isIOS) {
+      listenForIosTapNudges();
+      await deliverHeldIosTaps();
+      WidgetsBinding.instance.addObserver(_HeldTapsOnResume());
+    }
+
+    debugPrint('[HOLLOW-PUSH] Push notification service initialized');
+  }
+
+  /// Google's library asks for the banner permission itself. A build without it
+  /// has to ask too: a UnifiedPush wake posts banners all the same.
+  @visibleForTesting
+  static Future<void> startGoogleOrAsk({
+    required bool google,
+    required Future<void> Function() startGoogle,
+    required Future<void> Function() ask,
+  }) async {
+    if (google) {
+      await startGoogle();
+    } else {
+      await ask();
+    }
+  }
+
+  /// Taps, wakes and the token. On a phone without Play services Firebase
+  /// throws, and only the banner permission is left to ask for.
+  Future<void> _startFirebase() async {
     try {
-      // The catch asks for the banner permission itself.
-      if (!fcmLink.available) throw StateError('not in this build');
       // A banner tapped while the app was away opens its chat. Listened first:
       // the next line delivers what iOS queued while the app waited behind the
       // screen (main.dart), a tap included, and a stream drops unheard events.
@@ -2027,14 +2058,6 @@ class PushNotificationService {
       debugPrint('[HOLLOW-PUSH] Firebase messaging unavailable: $e');
       await requestMobileNotificationPermission();
     }
-    await _deliverColdStartTaps();
-    if (Platform.isIOS) {
-      listenForIosTapNudges();
-      await deliverHeldIosTaps();
-      WidgetsBinding.instance.addObserver(_HeldTapsOnResume());
-    }
-
-    debugPrint('[HOLLOW-PUSH] Push notification service initialized');
   }
 
   /// Requests notification permission and, when granted, acquires the FCM

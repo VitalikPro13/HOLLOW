@@ -8,7 +8,7 @@ import 'package:hollow/src/core/rust_licenses.dart';
 
 Set<String> _packages(String asset) => {
       for (final LicenseEntry e
-          in parseLicenseFile(File(asset).readAsStringSync()))
+          in parseLicenseFile(File(asset).readAsStringSync(), fdroid: false))
         ...e.packages,
     };
 
@@ -55,12 +55,28 @@ void main() {
 
   test('every hand-kept entry names its package and carries a text', () {
     final entries =
-        parseLicenseFile(File('assets/extra_licenses.txt').readAsStringSync());
+        parseLicenseFile(File('assets/extra_licenses.txt').readAsStringSync(), fdroid: false);
     expect(entries.length, greaterThanOrEqualTo(66));
     for (final LicenseEntry e in entries) {
       expect(e.packages, isNotEmpty);
       expect(e.paragraphs.map((p) => p.text).join().trim(), isNotEmpty);
     }
+  });
+
+  test('the F-Droid page never names Firebase and keeps what still ships', () {
+    List<String> names({required bool fdroid}) => [
+          for (final asset in ['assets/rust_licenses.txt', 'assets/extra_licenses.txt'])
+            for (final e in parseLicenseFile(File(asset).readAsStringSync(),
+                fdroid: fdroid))
+              ...[
+                ...e.packages,
+                if (e.paragraphs.any((p) => p.text.contains('Firebase'))) 'Firebase in a text',
+              ],
+        ];
+    final page = names(fdroid: true);
+    expect(page.where((n) => n.contains('Firebase')), isEmpty);
+    expect(page, containsAll(['Kotlin (Android)', 'Guava JDK7 (Android)', 'OpenSSL']));
+    expect(names(fdroid: false).length - page.length, 3);
   });
 
   test('both files are listed as assets', () {

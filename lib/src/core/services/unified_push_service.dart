@@ -30,6 +30,10 @@ const kFirebaseFallbackSetting = 'push_firebase_fallback';
 /// that was uninstalled or turned off; empty only once they pick Google.
 const kChosenDistributorSetting = 'push_unifiedpush_distributor';
 
+/// `1` once the picked distributor has answered with an endpoint, so Home's
+/// setup list knows it before push starts; kept only in a build without Google.
+const kDistributorWorkedSetting = 'push_unifiedpush_worked';
+
 /// Friendly names for the distributors people actually install. Anything else
 /// shows its package name.
 const _knownDistributors = {
@@ -172,6 +176,10 @@ class UnifiedPushController with WidgetsBindingObserver {
   /// The chosen service has been broken past [kPushAttentionGrace].
   final ValueNotifier<bool> needsAttention = ValueNotifier(false);
 
+  /// The picked service has worked, now or on an earlier start: Home's setup
+  /// step is done. An outage later on is a Home item of its own.
+  final ValueNotifier<bool> worked = ValueNotifier(false);
+
   bool _initialized = false;
 
   /// The distributor the person picked; null means Google, or nothing in a
@@ -236,6 +244,27 @@ class UnifiedPushController with WidgetsBindingObserver {
     if (status.value.phase == UnifiedPushPhase.failed) await _coverOrWithdraw();
   }
 
+  /// Whether waking this phone is up to a service the person installs.
+  static bool get needsPick => supported && !googlePush;
+
+  /// Reads [worked] from the last run. Called once the store is open.
+  Future<void> loadWorked() async {
+    if (!needsPick) return;
+    try {
+      final saved =
+          await storage_api.loadSetting(key: kDistributorWorkedSetting);
+      if (saved == '1') worked.value = true;
+    } catch (_) {}
+  }
+
+  void _setWorked(bool value) {
+    if (!needsPick || worked.value == value) return;
+    worked.value = value;
+    storage_api
+        .saveSetting(key: kDistributorWorkedSetting, value: value ? '1' : '')
+        .catchError((_) {});
+  }
+
   Future<String?> _loadChosen() async {
     try {
       final saved =
@@ -273,10 +302,10 @@ class UnifiedPushController with WidgetsBindingObserver {
       await _saveChosen(saved);
     }
     _chosen = chosen;
-    if (chosen == null) {
-      if (!googlePush) _dropRelayToken();
-      return;
-    }
+    // Awaited, so the endpoint the pick answers with lands behind it, and a
+    // pick that never answers leaves no Google token at the relay.
+    if (!googlePush) await _dropRelayToken();
+    if (chosen == null) return;
     status.value =
         UnifiedPushStatus(UnifiedPushPhase.registering, distributor: chosen);
     await _connectOrBreak(chosen);
@@ -296,6 +325,7 @@ class UnifiedPushController with WidgetsBindingObserver {
     if (current != null && current != distributor) {
       await connector.unregister();
     }
+    if (_chosen != distributor) _setWorked(false);
     _chosen = distributor;
     await _saveChosen(distributor);
     _calm();
@@ -311,6 +341,7 @@ class UnifiedPushController with WidgetsBindingObserver {
     if (!supported) return;
     onFallBackToFirebase = null;
     _chosen = null;
+    worked.value = false;
     _calm();
     status.value = UnifiedPushStatus.off;
     if (await connector.getDistributor() == null) return;
@@ -322,6 +353,7 @@ class UnifiedPushController with WidgetsBindingObserver {
   Future<void> useFirebase() async {
     if (!supported) return;
     await init();
+    _setWorked(false);
     _chosen = null;
     await _saveChosen(null);
     _calm();
@@ -335,14 +367,14 @@ class UnifiedPushController with WidgetsBindingObserver {
     if (googlePush) {
       onFallBackToFirebase?.call();
     } else {
-      _dropRelayToken();
+      unawaited(_dropRelayToken());
     }
   }
 
   /// With no Google token to replace it, the relay's push token has to be taken
   /// back: an endpoint nobody uses any more, or the Google token an ordinary
   /// build of Hollow left behind when this one was installed over it.
-  void _dropRelayToken() =>
+  Future<void> _dropRelayToken() =>
       network_api.unregisterPushToken().catchError((_) {});
 
   /// Tries the chosen service again if it is broken. Safe to call often.
@@ -450,6 +482,7 @@ class UnifiedPushController with WidgetsBindingObserver {
       debugPrint('[HOLLOW-PUSH] UnifiedPush $chosen works again');
     }
     _calm();
+    _setWorked(true);
     status.value =
         UnifiedPushStatus(UnifiedPushPhase.active, distributor: chosen);
   }
@@ -525,7 +558,7 @@ class UnifiedPushController with WidgetsBindingObserver {
       _relayHoldsEndpoint = false;
       onFallBackToFirebase?.call();
     } else if (!_relayHoldsEndpoint) {
-      _dropRelayToken();
+      unawaited(_dropRelayToken());
     }
   }
 
@@ -561,6 +594,17 @@ class UnifiedPushController with WidgetsBindingObserver {
     handlePushWake(data).catchError((_) {});
   }
 }
+
+/// Home's "Pick a wake-up service" step: whether it is done, or null where
+/// Google wakes the phone and there is nothing to pick.
+final wakeServiceStepProvider = Provider<bool?>((ref) {
+  if (!UnifiedPushController.needsPick) return null;
+  final worked = UnifiedPushController.instance.worked;
+  void changed() => ref.invalidateSelf();
+  worked.addListener(changed);
+  ref.onDispose(() => worked.removeListener(changed));
+  return worked.value;
+});
 
 /// The phone's Home item for a broken chosen service, past the grace.
 typedef PushAttention = ({

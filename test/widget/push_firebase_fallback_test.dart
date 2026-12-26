@@ -8,11 +8,14 @@
 /// shows one item once an outage outlasts the grace, gone again on heal.
 library;
 
+import 'dart:io' show File;
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hollow/src/core/providers/home_setup_provider.dart';
+import 'package:hollow/src/core/services/push_notification_service.dart';
 import 'package:hollow/src/core/services/relay_triggers.dart';
 import 'package:hollow/src/core/services/unified_push_service.dart';
 import 'package:hollow/src/rust/frb_generated.dart';
@@ -32,6 +35,9 @@ class _Api implements RustLibApi {
   final tokens = <String>[];
   int unregisters = 0;
 
+  /// What the relay was told, in order.
+  final relay = <String>[];
+
   /// A settings store that cannot be read.
   bool unreadable = false;
 
@@ -39,6 +45,7 @@ class _Api implements RustLibApi {
     settings.clear();
     tokens.clear();
     unregisters = 0;
+    relay.clear();
     unreadable = false;
   }
 
@@ -58,11 +65,14 @@ class _Api implements RustLibApi {
   Future<void> crateApiNetworkRegisterPushToken(
       {required String token, required String platform}) async {
     tokens.add(platform);
+    relay.add(platform);
   }
 
   @override
   Future<void> crateApiNetworkUnregisterPushToken() async {
     unregisters++;
+    await Future<void>.delayed(Duration.zero);
+    relay.add('drop');
   }
 
   @override
@@ -97,7 +107,13 @@ class _Connector extends UnifiedPushConnector {
       this.distributor = distributor;
 
   @override
-  Future<void> register() async => registers++;
+  Future<void> register() async {
+    registers++;
+    onRegister?.call();
+  }
+
+  /// A distributor that answers from inside the call, as ntfy does.
+  void Function()? onRegister;
 
   @override
   Future<void> unregister() async => distributor = null;
@@ -593,7 +609,8 @@ void main() {
         expect(c.status.value.distributor, _ntfy);
         expect(fallbacks, isEmpty);
         expect(c.isActive, isTrue, reason: 'no Google token may follow');
-        expect(api.unregisters, 1);
+        await pumpEventQueue();
+        expect(api.relay.toSet(), {'drop'});
       });
     }
 
@@ -611,10 +628,11 @@ void main() {
       c.endpointForTest();
 
       await c.useFirebase();
+      await pumpEventQueue();
 
       expect(c.status.value.phase, UnifiedPushPhase.off);
       expect(conn.distributor, isNull);
-      expect(api.unregisters, 1);
+      expect(api.relay, ['drop', 'unifiedpush', 'drop']);
       expect(fallbacks, isEmpty);
     });
 
@@ -622,6 +640,93 @@ void main() {
         () async {
       await UnifiedPushController.forTest(connector: _Connector()).init();
       expect(api.unregisters, 1);
+    });
+
+    test('a service that worked is remembered over a restart', () async {
+      final (c, _) = await started([]);
+      expect(c.worked.value, isFalse);
+      c.endpointForTest();
+      expect(c.worked.value, isTrue);
+
+      final next = UnifiedPushController.forTest(
+          connector: _Connector(distributor: _ntfy));
+      await next.loadWorked();
+      expect(next.worked.value, isTrue, reason: 'before push starts');
+      await next.init();
+      await next.registrationFailedForTest(FailedReason.network);
+      expect(next.worked.value, isTrue, reason: 'an outage is its own item');
+    });
+
+    for (final (what, act) in [
+      ('Off', (UnifiedPushController c) => c.useFirebase()),
+      ('another service', (UnifiedPushController c) => c.use('org.other')),
+      ('a wipe', (UnifiedPushController c) => c.forget()),
+    ]) {
+      test('$what starts the setup step over', () async {
+        final (c, _) = await started([]);
+        c.endpointForTest();
+        await act(c);
+        expect(c.worked.value, isFalse);
+      });
+    }
+
+    test('an ordinary build keeps no such mark', () async {
+      UnifiedPushController.googlePushForTest = true;
+      final (c, _) = await started([]);
+      c.endpointForTest();
+      await c.loadWorked();
+      expect(c.worked.value, isFalse);
+      expect(api.settings.containsKey(kDistributorWorkedSetting), isFalse);
+    });
+
+    // Installed over an ordinary build whose Google token the relay holds.
+    test('a pick that stays silent leaves no Google token at the relay',
+        () async {
+      final (c, conn) = await started([]);
+      expect(conn.registers, 1);
+      expect(c.status.value.phase, UnifiedPushPhase.registering);
+      expect(api.relay, ['drop']);
+    });
+
+    test('the endpoint lands behind the drop, however fast the answer',
+        () async {
+      api.settings[kChosenDistributorSetting] = _ntfy;
+      final conn = _Connector(distributor: _ntfy);
+      final c = UnifiedPushController.forTest(connector: conn);
+      conn.onRegister = c.endpointForTest;
+      await c.init();
+      await pumpEventQueue();
+      expect(api.relay, ['drop', 'unifiedpush']);
+      expect(c.status.value.phase, UnifiedPushPhase.active);
+    });
+
+    test('an ordinary build with a pick keeps what the relay holds', () async {
+      UnifiedPushController.googlePushForTest = true;
+      await started([]);
+      expect(api.relay, isEmpty);
+    });
+
+    test('Hollow asks for the notification permission itself', () async {
+      final did = <String>[];
+      Future<void> start({required bool google}) =>
+          PushNotificationService.startGoogleOrAsk(
+            google: google,
+            startGoogle: () async => did.add('google'),
+            ask: () async => did.add('ask'),
+          );
+      await start(google: false);
+      expect(did, ['ask']);
+      await start(google: true);
+      expect(did, ['ask', 'google'], reason: 'Firebase asks there');
+      final source = File('lib/src/core/services/push_notification_service.dart')
+          .readAsStringSync()
+          .replaceAll('\r\n', '\n');
+      expect(
+          source,
+          contains('await startGoogleOrAsk(\n'
+              '      google: fcmLink.available,\n'
+              '      startGoogle: _startFirebase,\n'
+              '      ask: requestMobileNotificationPermission,'));
     });
 
     test('an ordinary build with nothing picked keeps its Google token',

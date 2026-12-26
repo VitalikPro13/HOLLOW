@@ -29,6 +29,27 @@ Iterable<File> _dartFiles(String dir) => Directory(dir)
     .whereType<File>()
     .where((f) => f.path.endsWith('.dart'));
 
+/// The Gradle lines of [text] that bring something closed of Google's, by the
+/// script's own pattern. Only a line that starts as a comment is passed over.
+Iterable<String> googleLines(String text) {
+  final google = RegExp(_scriptList('GOOGLE').single, caseSensitive: false);
+  return text.split('\n').where(
+      (l) => !l.trimLeft().startsWith('//') && google.hasMatch(l));
+}
+
+/// The Gradle files of our own Android code outside `android/`.
+Iterable<String> _packageGradle() => [
+      for (final d in Directory('packages').listSync()) '${d.path}/android',
+      'rust_builder/android',
+    ]
+        .where((d) => Directory(d).existsSync())
+        .expand((d) => Directory(d).listSync(recursive: true))
+        .whereType<File>()
+        .map((f) => f.path.replaceAll(r'\', '/'))
+        .where((p) =>
+            RegExp(r'\.(gradle|kts|properties|toml)$').hasMatch(p) &&
+            !p.contains('/build/'));
+
 void main() {
   // Run in the F-Droid tree too, where only the result is left to judge.
   final prepared = _read('android/gradle.properties').split('\n').contains(_mark);
@@ -101,15 +122,36 @@ void main() {
         final gradle = File('$root/android/$name');
         if (!gradle.existsSync()) continue;
         seen++;
-        final hit = gradle.readAsLinesSync().where((l) =>
-            !l.trimLeft().startsWith('//') &&
-            RegExp(r'com\.google\.(gms|firebase|android\.(gms|play))')
-                .hasMatch(l));
-        expect(hit, isEmpty, reason: '${p['name']}: F-Droid refuses it');
+        expect(googleLines(gradle.readAsStringSync()), isEmpty,
+            reason: '${p['name']}: F-Droid refuses it');
       }
     }
     expect(seen, greaterThan(10), reason: 'the scan found the plugins');
+
+    final ours = _packageGradle().toList();
+    expect(ours, contains('rust_builder/android/build.gradle'));
+    expect(ours, contains('packages/flutter_webrtc/android/build.gradle'));
+    for (final path in ours) {
+      expect(googleLines(_read(path)), isEmpty, reason: path);
+    }
   });
+
+  // One line per artifact family their scanner or a reviewer refuses.
+  for (final (line, caught) in [
+    ('implementation("com.google.mlkit:barcode-scanning:17.3.0")', true),
+    ('implementation("com.android.billingclient:billing:7.0.0")', true),
+    ('implementation("com.google.android.play:review:2.0.1")', true),
+    ('implementation("me.example:play-services-shim:1.0")', true),
+    ('/* maps */ implementation("com.google.android.gms:play-services-maps:1")', true),
+    ('val x = 1 // com.google.firebase:firebase-bom', true),
+    ('// implementation("com.google.firebase:firebase-bom")', false),
+    ('implementation("com.google.android.material:material:1.12.0")', false),
+    ('implementation("com.google.code.gson:gson:2.11.0")', false),
+  ]) {
+    test('the Google pattern ${caught ? 'catches' : 'passes'} $line', () {
+      expect(googleLines(line), caught ? [line] : isEmpty);
+    });
+  }
 
   test('the script drops from the lockfile just what nothing else needs', () {
     final graph = File('.dart_tool/package_graph.json');
@@ -153,6 +195,7 @@ void main() {
         ..._scriptList('DROP_TESTS'),
         for (final f in _dartFiles('lib')) f.path,
         for (final f in _dartFiles('integration_test')) f.path,
+        ..._packageGradle(),
       ];
       for (final path in files) {
         File('${tree.path}/$path')
@@ -257,6 +300,16 @@ void main() {
       ('android/app/build.gradle.kts',
           'dependencies { implementation("com.google.firebase:firebase-crashlytics") }'),
       ('android/build.gradle.kts', 'val x = "com.google.android.gms"'),
+      ('android/app/build.gradle.kts',
+          '/* scan */ dependencies { implementation("com.google.mlkit:x:1") }'),
+      ('android/app/build.gradle.kts',
+          'dependencies { implementation("com.android.billingclient:billing:7.0.0") }'),
+      ('android/app/build.gradle.kts',
+          'apply(from = "play-services.gradle.kts") // com.google.gms:x'),
+      ('packages/flutter_webrtc/android/build.gradle',
+          'dependencies { implementation "me.example:play-services-shim:1.0" }'),
+      ('rust_builder/android/build.gradle',
+          'dependencies { implementation "com.google.firebase:firebase-perf:1" }'),
       ('lib/main.dart', "import 'package:firebase_core/firebase_core.dart';"),
       ('integration_test/ui_probe_test.dart',
           "import 'package:firebase_messaging/firebase_messaging.dart';"),

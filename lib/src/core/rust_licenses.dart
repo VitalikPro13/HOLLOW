@@ -1,5 +1,6 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:hollow/src/core/build_variant.dart';
 
 /// Adds what Flutter's own license list cannot see to the licenses page.
 ///
@@ -9,6 +10,7 @@ import 'package:flutter/services.dart';
 /// and everything linked into libwebrtc, the FFmpeg binaries, libwebp, the
 /// notices inside the Firebase and Play services AARs), the fonts, and the
 /// Rust crates cargo-about leaves out of its graph. Both use the same format.
+/// The F-Droid build carries no Firebase, so its page does not name it.
 void registerRustLicenses() {
   LicenseRegistry.addLicense(() async* {
     for (final asset in const [
@@ -23,7 +25,7 @@ void registerRustLicenses() {
 
 /// The entries of one license file in the cargo-about template's format.
 @visibleForTesting
-List<LicenseEntry> parseLicenseFile(String data) {
+List<LicenseEntry> parseLicenseFile(String data, {bool fdroid = kFdroidBuild}) {
   final entries = <LicenseEntry>[];
   for (final entry in data.split('====LICENSE_START====')) {
     if (!entry.contains('---TEXT---')) continue;
@@ -43,7 +45,8 @@ List<LicenseEntry> parseLicenseFile(String data) {
       if (trimmed.isNotEmpty &&
           !trimmed.startsWith('License:') &&
           !trimmed.startsWith('Used by:')) {
-        packages.add(trimmed);
+        final name = fdroid ? _withoutFirebase(trimmed) : trimmed;
+        if (name != null) packages.add(name);
       }
     }
 
@@ -52,4 +55,16 @@ List<LicenseEntry> parseLicenseFile(String data) {
     entries.add(LicenseEntryWithLineBreaks(packages, text));
   }
   return entries;
+}
+
+/// Notices only Google's own libraries bring.
+const _googleOnly = {'Firebase', 'gsfclient', 'SafeParcelable library'};
+
+/// What [name] is called where Firebase is not in the app, or null for one that
+/// left with it. Kotlin, AndroidX and Guava are in every Android build.
+String? _withoutFirebase(String name) {
+  const mark = ' (Firebase, Android)';
+  if (!name.endsWith(mark)) return name;
+  final library = name.substring(0, name.length - mark.length);
+  return _googleOnly.contains(library) ? null : '$library (Android)';
 }

@@ -11,7 +11,8 @@
 # Gradle edit can never slip Firebase into F-Droid. Nothing is written before
 # every file was found as expected.
 #
-# Only bash, awk, grep, cp, mv and rm: it runs on F-Droid's build machine.
+# Only bash, awk, grep, cmp, ls, dirname, cp, mv and rm: it runs on F-Droid's
+# build machine.
 set -euo pipefail
 
 ROOT="${1:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
@@ -30,9 +31,13 @@ LINK='lib/src/core/push/fcm_link.dart'
 TWIN='lib/src/core/push/fcm_link_fdroid.dart'
 
 # Tests of the real Firebase link.
-DROP_TESTS='test/fcm_link_test.dart'
+DROP_TESTS='test/fcm_link_test.dart test/fcm_background_start_test.dart'
 
 PLAY_GRADLE='android/app/play-services.gradle'
+
+# What Google brings to Android closed, by group or by artifact name (guard:
+# fdroid_variant_guard_test reads this same pattern).
+GOOGLE='com\.google\.(gms|firebase|mlkit|android\.(gms|play))|billingclient|play-services|google-services|firebase'
 
 die() { echo "fdroid prepare: $*" >&2; exit 1; }
 
@@ -58,9 +63,14 @@ check() {
     hits=$(grep -rnE "^(import|export) .*package:firebase" --include='*.dart' \
         $(ls -d lib integration_test test 2>/dev/null) || true)
     [ -z "$hits" ] || die "still imported: $hits"
-    hits=$(grep -rniE '^[^/#]*(com\.google\.(gms|firebase|android\.(gms|play))|google-services)' \
-        android --include='*.gradle' --include='*.kts' --include='*.properties' \
-        --include='*.toml' || true)
+    # Only a line that is a comment from its start is passed over, as F-Droid's
+    # own scanner does. The one line left names the file that is gone.
+    hits=$(grep -rniE "$GOOGLE" --include='*.gradle' --include='*.kts' \
+        --include='*.properties' --include='*.toml' \
+        $(ls -d android packages/*/android rust_builder/android 2>/dev/null) |
+        grep -vE '^[^:]*:[0-9]+: *(//|#)' |
+        grep -vE '^android/app/build\.gradle\.kts:[0-9]+: *apply\(from = "play-services\.gradle(\.kts)?"\)$' ||
+        true)
     [ -z "$hits" ] || die "still in Gradle: $hits"
     [ ! -e "$PLAY_GRADLE" ] || die "$PLAY_GRADLE is still there"
 }
