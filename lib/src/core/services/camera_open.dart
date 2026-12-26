@@ -106,6 +106,7 @@ Future<CameraOpening> openCameraCapture({
     final works =
         (blurred || !asked) && await blur.take(track, inForce: blurred);
     if (works && current()) {
+      log?.call('Camera open at ${_sizeOf(track)}, asked for $mode');
       return (
         camera: (stream: stream, mode: mode, fps: maxFps),
         noBlur: false
@@ -117,6 +118,16 @@ Future<CameraOpening> openCameraCapture({
     return (camera: null, noBlur: true);
   }
   return nothing;
+}
+
+/// What the platform says it gives; Apple and Android do.
+String _sizeOf(MediaStreamTrack track) {
+  try {
+    final s = track.getSettings();
+    return '${s['width']}x${s['height']}@${s['frameRate']}';
+  } catch (_) {
+    return 'an unknown size';
+  }
 }
 
 /// Only a clear yes is one.

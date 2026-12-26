@@ -165,6 +165,8 @@ class CameraPreview extends ChangeNotifier {
     }
     _renderer = renderer;
     renderer.srcObject = opened.stream;
+    // Opened again it was open all along, and its page still waits for a picture.
+    if (_state == CameraPreviewState.open) notifyListeners();
     _show(CameraPreviewState.open);
     return true;
   }

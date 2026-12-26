@@ -32,6 +32,23 @@ void main() {
     expect(cameraSteps(), ['open 1280x720@30 user']);
   });
 
+  test('a new choice while it is open shows the new picture', () async {
+    var chosen = const CameraMode(CameraResolution.p720);
+    final p = preview(mode: () async => chosen);
+    // As the page does it: it holds the renderer it was last told of.
+    var shown = p.renderer;
+    p.addListener(() => shown = p.renderer);
+    await p.open();
+    final before = shown;
+    expect(before, isNotNull);
+    chosen = const CameraMode(CameraResolution.p1080, CameraFrameRate.fps60);
+    expect(await p.open(), isTrue);
+    expect(cameraSteps().last, 'open 1920x1080@60 user');
+    expect(shown, isNotNull, reason: 'the page would wait for ever');
+    expect(shown, same(p.renderer));
+    expect(shown, isNot(same(before)));
+  });
+
   test('anything that goes wrong leaves it closed, without a camera', () async {
     final p = preview(mode: () async => throw 'no answer');
     expect(await p.open().catchError((_) => false), isFalse);
