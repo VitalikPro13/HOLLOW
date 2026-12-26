@@ -6919,7 +6919,8 @@ impl MessageStore {
     /// sessions and read marks, the replay guard's nonces, the MLS identity and groups, a
     /// 0.11 stored recovery phrase, and the image
     /// verdicts (only this install's own decodes may vouch for bytes, AR-28), and the
-    /// floors of history this device cleared (a new device syncs it whole). Deleted
+    /// floors of history this device cleared (a new device syncs it whole), and the
+    /// UnifiedPush answers of this phone (the picked app itself travels). Deleted
     /// pages are zeroed and the file rebuilt, so no free page still holds them.
     pub fn scrub_device_secrets(&self) -> Result<(), String> {
         // A copy lacks what the clear took, so it asks for it again and vouches only from
@@ -6983,7 +6984,8 @@ impl MessageStore {
                  DELETE FROM channel_window_marks;
                  DELETE FROM app_settings WHERE key = 'history_window_days';
                  DELETE FROM app_settings WHERE key = 'unsent_files';
-                 DELETE FROM app_settings WHERE key IN ('voice_chain', 'noise_suppress_ai', 'noise_suppress_engine', 'voice_enhance', 'voice_enhance_dynamic', 'voice_enhance_strength', 'mic_gain_v2');",
+                 DELETE FROM app_settings WHERE key IN ('voice_chain', 'noise_suppress_ai', 'noise_suppress_engine', 'voice_enhance', 'voice_enhance_dynamic', 'voice_enhance_strength', 'mic_gain_v2');
+                 DELETE FROM app_settings WHERE key IN ('push_unifiedpush_worked', 'push_unifiedpush_relay', 'push_unifiedpush_declined');",
             )
             .map_err(|e| format!("Failed to scrub device secrets: {e}"))?;
         self.conn
@@ -12478,6 +12480,26 @@ mod tests {
             assert_eq!(store.load_setting(key).unwrap(), None, "a copy carried {key}");
         }
         assert_eq!(store.load_setting("voice_chainx").unwrap().as_deref(), Some("kept"));
+    }
+
+    /// Whether a push service answered, what the relay holds and a "No thanks" are facts
+    /// about one phone (#56). The pick and the wish to keep Google out travel: without
+    /// them a restored phone would take Google's wake-ups without a word.
+    #[test]
+    fn a_staged_database_loses_the_push_answers_of_its_phone() {
+        let store = mem_store();
+        let keys = ["push_unifiedpush_worked", "push_unifiedpush_relay", "push_unifiedpush_declined"];
+        for key in keys {
+            store.save_setting(key, "x").unwrap();
+        }
+        store.save_setting("push_firebase_fallback", "0").unwrap();
+        store.save_setting("push_unifiedpush_distributor", "io.heckel.ntfy").unwrap();
+        store.scrub_device_secrets().unwrap();
+        for key in keys {
+            assert_eq!(store.load_setting(key).unwrap(), None, "a copy carried {key}");
+        }
+        assert_eq!(store.load_setting("push_firebase_fallback").unwrap().as_deref(), Some("0"));
+        assert_eq!(store.load_setting("push_unifiedpush_distributor").unwrap().as_deref(), Some("io.heckel.ntfy"));
     }
 
     /// A removal this device held for its retire round is this device's own work: a

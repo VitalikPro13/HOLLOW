@@ -61,13 +61,13 @@ void showTwitchJoinDialog(
 
 /// The server a `twitch_required:{channel id}:{channel}:{server}:{days}:{sub}` or
 /// `twitch_failed:{channel}:{server}:{why}` reason names; empty when it names none.
-/// A server's own name may hold colons.
+/// A server's own name may hold colons; a channel's and Rust's reasons hold none.
 String twitchReasonServerName(String reason) {
   final parts = reason.split(':');
-  if (parts.first == 'twitch_required') {
-    return parts.length > 5 ? parts.sublist(3, parts.length - 2).join(':') : '';
-  }
-  return parts.length > 3 ? parts[2] : '';
+  final (first, after) = parts.first == 'twitch_required' ? (3, 2) : (2, 1);
+  return parts.length > first + after
+      ? parts.sublist(first, parts.length - after).join(':')
+      : '';
 }
 
 /// In a build without Twitch ([twitchAvailableProvider]), a server that checks new

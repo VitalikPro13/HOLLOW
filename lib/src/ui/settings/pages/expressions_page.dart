@@ -3,7 +3,6 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/build_variant.dart';
 import '../../../core/providers/emote_provider.dart';
-import '../../../core/providers/gif_library_provider.dart';
 import '../../../core/providers/own_gif_provider.dart';
 import '../../../core/providers/settings_place_provider.dart';
 import '../../../core/providers/sticker_provider.dart';
@@ -109,11 +108,8 @@ class _ExpressionsSettingsPageState
           ],
         ),
         // The GIF tab's second big section sits below a hairline of its own.
-        // Lists sort KLIPY favourites, which only the online search can add.
-        if (tab == ExpressionsTab.gifs &&
-            (ref.watch(onlineCatalogsProvider) ||
-                ref.watch(gifLibraryProvider.select((l) =>
-                    l.favorites.isNotEmpty || l.collections.isNotEmpty))))
+        // Lists sort KLIPY favourites, which show only with the online search.
+        if (tab == ExpressionsTab.gifs && ref.watch(onlineCatalogsProvider))
           const FavouriteListsSection(),
       ],
     );

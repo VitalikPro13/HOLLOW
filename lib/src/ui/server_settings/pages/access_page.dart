@@ -473,6 +473,8 @@ class _AccessPageState extends ConsumerState<AccessPage>
           _TwitchReadOnly(
             channel: channelName.isEmpty ? channelId : channelName,
             subscribersOnly: _flag('twitch_require_sub'),
+            minDays: minDays,
+            ownerAccepts: _flag('twitch_owner_verify'),
           ),
         SettingsSection(
           title: 'While members are away',
@@ -511,8 +513,27 @@ class _AccessPageState extends ConsumerState<AccessPage>
 class _TwitchReadOnly extends StatelessWidget {
   final String channel;
   final bool subscribersOnly;
+  final int minDays;
+  final bool ownerAccepts;
 
-  const _TwitchReadOnly({required this.channel, required this.subscribersOnly});
+  const _TwitchReadOnly({
+    required this.channel,
+    required this.subscribersOnly,
+    required this.minDays,
+    required this.ownerAccepts,
+  });
+
+  String get _who {
+    final days = minDays == 1 ? '1 day' : '$minDays days';
+    if (minDays == 0) {
+      return 'Only ${subscribersOnly ? 'subscribers' : 'followers'} of $channel '
+          'can join.';
+    }
+    return subscribersOnly
+        ? 'Only subscribers who have followed $channel for at least $days can '
+            'join.'
+        : 'Only people who have followed $channel for at least $days can join.';
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -521,10 +542,14 @@ class _TwitchReadOnly extends StatelessWidget {
       children: [
         SettingsRow(
           title: 'Join requests are checked against Twitch',
-          subtitle: 'Only ${subscribersOnly ? 'subscribers' : 'followers'} of '
-              '$channel can join. You can change this in Hollow on a computer.',
+          subtitle: '$_who You can change this in Hollow on a computer.',
           leading: const _TwitchMark(),
         ),
+        if (ownerAccepts)
+          const SettingsRow(
+            title: 'Only the owner accepts requests',
+            subtitle: 'Requests wait until the owner is online',
+          ),
       ],
     );
   }

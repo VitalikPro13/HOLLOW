@@ -361,8 +361,8 @@ class _PushDeliverySectionState extends ConsumerState<_PushDeliverySection> {
                   ? UnifiedPushController.googlePush
                       ? 'To use another service, install a UnifiedPush app '
                           'such as ntfy, then pick it here.'
-                      : 'To get notifications while Hollow is closed, install '
-                          'a UnifiedPush app such as ntfy, then pick it here.'
+                      : 'A UnifiedPush app wakes Hollow when a message arrives. '
+                          'Without one, messages wait until you open Hollow.'
                   : null,
               subtitleWidget: Text(
                 _busy != null
@@ -412,7 +412,10 @@ class _PushDeliverySectionState extends ConsumerState<_PushDeliverySection> {
     final name = distributorLabel(status.distributor ?? '');
     return switch (status.phase) {
       UnifiedPushPhase.off when !UnifiedPushController.googlePush =>
-        'Nothing wakes this phone. Messages wait until you open Hollow.',
+        noneInstalled
+            ? 'Nothing wakes this phone yet. Install a UnifiedPush app such as '
+                'ntfy, then pick it here.'
+            : 'Nothing wakes this phone. Messages wait until you open Hollow.',
       UnifiedPushPhase.off => noneInstalled
           ? 'Wake-ups come through Google, which sees when messages arrive.'
           : 'Wake-ups come through Google.',

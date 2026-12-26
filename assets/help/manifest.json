@@ -188,7 +188,11 @@
               "text": "These are your personal app settings, separate from any server's settings. They live in the main Settings, and they only affect your copy of the app."
             },
             {
-              "text": "Profile tab allows you to edit your appearance: avatar, banner, display name, status, about me, or securely connect your Twitch account that will allow an access to some servers that have a Twitch-gate enabled (useful for streamers to hold real communities that are actually following them)."
+              "text": "Profile tab allows you to edit your appearance: avatar, banner, display name, status and about me."
+            },
+            {
+              "needs": "twitch",
+              "text": "You can also securely connect your Twitch account there, which allows access to servers that have a Twitch gate enabled (useful for streamers to hold real communities that are actually following them)."
             },
             {
               "text": "System tab is where you can customize the client itself: pick a theme or make your own, set a background, disable animations, appear invisible or have the app minimized to tray on close, turn automatic downloads on or off, set the cache size limit, image quality, voice & video settings, custom ringtone and keyboard shortcuts."
@@ -197,7 +201,7 @@
               "text": "Security tab lets you set an App Lock to protect your identity or enable the device protection (same but against someone copying your identity), security phrase, identity backup and a signature verification tool."
             },
 			{
-              "text": "Updates shows the current app version and whether there is a new update. It gets checked on every app launch, so you'll see a little update icon below the news block on Home tab."
+              "text": "Updates shows the current app version. On a computer Hollow also checks for a new one on every launch, so you'll see a little update icon below the news block on Home tab."
             },
 			{
               "text": "About tab just shows the stuff like developer contact info, social pages and legal docs (privacy policy, terms of use and open-source licenses)."
@@ -277,7 +281,11 @@
               "text": "After you created a server (see 2.3), it is time to look into the settings of it. Press the gear icon from the top left header to enter the Server Settings."
             },
             {
-              "text": "Overview holds general information about the server such as avatar, name, description, access (making server private or limiting the N amount of members), import/export server template (server structure like channel list, roles or labels), server ID, Twitch verification (gating to, for example, only followers/subs of specific Twitch channel), and your specific server nickname."
+              "text": "Overview holds general information about the server such as avatar, name, description, access (making server private or limiting the N amount of members), import/export server template (server structure like channel list, roles or labels), server ID, and your specific server nickname."
+            },
+            {
+              "needs": "twitch",
+              "text": "Twitch verification is there too. It limits the server to, for example, only followers or subscribers of a specific Twitch channel."
             },
             {
               "text": "Notifications is where you can change the notifications for all channels or specific ones. The Danger tab lets you leave the server (or delete it if you're the owner)."

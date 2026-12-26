@@ -2,11 +2,11 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/rust/api/storage.dart' as storage_api;
 
 const kDefaultRelayDomain = 'relay.anonlisten.com';
-const _kSettingKey = 'relay_domain';
+const kRelayDomainSettingKey = 'relay_domain';
 const _kListKey = 'relay_domain_list';
 
 /// A relay switch waiting for the next launch. Kept apart from
-/// [_kSettingKey], which the push fetch (iOS extension, a cold Android
+/// [kRelayDomainSettingKey], which the push fetch (iOS extension, a cold Android
 /// process) dials, so a fetch reaches only the relay this install runs on,
 /// the one holding its push token and buffers (HOL-SEC-204).
 const kNextRelaySettingKey = 'relay_domain_next';
@@ -24,12 +24,12 @@ class RelayDomainNotifier extends Notifier<String> {
     final next = (await storage_api.loadSetting(key: kNextRelaySettingKey))
         ?.trim();
     if (next != null && next.isNotEmpty) {
-      await storage_api.saveSetting(key: _kSettingKey, value: next);
+      await storage_api.saveSetting(key: kRelayDomainSettingKey, value: next);
       await storage_api.saveSetting(key: kNextRelaySettingKey, value: '');
       state = next;
       return true;
     }
-    final cached = await storage_api.loadSetting(key: _kSettingKey);
+    final cached = await storage_api.loadSetting(key: kRelayDomainSettingKey);
     if (cached != null && cached.isNotEmpty) {
       state = cached;
     }
@@ -38,7 +38,7 @@ class RelayDomainNotifier extends Notifier<String> {
 
   Future<void> setDomain(String domain) async {
     state = domain;
-    await storage_api.saveSetting(key: _kSettingKey, value: domain);
+    await storage_api.saveSetting(key: kRelayDomainSettingKey, value: domain);
   }
 
   /// Saves [domain] for the next launch while this process, and the push

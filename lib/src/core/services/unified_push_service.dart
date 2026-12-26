@@ -6,6 +6,8 @@ import 'dart:ui';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/push/fcm_link.dart';
+import 'package:hollow/src/core/providers/relay_domain_provider.dart'
+    show kDefaultRelayDomain, kRelayDomainSettingKey;
 import 'package:hollow/src/core/services/push_notification_service.dart';
 import 'package:hollow/src/core/services/relay_triggers.dart';
 import 'package:hollow/src/rust/api/network.dart' as network_api;
@@ -30,9 +32,14 @@ const kFirebaseFallbackSetting = 'push_firebase_fallback';
 /// that was uninstalled or turned off; empty only once they pick Google.
 const kChosenDistributorSetting = 'push_unifiedpush_distributor';
 
-/// `1` once the picked distributor has answered with an endpoint, so Home's
-/// setup list knows it before push starts; kept only in a build without Google.
+/// The distributor that answered with an endpoint while it was the pick, so
+/// Home's setup list knows it before push starts; kept only in a build without
+/// Google, and taken back by the next start of one that has it.
 const kDistributorWorkedSetting = 'push_unifiedpush_worked';
+
+/// The relay whose push token for this device is the pick's endpoint: that one
+/// may stay there over a start. Kept and taken back as the setting above.
+const kRelayHoldsEndpointSetting = 'push_unifiedpush_relay';
 
 /// `1` once the person turned down a wake-up service in a build without
 /// Google: Home does not ask again.
@@ -202,9 +209,13 @@ class UnifiedPushController with WidgetsBindingObserver {
   /// asked.
   bool? _declined;
 
-  /// This run sent the relay a UnifiedPush endpoint, which may stay there
-  /// while the service is broken; anything else is Google's or unknown.
+  /// The relay has the pick's endpoint, from this run or an earlier one, which
+  /// may stay there while the service is broken; anything else is Google's or
+  /// unknown.
   bool _relayHoldsEndpoint = false;
+
+  /// The relay session is up; what is sent without one is lost with the app.
+  bool _relayUp = false;
 
   bool _retrying = false;
   int _retryStep = 0;
@@ -268,9 +279,11 @@ class UnifiedPushController with WidgetsBindingObserver {
   Future<void> loadWorked() async {
     if (!needsPick) return;
     try {
-      final saved =
+      final answered =
           await storage_api.loadSetting(key: kDistributorWorkedSetting);
-      if (saved == '1') worked.value = true;
+      if (answered != null && answered.isNotEmpty) {
+        worked.value = answered == await _loadChosen();
+      }
       final declined = await storage_api.loadSetting(key: kPickDeclinedSetting);
       _declined = declined == '1' || _declined == true;
     } catch (_) {}
@@ -289,12 +302,56 @@ class UnifiedPushController with WidgetsBindingObserver {
     await storage_api.saveSetting(key: kPickDeclinedSetting, value: '1');
   }
 
-  void _setWorked(bool value) {
-    if (!needsPick || worked.value == value) return;
-    worked.value = value;
+  void _noteAnswered(String distributor) {
+    if (!needsPick || worked.value) return;
+    worked.value = true;
     storage_api
-        .saveSetting(key: kDistributorWorkedSetting, value: value ? '1' : '')
+        .saveSetting(key: kDistributorWorkedSetting, value: distributor)
         .catchError((_) {});
+  }
+
+  /// The marks of an earlier answer go: it came from another pick, or a build
+  /// with Google may have changed the relay's token since.
+  Future<void> _forgetAnswer() async {
+    worked.value = false;
+    if (needsPick) _relayHoldsEndpoint = false;
+    for (final key in [kDistributorWorkedSetting, kRelayHoldsEndpointSetting]) {
+      try {
+        final saved = await storage_api.loadSetting(key: key);
+        if (saved != null && saved.isNotEmpty) {
+          await storage_api.saveSetting(key: key, value: '');
+        }
+      } catch (_) {}
+    }
+  }
+
+  /// Whether the relay session is up, from the node's events.
+  void relayLink(bool up) {
+    _relayUp = up;
+    _noteRelayHolds().ignore();
+  }
+
+  Future<void> _noteRelayHolds() async {
+    if (!needsPick || !_relayUp || !_relayHoldsEndpoint) return;
+    if (await _relayHeldEndpoint()) return;
+    await storage_api.saveSetting(
+        key: kRelayHoldsEndpointSetting, value: await _relay());
+  }
+
+  Future<bool> _relayHeldEndpoint() async {
+    try {
+      final held =
+          await storage_api.loadSetting(key: kRelayHoldsEndpointSetting);
+      return held != null && held == await _relay();
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// The relay this run is on.
+  Future<String> _relay() async {
+    final saved = await storage_api.loadSetting(key: kRelayDomainSettingKey);
+    return saved == null || saved.isEmpty ? kDefaultRelayDomain : saved;
   }
 
   Future<String?> _loadChosen() async {
@@ -317,6 +374,8 @@ class UnifiedPushController with WidgetsBindingObserver {
   Future<void> init() async {
     if (!supported || _initialized) return;
     _initialized = true;
+    // Before Google's token can reach the relay again.
+    if (googlePush) await _forgetAnswer();
     await loadFirebaseFallback();
     await connector.initialize(
       onNewEndpoint: _onNewEndpoint,
@@ -329,20 +388,27 @@ class UnifiedPushController with WidgetsBindingObserver {
     final saved = await connector.getDistributor();
     var chosen = await _loadChosen();
     // Installs from before the choice was kept learn it here.
-    if (saved != null && saved != chosen) {
+    final learned = saved != null && saved != chosen;
+    if (learned) {
       chosen = saved;
       await _saveChosen(saved);
     }
     _chosen = chosen;
     _chosenRead = true;
     _refreshOffer();
-    // Awaited, so the endpoint the pick answers with lands behind it, and a
-    // pick that never answers leaves no Google token at the relay.
-    if (!googlePush) await _dropRelayToken();
+    if (!googlePush) {
+      if (chosen == null || learned || !worked.value) await _forgetAnswer();
+      _relayHoldsEndpoint = await _relayHeldEndpoint();
+      // Awaited, so the endpoint the pick answers with lands behind it, and a
+      // pick that never answers leaves no Google token at the relay.
+      if (!_relayHoldsEndpoint) await _dropRelayToken();
+    }
     if (chosen == null) return;
     status.value =
         UnifiedPushStatus(UnifiedPushPhase.registering, distributor: chosen);
+    final answers = _answers;
     await _connectOrBreak(chosen);
+    _awaitFirstAnswer(chosen, answers);
   }
 
   /// Installed distributors, by package name.
@@ -359,15 +425,18 @@ class UnifiedPushController with WidgetsBindingObserver {
     if (current != null && current != distributor) {
       await connector.unregister();
     }
-    if (_chosen != distributor) _setWorked(false);
+    final switched = _chosen != distributor;
     _chosen = distributor;
     _refreshOffer();
+    if (switched && !googlePush) await _forgetAnswer();
     await _saveChosen(distributor);
     _calm();
     status.value = UnifiedPushStatus(UnifiedPushPhase.registering,
         distributor: distributor);
+    final answers = _answers;
     await connector.saveDistributor(distributor);
     await connector.register();
+    _awaitFirstAnswer(distributor, answers);
   }
 
   /// Tells the distributor this install no longer takes wake-ups, with no
@@ -379,6 +448,7 @@ class UnifiedPushController with WidgetsBindingObserver {
     _chosenRead = false;
     _refreshOffer();
     worked.value = false;
+    _relayHoldsEndpoint = false;
     _calm();
     status.value = UnifiedPushStatus.off;
     if (await connector.getDistributor() == null) return;
@@ -390,8 +460,8 @@ class UnifiedPushController with WidgetsBindingObserver {
   Future<void> useFirebase() async {
     if (!supported) return;
     await init();
-    _setWorked(false);
     _chosen = null;
+    if (!googlePush) await _forgetAnswer();
     await declinePick().catchError((_) {});
     await _saveChosen(null);
     _calm();
@@ -437,12 +507,24 @@ class UnifiedPushController with WidgetsBindingObserver {
     }
   }
 
-  /// [answers] is the count before the retry: an answer can beat the
+  /// Without Google a pick that says nothing leaves the phone asleep, so silence
+  /// is an outage: retried, and shown on Home.
+  void _awaitFirstAnswer(String chosen, int answers) {
+    if (needsPick && status.value.phase == UnifiedPushPhase.registering) {
+      _awaitAnswer(chosen, answers);
+    }
+  }
+
+  /// [answers] is the count before the registration: an answer can beat the
   /// register call's own return.
   void _awaitAnswer(String chosen, int answers) {
     _answerTimer?.cancel();
     _answerTimer = Timer(kPushAnswerWait, () {
-      if (_answers == answers && _chosen == chosen) _setUnanswered(true);
+      if (_answers != answers || _chosen != chosen) return;
+      if (status.value.phase == UnifiedPushPhase.registering) {
+        _broken(FailedReason.internalError).ignore();
+      }
+      _setUnanswered(true);
     });
   }
 
@@ -520,7 +602,8 @@ class UnifiedPushController with WidgetsBindingObserver {
       debugPrint('[HOLLOW-PUSH] UnifiedPush $chosen works again');
     }
     _calm();
-    _setWorked(true);
+    _noteAnswered(chosen);
+    _noteRelayHolds().ignore();
     status.value =
         UnifiedPushStatus(UnifiedPushPhase.active, distributor: chosen);
   }
@@ -556,6 +639,15 @@ class UnifiedPushController with WidgetsBindingObserver {
     if (chosen != null) {
       _endpointReady(chosen, 'https://push.example/up', 'p256dh', 'auth');
     }
+  }
+
+  /// Ends this controller as a killed app does.
+  @visibleForTesting
+  void killForTest() {
+    _calm();
+    _chosen = null;
+    WidgetsBinding.instance.removeObserver(this);
+    RelayTriggers.networkChanges.removeListener(_onNetworkChanged);
   }
 
   @visibleForTesting

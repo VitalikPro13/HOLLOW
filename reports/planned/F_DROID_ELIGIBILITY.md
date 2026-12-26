@@ -168,6 +168,10 @@ Also checked: every `Cargo.toml`, `pubspec.yaml` and `package.json` has a lock f
 
 **The goal is no label at all (Vitalik, Dec 26, 2026), so Twitch is out too.** The F-Droid build never asks id.twitch.tv, api.twitch.tv or the shop's `/api/twitch`. A server that checks new members on Twitch is joined from Hollow on a computer linked to the same identity and then appears on the phone, like NSFW servers on iPhone; a connection an ordinary build left can only be disconnected; Access shows a server's Twitch check without its controls. Members still judge other people's credentials, which are signed and need no request.
 
+**What a linked computer or a backup brings along counts too** (review of Dec 26, 2026). The database holds KLIPY favourites, recent GIFs and a personal KLIPY key, each a request waiting for a tap. This build shows only the person's own GIFs, never reads the key, and refuses in the two places that fetch. `test/fdroid_gates_test.dart` lists every call, HTTP client and web address in the app with its gate, so a new one fails until someone decides. A prepared tree built without `--dart-define=HOLLOW_FDROID=true` stops in Gradle.
+
+**Link previews stay on (lead's decision, Dec 26, 2026).** Have this answer ready for a reviewer: while a person writes a message with a link in it, their own device opens that link to make the card. It is the page they typed, no Hollow server and no catalogue. Two sites go through another address: an X link asks `api.fxtwitter.com`, a TikTok link TikTok's own oEmbed service. The people who receive the message never open the link. Settings, Network has the switch and says "Your device opens the link to make the card, so that site sees your IP address". A clip in a received card loads only on a tap. If F-Droid still wants a label, off by default in this build is one line (`link_preview_settings_provider.dart`).
+
 The current fdroiddata `config/antiFeatures.yml` defines exactly ten: Ads, DisabledAlgorithm, KnownVuln, NoSourceSince, NonFreeAdd, NonFreeAssets, NonFreeDep, NonFreeNet, Tracking, TetheredNet. UpstreamNonFree and NSFW are not in it.
 
 | Anti-feature | Applies? | Why | How to avoid |

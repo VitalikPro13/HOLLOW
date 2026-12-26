@@ -350,6 +350,8 @@ void main() {
     test('its name is read whole, and a reason without one names none', () {
       expect(twitchReasonServerName(asks), 'Stream: Team');
       expect(twitchReasonServerName(refuses), 'Stream Team');
+      expect(twitchReasonServerName('twitch_failed:a:Stream: Team:You are late'),
+          'Stream: Team');
       expect(twitchReasonServerName('twitch_required:1:a'), '');
       expect(twitchReasonServerName('twitch_failed:a'), '');
     });
@@ -399,8 +401,12 @@ void main() {
       expect(find.text('Change'), other);
       expect(find.text('Followed for at least'), other);
       expect(
-          find.text('Only followers of somestreamer can join. You can change '
-              'this in Hollow on a computer.'),
+          find.text('Only people who have followed somestreamer for at least '
+              '30 days can join. You can change this in Hollow on a computer.'),
+          fdroid ? findsOneWidget : findsNothing);
+      expect(find.text('Only the owner accepts requests'),
+          fdroid ? findsOneWidget : findsNothing);
+      expect(find.text('Requests wait until the owner is online'),
           fdroid ? findsOneWidget : findsNothing);
     });
 
@@ -410,10 +416,38 @@ void main() {
         ..._twitchKeys,
         'twitch_require_sub': 'true',
         'twitch_channel_name': '',
+        'twitch_min_follow_days': '0',
+        'twitch_owner_verify': 'false',
       });
       expect(find.textContaining('Only subscribers of 1234567 can join.'),
           findsOneWidget);
+      expect(find.text('Only the owner accepts requests'), findsNothing);
     });
+
+    for (final (days, sub, who) in [
+      ('0', 'false', 'Only followers of somestreamer can join.'),
+      ('7', 'false',
+          'Only people who have followed somestreamer for at least 7 days can '
+              'join.'),
+      ('1', 'false',
+          'Only people who have followed somestreamer for at least 1 day can '
+              'join.'),
+      ('30', 'true',
+          'Only subscribers who have followed somestreamer for at least 30 days '
+              'can join.'),
+    ]) {
+      testWidgets('says how long, $days days, subscribers $sub',
+          (tester) async {
+        await access(tester, fdroid: true, values: {
+          ..._twitchKeys,
+          'twitch_min_follow_days': days,
+          'twitch_require_sub': sub,
+        });
+        expect(
+            find.text('$who You can change this in Hollow on a computer.'),
+            findsOneWidget);
+      });
+    }
 
     both('leaves every Twitch setting alone when others are saved',
         (tester, fdroid) async {

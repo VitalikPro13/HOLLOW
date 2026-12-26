@@ -478,6 +478,7 @@ class _StickerPickerBodyState extends ConsumerState<StickerPickerBody> {
       _emit(cell.hash, cell.w, cell.h);
       return;
     }
+    if (!_online) return;
     setState(() => _pickingKey = cell.key);
     try {
       final stored = await stickers_api.stickerFetchAndStore(
@@ -515,7 +516,7 @@ class _StickerPickerBodyState extends ConsumerState<StickerPickerBody> {
   /// catalog row, because the encoder may have scaled it down.
   Future<void> _saveToVault(_Cell cell, String pack) async {
     final remote = cell.remote;
-    if (remote == null) return;
+    if (remote == null || !_online) return;
     try {
       final stored = await stickers_api.stickerFetchAndStore(
         id: remote.id,

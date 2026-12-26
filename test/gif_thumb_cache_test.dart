@@ -25,6 +25,23 @@ Future<Uint8List> _offline(String _) async =>
     throw const SocketException('network denied in tests');
 
 void main() {
+  setUp(() => GifThumbCache.onlineForTest = true);
+  tearDown(() => GifThumbCache.onlineForTest = null);
+
+  test('without the online catalogues nothing is fetched', () async {
+    GifThumbCache.onlineForTest = false;
+    var asked = 0;
+    GifThumbCache.debugFetch = (_) async {
+      asked++;
+      return Uint8List(1);
+    };
+    expect(
+        await _bounded(GifThumbCache.instance
+            .load('https://proxy.test/gifs/m/saved.still.webp')),
+        isNull);
+    expect(asked, 0);
+  });
+
   test('load(): the caller\'s future settles even when the fetch fails',
       () async {
     GifThumbCache.debugFetch = _offline;

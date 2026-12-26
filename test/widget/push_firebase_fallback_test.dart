@@ -10,6 +10,7 @@ library;
 
 import 'dart:io' show File;
 
+import 'package:fake_async/fake_async.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -47,6 +48,34 @@ class _Api implements RustLibApi {
     unregisters = 0;
     relay.clear();
     unreadable = false;
+    held = null;
+    link = null;
+    waiting.clear();
+  }
+
+  /// The one token the relay holds for this device.
+  String? held;
+
+  /// Null: every call reaches the relay at once. False: it waits in the node,
+  /// and dies with the app.
+  bool? link;
+  final waiting = <String>[];
+
+  void _tell(String what) {
+    if (link == false) {
+      waiting.add(what);
+      return;
+    }
+    relay.add(what);
+    held = what == 'drop' ? null : what;
+  }
+
+  void setLink(bool up) {
+    link = up;
+    if (!up) return;
+    final late = [...waiting];
+    waiting.clear();
+    late.forEach(_tell);
   }
 
   @override
@@ -65,14 +94,14 @@ class _Api implements RustLibApi {
   Future<void> crateApiNetworkRegisterPushToken(
       {required String token, required String platform}) async {
     tokens.add(platform);
-    relay.add(platform);
+    _tell(platform);
   }
 
   @override
   Future<void> crateApiNetworkUnregisterPushToken() async {
     unregisters++;
     await Future<void>.delayed(Duration.zero);
-    relay.add('drop');
+    _tell('drop');
   }
 
   @override
@@ -799,6 +828,352 @@ void main() {
     });
   });
 
+  // One phone over several starts, of this build and of an ordinary one.
+  group('F-Droid, what survives a start', () {
+    const other = 'org.unifiedpush.distributor.sunup';
+    late _Connector phone;
+    UnifiedPushController? running;
+    setUp(() => phone = _Connector(installed: const [_ntfy, other]));
+    tearDown(() => running?.killForTest());
+
+    /// Kills what runs and starts [google]'s build, as the app does: the store,
+    /// then push, then Google's own token.
+    UnifiedPushController start(FakeAsync async,
+        {bool google = false, bool online = true}) {
+      running?.killForTest();
+      api.waiting.clear();
+      api.relay.clear();
+      api.setLink(online);
+      UnifiedPushController.googlePushForTest = google;
+      final c = UnifiedPushController.forTest(connector: phone);
+      void token() {
+        if (!c.isActive) api._tell('google');
+      }
+
+      c.onFallBackToFirebase = token;
+      running = c;
+      c.loadWorked();
+      async.flushMicrotasks();
+      c.init().then((_) {
+        if (google) token();
+      });
+      if (online) c.relayLink(true);
+      async.elapse(const Duration(milliseconds: 100));
+      return c;
+    }
+
+    void answer(FakeAsync async, UnifiedPushController c) {
+      c.endpointForTest();
+      async.flushMicrotasks();
+    }
+
+    void run(Future<void> Function() act, FakeAsync async) {
+      act();
+      async.elapse(const Duration(milliseconds: 100));
+    }
+
+    /// A phone on which ntfy woke this build.
+    void ntfyWorked(FakeAsync async) {
+      final c = start(async);
+      run(() => c.use(_ntfy), async);
+      answer(async, c);
+      expect(c.worked.value, isTrue);
+      expect(api.held, 'unifiedpush');
+    }
+
+    void cases(String name, void Function(FakeAsync) body) =>
+        test(name, () => fakeAsync((async) {
+              body(async);
+              running?.killForTest();
+              async.flushMicrotasks();
+            }));
+
+    cases('a fresh install: the step is done once the pick answers', (async) {
+      final c = start(async);
+      expect(c.worked.value, isFalse);
+      expect(c.offerPick.value, isTrue);
+      run(() => c.use(_ntfy), async);
+      expect(c.worked.value, isFalse, reason: 'picked is not answered');
+      expect(api.held, isNull);
+      answer(async, c);
+      expect(c.worked.value, isTrue);
+      expect(api.held, 'unifiedpush');
+    });
+
+    cases('a start leaves a working endpoint at the relay', (async) {
+      ntfyWorked(async);
+      final c = start(async);
+      expect(c.worked.value, isTrue);
+      expect(api.relay, isEmpty, reason: 'nothing of Google can be there');
+      expect(api.held, 'unifiedpush', reason: 'killed before the answer');
+      answer(async, c);
+      expect(api.relay, ['unifiedpush']);
+    });
+
+    for (final picked in [true, false]) {
+      cases("over an ordinary build Google's token goes first, a service "
+          '${picked ? '' : 'not '}picked there', (async) {
+        final before = start(async, google: true);
+        if (picked) {
+          run(() => before.use(_ntfy), async);
+          run(() => before.registrationFailedForTest(FailedReason.network),
+              async);
+        }
+        expect(api.held, 'google');
+
+        final c = start(async);
+        expect(api.relay, ['drop']);
+        expect(api.held, isNull);
+        expect(c.worked.value, isFalse);
+        expect(c.offerPick.value, !picked);
+      });
+    }
+
+    cases('killed before the first answer: no Google token comes back, and the '
+        'next start asks again', (async) {
+      start(async, google: true);
+      run(() => start(async).use(_ntfy), async);
+      final c = start(async);
+      expect(api.held, isNull);
+      expect(c.worked.value, isFalse);
+      answer(async, c);
+      expect(api.held, 'unifiedpush');
+      start(async);
+      expect(api.held, 'unifiedpush');
+    });
+
+    cases('an ordinary build with Google picked in between', (async) {
+      ntfyWorked(async);
+      final google = start(async, google: true);
+      run(google.useFirebase, async);
+      expect(api.held, 'google');
+
+      final c = start(async);
+      expect(api.held, isNull);
+      expect(c.worked.value, isFalse, reason: 'nothing wakes the phone');
+      expect(c.offerPick.value, isTrue);
+    });
+
+    cases('an ordinary build in between, the pick kept, Google covering',
+        (async) {
+      ntfyWorked(async);
+      final google = start(async, google: true);
+      run(() => google.registrationFailedForTest(FailedReason.network), async);
+      expect(api.held, 'google');
+
+      final c = start(async);
+      expect(api.held, isNull);
+      expect(c.worked.value, isFalse, reason: 'ntfy did not answer here since');
+      answer(async, c);
+      expect(c.worked.value, isTrue);
+      expect(api.held, 'unifiedpush');
+    });
+
+    cases('marks left from another pick count for nothing', (async) {
+      ntfyWorked(async);
+      api.settings[kChosenDistributorSetting] = other;
+      phone.distributor = other;
+      expect(start(async).worked.value, isFalse, reason: 'Sunup never answered');
+      expect(api.held, isNull, reason: "ntfy's endpoint is not the pick's");
+    });
+
+    cases('a service the connector names and the setting does not', (async) {
+      ntfyWorked(async);
+      phone.distributor = other;
+      final c = start(async);
+      expect(api.settings[kChosenDistributorSetting], other);
+      expect(c.worked.value, isFalse);
+      expect(api.held, isNull);
+    });
+
+    cases('Off, then the same service again, starts over', (async) {
+      ntfyWorked(async);
+      var c = start(async);
+      run(c.useFirebase, async);
+      expect(api.held, isNull);
+      run(() => c.use(_ntfy), async);
+      expect(c.worked.value, isFalse);
+      c = start(async);
+      expect(c.worked.value, isFalse, reason: 'it has not answered since');
+      expect(api.relay, ['drop']);
+    });
+
+    cases('another service starts over, the old endpoint gone', (async) {
+      ntfyWorked(async);
+      var c = start(async);
+      run(() => c.use(other), async);
+      c
+        ..relayLink(false)
+        ..relayLink(true);
+      async.flushMicrotasks();
+      c = start(async);
+      expect(c.worked.value, isFalse);
+      expect(api.held, isNull);
+    });
+
+    cases('another service that says nothing takes the old endpoint along',
+        (async) {
+      ntfyWorked(async);
+      final c = start(async);
+      run(() => c.use(other), async);
+      async.elapse(kPushAnswerWait);
+      expect(c.status.value.phase, UnifiedPushPhase.failed);
+      expect(api.held, isNull, reason: 'ntfy was told to forget it');
+    });
+
+    cases('an endpoint the relay never heard of counts as not held', (async) {
+      start(async, google: true);
+      var c = start(async, online: false);
+      run(() => c.use(_ntfy), async);
+      answer(async, c);
+      expect(c.worked.value, isTrue);
+      expect(api.held, 'google', reason: 'offline all along');
+
+      c = start(async);
+      expect(api.held, isNull);
+      expect(c.worked.value, isTrue);
+    });
+
+    cases('an endpoint the relay hears of later counts from then on', (async) {
+      var c = start(async, online: false);
+      run(() => c.use(_ntfy), async);
+      answer(async, c);
+      api.setLink(true);
+      c.relayLink(true);
+      async.flushMicrotasks();
+      expect(api.held, 'unifiedpush');
+      c = start(async);
+      expect(api.relay, isEmpty);
+    });
+
+    cases('a link lost before the answer keeps it from counting', (async) {
+      start(async, google: true);
+      final c = start(async);
+      run(() => c.use(_ntfy), async);
+      c.relayLink(false);
+      answer(async, c);
+      start(async);
+      expect(api.relay, ['drop']);
+    });
+
+    cases('another relay may still hold what an ordinary build left there',
+        (async) {
+      ntfyWorked(async);
+      api.settings['relay_domain'] = 'relay.example.net';
+      api.held = 'google';
+      final c = start(async);
+      expect(api.held, isNull);
+      answer(async, c);
+      start(async);
+      expect(api.held, 'unifiedpush');
+    });
+
+    cases('marks that cannot be read count as nothing held', (async) {
+      ntfyWorked(async);
+      api.unreadable = true;
+      start(async);
+      expect(api.held, isNull);
+    });
+
+    cases('a service that says nothing is an outage, and heals', (async) {
+      final c = start(async);
+      run(() => c.use(_ntfy), async);
+      async.elapse(kPushAnswerWait);
+      expect(c.status.value.phase, UnifiedPushPhase.failed);
+      expect(c.status.value.unanswered, isTrue, reason: 'open it once');
+      async.elapse(kPushAttentionGrace);
+      expect(c.needsAttention.value, isTrue);
+      expect(phone.registers, greaterThan(1), reason: 'it is asked again');
+      expect(c.worked.value, isFalse);
+
+      answer(async, c);
+      expect(c.status.value.phase, UnifiedPushPhase.active);
+      expect(c.needsAttention.value, isFalse);
+      expect(c.worked.value, isTrue);
+    });
+
+    cases('a wiped install leaves no mark behind', (async) {
+      final c = start(async);
+      run(() => c.use(_ntfy), async);
+      answer(async, c);
+      run(c.forget, async);
+      api.settings.clear();
+      c.relayLink(true);
+      async.flushMicrotasks();
+      expect(api.settings, isEmpty);
+    });
+
+    cases('a silent start is one too, and keeps the endpoint', (async) {
+      ntfyWorked(async);
+      final c = start(async);
+      async.elapse(kPushAnswerWait);
+      expect(c.status.value.phase, UnifiedPushPhase.failed);
+      expect(c.status.value.unanswered, isTrue);
+      expect(c.worked.value, isTrue, reason: 'an outage is its own item');
+      expect(api.held, 'unifiedpush');
+    });
+
+    cases('a service that is gone is no silent one', (async) {
+      ntfyWorked(async);
+      phone
+        ..distributor = null
+        ..installed = const [];
+      final c = start(async);
+      // Before the first retry, which would tell the two apart again.
+      async.elapse(kPushAnswerWait);
+      expect(c.status.value.phase, UnifiedPushPhase.failed);
+      expect(c.status.value.unanswered, isFalse);
+    });
+
+    cases('an answer in time is no outage', (async) {
+      ntfyWorked(async);
+      final c = start(async);
+      answer(async, c);
+      async.elapse(kPushAnswerWait * 2);
+      expect(c.status.value.phase, UnifiedPushPhase.active);
+    });
+
+    cases('an ordinary build waits for its pick as before', (async) {
+      final c = start(async, google: true);
+      run(() => c.use(_ntfy), async);
+      async.elapse(kPushAttentionGrace * 3);
+      expect(c.status.value.phase, UnifiedPushPhase.registering);
+      expect(phone.registers, 1);
+    });
+
+    cases('an ordinary build keeps no mark, and takes back what it finds',
+        (async) {
+      var c = start(async, google: true);
+      run(() => c.use(_ntfy), async);
+      answer(async, c);
+      expect(api.settings.keys,
+          unorderedEquals([kChosenDistributorSetting]));
+      expect(api.relay, isNot(contains('drop')));
+
+      ntfyWorked(async);
+      start(async, google: true);
+      expect(api.settings[kDistributorWorkedSetting], '');
+      expect(api.settings[kRelayHoldsEndpointSetting], '');
+    });
+
+    test('the node says when the relay is up', () {
+      final source = File('lib/src/core/providers/event_provider.dart')
+          .readAsStringSync()
+          .replaceAll('\r\n', '\n');
+      for (final (event, up) in [
+        ('NetworkEvent_RelayDisconnected()', false),
+        ('NetworkEvent_RelayConnected()', true),
+        ('NetworkEvent_RelayConnecting() || NetworkEvent_RelaySuspended()',
+            false),
+      ]) {
+        expect(
+            source,
+            contains('case $event:\n'
+                '        UnifiedPushController.instance.relayLink($up);'));
+      }
+    });
+  });
+
   group('Settings', () {
     final controller = UnifiedPushController.instance;
     setUp(() {
@@ -900,15 +1275,28 @@ void main() {
           (w) => w is HollowChip && w.label == 'Off'));
       expect(off.selected, isTrue);
       expect(
+          find.text('Nothing wakes this phone yet. Install a UnifiedPush app '
+              'such as ntfy, then pick it here.'),
+          findsOneWidget,
+          reason: 'no such app here: the way on, in the row itself');
+      SettingsRow row() => tester.widget<SettingsRow>(find.byWidgetPredicate(
+          (w) => w is SettingsRow && w.title == 'Wake-up service'));
+      expect(row().info, contains('messages wait until you open Hollow'));
+
+      // Someone installs ntfy and comes back.
+      controller.connector = _Connector();
+      await tester.pumpWidget(const SizedBox());
+      await pump(tester);
+      await tester.pump();
+      expect(find.text('ntfy'), findsOneWidget);
+      expect(
           find.text(
               'Nothing wakes this phone. Messages wait until you open Hollow.'),
           findsOneWidget);
-      expect(
-          tester
-              .widget<SettingsRow>(find.byWidgetPredicate(
-                  (w) => w is SettingsRow && w.title == 'Wake-up service'))
-              .info,
-          startsWith('To get notifications while Hollow is closed, install'));
+      expect(row().info, isNull);
+      controller.connector = _Connector(installed: const []);
+      await tester.pumpWidget(const SizedBox());
+      await pump(tester);
       expect(toggle(), findsNothing);
       expect(find.textContaining('Google'), findsNothing);
 

@@ -34,6 +34,7 @@ import 'package:hollow/src/ui/mobile/tabs/mobile_settings_tab.dart';
 import 'package:hollow/src/ui/settings/pages/expressions_page.dart';
 import 'package:hollow/src/ui/server_settings/pages/access_page.dart';
 import 'package:hollow/src/ui/settings/pages/network_page.dart';
+import 'package:hollow/src/ui/settings/pages/notifications_page.dart';
 import 'package:hollow/src/ui/settings/pages/profile_page.dart';
 import 'package:hollow/src/ui/settings/settings_kit.dart';
 
@@ -97,11 +98,19 @@ class _JoinHost extends ConsumerWidget {
       );
 }
 
+class _Apps extends UnifiedPushConnector {
+  const _Apps(this.installed);
+  final List<String> installed;
+  @override
+  Future<List<String>> getDistributors() async => installed;
+}
+
 const _gate = {
   'twitch_verification_enabled': 'true',
   'twitch_channel_name': 'somestreamer',
   'twitch_channel_id': '1234567',
   'twitch_min_follow_days': '30',
+  'twitch_owner_verify': 'true',
 };
 
 List<Override> _access(Map<String, String> values) => [
@@ -206,12 +215,29 @@ void main() {
         act: (t, side) => tapIn(t, side, 'Show all steps')),
     _scene('home_collapsed', () => const MobileChatsTab()),
     _scene('gif_picker', () => GifPickerBody(onSelect: (_) {}), height: 480),
-    _scene('gif_favourites', () => GifPickerBody(onSelect: (_) {}),
+    // The same saved rows on both sides, KLIPY's and your own.
+    _scene('gif_recent', () => GifPickerBody(onSelect: (_) {}),
         height: 480,
-        seed: (c, _) => c
-            .read(gifLibraryProvider.notifier)
-            .toggleFavorite(_klipy(0)),
-        act: (t, side) => tapIn(t, side, 'Favourites')),
+        seed: (c, _) {
+          final library = c.read(gifLibraryProvider.notifier);
+          for (var i = 0; i < 4; i++) {
+            library.toggleFavorite(_klipy(i));
+            library.noteUsed(_klipy(i));
+            if (i < 3) library.noteUsedOwn('$i', 4, 4);
+          }
+        },
+        act: (t, side) => tapIn(t, side, 'Recent')),
+    // Both sides F-Droid: what it says hangs on the installed apps alone.
+    for (final (name, apps) in [
+      ('wake_row_no_app', const <String>[]),
+      ('wake_row_ntfy_found', const ['io.heckel.ntfy']),
+    ])
+      _scene(name, () => settings(const NotificationsSettingsPage()),
+          height: 900,
+          seed: (c, _) {
+            UnifiedPushController.googlePushForTest = false;
+            UnifiedPushController.instance.connector = _Apps(apps);
+          }),
     _scene('emoji_mine', () => EmojiPickerBody(serverId: null, onSelect: (_) {}),
         height: 480, act: (t, side) => tapIn(t, side, 'Mine')),
     _scene('stickers', () => StickerPickerBody(onSelect: (_) {}), height: 480),
@@ -276,6 +302,8 @@ void main() {
         addTearDown(() {
           UnifiedPushController.supportedForTest = null;
           UnifiedPushController.googlePushForTest = null;
+          UnifiedPushController.instance.connector =
+              const UnifiedPushConnector();
         });
 
         final sides = <Widget>[];

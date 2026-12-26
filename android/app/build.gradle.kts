@@ -1,3 +1,5 @@
+import java.util.Base64
+
 plugins {
     id("com.android.application")
     // The Flutter Gradle Plugin must be applied after the Android and Kotlin Gradle plugins.
@@ -93,4 +95,17 @@ if (project.hasProperty("hollow.fdroid")) {
 // refuses the lines themselves, whatever condition stands around them.
 if (!project.hasProperty("hollow.fdroid")) {
     apply(from = "play-services.gradle")
+}
+
+// The F-Droid build leaves the shop, KLIPY, Twitch and the unasked feeds out by a Dart flag
+// alone. Forgotten, the APK would build, carry no Google and still ask every one of them.
+if (project.hasProperty("hollow.fdroid")) {
+    val flag = "HOLLOW_FDROID="
+    val defines = (project.findProperty("dart-defines") as String?).orEmpty().split(",")
+        .map { String(Base64.getDecoder().decode(it)) }
+    if (defines.lastOrNull { it.startsWith(flag) } != "${flag}true") {
+        throw GradleException(
+            "This tree is prepared for F-Droid (hollow.fdroid): build it with --dart-define=HOLLOW_FDROID=true"
+        )
+    }
 }

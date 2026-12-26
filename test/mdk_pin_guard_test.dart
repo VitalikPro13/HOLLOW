@@ -96,6 +96,29 @@ void main() {
     expect(macos, desktop, reason: "fvp's macOS mdk differs from desktop");
   });
 
+  test('an iPhone archive that holds mdk is refused by name', () {
+    final app = Directory.systemTemp.createTempSync('mdk_archive_');
+    addTearDown(() => app.deleteSync(recursive: true));
+    ProcessResult check() =>
+        Process.runSync('bash', ['scripts/check_ios_archive.sh', app.path]);
+    final frameworks = '${app.path}/Products/Applications/Runner.app/Frameworks';
+    Directory('$frameworks/WebRTC.framework').createSync(recursive: true);
+    expect(check().stderr, contains('no binaries'), reason: 'past the names');
+    for (final name in ['mdk.framework', 'fvp.framework', 'fvp_fvp.bundle']) {
+      final found = Directory('$frameworks/$name')..createSync();
+      final r = check();
+      expect(r.exitCode, 1);
+      expect(r.stderr, allOf(contains('MDK'), contains(name)));
+      found.deleteSync();
+    }
+    // What a renamed or built-in copy leaves; proven on the 0.15.3 archive.
+    final script = read('scripts/check_ios_archive.sh');
+    expect(script, contains(r"grep -qiE 'mdk|fvp' <<<"));
+    expect(script, contains(r'grep -aq FvpPlugin "$bin"'));
+    expect(read('scripts/build_ios.sh'),
+        contains('bash scripts/check_ios_archive.sh'));
+  }, skip: Platform.isWindows ? 'bash' : false);
+
   test('phones ship no mdk', () {
     // The vendored fvp is the one that builds, and has no phone side.
     final vendored = Directory('packages/fvp').absolute.uri;

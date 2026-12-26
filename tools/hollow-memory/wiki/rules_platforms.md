@@ -220,7 +220,8 @@ release pipeline is the `release` skill.
   (check its sha256) with the same cuts, the folder digest in `test/mdk_pin_guard_test.dart`, then
   the mdk pins. fvp's CMake extracts mdk into `packages/fvp/<windows|linux>/mdk-sdk` (gitignored),
   so each checkout holds its own copy where the pub cache held one for all. Guard "phones ship no
-  mdk" there; the built app: no `mdk.framework` or `fvp.framework` under `Runner.app/Frameworks`.
+  mdk" there; the built app: `scripts/check_ios_archive.sh` refuses an archive that names, links or
+  has mdk or fvp built in (`build_ios.sh` runs it).
 - Every native binary taken from outside the repo is pinned by SHA-256 and refused on a mismatch
   (tmp7 item 3, Nov 27): ffmpeg in `third_party/ffmpeg/ffmpeg_pins.txt` (win-x64 = our
   `build-ffmpeg.yml` release, the only ffmpeg we ship; the macOS/Linux lines are GPL builds
@@ -387,7 +388,9 @@ release pipeline is the `release` skill.
     is a comment from its first character, as fdroidserver does.
   - Google's Gradle lines live ONLY in `android/app/play-services.gradle`, applied while the
     Gradle property `hollow.fdroid` is absent. The script writes it into `gradle.properties`;
-    `flutter build apk -P hollow.fdroid=true` carries it too. That file is Groovy because a Kotlin
+    `flutter build apk -P hollow.fdroid=true` carries it too. With that property Gradle stops unless
+    `--dart-define=HOLLOW_FDROID=true` came along: Dart leaves the closed services out by that flag
+    alone (`scripts/android_release_checks.sh` tries both). That file is Groovy because a Kotlin
     script applied to `:app` (beside `build.gradle.kts` or outside the folder) crashes
     `lintVitalAnalyzeRelease` ("findFirCompiledSymbol only works on compiled declarations", AGP
     9.3.1), which runs in release builds only: debug APKs built, every release APK failed. The
@@ -402,11 +405,18 @@ release pipeline is the `release` skill.
     upload, a game block already on the showcase keeps its line, its shelf and its place) and the
     news and status feeds until the person says yes (`noticesAskFirstProvider`, Home's one question,
     Settings > Network; no timer and no request while off, and the phone's Settings then shows no
-    "All systems operational"). A text that names one of these has a second wording. Favourites are
-    KLIPY GIFs an ordinary build left behind: their tab shows only while there are any, and opening
-    it still loads them from the GIF proxy. A NEW request to a web host needs the same decision:
-    F-Droid calls one nobody agreed to Tracking and one to a closed service NonFreeNet. Guards
-    `test/fdroid_gates_test.dart` (who may call what), `test/widget/fdroid_gates_ui_test.dart`.
+    "All systems operational"). A text that names one of these has a second wording. **What
+    `app_settings` holds counts too:** a linked computer or a backup brings its KLIPY rows and
+    personal key to a phone that never ran an ordinary build, and a saved row is a web address. So
+    Recent shows your own GIFs only, there is no Favourites tab and no favourite lists, the key is
+    never read, and `GifThumbCache.load` and the pickers' `_pick` refuse as well. The rows and the
+    key stay in the database for an ordinary build. A NEW request to a web host needs the same
+    decision: F-Droid calls one nobody agreed to Tracking and one to a closed service NonFreeNet.
+    Guards: `test/fdroid_gates_test.dart` lists every bridge call that fetches from the web with
+    its callers and its gate, every Rust file that holds an HTTP client, every web address and HTTP
+    client in `lib/`; a new one fails until it is listed. `test/widget/fdroid_gates_ui_test.dart`.
+    Still asked, by decision: link previews (the sender's own device, for a link the person typed;
+    Settings > Network says so) and a clip in a received card, on a tap.
     Settings search drops the rows this build lacks (`SettingsSearchEntry.online`).
   - **No Twitch there either** (`twitchAvailableProvider`): no request to id.twitch.tv,
     api.twitch.tv or the shop's `/api/twitch`, not even over a connection an ordinary build left

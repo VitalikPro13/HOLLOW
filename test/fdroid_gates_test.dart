@@ -36,6 +36,13 @@ class _Api implements RustLibApi {
   bool readable = true;
   bool writable = true;
 
+  /// While set, a save lands only after it.
+  Completer<void>? hold;
+
+  @override
+  Future<void> crateApiGifsSetGifApiKey({String? key}) async =>
+      asked.add('key $key');
+
   @override
   Future<gifs_api.GifPage> crateApiGifsGifTrending(
       {required int page, required String rating}) async {
@@ -82,6 +89,7 @@ class _Api implements RustLibApi {
   Future<void> crateApiStorageSaveSetting(
       {required String key, required String value}) async {
     if (!writable) throw StateError('store closed');
+    if (hold != null) await hold!.future;
     settings[key] = value;
   }
 
@@ -164,6 +172,19 @@ void main() {
         () async {
       await useAll(container(online: false));
       expect(api.asked, isEmpty);
+    });
+
+    test('a key an ordinary build, a computer or a backup saved stays unused',
+        () async {
+      for (final online in [false, true]) {
+        api.asked.clear();
+        api.settings['gif_api_key'] = 'abc';
+        final c = container(online: online);
+        await c.read(gifApiKeyProvider.notifier).loadCached();
+        expect(c.read(gifDirectModeProvider), online);
+        expect(api.asked, online ? ['key abc'] : isEmpty);
+        expect(api.settings['gif_api_key'], 'abc', reason: 'kept');
+      }
     });
 
     test('with them each is asked', () async {
@@ -357,6 +378,27 @@ void main() {
       });
     });
 
+    test('a no given while a yes is being saved stands, on disk too', () {
+      run((async) {
+        final c = container(askFirst: true);
+        start(c, async);
+        final choice = c.read(noticesChoiceProvider.notifier);
+        api.hold = Completer<void>();
+        final late = api.hold!;
+        choice.choose(true);
+        async.flushMicrotasks();
+        api.hold = null;
+        choice.choose(false);
+        async.flushMicrotasks();
+        late.complete();
+        async.flushMicrotasks();
+        expect(c.read(noticesChoiceProvider), NoticesChoice.off);
+        expect(api.settings[kNoticesChoiceKey], '0');
+        expect(feeds, isEmpty);
+        c.dispose();
+      });
+    });
+
     test('every other build fetches from the start and is never asked', () {
       run((async) {
         final c = container(askFirst: false);
@@ -404,37 +446,258 @@ void main() {
       }
     });
 
-    // A new caller of any of these is a new way past the gate: give it the
-    // same one, then list it.
-    for (final (what, calls, files) in [
-      (
-        'a KLIPY search',
-        ['gifSearch', 'gifTrending', 'gifCategories'],
-        {'lib/src/core/providers/gif_provider.dart'},
+    /// Every app file but the generated bridge that holds [what], comments aside.
+    Set<String> users(RegExp what) => {
+          for (final f in Directory('lib').listSync(recursive: true))
+            if (f is File && f.path.endsWith('.dart'))
+              if (f.path.replaceAll(r'\', '/') case final path
+                  when !path.startsWith('lib/src/rust/') &&
+                      read(path).split('\n').any((l) =>
+                          !l.trimLeft().startsWith('//') && what.hasMatch(l)))
+                path,
+        };
+
+    const gifs = 'lib/src/core/providers/gif_provider.dart';
+    const stickers = 'lib/src/core/providers/sticker_provider.dart';
+    const gifPicker = 'lib/src/ui/chat/gif_picker.dart';
+    const stickerPicker = 'lib/src/ui/chat/sticker_picker.dart';
+    const emoji = 'lib/src/ui/chat/emoji_picker.dart';
+    const thumbs = 'lib/src/core/services/gif_thumb_cache.dart';
+    const gameSearch = 'lib/src/ui/dialogs/showcase_editor_search.dart';
+    const gameDraft = 'lib/src/ui/dialogs/showcase_editor_draft.dart';
+    const updater = 'lib/src/core/providers/updater_provider.dart';
+    const shop = 'lib/src/core/providers/shop_provider.dart';
+    const redeem = 'lib/src/ui/shop/redeem_code_dialog.dart';
+
+    const catalogue = 'if (!online) return Future.value(';
+    const game = 'if (!canFindGames(context)) return null;';
+    const preview = 'if (!ref.read(linkPreviewsEnabledProvider)) return;';
+    const shopShut = 'if (!ref.watch(shopAvailableProvider)) '
+        'return const SizedBox.shrink();';
+
+    // Every bridge call that fetches from the web: who may start it, and the
+    // line that keeps this build from it (file, line). A new caller, or a new
+    // call, is a new way past the gates: put it behind one, then list it.
+    // Twitch has its own table below.
+    final web = <String, (Set<String>, List<(String, String)>)>{
+      for (final c in ['gifSearch', 'gifTrending', 'gifCategories'])
+        c: ({gifs}, [(gifs, catalogue)]),
+      for (final c in ['stickerSearch', 'stickerTrending', 'stickerCategories'])
+        c: ({stickers}, [
+          (gifs, catalogue),
+          (stickers,
+              'StickerCatalog(online: ref.watch(onlineCatalogsProvider))'),
+        ]),
+      'gifFetchAndStore': ({gifPicker},
+          [(gifPicker, 'if (_pickingId != null || !_online) return;')]),
+      'stickerFetchAndStore': ({stickerPicker}, [
+        (stickerPicker, '    if (!_online) return;'),
+        (stickerPicker, 'if (remote == null || !_online) return;'),
+      ]),
+      'fetchCatalogPreview': ({thumbs}, [
+        (thumbs,
+            'if (!(onlineForTest ?? !kFdroidBuild)) return Future.value();'),
+      ]),
+      for (final c in ['ffzSearch', 'ffzCurated', 'ffzGlobal', 'ffzImportEmote'])
+        c: ({emoji}, [(emoji, 'if (_online) ...[')]),
+      'showcaseGameSearch': ({gameSearch}, [(gameSearch, game)]),
+      for (final c in [
+        'showcaseGameDetails',
+        'showcaseFetchCover',
+        'showcaseFetchKeyArt',
+      ])
+        c: ({gameDraft}, [(gameSearch, game)]),
+      // Its readers are the next test.
+      for (final c in ['fetchShopCatalog', 'fetchShopArt'])
+        c: ({shop}, const []),
+      for (final c in ['redeemLookup', 'redeemCode'])
+        c: ({redeem}, const []),
+      'fetchVersionManifest': ({updater},
+          [(updater, "if (updaterPlatform == 'android') return;")]),
+      // Only a version that manifest names.
+      'downloadUpdate': ({updater}, const []),
+      'fetchSignedFeed': ({updater}, const [
+        ('lib/src/core/providers/news_provider.dart',
+            'if (!_wanted) return false;'),
+        ('lib/src/core/providers/status_provider.dart',
+            'if (!_wanted) return false;'),
+      ]),
+      // The person's own link, fetched by their own device while they write.
+      'fetchLinkPreview': (
+        const {
+          'lib/src/ui/chat/chat_pane.dart',
+          'lib/src/ui/chat/channel_chat_pane.dart',
+          'lib/src/ui/mobile/mobile_chat_route.dart',
+        },
+        const [
+          ('lib/src/ui/chat/chat_pane.dart', preview),
+          ('lib/src/ui/chat/channel_chat_pane.dart', preview),
+          ('lib/src/ui/mobile/mobile_chat_route.dart', preview),
+        ]
       ),
-      (
-        'a KLIPY sticker search',
-        ['stickerSearch', 'stickerTrending', 'stickerCategories'],
-        {'lib/src/core/providers/sticker_provider.dart'},
-      ),
-      (
-        'an FFZ request',
-        ['ffzSearch', 'ffzCurated', 'ffzGlobal', 'ffzImportEmote'],
-        {'lib/src/ui/chat/emoji_picker.dart'},
-      ),
-      (
-        'a game search',
-        ['showcaseGameSearch'],
-        {'lib/src/ui/dialogs/showcase_editor_search.dart'},
-      ),
-    ]) {
-      test('$what starts only behind onlineCatalogsProvider', () {
-        expect(callers(calls), files);
-        for (final f in files) {
-          expect(read(f), contains('onlineCatalogsProvider'), reason: f);
+    };
+
+    // The other calls of the bridge files that hold a web call.
+    const local = {
+      'setGifProxyUrl', 'setGifApiKey', 'gifDirectMode', 'setGifMediaHosts',
+      'defaultGifMediaHosts', 'gifBlockedMediaHosts', 'gifMediaUrlsPermitted',
+      'defaultGifRating', 'gifRatings', //
+      'stickerToken', 'processAndStoreSticker', 'processAndStoreStickerFile',
+      'saveStickerFromMessage', 'reorderPersonalStickerPack',
+      'addPersonalSticker', 'removePersonalSticker',
+      'removeFromPersonalStickerPack', 'removePersonalStickerPack',
+      'renamePersonalStickerPack', 'listPersonalStickers', 'getServerStickers',
+      'addServerSticker', 'removeServerSticker', 'exportPersonalStickerPack',
+      'previewStickerPack', 'importStickerPack', 'stickerLimits', //
+      'emoteToken', 'processAndStoreEmote', 'processAndStoreEmoteFile',
+      'getEmoteBytes', 'requestEmotes', 'requestAssets', 'addPersonalEmote',
+      'removePersonalEmote', 'listPersonalEmotes', 'getServerEmotes',
+      'addServerEmote', 'removeServerEmote', //
+      'processShowcaseArtwork', 'getShowcaseAssets', //
+      'shopOrigin', 'keepRedeemCode', 'listRedeemCodes', 'forgetRedeemCode',
+      'listOwnSupportCreds', 'supportBadgeEnabled', 'setSupportBadge',
+      'supportMarksHidden', 'setSupportMarksHidden', 'removeOwnSupportCred', //
+      'getCurrentVersion', 'getCurrentBuild', 'linuxInstallKind', 'applyUpdate',
+      'launchUpdateScript', 'spawnRelaunchWaiter',
+    };
+
+    test('every bridge call that fetches from the web has its callers and its '
+        'gate listed', () {
+      web.forEach((call, entry) {
+        final (files, gates) = entry;
+        expect(callers([call]), files, reason: call);
+        for (final (file, line) in gates) {
+          expect(read(file), contains(line), reason: '$call, $file');
         }
       });
-    }
+      final bridge = {
+        for (final f in [
+          'gifs', 'stickers', 'emotes', 'showcase', 'shop', 'catalog', 'updater',
+        ])
+          for (final m in RegExp(r'^[A-Z\w][^\n=;(]*? (\w+)\(', multiLine: true)
+              .allMatches(read('lib/src/rust/api/$f.dart')))
+            m.group(1)!,
+      };
+      // A name in neither is a new call: does it fetch from the web?
+      expect(bridge, {...web.keys, ...local}..remove('fetchLinkPreview'));
+      expect(users(RegExp(r'crateApi(?!Twitch)\w')), isEmpty,
+          reason: 'the bridge object itself');
+    });
+
+    test('nothing in Rust fetches from the web but what those calls reach', () {
+      final asks = <String>{};
+      for (final f in Directory('rust/hollow_core/src').listSync(recursive: true)) {
+        final path = f.path.replaceAll(r'\', '/');
+        if (f is! File || !path.endsWith('.rs')) continue;
+        if (RegExp(r'reqwest|catalog_client|shop_client|hyper::|ureq')
+            .hasMatch(f.readAsStringSync())) {
+          asks.add(path.replaceFirst('rust/hollow_core/src/', ''));
+        }
+      }
+      expect(asks, {
+        'api/catalog.rs', 'api/gifs.rs', 'api/emotes.rs', 'api/showcase.rs',
+        'api/shop.rs', 'api/updater.rs', 'node/twitch.rs', //
+        // fetchLinkPreview, and the check of the preview proxy's address.
+        'api/network.rs', 'node/link_preview.rs',
+      });
+    });
+
+    test('the shop is reached from gated places only', () {
+      const dash = 'lib/src/ui/shop/shop_dashboard.dart';
+      const item = 'lib/src/ui/shop/shop_item_dialog.dart';
+      const art = 'lib/src/ui/shop/shop_art.dart';
+      const owned = 'lib/src/ui/shop/owned_art_panel.dart';
+      const card = 'lib/src/ui/chat/hollow_link_card.dart';
+      const links = 'lib/src/core/services/deep_link_service.dart';
+      const marks = 'lib/src/core/providers/support_marks_provider.dart';
+      for (final (name, files) in [
+        ('shopCatalogProvider', {shop, dash, item, marks}),
+        ('shopArtProvider', {shop, art}),
+        (r"import '[^']*shop_art\.dart'", {dash, item}),
+        (r"import '[^']*shop_item_dialog\.dart'", {dash}),
+        ('showRedeemCodeDialog', {redeem, owned, card, links}),
+        ('showRedeemEntryDialog', {redeem, dash, item}),
+        (r'RedeemCodeDialog\(', {redeem, owned, card, links}),
+      ]) {
+        expect(users(RegExp(name)), files, reason: name);
+      }
+      for (final (file, gate) in [
+        (dash, shopShut),
+        (owned, shopShut),
+        (card, shopShut),
+        (links, 'if (!(_container?.read(shopAvailableProvider) ?? false)) {'),
+        (marks, 'shopHere ? ref.watch(shop.shopCatalogProvider).valueOrNull'),
+      ]) {
+        expect(read(file), contains(gate), reason: file);
+      }
+    });
+
+    test('no request starts in Dart but to the relay', () {
+      expect(
+          users(RegExp(r'\b(HttpClient|(Secure|Raw|Web|RawSecure)?Socket\.'
+              r'connect|RawDatagramSocket|NetworkImage|Image\.network|'
+              r'NetworkAssetBundle)\b|package:(http|dio|web_socket\w*|'
+              r'cached_network_image)/')),
+          {
+            'lib/src/core/providers/relay_status_provider.dart',
+            'lib/src/core/providers/relay_stats_provider.dart',
+          });
+      for (final f in ['relay_status', 'relay_stats']) {
+        expect(read('lib/src/core/providers/${f}_provider.dart'),
+            contains(r"final url = 'https://$domain/"));
+      }
+      expect(users(RegExp(r'\.networkUrl\(')), {
+        // The local server that decrypts our own files.
+        'lib/src/ui/media/media_playback_session.dart',
+        // A clip in a received link card, on a tap.
+        'lib/src/ui/chat/link_preview_card.dart',
+      });
+    });
+
+    test('every web address in the app is a known one', () {
+      final found = <String, Set<String>>{};
+      final address = RegExp(r'https?://([\w-]+(?:\\?\.[\w-]+)+)');
+      for (final path in users(address)) {
+        for (final line in read(path).split('\n')) {
+          if (line.trimLeft().startsWith('//')) continue;
+          for (final m in address.allMatches(line)) {
+            found
+                .putIfAbsent(path.split('/').last, () => {})
+                .add(m.group(1)!.replaceAll(r'\', ''));
+          }
+        }
+      }
+      expect(found, {
+        // Fetched, behind the gates above.
+        'gif_provider.dart': {'hollow.anonlisten.com'},
+        'news_provider.dart': {'anonlisten.com'},
+        'status_provider.dart': {'anonlisten.com'},
+        'updater_provider.dart': {'anonlisten.com'},
+        // Only opened in the browser, on a tap, or never asked at all: the
+        // invite links, a hint, a test's endpoint.
+        'dm_profile_panel.dart': {'twitch.tv'},
+        'profile_identity_column.dart': {'twitch.tv'},
+        'version_egg_tap_target.dart': {'youtu.be'},
+        'about_section.dart': {
+          'youtube.com', 'x.com', 'twitch.tv', 'kick.com', 'patreon.com',
+          'ko-fi.com',
+        },
+        'about_shared.dart': {'hollow.anonlisten.com'},
+        'hollow_link_utils.dart': {'hollow.anonlisten.com'},
+        'network_section.dart': {'embed.example.com'},
+        'unified_push_service.dart': {'push.example'},
+      });
+    });
+
+    test('a saved KLIPY key is read only behind the catalogues', () {
+      expect(users(RegExp(r'\bsetGifApiKey\(')), {gifs});
+      expect(
+          read(gifs),
+          contains('    if (!ref.read(onlineCatalogsProvider)) return;\n'
+              '    try {\n'
+              '      final saved = await storage_api.loadSetting(key: '
+              '_kGifApiKeySettingKey);'));
+    });
 
     // Twitch, and the shop that vouches for what it says. Each entry is a call or
     // a widget that leads to one, and what stands before it in its one place.
@@ -509,8 +772,6 @@ void main() {
     });
 
     test('anonlisten.com feeds are asked for in two places, both gated', () {
-      expect(callers(['fetchSignedFeed', 'fetchVersionManifest']),
-          {'lib/src/core/providers/updater_provider.dart'});
       final users = {
         for (final f in Directory('lib').listSync(recursive: true))
           if (f is File &&

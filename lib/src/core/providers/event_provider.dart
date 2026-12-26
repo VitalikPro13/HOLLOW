@@ -78,6 +78,7 @@ import 'package:hollow/src/core/providers/ice_config_provider.dart';
 import 'package:hollow/src/core/services/desktop_notification_service.dart'
     show notifLog;
 import 'package:hollow/src/core/services/push_hints_cache.dart';
+import 'package:hollow/src/core/services/unified_push_service.dart' show UnifiedPushController;
 import 'package:hollow/src/core/providers/license_key_provider.dart';
 import 'package:hollow/src/core/providers/room_budget_provider.dart';
 import 'package:hollow/src/core/providers/temporary_nickname_provider.dart';
@@ -1399,12 +1400,14 @@ class EventStreamNotifier extends Notifier<bool> {
 
       // The relay session is gone (refused, forgotten, or there never was one).
       case NetworkEvent_RelayDisconnected():
+        UnifiedPushController.instance.relayLink(false);
         ref.read(siblingCallProvider.notifier).clear();
         // A claimed nickname stays: the node claims it again on reconnect.
         ref.read(deviceLinkSyncProvider.notifier).onDisconnected();
         ref.read(connectionStatusProvider.notifier).onRelayEvent(event);
 
       case NetworkEvent_RelayConnected():
+        UnifiedPushController.instance.relayLink(true);
         ref.read(relayLoginDenialProvider.notifier).state = null;
         ref.read(relayKeyFullProvider.notifier).state = false;
         ref.read(connectionStatusProvider.notifier).onRelayEvent(event);
@@ -1415,6 +1418,7 @@ class EventStreamNotifier extends Notifier<bool> {
 
       // The socket is gone, the session held: everything stays, sends wait.
       case NetworkEvent_RelayConnecting() || NetworkEvent_RelaySuspended():
+        UnifiedPushController.instance.relayLink(false);
         ref.read(connectionStatusProvider.notifier).onRelayEvent(event);
 
       case NetworkEvent_ChannelNotificationHint(

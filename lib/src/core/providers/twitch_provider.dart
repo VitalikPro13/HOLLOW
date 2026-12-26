@@ -29,13 +29,13 @@ class TwitchFfi {
 final twitchFfiProvider = Provider<TwitchFfi>((ref) => const TwitchFfi());
 
 /// Whether a Twitch connection is saved on this device; no request.
-final twitchConnectedProvider = FutureProvider.autoDispose<bool>(
+final twitchConnectedProvider = FutureProvider<bool>(
     (ref) => ref.watch(twitchFfiProvider).isConnected());
 
 /// Whether Settings has a Twitch row. A build without Twitch shows one only
 /// while an ordinary build's connection, or the verified mark on our own
 /// profile, is left to remove.
-final twitchRowShownProvider = Provider.autoDispose<bool>((ref) {
+final twitchRowShownProvider = Provider<bool>((ref) {
   if (ref.watch(twitchAvailableProvider)) return true;
   if (ref.watch(twitchConnectedProvider).valueOrNull ?? false) return true;
   final me = ref.watch(identityProvider.select((i) => i.peerId));

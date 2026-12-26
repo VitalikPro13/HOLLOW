@@ -38,12 +38,26 @@ class NoticesChoiceNotifier extends Notifier<NoticesChoice> {
     } catch (_) {}
   }
 
-  /// A no holds at once, even when it cannot be saved; a yes only once it is.
+  /// Counts the answers: only the newest one stands.
+  int _answers = 0;
+
+  /// A no holds at once, even when it cannot be saved; a yes only once it is,
+  /// and never over a no given meanwhile.
   Future<void> choose(bool on) async {
+    final answer = ++_answers;
     if (!on) state = NoticesChoice.off;
-    await storage_api.saveSetting(key: kNoticesChoiceKey, value: on ? '1' : '0');
-    if (on) state = NoticesChoice.on;
+    await _save(on);
+    if (!on) return;
+    if (answer == _answers) {
+      state = NoticesChoice.on;
+    } else if (state == NoticesChoice.off) {
+      // The yes may have landed on disk after the no.
+      await _save(false);
+    }
   }
+
+  Future<void> _save(bool on) =>
+      storage_api.saveSetting(key: kNoticesChoiceKey, value: on ? '1' : '0');
 }
 
 final noticesChoiceProvider =

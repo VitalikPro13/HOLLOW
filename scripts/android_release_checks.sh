@@ -2,6 +2,7 @@
 # What only a release APK build would notice, without Rust: the lint pass Gradle runs before
 # it packages a release (lintVital). Debug builds, analyze and the tests never run it, and a
 # Kotlin script applied to the app crashes it. A minute on the Mac, six on a cold CI runner.
+# Then that Gradle refuses an F-Droid build without its Dart flag, and takes one with it.
 #
 #   bash scripts/android_release_checks.sh     CI job "Android release checks", or by hand
 #
@@ -24,4 +25,13 @@ if [ -z "${JAVA_HOME:-}" ] && [ -d "$studio" ]; then export JAVA_HOME="$studio";
 flutter build apk --release --config-only
 cd android
 ./gradlew --no-daemon :app:lintVitalRelease
+
+fdroid() { ./gradlew --no-daemon -q -Phollow.fdroid=true "$@" :app:help 2>&1; }
+if out="$(fdroid)" || ! grep -qF -- '--dart-define=HOLLOW_FDROID=true' <<<"$out"; then
+  echo "$out"
+  echo "Gradle took an F-Droid build without its Dart flag" >&2
+  exit 1
+fi
+flag="$(printf %s 'HOLLOW_FDROID=true' | base64)"
+fdroid "-Pdart-defines=$flag" > /dev/null || { echo "Gradle refuses the F-Droid build" >&2; exit 1; }
 echo "Android release checks passed"

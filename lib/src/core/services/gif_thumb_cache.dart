@@ -6,6 +6,7 @@ import 'package:path_provider/path_provider.dart';
 
 import '../../rust/api/catalog.dart' as catalog_api;
 import '../../rust/api/network.dart' as network_api;
+import '../build_variant.dart';
 import 'at_rest.dart';
 
 void _dbg(String msg) {
@@ -46,6 +47,10 @@ class GifThumbCache {
   @visibleForTesting
   static Future<Uint8List> Function(String url)? debugFetch;
 
+  /// Stands in for the build variant in tests.
+  @visibleForTesting
+  static bool? onlineForTest;
+
   Future<void> _acquireDownloadSlot() {
     if (_activeDownloads < _maxConcurrentDownloads) {
       _activeDownloads++;
@@ -65,8 +70,10 @@ class GifThumbCache {
   }
 
   /// Bytes for a thumbnail URL: RAM, then network. Null on any failure, where
-  /// callers render a placeholder.
+  /// callers render a placeholder. Always null in a build without the online
+  /// catalogues, whatever saved row a caller got the address from.
   Future<Uint8List?> load(String url) {
+    if (!(onlineForTest ?? !kFdroidBuild)) return Future.value();
     final ram = _ram.remove(url);
     if (ram != null) {
       _ram[url] = ram; // re-insert: keeps insertion order ≈ LRU

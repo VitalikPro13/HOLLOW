@@ -165,14 +165,23 @@ UnifiedPush distributor (ntfy etc.) in Settings > Notifications > Push Delivery.
 - **A build without Google (F-Droid, Dec 26)**: `UnifiedPushController.googlePush` is
   `fcmLink.available`. False = no "Google" chip (an "Off" chip stands there) and no "Fall back
   to Google" row; a broken pick ends in no push whatever `push_firebase_fallback` says (an
-  ordinary build it was installed over may have saved it on). "Off", and EVERY start, sends
-  `unregisterPushToken`: no Google token comes to replace the old one, so the relay would keep
-  pushing to a dead endpoint, or to the Google token the ordinary build left there. A start with a
-  pick awaits it before it connects, so the endpoint lands behind it and a distributor that never
-  answers leaves nothing of Google's. `startGoogleOrAsk`: that build asks for the notification
+  ordinary build it was installed over may have saved it on). "Off" sends `unregisterPushToken`, and
+  so does a start unless the relay is known to hold the pick's endpoint: no Google token comes to
+  replace the old one, so the relay would keep pushing to a dead endpoint, or to the Google token the
+  ordinary build left there. The start awaits it before it connects, so the endpoint lands behind it
+  and a distributor that never answers leaves nothing of Google's.
+  **Two marks say what is known**, both written by this build alone: `push_unifiedpush_worked` = the
+  distributor that answered while it was the pick, `push_unifiedpush_relay` = the relay (its domain)
+  that heard the endpoint, written only while the session is up (`relayLink`, from the node's
+  events: a command sent offline dies with the app). Off, another pick, a pick the marks do not name
+  and ANY start of an ordinary build (`init()`, before Google's token goes out) take both back. They
+  and the "No thanks" stay on their phone (`scrub_device_secrets`). The pick itself travels in link
+  snapshots and backups: without it a restored phone would take Google's wake-ups without a word.
+  A pick that says nothing for `kPushAnswerWait` is an outage there (failed + `unanswered`, retried,
+  on Home after the grace); an ordinary build keeps waiting in `registering`. `startGoogleOrAsk`: that build asks for the notification
   permission itself (Firebase does elsewhere). Home's setup list has "Pick a wake-up service" there
   (`wakeServiceStepProvider`, null in a Google build), done once the pick answered with an endpoint
-  (`worked`, saved as `push_unifiedpush_worked` so it shows done before push starts); Off or another
+  (`worked`, read from the mark so it shows done before push starts); Off or another
   pick starts it over, an outage does not (that is Home's own item). That list is gone once there
   is a friend and a server, so someone who installs this build over an ordinary one would lose
   Google's wake-ups without a word: Needs Attention then offers the same step

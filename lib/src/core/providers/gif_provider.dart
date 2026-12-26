@@ -61,7 +61,10 @@ class GifApiKeyNotifier extends Notifier<String> {
   @override
   String build() => '';
 
+  /// Without the online catalogues the key stays where it is, unused: a linked
+  /// computer or a backup may have brought it.
   Future<void> loadCached() async {
+    if (!ref.read(onlineCatalogsProvider)) return;
     try {
       final saved = await storage_api.loadSetting(key: _kGifApiKeySettingKey);
       if (saved == null || saved.isEmpty) return;

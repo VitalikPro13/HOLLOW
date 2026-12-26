@@ -109,6 +109,19 @@ void main() {
     expect(app, isNot(matches(RegExp(r'apply\([^)]*\.kts'))));
   });
 
+  test('Gradle refuses the F-Droid build without its Dart flag', () {
+    expect(
+      _read('android/app/build.gradle.kts'),
+      contains('if (project.hasProperty("hollow.fdroid")) {\n'
+          '    val flag = "HOLLOW_FDROID="'),
+    );
+    // What runs it for real, in CI.
+    expect(_read('scripts/android_release_checks.sh'),
+        contains(r'if out="$(fdroid)" || ! grep -qF'));
+    expect(_read('.github/workflows/ci.yml'),
+        contains('bash scripts/android_release_checks.sh'));
+  });
+
   test('no other plugin brings Google or Firebase to Android', () {
     final gone = {..._scriptList('DROP_DIRECT'), ..._scriptList('DROP_TRANSITIVE')};
     final config =

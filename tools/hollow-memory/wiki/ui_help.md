@@ -39,7 +39,7 @@ sections. Content ships **bundled in the app** (`assets/help/`), loaded locally,
 
 ## Notes
 
-- Adding/editing lessons = edit `assets/help/manifest.json` (+ drop images in `assets/help/media/`) and ship in a release. No CDN, no fetch.
+- Adding/editing lessons = edit `assets/help/manifest.json` (+ drop images in `assets/help/media/`) and ship in a release. No CDN, no fetch. One file serves every build and platform, so a sentence true only on a computer says so, and a section about Twitch carries `"needs": "twitch"`: the F-Droid build drops it (`test/help_manifest_test.dart`).
 - Superseded earlier centered-course-modal design (`guides_screen.dart`/`lesson_viewer.dart`, both deleted) and a CDN-fetch plan (dropped for bundled assets).
 - `recoveryPoolProvider` / vault recovery: a recovery pool reconstructs a DEAD/DISBANDED server's erasure-coded files by pooling ex-members' shards (Archive → Vault Files), NOT personal account recovery. Lesson 1.4 documents this correctly.
 

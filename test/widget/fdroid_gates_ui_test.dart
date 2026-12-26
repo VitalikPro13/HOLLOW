@@ -22,6 +22,7 @@ import 'package:hollow/src/core/providers/profile_provider.dart';
 import 'package:hollow/src/core/providers/server_provider.dart';
 import 'package:hollow/src/core/providers/settings_place_provider.dart';
 import 'package:hollow/src/core/providers/sticker_provider.dart';
+import 'package:hollow/src/core/services/gif_thumb_cache.dart';
 import 'package:hollow/src/core/services/unified_push_service.dart';
 import 'package:hollow/src/rust/api/gifs.dart' as gifs_api;
 import 'package:hollow/src/rust/api/own_gifs.dart' as own_gifs_api;
@@ -49,6 +50,19 @@ import '../helpers/test_data.dart';
 class _Api implements RustLibApi {
   final settings = <String, String>{};
   bool writable = true;
+  final picks = <String>[];
+
+  @override
+  Future<List<bool>> crateApiGifsGifMediaUrlsPermitted(
+          {required List<String> urls}) async =>
+      [for (final _ in urls) true];
+
+  @override
+  Future<gifs_api.StoredGif> crateApiGifsGifFetchAndStore(
+      {required String id, String? sourceUrl}) async {
+    picks.add(id);
+    throw StateError('offline');
+  }
 
   @override
   Future<String?> crateApiStorageLoadSetting({required String key}) async =>
@@ -153,6 +167,7 @@ void main() {
   setUpAll(() => RustLib.initMock(api: api));
   setUp(() {
     api.settings.clear();
+    api.picks.clear();
     api.writable = true;
     UnifiedPushController.supportedForTest = true;
     UnifiedPushController.instance.worked.value = false;
@@ -235,37 +250,82 @@ void main() {
           fdroid ? findsOneWidget : findsNothing);
     });
 
-    testWidgets('favourites from an ordinary build stay and can be searched',
-        (tester) async {
-      await pump(tester, picker(),
-          fdroid: true,
-          seed: (c) =>
-              c.read(gifLibraryProvider.notifier).toggleFavorite(_saved));
-      await tester.tap(find.text('Favourites'));
-      await tester.pump();
-      expect(find.text('Powered by KLIPY'), findsOneWidget);
-      expect(find.text('Search your GIFs'), findsOneWidget);
-      expect(find.bySemanticsLabel(RegExp('Dancing cat')), findsWidgets);
+    // What an ordinary build, a linked computer or a backup left: rows saved
+    // over the proxy, and rows saved with a personal key.
+    for (final (what, base) in [
+      ('the proxy', 'm/cat.still.webp'),
+      ('a personal key', 'https://static.klipy.com/still.webp'),
+    ]) {
+      final sm = base.replaceFirst('still', 'sm');
+      final row = '{"id":"cat","w":10,"h":10,"t":"Dancing cat","p":"$base",'
+          '"s":"$sm","f":"${base.startsWith('m/') ? 'f/cat' : base}"}';
+      final own = 'ab' * 32;
+      final library = '{"recents":[$row,{"id":"$own","w":4,"h":3,"t":"",'
+          '"hash":"$own"}],"favorites":[$row],'
+          '"collections":[{"id":"c","n":"Cats","g":["cat"]}]}';
 
-      await tester.enterText(find.byType(EditableText).first, 'dog');
-      await tester.pump();
-      expect(find.text('No matches'), findsOneWidget);
-      await tester.enterText(find.byType(EditableText).first, 'danc');
-      await tester.pump();
-      expect(find.text('No matches'), findsNothing);
-      expect(find.bySemanticsLabel(RegExp('Dancing cat')), findsWidgets);
-      await tester.pump(const Duration(seconds: 30));
-    });
+      both('a saved KLIPY row asks nobody without the catalogue ($what)',
+          (tester, fdroid) async {
+        final asked = <String>[];
+        GifThumbCache.debugFetch = (url) async {
+          asked.add(url);
+          throw StateError('offline');
+        };
+        // The widgets' gate alone: the cache's own is tested by itself.
+        GifThumbCache.onlineForTest = true;
+        addTearDown(() {
+          GifThumbCache.debugFetch = null;
+          GifThumbCache.onlineForTest = null;
+        });
+        api.settings['gif_library'] = library;
+        final c = await pump(tester, picker(), fdroid: fdroid, extra: [
+          gifCatalogProvider.overrideWithValue(GifCatalog(online: false)),
+        ]);
+        await c.read(gifLibraryProvider.notifier).loadCached();
+        await tester.pump();
+        expect(find.text('Favourites'), fdroid ? findsNothing : findsOneWidget);
 
-    testWidgets('a search on Recent filters what is there', (tester) async {
+        await tester.ensureVisible(find.text('Recent'));
+        await tester.pump();
+        await tester.tap(find.text('Recent'));
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 1));
+        final cat = find.bySemanticsLabel(RegExp('Dancing cat'));
+        expect(cat, fdroid ? findsNothing : findsWidgets);
+        if (!fdroid) await tester.tap(cat.first, warnIfMissed: false);
+        await tester.pump(const Duration(seconds: 1));
+        expect([...asked, ...api.picks], fdroid ? isEmpty : isNotEmpty);
+        expect(find.text('No recent GIFs'), findsNothing,
+            reason: 'your own is still there');
+        expect(api.settings['gif_library'], library, reason: 'and the rows');
+      });
+    }
+
+    testWidgets('with only KLIPY rows, Recent is empty', (tester) async {
       await pump(tester, picker(),
           fdroid: true,
           seed: (c) => c.read(gifLibraryProvider.notifier).noteUsed(_saved));
       await tester.tap(find.text('Recent'));
       await tester.pump();
+      expect(find.text('No recent GIFs'), findsOneWidget);
+      expect(find.text('Powered by KLIPY'), findsNothing);
+    });
+
+    testWidgets('a search on Recent goes by the names of your own GIFs',
+        (tester) async {
+      await pump(tester, picker(),
+          fdroid: true,
+          seed: (c) =>
+              c.read(gifLibraryProvider.notifier).noteUsedOwn('aa', 4, 3));
+      await tester.tap(find.text('Recent'));
+      await tester.pump();
       await tester.enterText(find.byType(EditableText).first, 'dog');
       await tester.pump();
       expect(find.text('No matches'), findsOneWidget);
+      await tester.enterText(find.byType(EditableText).first, 'MINE o');
+      await tester.pump();
+      expect(find.text('No matches'), findsNothing);
+      expect(find.text('No recent GIFs'), findsNothing);
       await tester.pump(const Duration(seconds: 30));
     });
   });
@@ -364,14 +424,16 @@ void main() {
           fdroid ? findsNothing : findsOneWidget);
     });
 
-    testWidgets('lists made before stay in reach', (tester) async {
+    both('lists of KLIPY favourites show only with the catalogue',
+        (tester, fdroid) async {
       await pump(tester, settings(const ExpressionsSettingsPage()),
-          fdroid: true, seed: (c) {
+          fdroid: fdroid, seed: (c) {
         c.read(expressionsTabProvider.notifier).state = ExpressionsTab.gifs;
         c.read(gifLibraryProvider.notifier).createCollection('Cats');
       });
-      expect(find.text('Favourite lists'), findsOneWidget);
-      expect(find.text('Cats'), findsOneWidget);
+      expect(find.text('Favourite lists'),
+          fdroid ? findsNothing : findsOneWidget);
+      expect(find.text('Cats'), fdroid ? findsNothing : findsOneWidget);
     });
   });
 

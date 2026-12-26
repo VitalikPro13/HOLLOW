@@ -43,7 +43,9 @@ import 'package:hollow/src/ui/components/hollow_spinner.dart';
 
 /// The GIF picker (issue #26): Popular, Favourites and Recent plus search
 /// through the Hollow website's no-log Klipy proxy. Where the online catalogues
-/// are out ([onlineCatalogsProvider]) only what is on the device is left.
+/// are out ([onlineCatalogsProvider]) only your own GIFs are left: a KLIPY row
+/// an ordinary build, a linked computer or a backup saved is hidden, never
+/// deleted, because its picture is still at KLIPY.
 ///
 /// A pick re-encodes the source into a content-addressed WebP blob and hands
 /// the caller an opaque `[a:g:hash:w:h]` wire token. [serverId] feeds the
@@ -425,7 +427,7 @@ class _GifPickerBodyState extends ConsumerState<GifPickerBody> {
   }
 
   Future<void> _pick(gifs_api.GifItem item) async {
-    if (_pickingId != null) return;
+    if (_pickingId != null || !_online) return;
     _dbg('pick start');
     final t0 = DateTime.now();
     setState(() => _pickingId = item.id);
@@ -502,8 +504,7 @@ class _GifPickerBodyState extends ConsumerState<GifPickerBody> {
                     () => widget.onManage!(ExpressionManageTarget.gifs)),
             ],
           )
-        // Without the catalogue only the favourites still come from KLIPY.
-        else if (_online || _tab == GifPickerTab.favorites)
+        else if (_online)
           Padding(
             padding: const EdgeInsets.symmetric(vertical: HollowSpacing.xs),
             child: Text(
@@ -517,11 +518,6 @@ class _GifPickerBodyState extends ConsumerState<GifPickerBody> {
   }
 
   Widget _tabRow(HollowTheme hollow) {
-    // Only a KLIPY GIF can be starred, so without the catalogue the tab is for
-    // favourites an ordinary build of Hollow left on this device.
-    final favourites = _online ||
-        _tab == GifPickerTab.favorites ||
-        ref.watch(gifLibraryProvider.select((l) => l.favorites.isNotEmpty));
     // Scrollable so a larger-text setting cannot overflow the 360px panel.
     return EdgeScrollRow(
       semanticLabel: 'tabs',
@@ -534,7 +530,8 @@ class _GifPickerBodyState extends ConsumerState<GifPickerBody> {
         ],
         _tabItem(GifPickerTab.mine, 'Mine'),
         const SizedBox(width: HollowSpacing.sm),
-        if (favourites) ...[
+        // Only a KLIPY GIF can be starred.
+        if (_online) ...[
           _tabItem(GifPickerTab.favorites, 'Favourites'),
           const SizedBox(width: HollowSpacing.sm),
         ],
@@ -615,21 +612,16 @@ class _GifPickerBodyState extends ConsumerState<GifPickerBody> {
   Widget _favoritesView(HollowTheme hollow) {
     final library = ref.watch(gifLibraryProvider);
     final base = ref.watch(gifProxyUrlProvider);
-    final all = library.favoritesIn(_collectionId);
-    final saved = all.where(_titleMatches).toList();
+    final saved = library.favoritesIn(_collectionId);
     return Column(
       children: [
         _listRow(hollow, library),
         Expanded(
           child: saved.isEmpty
-              ? all.isNotEmpty
-                  ? const HollowEmptyState(title: 'No matches')
-                  : _collectionId == null
-                  ? HollowEmptyState(
+              ? _collectionId == null
+                  ? const HollowEmptyState(
                       title: 'No favourites yet',
-                      description: _online
-                          ? 'Tap the star on any GIF to keep it here.'
-                          : null,
+                      description: 'Tap the star on any GIF to keep it here.',
                     )
                   : const HollowEmptyState(
                       title: 'This list is empty',
@@ -737,13 +729,23 @@ class _GifPickerBodyState extends ConsumerState<GifPickerBody> {
     );
   }
 
-  /// The search over what is on the device; while there is a catalogue to
-  /// search, these views only show with the field empty.
-  bool _titleMatches(SavedGif g) => g.title.toLowerCase().contains(_search);
-
   Widget _recentView(HollowTheme hollow) {
-    final all = ref.watch(gifLibraryProvider).visibleRecents;
-    final recents = all.where(_titleMatches).toList();
+    final all = [
+      for (final g in ref.watch(gifLibraryProvider).visibleRecents)
+        if (_online || g.isOwn) g,
+    ];
+    // Only without a catalogue to search does the field filter this view. A
+    // recent row of your own carries no name.
+    final names = _search.isEmpty
+        ? const <String, String>{}
+        : {
+            for (final g in ref.watch(personalGifsProvider).valueOrNull ??
+                const <own_gifs_api.PersonalGif>[])
+              g.hash: g.name.toLowerCase(),
+          };
+    final recents = _search.isEmpty
+        ? all
+        : all.where((g) => names[g.hash]?.contains(_search) ?? false).toList();
     final base = ref.watch(gifProxyUrlProvider);
     if (recents.isEmpty && all.isNotEmpty) {
       return const HollowEmptyState(title: 'No matches');
