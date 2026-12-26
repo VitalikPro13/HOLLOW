@@ -76,15 +76,24 @@ async fn bulk_missing(to: &mut TestNode, others: &mut [&mut TestNode], server_id
     burst.posts - bulk_held(to, server_id, &burst.tag)
 }
 
-/// No catch-up round of `node` is collecting peers or waits for an answer.
+/// `node` waits for no answer and owes no ask of its own: no catch-up round, no channel
+/// still taken from the top, no server sync (a join sends its second one seconds later).
+/// An ask left open here goes out again in the middle of a test that counts them.
 async fn bulk_rounds_over(relay: &MockRelay, node: &mut TestNode, other: &mut TestNode) -> bool {
     settle_round_trip(relay, node, other, "rounds").await;
-    wait_until(20, async || {
+    let mut open = String::new();
+    let over = wait_until(40, async || {
         drain_events(node);
         drain_events(other);
-        node.debug_snapshot().await.is_some_and(|s| s.catch_ups_collecting.is_empty() && s.channel_catch_ups.is_empty())
+        let Some(s) = node.debug_snapshot().await else { return false };
+        open = format!("{:?} {:?} {:?} {:?}", s.catch_ups_collecting, s.channel_catch_ups, s.channel_fills, s.digest_busy);
+        s.catch_ups_collecting.is_empty() && s.channel_catch_ups.is_empty() && s.channel_fills.is_empty() && s.digest_busy.is_empty()
     })
-    .await
+    .await;
+    if !over {
+        hollow_log!("[TEST] still open: {open}");
+    }
+    over
 }
 
 /// Channel catch-ups `node` asked `device` for so far.
@@ -526,7 +535,9 @@ async fn bulk_gap_just_after_a_catch_up_is_asked_for_again() {
     relay.inner.lock().unwrap().topic_buffers.clear();
     relay.resume(&b.device_id);
     let resumed_after = opened.elapsed();
-    let missing = expect_each(&mut b, 30, &["gap-0", "gap-1", "gap-2"], delivered_id).await;
+    // A page brings them, and its rows are told of together: the store is where each shows.
+    let ids: Vec<String> = (0..3).map(|n| format!("gap-{n}")).collect();
+    let missing = bulk_until_held(&mut b, &mut [&mut o], &ids, 45).await;
     assert!(missing.is_empty(), "{missing:?} never came back, lost {resumed_after:?} after a catch-up");
 }
 
@@ -744,6 +755,9 @@ async fn bulk_burst_in_a_server_hides_no_meeting_signal() {
     })
     .await;
     assert!(seated, "SETUP B never saw O in the meeting");
+    // O says so twice, once in answer to B's own join.
+    settle_round_trip(&relay, &mut b, &mut o, "seated").await;
+    drain_events(&mut b);
 
     bulk_post(&mut o, &sid, 0..BULK_POSTS).await;
     o.cmd_tx

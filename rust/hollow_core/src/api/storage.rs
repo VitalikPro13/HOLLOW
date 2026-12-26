@@ -4249,6 +4249,8 @@ mod tests {
             archive.by_name("messages.db").unwrap().read_to_end(&mut snapshot).unwrap();
         }
         let old = zip_of(&[("identity.key", &key), ("messages.db", &snapshot), ("vault/.DS_Store", b"a folder's own file")]);
+        let landings = check_snapshot(&old).unwrap().landings;
+        assert!(landings.iter().all(|(_, path, _)| !path.starts_with("vault")), "a file no piece is named by was unpacked: {landings:?}");
 
         let target = tmp.path().join("target");
         std::fs::create_dir_all(&target).unwrap();

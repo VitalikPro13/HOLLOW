@@ -1100,6 +1100,17 @@ impl ChannelAsks {
         self.asks.keys().chain(self.history.owed_catch_ups()).map(|(sid, cid)| format!("{sid}/{cid}")).collect()
     }
 
+    /// TEST-ONLY: "server/channel" of every channel whose older history is still asked for.
+    #[cfg(test)]
+    pub(crate) fn fills_open(&self) -> Vec<String> {
+        let asked = self.fills.iter().filter(|(_, f)| f.in_flight).map(|(key, _)| key.clone());
+        let mut open: Vec<String> =
+            asked.chain(self.claims.keys().cloned()).chain(self.history.tails_wanted()).map(|(sid, cid)| format!("{sid}/{cid}")).collect();
+        open.sort();
+        open.dedup();
+        open
+    }
+
     pub(crate) fn claim_of(&self, server_id: &str, channel_id: &str) -> Option<&Claim> {
         self.claims.get(&(server_id.to_string(), channel_id.to_string()))
     }

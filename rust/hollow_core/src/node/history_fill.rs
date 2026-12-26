@@ -297,6 +297,15 @@ impl HistoryFill {
         self.catch_first.keys().chain(self.welcomer_owed.keys())
     }
 
+    /// TEST-ONLY: channels still to be taken from the top.
+    #[cfg(test)]
+    pub(crate) fn tails_wanted(&self) -> impl Iterator<Item = Key> {
+        self.servers.iter().flat_map(|(sid, s)| {
+            let open = s.views.iter().filter(|v| v.visible && v.tail && !s.settled.contains_key(&v.cid));
+            open.map(|v| (sid.clone(), v.cid.clone()))
+        })
+    }
+
     /// The owed catch-up could not go out (nobody else online): the residual.
     pub(crate) fn catch_unsent(&mut self, sid: &str, cid: &str) {
         self.catch_first.remove(&(sid.to_string(), cid.to_string()));

@@ -1654,6 +1654,8 @@ mod tests {
         rig.db = db;
         rig.keeper.read_rosters(&rig.db, &rig.pass);
         rig.note(&id(87), &id(90));
+        // A removal is written as it is heard, before any tick reads the row.
+        rig.keeper.save_due(&rig.states);
         rig.tick(&[id(88), id(90)]);
         let row = rig.row().unwrap_or_default();
 
