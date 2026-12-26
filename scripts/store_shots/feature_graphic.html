@@ -1,0 +1,52 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>* { margin: 0; } html, body { overflow: hidden; background: #15171C; } svg { display: block; }</style>
+<script>
+// The store header: the mark and the name, with teal wavy lines coming in from the corners.
+const W = 2400, H = 2400 * 500 / 1024;
+const TEAL = '#00BFA6', LINE = '#009C87', WORD = '#F1F3F5';
+const MARK_H = 620, MARK_W = 548;
+// "Hollow" in Onest Bold as an outline (OFL): the app ships no Bold. 1000 px size, baseline at 0.
+const NAME = { left: 75, right: 3233.2, cap: 707.6, d: 'M75 0V-707.6H218.4V-414.6H524.2V-707.6H667.6V0H524.2V-283H218.4V0ZM1029.2 7.2Q949.2 7.2 889.3 -25.2Q829.4 -57.6 796.2 -118.3Q763 -179 763 -262.4Q763 -347.4 796.7 -408.5Q830.4 -469.6 890 -502.8Q949.6 -536 1028.2 -536Q1107.6 -536 1166.7 -502.2Q1225.8 -468.4 1258.7 -407Q1291.6 -345.6 1291.6 -260.6Q1291.6 -177.8 1259.4 -117.4Q1227.2 -57 1168.4 -24.9Q1109.6 7.2 1029.2 7.2ZM1027.4 -121.2Q1073.4 -121.2 1101.2 -141.2Q1129 -161.2 1141.4 -193.5Q1153.8 -225.8 1153.8 -261.8Q1153.8 -297.8 1141.4 -331.2Q1129 -364.6 1101.5 -385.8Q1074 -407 1027.4 -407Q981.8 -407 953.7 -385.8Q925.6 -364.6 913.2 -331.5Q900.8 -298.4 900.8 -261.8Q900.8 -225.2 913.5 -192.9Q926.2 -160.6 954 -140.9Q981.8 -121.2 1027.4 -121.2ZM1367 0V-707.6H1507.2V0ZM1603 0V-707.6H1743.2V0ZM2085.2 7.2Q2005.2 7.2 1945.3 -25.2Q1885.4 -57.6 1852.2 -118.3Q1819 -179 1819 -262.4Q1819 -347.4 1852.7 -408.5Q1886.4 -469.6 1946 -502.8Q2005.6 -536 2084.2 -536Q2163.6 -536 2222.7 -502.2Q2281.8 -468.4 2314.7 -407Q2347.6 -345.6 2347.6 -260.6Q2347.6 -177.8 2315.4 -117.4Q2283.2 -57 2224.4 -24.9Q2165.6 7.2 2085.2 7.2ZM2083.4 -121.2Q2129.4 -121.2 2157.2 -141.2Q2185 -161.2 2197.4 -193.5Q2209.8 -225.8 2209.8 -261.8Q2209.8 -297.8 2197.4 -331.2Q2185 -364.6 2157.5 -385.8Q2130 -407 2083.4 -407Q2037.8 -407 2009.7 -385.8Q1981.6 -364.6 1969.2 -331.5Q1956.8 -298.4 1956.8 -261.8Q1956.8 -225.2 1969.5 -192.9Q1982.2 -160.6 2010 -140.9Q2037.8 -121.2 2083.4 -121.2ZM2535.6 0 2369.8 -527H2523.4L2620.6 -160L2724.8 -527H2882.4L2986.4 -160L3082.2 -527H3233.2L3067.4 0H2906.4L2801 -356.2L2696.8 0Z' };
+const LOCKUP_W = 1080, MARK_TO_CAP = 1.38, GAP_TO_CAP = 0.42;
+const CALM = 235, BLUR = 90;   // nothing shows close to the lockup
+
+// One stream: parallel sine lines riding a curve from a corner to the centre.
+function stream(sx, sy, phase, hero) {
+  const cx = W / 2, cy = H / 2, ex = sx < 0 ? -280 : W + 280, ey = sy < 0 ? -260 : H + 260;
+  const P = [[ex, ey], [ex + (cx - ex) * .35, ey + (cy - ey) * .15], [ex + (cx - ex) * .6, ey + (cy - ey) * .75], [cx, cy]];
+  const n = 7, gap = 15, amp = 66, wave = 520;
+  const curve = []; let s = 0;
+  for (let i = 0; i <= 400; i++) {
+    const t = i / 400, u = 1 - t, at = (k) => u ** 3 * P[0][k] + 3 * u * u * t * P[1][k] + 3 * u * t * t * P[2][k] + t ** 3 * P[3][k];
+    const x = at(0), y = at(1), last = curve[i - 1];
+    if (last) s += Math.hypot(x - last.x, y - last.y);
+    curve.push({ x, y, s });
+  }
+  let out = '';
+  for (let i = 0; i < n; i++) {
+    const d = curve.map(({ x, y, s }, k) => {
+      const a = curve[Math.max(0, k - 1)], b = curve[Math.min(400, k + 1)], l = Math.hypot(b.x - a.x, b.y - a.y);
+      const off = (i - 3) * gap + amp * Math.sin(2 * Math.PI * s / wave + phase + i * .07);
+      return `${(x - (b.y - a.y) / l * off).toFixed(1)} ${(y + (b.x - a.x) / l * off).toFixed(1)}`;
+    }).join('L');
+    const lead = i === hero;
+    out += `<path d="M${d}" fill="none" stroke="${lead ? TEAL : LINE}" stroke-opacity="${lead ? .5 : .32 * (1 - .55 * Math.abs(i - 3) / 3)}" stroke-width="${lead ? 3.6 : 2.4}"/>`;
+  }
+  return out;
+}
+
+addEventListener('DOMContentLoaded', () => {
+  const cap = LOCKUP_W / (MARK_TO_CAP * MARK_W / MARK_H + GAP_TO_CAP + (NAME.right - NAME.left) / NAME.cap);
+  const markH = cap * MARK_TO_CAP, markW = markH * MARK_W / MARK_H, k = cap / NAME.cap;
+  const x0 = (W - LOCKUP_W) / 2, y0 = (H - markH) / 2;
+  document.body.innerHTML = `<svg width="${innerWidth}" height="${innerHeight}" viewBox="0 0 ${W} ${H}" xmlns="http://www.w3.org/2000/svg">
+    <defs><filter id="b" filterUnits="userSpaceOnUse" x="0" y="0" width="${W}" height="${H}"><feGaussianBlur stdDeviation="${BLUR}"/></filter>
+    <mask id="calm" maskUnits="userSpaceOnUse" x="0" y="0" width="${W}" height="${H}"><rect width="${W}" height="${H}" fill="#fff"/>
+      <rect x="${x0 - CALM}" y="${y0 - CALM}" width="${LOCKUP_W + 2 * CALM}" height="${markH + 2 * CALM}" rx="220" filter="url(#b)"/></mask></defs>
+    <g mask="url(#calm)">${stream(-1, -1, .2, 3)}${stream(1, -1, 1.4, 2)}${stream(-1, 1, 2.6, 4)}${stream(1, 1, .9, 3)}</g>
+    <path transform="translate(${x0} ${y0}) scale(${markH / MARK_H})" fill="${TEAL}" fill-rule="evenodd" d="${window.PAGE.mark}"/>
+    <path transform="translate(${x0 + markW + cap * GAP_TO_CAP - NAME.left * k} ${(H + cap) / 2}) scale(${k})" fill="${WORD}" d="${NAME.d}"/></svg>`;
+  window.READY = true;
+});
+</script>

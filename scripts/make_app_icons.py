@@ -211,6 +211,11 @@ def web():
         save(render(tile_svg(rounded=False, height=0.56), s), w / "icons" / f"Icon-maskable-{s}.png")
 
 
+def store():
+    # F-Droid and other stores that read fastlane metadata.
+    save(render(tile_svg(), 512), ROOT / "fastlane/metadata/android/en-US/images/icon.png")
+
+
 def shared():
     a = ROOT / "assets"
     write_text(a / "hollow_main_logo.svg", tile_svg(rounded=False))
@@ -233,6 +238,7 @@ def installer():
 
 if __name__ == "__main__":
     shared()
+    store()
     windows()
     android()
     apple()

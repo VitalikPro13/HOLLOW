@@ -1,0 +1,41 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>
+@font-face { font-family: Onest; font-weight: 400; src: url("../../assets/fonts/Onest-400.ttf"); }
+@font-face { font-family: Onest; font-weight: 600; src: url("../../assets/fonts/Onest-600.ttf"); }
+:root { --edge: rgba(255,255,255,.10); }
+* { box-sizing: border-box; margin: 0; }
+html, body { height: 100%; background: #15171c; overflow: hidden; }
+body { font-family: Onest, sans-serif; color: #f1f3f5; position: relative; }
+.cap { position: absolute; left: 7%; right: 7%; top: 8.5vw; text-align: center; }
+.cap h1 { font-weight: 600; font-size: 7.9vw; line-height: 1.08; letter-spacing: -.02em; text-wrap: balance; }
+.cap p { margin-top: 2.8vw; font-size: 3.7vw; line-height: 1.35; color: #9aa0a8; text-wrap: balance; }
+.screen, .pull { position: absolute; overflow: hidden; }
+.screen { border-radius: 5.5vw; box-shadow: 0 0 0 .25vw var(--edge), 0 3vw 8vw rgba(0,0,0,.55); }
+.pull { border-radius: 3vw; box-shadow: 0 0 0 .25vw rgba(255,255,255,.14), 0 2.5vw 7vw rgba(0,0,0,.6); }
+img { position: absolute; max-width: none; }
+</style>
+<div class="cap"><h1></h1><p></p></div>
+<script>
+// PAGE = {headline, sub, image, imgW, imgH, pull: {x, y, w, h, scale}}: a crop of the capture, in
+// its own pixels, shown larger over the place it comes from.
+addEventListener('DOMContentLoaded', () => {
+  const P = window.PAGE, W = innerWidth, px = (v) => v + 'px';
+  document.querySelector('h1').textContent = P.headline;
+  document.querySelector('p').textContent = P.sub;
+  const k = W * .74 / P.imgW, left = W * .13, top = W * .42;
+  const frame = (cls, box, scale, shift) => {
+    const div = document.createElement('div'), img = document.createElement('img');
+    div.className = cls; img.src = P.image;
+    Object.assign(div.style, { left: px(box.x), top: px(box.y), width: px(box.w), height: px(box.h) });
+    Object.assign(img.style, { width: px(P.imgW * scale), left: px(-shift.x * scale), top: px(-shift.y * scale) });
+    div.append(img); document.body.append(div);
+  };
+  frame('screen', { x: left, y: top, w: P.imgW * k, h: P.imgH * k }, k, { x: 0, y: 0 });
+  if (P.pull) {
+    const c = P.pull, s = k * c.scale, w = c.w * s, h = c.h * s;
+    frame('pull', { x: left + (c.x + c.w / 2) * k - w / 2, y: top + (c.y + c.h / 2) * k - h / 2, w, h }, s, c);
+  }
+  window.READY = true;
+});
+</script>
