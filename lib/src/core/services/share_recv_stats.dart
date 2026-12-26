@@ -2,9 +2,9 @@ import 'package:flutter_webrtc/flutter_webrtc.dart';
 
 import 'ice_route_probe.dart';
 
-/// What a watched share's video does at this end, as one log line per window
-/// (`[HOLLOW-SCREEN] Recv stats:`), from the stats reading the leg already
-/// takes. Window figures are deltas since the last line, so a stall shows in
+/// What a watched share's video, and its sound when the leg brings that too, do
+/// at this end, as one log line per window (`[HOLLOW-SCREEN] Recv stats:`), from
+/// the stats reading the leg already takes. Window figures are deltas since the last line, so a stall shows in
 /// the window it happened in; counts since the leg began follow in brackets.
 class ShareRecvStats {
   ShareRecvStats({this.every = const Duration(seconds: 5)});
@@ -14,6 +14,15 @@ class ShareRecvStats {
 
   DateTime? _lastAt;
   Map<String, num> _last = const {};
+
+  /// Counters of the sound in [_last], beside the picture's of the same names.
+  static const _soundCounters = [
+    'packetsReceived',
+    'packetsLost',
+    'concealedSamples',
+    'jitterBufferDelay',
+    'jitterBufferEmittedCount',
+  ];
 
   static const _counters = [
     'framesReceived',
@@ -33,9 +42,13 @@ class ShareRecvStats {
   String? note(Iterable<StatsReport> stats, DateTime now) {
     final last = _lastAt;
     if (last != null && now.difference(last) < every) return null;
-    StatsReport? video;
+    StatsReport? video, sound;
     for (final r in stats) {
       final kind = r.values['kind'] ?? r.values['mediaType'];
+      final got = r.values['packetsReceived'];
+      if (r.type == 'inbound-rtp' && kind == 'audio' && got is num && got > 0) {
+        sound = r;
+      }
       if (r.type == 'inbound-rtp' && kind == 'video') {
         // Several (a section reused after a rebuild): the one moving most.
         final bytes = r.values['bytesReceived'];
@@ -50,6 +63,8 @@ class ShareRecvStats {
     final now0 = <String, num>{
       for (final name in _counters)
         if (v[name] is num) name: v[name] as num,
+      for (final name in _soundCounters)
+        if (sound?.values[name] is num) 's:$name': sound!.values[name] as num,
     };
     final first = last == null;
     final secs = first ? 0.0 : now.difference(last).inMilliseconds / 1000;
@@ -76,11 +91,15 @@ class ShareRecvStats {
     final fps = !first && decoded != null && secs > 0
         ? (decoded / secs).toStringAsFixed(1)
         : _fmt(v['framesPerSecond']);
-    final jbDelay = delta('jitterBufferDelay');
-    final jbCount = delta('jitterBufferEmittedCount');
-    final jb = jbDelay != null && jbCount != null && jbCount > 0
-        ? '${(jbDelay * 1000 / jbCount).round()}ms'
-        : '?';
+    String buffered(String of) {
+      final delay = delta('${of}jitterBufferDelay');
+      final count = delta('${of}jitterBufferEmittedCount');
+      return delay != null && count != null && count > 0
+          ? '${(delay * 1000 / count).round()}ms'
+          : '?';
+    }
+
+    final jb = buffered('');
     final freezeSecs = delta('totalFreezesDuration');
     final bytes = delta('bytesReceived');
     final kbps = !first && bytes != null && secs > 0
@@ -96,7 +115,22 @@ class ShareRecvStats {
         'jb=$jb lost=${count('packetsLost')} kbps=$kbps '
         'dec=${v['decoderImplementation'] ?? '?'} '
         'pair=${route == null ? '?' : '${route.localType}/${route.remoteType} '
-            '${route.proto}'}';
+            '${route.proto}'}'
+        '${sound == null ? '' : ' sound: packets=${count('s:packetsReceived')} '
+            'lost=${count('s:packetsLost')} '
+            'concealed=${count('s:concealedSamples')} jb=${buffered('s:')} '
+            'level=${_level(sound.values['audioLevel'])} '
+            'ahead=${_ahead(sound.values, v)}'}';
+  }
+
+  static String _level(Object? v) => v is num ? v.toStringAsFixed(3) : '?';
+
+  /// By how much the sound plays before the picture taken with it, as WebRTC
+  /// reckons it; it cannot see a sharer that stamps its sound late.
+  static String _ahead(Map<dynamic, dynamic> sound, Map<dynamic, dynamic> v) {
+    final s = sound['estimatedPlayoutTimestamp'];
+    final p = v['estimatedPlayoutTimestamp'];
+    return s is num && p is num ? '${(s - p).round()}ms' : '?';
   }
 
   static String _fmt(Object? v) => v is num

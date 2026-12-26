@@ -511,6 +511,9 @@ struct RelayInner {
     /// Devices whose app said `inactive` (plan decision 6): in no member list and
     /// announced to nobody, and told no presence they did not ask for.
     hidden: HashSet<String>,
+    /// Hidden device -> the rooms whose presence changed meanwhile: `active` answers those
+    /// with a fresh `members` and no other (`send_withheld_members`).
+    withheld: std::cell::RefCell<HashMap<String, HashSet<String>>>,
     /// Everything the relay can read while a test has the tap on (claim C-24).
     tap: Option<Wiretap>,
     /// Optional load meter (scaling benchmark). When `Some`, every command the
@@ -1317,6 +1320,7 @@ impl MockRelay {
         // A fresh session starts unfiltered (mock nodes bypass ws_client, so nothing replays).
         inner.topic_filters.retain(|(dev, _), _| dev != peer_id);
         if online {
+            inner.withheld.borrow_mut().remove(peer_id);
             let session = MockSession::fresh(inner.ring_cap);
             inner.sessions.insert(peer_id.to_string(), session);
         } else {
@@ -2539,7 +2543,9 @@ impl RelayInner {
             .unwrap_or_default();
         members.push(peer.to_string());
         self.tell(peer, WsEvent::DoorStatus { room: room.to_string(), proved: true });
-        if !self.hidden.contains(peer) {
+        if self.hidden.contains(peer) {
+            self.withhold(peer, room);
+        } else {
             self.tell(peer, WsEvent::RoomMembers { room: room.to_string(), peers: members });
         }
         self.broadcast_except(room, peer, WsEvent::PeerJoined { room: room.to_string(), peer_id: peer.to_string() });
@@ -2565,7 +2571,9 @@ impl RelayInner {
             }
             self.broadcast_except(&room, &peer, WsEvent::PeerLeft { room: room.clone(), peer_id: peer.clone() });
             self.tell(&peer, WsEvent::DoorStatus { room: room.clone(), proved: false });
-            if !self.hidden.contains(&peer) {
+            if self.hidden.contains(&peer) {
+                self.withhold(&peer, &room);
+            } else {
                 self.tell(&peer, WsEvent::RoomMembers { room: room.clone(), peers: vec![peer.clone()] });
             }
         }
@@ -2646,6 +2654,16 @@ impl RelayInner {
                     peer_id: from.to_string(),
                 });
             }
+            if visible {
+                let away: Vec<String> = self
+                    .rooms
+                    .get(room)
+                    .map(|s| s.iter().filter(|p| *p != from && self.shares(room, p, from) && self.hidden.contains(*p)).cloned().collect())
+                    .unwrap_or_default();
+                for m in away {
+                    self.withhold(&m, room);
+                }
+            }
         }
         // A socket the room saw that this join hides (an inbox owner whose roster no longer counts).
         if self.quiet_rejoins && saw_before && !visible && !self.hidden.contains(from) {
@@ -2725,6 +2743,11 @@ impl RelayInner {
         delivered
     }
 
+    /// Presence in `room` that hidden `dev` is not told.
+    fn withhold(&self, dev: &str, room: &str) {
+        self.withheld.borrow_mut().entry(dev.to_string()).or_default().insert(room.to_string());
+    }
+
     /// Broadcast to every online room member except the sender. Returns the
     /// number of frames actually delivered to a socket (the relay egress for
     /// this one command — this is the O(N) fan-out the benchmark measures).
@@ -2744,7 +2767,11 @@ impl RelayInner {
             if m == from {
                 continue; // no self-echo (matches relay)
             }
-            if !self.shares(room, &m, from) || (presence && self.hidden.contains(&m)) {
+            if !self.shares(room, &m, from) {
+                continue;
+            }
+            if presence && self.hidden.contains(&m) {
+                self.withhold(&m, room);
                 continue;
             }
             if self.tell(&m, event.clone()) {
@@ -2934,7 +2961,8 @@ impl MockRelay {
     /// `relay_set_background(away)` on `node`, its socket staying up: the flag in its
     /// process, and the relay's `inactive` / `active` (plan decision 6). Away, every
     /// room it shares sees it leave while its own view of presence stays frozen; back,
-    /// they see it join and it gets a fresh `members` per room. Frames reach it either way.
+    /// they see it join and it gets a fresh `members` for each room whose presence changed
+    /// meanwhile, never for a quiet one. Frames reach it either way.
     pub(crate) fn set_background(&self, node: &TestNode, away: bool) {
         node.away.store(away, std::sync::atomic::Ordering::Relaxed);
         let mut inner = self.inner.lock().unwrap();
@@ -2955,9 +2983,12 @@ impl MockRelay {
             inner.hidden.insert(dev.to_string());
         } else {
             inner.hidden.remove(dev);
+            let changed = inner.withheld.borrow_mut().remove(dev).unwrap_or_default();
+            for room in changed.iter().filter(|room| inner.peer_in_room(room, dev)) {
+                inner.members_to(dev, room);
+            }
             for room in &rooms {
                 inner.broadcast_except(room, dev, WsEvent::PeerJoined { room: room.clone(), peer_id: dev.to_string() });
-                inner.members_to(dev, room);
             }
         }
     }
@@ -3534,6 +3565,7 @@ impl RelayInner {
         };
         self.local(dev, WsEvent::Resumed { gap });
         self.deliver_kill_signals(dev);
+        self.withheld.borrow_mut().remove(dev);
         for room in &rooms {
             self.members_to(dev, room);
         }
@@ -3580,6 +3612,7 @@ impl RelayInner {
     /// room it holds before its queue goes out.
     fn resume_failed(&mut self, dev: &str) {
         self.end_session(dev);
+        self.withheld.borrow_mut().remove(dev);
         self.local(dev, WsEvent::SessionLost);
         let session = MockSession::fresh(self.ring_cap);
         self.sessions.insert(dev.to_string(), session);
@@ -6060,6 +6093,7 @@ async fn call_signal_routes_to_friend_device_and_drops_unknown() {
                 "viewer_width": 1920,
                 "viewer_height": 1080,
                 "source_quality": false,
+                "audio_track": true,
             })
             .to_string(),
         })
@@ -6082,6 +6116,7 @@ async fn call_signal_routes_to_friend_device_and_drops_unknown() {
     assert_eq!(dm_watch["want"], serde_json::Value::Bool(true), "want must round-trip");
     assert_eq!(dm_watch["viewer_width"], serde_json::json!(1920), "viewer_width must round-trip");
     assert_eq!(dm_watch["viewer_height"], serde_json::json!(1080), "viewer_height must round-trip");
+    assert_eq!(dm_watch["audio_track"], serde_json::json!(true), "audio_track must round-trip");
     // "Source quality" was REMOVED 2026-08-15 (the clamp is keyed to the
     // viewer's MONITOR, so it already delivers everything they can display).
     // An older client's key must be DROPPED, not forwarded.
@@ -21256,6 +21291,28 @@ async fn forwarder_room_and_signal_round_trip() {
     let v: serde_json::Value =
         serde_json::from_str(&err_payload.expect("payload")).expect("valid json");
     assert_eq!(v["code"], serde_json::json!("over_budget"));
+
+    // A forwards shares for others too: the answer to an ingest is still its own app's,
+    // or its own share through that forwarder never starts.
+    a.cmd_tx.send(NodeCommand::SetPeerForwardingEnabled { enabled: true }).await.unwrap();
+    a.cmd_tx
+        .send(NodeCommand::SetForwarderExpectation { origin_peer: f_id.clone(), kind: "screen".into(), active: true })
+        .await
+        .unwrap();
+    f.cmd_tx
+        .send(NodeCommand::ForwarderSendSignal {
+            forwarder_peer_id: a_id.clone(),
+            signal_type: "fwd_ingest_answer".to_string(),
+            payload: serde_json::json!({"origin": origin, "sdp": "v=0 fwd answer"}).to_string(),
+        })
+        .await
+        .unwrap();
+    let answered = wait_event(&mut a, std::time::Duration::from_secs(6), |ev| {
+        matches!(ev, NetworkEvent::ForwarderSignal { signal_type, payload, .. }
+            if signal_type == "fwd_ingest_answer" && payload.contains("v=0 fwd answer"))
+    })
+    .await;
+    assert!(answered, "our own ingest's answer must reach our app");
 
     drop(a);
     drop(f);
@@ -83755,7 +83812,7 @@ async fn t7ip_always_relay_keeps_a_friends_call_signals_off_direct_addresses() {
     let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
     unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
     let relay = MockRelay::new();
-    let (a, mut b) = friend_pair(&relay, 239, 240).await;
+    let (mut a, mut b) = friend_pair(&relay, 239, 240).await;
     let send = async |a: &TestNode, b: &mut TestNode, signal_type: &str, payload: serde_json::Value| {
         drain_events(b);
         a.cmd_tx
@@ -83776,6 +83833,15 @@ async fn t7ip_always_relay_keeps_a_friends_call_signals_off_direct_addresses() {
     send(&a, &mut b, "invite", serde_json::json!({"call_id": "t7ip-call", "video": false, "sframe_key": "k"}))
         .await
         .expect("the friend's call rings");
+    b.cmd_tx
+        .send(NodeCommand::CallSendSignal {
+            peer_id: a.master_id.clone(),
+            signal_type: "accept".into(),
+            payload: serde_json::json!({"call_id": "t7ip-call", "sframe_key": ""}).to_string(),
+        })
+        .await
+        .unwrap();
+    next_call_signal(&mut a, "accept", 15).await.expect("the friend answers");
     let direct = send(&a, &mut b, "sdp_offer", serde_json::json!({"call_id": "t7ip-call", "sdp": t7ip_sdp()}))
         .await
         .expect("the offer arrives");
@@ -83962,8 +84028,6 @@ fn t7ip_our_forwarder_judges_every_leg_before_serving() {
         client.contains("let envelope = super::ice_privacy::fwd_envelope_for(envelope, &forwarder_peer_id);"),
         "the client strips its SDP toward the relay's forwarder"
     );
-    let embedded = include_str!("embedded_forwarder.rs").replace("\r\n", "\n");
-    assert!(embedded.contains("super::ice_privacy::strip_fwd_envelope(\n                            MessageEnvelope::FwdIngestOffer"), "a feed strips too");
 }
 
 // t7-dmlane HOL-SEC-237: a DM call addressed by MASTER is judged as the device in the call.
@@ -95228,7 +95292,7 @@ async fn rwa_a_screen_watch_carries_one_refused_forwarder_and_no_relay_list() {
         .collect();
     let known = [
         "want", "viewer_width", "viewer_height", "route", "fwd_capable",
-        "relay_private", "fwd_simulcast", "fwd_feed", "refused",
+        "relay_private", "fwd_simulcast", "refused", "audio_track",
     ];
 
     // An older viewer's list and any other key it adds stay on its device's side
@@ -95253,8 +95317,13 @@ async fn rwa_a_screen_watch_carries_one_refused_forwarder_and_no_relay_list() {
     .await;
     assert!(w.get("refused").is_none(), "a malformed refusal must not reach Dart: {w}");
 
-    // No refusal, no key.
+    // The viewer that plays a share's sound as a track says so to the sharer.
+    let w = watch_from_j(&j, &mut o, &server_id, &voice_cid, &o_master, serde_json::json!({"audio_track": true})).await;
+    assert_eq!(w["audio_track"], serde_json::json!(true), "{w}");
+
+    // No refusal, no key; a viewer that says nothing reads as one without the track.
     let w = watch_from_j(&j, &mut o, &server_id, &voice_cid, &o_master, serde_json::json!({})).await;
+    assert_eq!(w["audio_track"], serde_json::json!(false), "{w}");
     assert!(w.get("refused").is_none(), "{w}");
     assert!(w.get("relay_with").is_none(), "{w}");
 
@@ -99050,6 +99119,673 @@ async fn an_asked_album_comes_once_more_after_its_holder_returns() {
         assert!((1..=2).contains(&begun), "one file was sent {begun} times");
     }
     drop((a, b, relay, global_tmp));
+}
+
+// legs-fix
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a_ringing_call_takes_no_media_signal_before_our_accept_or_after_our_end() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (mut f, mut n1, mut n2) = call_trio(&relay, 91, 92, 93, 94).await;
+    let id = "early";
+    let sdp = serde_json::json!({ "call_id": id, "sdp": "v=0" }).to_string();
+    let ice = serde_json::json!({ "call_id": id, "candidate": "c", "sdpMid": "0", "sdpMLineIndex": 0 });
+    let mut screen_ice = ice.clone();
+    screen_ice["role"] = "offerer".into();
+    let on = serde_json::json!({ "call_id": id, "enabled": true }).to_string();
+    let media = [
+        ("sdp_offer", sdp.clone()),
+        ("sdp_answer", sdp.clone()),
+        ("ice", ice.to_string()),
+        ("media_restart", id.to_string()),
+        ("video_state", on.clone()),
+        ("screen_state", on),
+        ("screen_offer", sdp.clone()),
+        ("screen_answer", sdp.clone()),
+        ("screen_ice", screen_ice.to_string()),
+        ("screen_watch", serde_json::json!({ "call_id": id, "want": true, "viewer_width": 1, "viewer_height": 1 }).to_string()),
+        ("recording_start", serde_json::json!({ "call_id": id }).to_string()),
+    ];
+    let badge = serde_json::json!({ "call_id": id, "muted": true, "deafened": false }).to_string();
+
+    /// Every signal kind `to` hears up to a mute badge `from` sends last.
+    async fn heard(from: &TestNode, to: &mut TestNode, media: &[(&str, String)], badge: &str) -> Vec<String> {
+        drain_events(to);
+        let device = to.device_id.clone();
+        for (kind, payload) in media {
+            send_call_signal(from, &device, kind, payload.clone()).await;
+        }
+        send_call_signal(from, &device, "audio_state", badge.to_string()).await;
+        let mut kinds = Vec::new();
+        let last = wait_event(to, std::time::Duration::from_secs(15), |ev| match ev {
+            NetworkEvent::CallSignal { signal_type, .. } if signal_type == "audio_state" => true,
+            NetworkEvent::CallSignal { signal_type, .. } => {
+                kinds.push(signal_type.clone());
+                false
+            }
+            _ => false,
+        })
+        .await;
+        assert!(last, "the mute badge passes at every stage");
+        kinds
+    }
+    let every: Vec<String> = media.iter().map(|(k, _)| k.to_string()).collect();
+
+    send_call_signal(&f, &n1.master_id, "invite", invite_json(id)).await;
+    assert!(next_call_signal(&mut n1, "invite", 15).await.is_some());
+    assert!(next_call_signal(&mut n2, "invite", 15).await.is_some());
+    // Straight to the device, as a modified caller sends them: a stock node holds
+    // a signal addressed to the master until someone answers.
+    assert_eq!(heard(&f, &mut n1, &media, &badge).await, Vec::<String>::new(), "it still rings");
+    assert_eq!(heard(&f, &mut n2, &media, &badge).await, Vec::<String>::new());
+
+    send_call_signal(&n1, &f.device_id, "accept", serde_json::json!({ "call_id": id, "sframe_key": "" }).to_string()).await;
+    assert!(next_call_signal(&mut f, "accept", 15).await.is_some());
+    assert_eq!(heard(&f, &mut n1, &media, &badge).await, every, "the device that answered is in the call");
+    // The caller's side: a call we dialled needs no accept of ours.
+    assert_eq!(heard(&n1, &mut f, &media, &badge).await, every);
+
+    // One signal per round: more would meet the frame rate limit.
+    for word in ["end", "reject", "busy"] {
+        send_call_signal(&n1, &f.device_id, "accept", serde_json::json!({ "call_id": id, "sframe_key": "" }).to_string()).await;
+        assert_eq!(heard(&f, &mut n1, &media[..1], &badge).await, ["sdp_offer"]);
+        send_call_signal(&n1, &f.device_id, word, id.to_string()).await;
+        assert_eq!(heard(&f, &mut n1, &media[..1], &badge).await, Vec::<String>::new(), "we left it with {word}");
+    }
+    drop((f, n1, n2));
+}
+
+// m1-vc-seat
+// A voice seat and the view that judges it reach a device in any order: whichever
+// comes first, the room ends up agreeing on who sits there.
+
+/// Owner O and member B of a server with a voice channel, and C, who runs but is no
+/// member. Nobody is a friend of anyone, and each device id differs from its master.
+async fn seatlag_world(relay: &MockRelay, tags: [(u8, u8); 3]) -> (TestNode, TestNode, TestNode, String, String) {
+    let mut o = spawn_node_on(relay, tags[0].0, tags[0].1).await;
+    let mut b = spawn_node_on(relay, tags[1].0, tags[1].1).await;
+    let c = spawn_node_on(relay, tags[2].0, tags[2].1).await;
+    let (sid, cid) = seat_voice_server(relay, &mut [&mut o, &mut b]).await;
+    (o, b, c, sid, cid)
+}
+
+async fn seatlag_sit(n: &TestNode, sid: &str, cid: &str) {
+    n.cmd_tx.send(NodeCommand::VoiceChannelJoin { server_id: sid.into(), channel_id: cid.into() }).await.unwrap();
+}
+
+/// How many times `from` told `to` that it sits in `cid`, over the Olm lane.
+async fn seatlag_told(from: &TestNode, to: &TestNode, cid: &str) -> usize {
+    from.carried_to(&to.device_id)
+        .await
+        .iter()
+        .filter(|m| matches!(m, super::types::HavenMessage::VoiceChannelJoin { channel_id, .. } if channel_id == cid))
+        .count()
+}
+
+async fn seatlag_signal(from: &TestNode, to: &TestNode, sid: &str, cid: &str, kind: &str, payload: &str) {
+    from.cmd_tx
+        .send(NodeCommand::VoiceChannelSendSignal {
+            server_id: sid.into(),
+            channel_id: cid.into(),
+            peer_id: to.device_id.clone(),
+            signal_type: kind.into(),
+            payload: payload.into(),
+        })
+        .await
+        .unwrap();
+}
+
+/// Whether `node` surfaces voice signal `kind` from `dev` within `secs`.
+async fn seatlag_heard(node: &mut TestNode, dev: &str, kind: &str, secs: u64) -> bool {
+    wait_event(node, std::time::Duration::from_secs(secs), |ev| {
+        matches!(ev, NetworkEvent::VoiceChannelSignal { peer_id, signal_type, .. } if peer_id == dev && signal_type == kind)
+    })
+    .await
+}
+
+const SEATLAG_OFFER: &str = r#"{"sdp":"v=0"}"#;
+
+/// The announce came before the joiner could place its sender.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn seatlag_a_joiner_seats_a_member_it_could_not_place_when_told() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, b, mut c, sid, cid) = seatlag_world(&relay, [(21, 22), (23, 24), (25, 26)]).await;
+    for n in [&o, &b] {
+        seatlag_sit(n, &sid, &cid).await;
+    }
+    super::resolver::blind_for_test(&c.device_id, &b.device_id);
+    c.cmd_tx.send(join_cmd(&sid)).await.unwrap();
+    let (b_dev, o_dev) = (b.device_id.clone(), o.device_id.clone());
+    assert!(seat_seen(&mut c, &cid, &o_dev, 30).await, "C places the owner and sees its seat");
+    assert!(wait_until(20, async || seatlag_told(&b, &c, &cid).await > 0).await, "B says its seat to C");
+    // ABSENCE: the judge is not loosened, B is nobody to C yet.
+    assert!(!seat_seen(&mut c, &cid, &b_dev, 3).await, "C seated a device it cannot place");
+    super::resolver::unblind_for_test(&c.device_id, &b.device_id);
+    assert!(seat_seen(&mut c, &cid, &b_dev, 10).await, "C can place B now and still thinks it does not sit there");
+    drop((o, b, c));
+}
+
+/// The seated member could not place the joiner when it arrived, so it said nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn seatlag_a_seated_member_tells_a_joiner_once_it_can_place_it() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, b, mut c, sid, cid) = seatlag_world(&relay, [(31, 32), (33, 34), (35, 36)]).await;
+    for n in [&o, &b] {
+        seatlag_sit(n, &sid, &cid).await;
+    }
+    super::resolver::blind_for_test(&b.device_id, &c.device_id);
+    super::resolver::blind_for_test(&c.device_id, &b.device_id);
+    c.cmd_tx.send(join_cmd(&sid)).await.unwrap();
+    let (b_dev, o_dev) = (b.device_id.clone(), o.device_id.clone());
+    assert!(seat_seen(&mut c, &cid, &o_dev, 30).await, "C places the owner and sees its seat");
+    assert!(wait_until(20, async || b.sees_in_room(&sid, &c.device_id).await).await, "B sees C in the room");
+    // ABSENCE: a device B cannot place learns nothing (R-ME-14).
+    assert!(!seat_seen(&mut c, &cid, &b_dev, 3).await);
+    assert_eq!(seatlag_told(&b, &c, &cid).await, 0, "B told a device it cannot place where it sits");
+    super::resolver::unblind_for_test(&b.device_id, &c.device_id);
+    assert!(wait_until(10, async || seatlag_told(&b, &c, &cid).await > 0).await, "B can place C now and never says its seat");
+    super::resolver::unblind_for_test(&c.device_id, &b.device_id);
+    assert!(seat_seen(&mut c, &cid, &b_dev, 10).await, "both can place each other and C still sees no B");
+    // ABSENCE: several sweeps, nothing more to say or to seat.
+    assert!(!seat_seen(&mut c, &cid, &b_dev, 3).await, "C heard one seat twice");
+    assert_eq!(seatlag_told(&b, &c, &cid).await, 1, "one placement, one announce");
+    drop((o, b, c));
+}
+
+/// Two members sit in one room while one cannot place the other: each is alone there, and
+/// once the view catches up both see each other and offers pass both ways.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn seatlag_two_members_in_one_room_find_each_other_once_placed() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, mut b, mut c, sid, cid) = seatlag_world(&relay, [(41, 42), (43, 44), (45, 46)]).await;
+    c.cmd_tx.send(join_cmd(&sid)).await.unwrap();
+    assert!(expect_joined(&mut c, &sid, 30).await, "C joins");
+    expect_mls_group(&[&o, &b, &c], &sid, 30).await;
+    voice_channel_known(&[&c], &sid, &cid).await;
+    super::resolver::blind_for_test(&c.device_id, &b.device_id);
+    seatlag_sit(&b, &sid, &cid).await;
+    assert!(wait_until(20, async || seatlag_told(&b, &c, &cid).await > 0).await, "B says its seat to C");
+    seatlag_sit(&c, &sid, &cid).await;
+    let (b_dev, c_dev) = (b.device_id.clone(), c.device_id.clone());
+    // ABSENCE: neither seats what its judge refuses.
+    assert!(!seat_seen(&mut c, &cid, &b_dev, 3).await, "C seated a device it cannot place");
+    drain_events(&mut b);
+    super::resolver::unblind_for_test(&c.device_id, &b.device_id);
+    assert!(seat_seen(&mut c, &cid, &b_dev, 10).await, "C sits alone beside B");
+    assert!(seat_seen(&mut b, &cid, &c_dev, 10).await, "B sits alone beside C");
+    seatlag_signal(&b, &c, &sid, &cid, "sdp_offer", SEATLAG_OFFER).await;
+    assert!(seatlag_heard(&mut c, &b_dev, "sdp_offer", 10).await, "C takes B's offer");
+    seatlag_signal(&c, &b, &sid, &cid, "sdp_offer", SEATLAG_OFFER).await;
+    assert!(seatlag_heard(&mut b, &c_dev, "sdp_offer", 10).await, "B takes C's offer");
+    drop((o, b, c));
+}
+
+/// An announce that is lost for good (a 0.15.2 joiner drops one it cannot judge) heals
+/// when the joiner enters: a join is answered with the answerer's own seat.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn seatlag_a_join_is_answered_with_the_seat_the_joiner_missed() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, mut b, mut c, sid, cid) = seatlag_world(&relay, [(51, 52), (53, 54), (55, 56)]).await;
+    c.cmd_tx.send(join_cmd(&sid)).await.unwrap();
+    assert!(expect_joined(&mut c, &sid, 30).await, "C joins");
+    expect_mls_group(&[&o, &b, &c], &sid, 30).await;
+    voice_channel_known(&[&c], &sid, &cid).await;
+    settle_both_ways(&relay, &mut c, "joined").await;
+    relay.swallow_direct(&b.device_id, &c.device_id);
+    relay.set_broadcast_deaf(&c.device_id, true);
+    let told = seatlag_told(&b, &c, &cid).await;
+    seatlag_sit(&b, &sid, &cid).await;
+    assert!(wait_until(10, async || seatlag_told(&b, &c, &cid).await > told).await, "B's join goes out");
+    settle_both_ways(&relay, &mut b, "sat").await;
+    let b_dev = b.device_id.clone();
+    // ABSENCE: control, C missed it.
+    assert!(!seat_seen(&mut c, &cid, &b_dev, 2).await, "control: C never heard B's join");
+    assert_eq!(seatlag_told(&b, &c, &cid).await, told + 1, "a join is said once, not again by the sweep");
+    relay.release_direct(&b.device_id, &c.device_id);
+    relay.set_broadcast_deaf(&c.device_id, false);
+    seatlag_sit(&c, &sid, &cid).await;
+    assert!(seat_seen(&mut c, &cid, &b_dev, 15).await, "nobody told C who sits in the room it entered");
+    drop((o, b, c));
+}
+
+/// A member that sat down and left before we could place it is seated nowhere.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn seatlag_a_seat_left_while_it_waited_is_never_taken() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, mut b, mut c, sid, cid) = seatlag_world(&relay, [(101, 102), (103, 104), (105, 106)]).await;
+    c.cmd_tx.send(join_cmd(&sid)).await.unwrap();
+    assert!(expect_joined(&mut c, &sid, 30).await, "C joins");
+    expect_mls_group(&[&o, &b, &c], &sid, 30).await;
+    voice_channel_known(&[&c], &sid, &cid).await;
+    super::resolver::blind_for_test(&c.device_id, &b.device_id);
+    seatlag_sit(&b, &sid, &cid).await;
+    assert!(wait_until(20, async || seatlag_told(&b, &c, &cid).await > 0).await, "B says its seat to C");
+    b.cmd_tx.send(NodeCommand::VoiceChannelLeave { server_id: sid.clone(), channel_id: cid.clone() }).await.unwrap();
+    settle_both_ways(&relay, &mut b, "left").await;
+    settle_both_ways(&relay, &mut c, "left").await;
+    super::resolver::unblind_for_test(&c.device_id, &b.device_id);
+    let b_dev = b.device_id.clone();
+    // ABSENCE: several sweeps.
+    assert!(!seat_seen(&mut c, &cid, &b_dev, 3).await, "C seated a member that had left");
+    drop((o, b, c));
+}
+
+/// A restricted voice channel: a member who cannot see it hears nothing, and hears the
+/// seats in it as soon as it can.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn seatlag_a_member_let_into_a_restricted_voice_channel_hears_who_sits_there() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, b, mut c, sid, cid) = seatlag_world(&relay, [(61, 62), (63, 64), (65, 66)]).await;
+    o.cmd_tx
+        .send(NodeCommand::SetChannelVisibility { server_id: sid.clone(), channel_id: cid.clone(), visibility: "moderator".into() })
+        .await
+        .unwrap();
+    let hidden = async |n: &TestNode| n.live_server_state(&sid).await.is_some_and(|s| !s.can_see_channel(&b.master_id, &cid));
+    assert!(wait_until(20, async || hidden(&o).await && hidden(&b).await).await, "the channel is restricted");
+    seatlag_sit(&o, &sid, &cid).await;
+    c.cmd_tx.send(join_cmd(&sid)).await.unwrap();
+    assert!(expect_joined(&mut c, &sid, 30).await, "C joins");
+    expect_mls_group(&[&o, &b, &c], &sid, 30).await;
+    let o_dev = o.device_id.clone();
+    // ABSENCE: R-ME-14, a member who cannot see the channel learns nothing.
+    assert!(!seat_seen(&mut c, &cid, &o_dev, 3).await);
+    assert_eq!((seatlag_told(&o, &b, &cid).await, seatlag_told(&o, &c, &cid).await), (0, 0), "a seat told to who cannot see the channel");
+    o.cmd_tx
+        .send(NodeCommand::ChangeRole { server_id: sid.clone(), peer_id: c.master_id.clone(), new_role: "moderator".into() })
+        .await
+        .unwrap();
+    assert!(seat_seen(&mut c, &cid, &o_dev, 20).await, "C sees the channel now and not who sits there");
+    assert_eq!(seatlag_told(&o, &b, &cid).await, 0, "B still cannot see it");
+    drop((o, b, c));
+}
+
+/// A member kicked and back again hears the seats, and its own seat lands; while it is
+/// out, its seat counts nowhere (HOL-SEC-138).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn seatlag_a_member_back_after_a_kick_is_seated_and_hears_the_seats() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, mut b, mut c, sid, cid) = seatlag_world(&relay, [(71, 72), (73, 74), (75, 76)]).await;
+    seatlag_sit(&b, &sid, &cid).await;
+    let (b_dev, c_dev) = (b.device_id.clone(), c.device_id.clone());
+    c.cmd_tx.send(join_cmd(&sid)).await.unwrap();
+    assert!(seat_seen(&mut c, &cid, &b_dev, 30).await, "C hears B's seat");
+    seatlag_sit(&c, &sid, &cid).await;
+    assert!(seat_seen(&mut b, &cid, &c_dev, 20).await, "B sees C sit");
+    o.cmd_tx.send(NodeCommand::KickMember { server_id: sid.clone(), peer_id: c.master_id.clone() }).await.unwrap();
+    expect_unseated(&mut [&mut b], &c, &sid, &cid, false).await;
+    assert!(wait_until(20, async || c.live_server_state(&sid).await.is_none_or(|s| !s.is_member(&c.master_id))).await, "C is out");
+    // B may leave while nobody tells C any more: a seat C still showed would be dialed on
+    // its return, and B's next real join is no news to a leg already waiting.
+    assert!(
+        wait_event(&mut c, std::time::Duration::from_secs(10), |ev| matches!(ev, NetworkEvent::VoiceChannelLeft { peer_id, .. } if *peer_id == b_dev)).await,
+        "C is out of the server and still shows B in its room",
+    );
+    drain_events(&mut b);
+    drain_events(&mut c);
+    // ABSENCE: out of the server, out of the call.
+    assert!(!seat_seen(&mut b, &cid, &c_dev, 3).await, "a kicked member took its seat back");
+    c.cmd_tx.send(join_cmd(&sid)).await.unwrap();
+    assert!(seat_seen(&mut c, &cid, &b_dev, 40).await, "C is back and not told who sits there");
+    voice_channel_known(&[&c], &sid, &cid).await;
+    seatlag_sit(&c, &sid, &cid).await;
+    assert!(seat_seen(&mut b, &cid, &c_dev, 20).await, "B never sees C's new seat");
+    drop((o, b, c));
+}
+
+/// A member away when the room started, back before it can place who sits there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn seatlag_a_member_back_online_seats_a_member_it_cannot_place_yet() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, b, mut c, sid, cid) = seatlag_world(&relay, [(81, 82), (83, 84), (85, 86)]).await;
+    c.cmd_tx.send(join_cmd(&sid)).await.unwrap();
+    assert!(expect_joined(&mut c, &sid, 30).await, "C joins");
+    expect_mls_group(&[&o, &b, &c], &sid, 30).await;
+    relay.set_online(&c.device_id, false);
+    assert!(wait_until(15, async || !b.sees_peer(&c.device_id).await).await, "B sees C go");
+    super::resolver::blind_for_test(&c.device_id, &b.device_id);
+    seatlag_sit(&b, &sid, &cid).await;
+    relay.set_online(&c.device_id, true);
+    assert!(wait_until(20, async || seatlag_told(&b, &c, &cid).await > 0).await, "B tells C, back in the room");
+    let b_dev = b.device_id.clone();
+    // ABSENCE: B is nobody to C yet.
+    assert!(!seat_seen(&mut c, &cid, &b_dev, 3).await);
+    super::resolver::unblind_for_test(&c.device_id, &b.device_id);
+    assert!(seat_seen(&mut c, &cid, &b_dev, 10).await, "C is back and never sees B's seat");
+    drop((o, b, c));
+}
+
+/// A meeting: the guest's join reaches a member that has not merged its admission.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn seatlag_a_meeting_guest_is_seated_by_a_member_that_learns_its_admission_late() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let mut h = spawn_node_on(&relay, 91, 92).await;
+    let mut g = spawn_node_on(&relay, 93, 94).await;
+    let mut k = spawn_node_on(&relay, 95, 96).await;
+    expect_on_relay(&relay, &[&h, &g, &k]).await;
+    let conf = start_pinned_meeting(&relay, &mut h, "seatlag-1", None).await;
+    let room = super::conference::conf_server_id(&conf);
+    let main = super::conference::CONF_CHANNEL;
+    admit_to_meeting(&mut h, &mut g, &conf, "Gee").await;
+    let (h_dev, g_dev, k_dev) = (h.device_id.clone(), g.device_id.clone(), k.device_id.clone());
+    for n in [&h, &g] {
+        seatlag_sit(n, &room, main).await;
+    }
+    assert!(seat_seen(&mut g, main, &h_dev, 15).await, "G sees the host's seat");
+    // The commit that seats K reaches G only after K sat down.
+    relay.hold_broadcasts(&h_dev, &g_dev);
+    relay.hold_direct(&h_dev, &g_dev);
+    admit_to_meeting(&mut h, &mut k, &conf, "Kay").await;
+    seatlag_sit(&k, &room, main).await;
+    assert!(seat_seen(&mut k, main, &h_dev, 15).await, "K sees the host's seat");
+    // ABSENCE: K holds no leaf in G's copy of the group.
+    assert!(!seat_seen(&mut g, main, &k_dev, 3).await, "G seated a device its group does not hold");
+    relay.release_broadcasts(&h_dev, &g_dev);
+    relay.release_held(&h_dev, &g_dev);
+    assert!(seat_seen(&mut g, main, &k_dev, 15).await, "G holds K's leaf now and never sees its seat");
+    assert!(seat_seen(&mut k, main, &g_dev, 15).await, "K never sees G's seat");
+    drop((h, g, k));
+}
+
+/// A meeting of `seats` devices, host first, everyone admitted and seated by the host.
+async fn seatlag_meeting(relay: &MockRelay, tags: &[(u8, u8)], nonce: &str) -> (Vec<TestNode>, String, String) {
+    let mut nodes = Vec::new();
+    for (m, d) in tags {
+        nodes.push(spawn_node_on(relay, *m, *d).await);
+    }
+    expect_on_relay(relay, &nodes.iter().collect::<Vec<_>>()).await;
+    let (host, guests) = nodes.split_first_mut().unwrap();
+    let conf = start_pinned_meeting(relay, host, nonce, None).await;
+    for g in guests {
+        admit_to_meeting(host, g, &conf, "Gee").await;
+    }
+    let room = super::conference::conf_server_id(&conf);
+    (nodes, conf, room)
+}
+
+/// A join is said to a meeting once, not echoed until the voice signal limit, which the
+/// calls' own offers share, throws those away.
+async fn seatlag_meeting_offers_survive_the_joins(tags: &[(u8, u8)], nonce: &str) {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (mut nodes, _, room) = seatlag_meeting(&relay, tags, nonce).await;
+    let main = super::conference::CONF_CHANNEL;
+    relay.start_wiretap();
+    for n in &nodes {
+        seatlag_sit(n, &room, main).await;
+    }
+    let ids: Vec<String> = nodes.iter().map(|n| n.device_id.clone()).collect();
+    let mut joins = 0;
+    let mut unseen: HashSet<&String> = ids[1..].iter().collect();
+    let all_seen = wait_event(&mut nodes[0], std::time::Duration::from_secs(20), |ev| {
+        if let NetworkEvent::VoiceChannelJoined { peer_id, is_self: false, .. } = ev {
+            joins += 1;
+            unseen.remove(peer_id);
+        }
+        unseen.is_empty()
+    })
+    .await;
+    assert!(all_seen, "the host sees every seat, not {unseen:?}");
+    // Time enough for an echo of joins to spend the limit.
+    let echo = tokio::time::Instant::now() + std::time::Duration::from_millis(1500);
+    while let Ok(Some(ev)) = tokio::time::timeout_at(echo, nodes[0].event_rx.recv()).await {
+        joins += usize::from(matches!(ev, NetworkEvent::VoiceChannelJoined { is_self: false, .. }));
+    }
+    for _ in 0..20 {
+        seatlag_signal(&nodes[1], &nodes[0], &room, main, "sdp_offer", SEATLAG_OFFER).await;
+    }
+    let end = tokio::time::Instant::now() + std::time::Duration::from_secs(6);
+    let mut offers = 0;
+    while let Ok(Some(ev)) = tokio::time::timeout_at(end, nodes[0].event_rx.recv()).await {
+        match &ev {
+            NetworkEvent::VoiceChannelJoined { is_self: false, .. } => joins += 1,
+            NetworkEvent::VoiceChannelSignal { peer_id, signal_type, .. } if *peer_id == ids[1] && signal_type == "sdp_offer" => offers += 1,
+            _ => {}
+        }
+    }
+    // Each guest is heard over the group, in the copy of its own, and answering our join.
+    let guests = ids.len() - 1;
+    assert_eq!((offers, joins <= 3 * guests), (20, true), "{offers} of 20 offers came through, {joins} joins heard");
+    for id in &ids {
+        let said = relay.wiretap().frames.iter().filter(|f| f.from == *id && f.room == room && f.to.is_none()).count();
+        assert_eq!(said, 1, "{id} said its seat to the whole meeting {said} times: whoever joins makes it spend its own signal limit");
+    }
+    drop(nodes);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn seatlag_two_in_a_meeting_lose_no_offer_to_their_joins() {
+    seatlag_meeting_offers_survive_the_joins(&[(201, 202), (203, 204)], "seatlag-2").await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn seatlag_three_in_a_meeting_lose_no_offer_to_their_joins() {
+    seatlag_meeting_offers_survive_the_joins(&[(205, 206), (207, 208), (209, 210)], "seatlag-3").await
+}
+
+/// Whoever sits down in a meeting again learns who sits there: after a leave, on a fresh
+/// session, and after an app that died unnoticed came back through the lobby. The relay
+/// says no `peer_left` for that last one (a newer login of the same device), so the host
+/// still counts it seated, and told it while it had no group to judge the host by.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn seatlag_a_guest_that_sits_down_again_is_answered() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (mut nodes, conf, room) = seatlag_meeting(&relay, &[(211, 212), (213, 214)], "seatlag-4").await;
+    let mut g = nodes.pop().unwrap();
+    let mut h = nodes.pop().unwrap();
+    let main = super::conference::CONF_CHANNEL;
+    let (h_dev, g_dev) = (h.device_id.clone(), g.device_id.clone());
+    let leave = || NodeCommand::VoiceChannelLeave { server_id: room.clone(), channel_id: main.into() };
+    for n in [&h, &g] {
+        seatlag_sit(n, &room, main).await;
+    }
+    assert!(seat_seen(&mut g, main, &h_dev, 15).await && seat_seen(&mut h, main, &g_dev, 15).await, "both sit");
+    settle_both_ways(&relay, &mut g, "sat").await;
+    settle_both_ways(&relay, &mut h, "sat").await;
+
+    let left = async |h: &mut TestNode| {
+        wait_event(h, std::time::Duration::from_secs(10), |ev| matches!(ev, NetworkEvent::VoiceChannelLeft { peer_id, .. } if *peer_id == g_dev)).await
+    };
+    g.cmd_tx.send(leave()).await.unwrap();
+    assert!(left(&mut h).await, "the host sees G leave");
+    drain_events(&mut g);
+    let told = seatlag_told(&g, &h, main).await;
+    seatlag_sit(&g, &room, main).await;
+    assert!(seat_seen(&mut g, main, &h_dev, 10).await, "G sat down again after a leave and hears of no host");
+    // The leave's Olm twin may land after the new join; the join's own copy behind it settles it.
+    assert!(wait_until(10, async || seatlag_told(&g, &h, main).await > told).await, "G says it to the host itself");
+    settle_both_ways(&relay, &mut g, "sat again").await;
+    settle_both_ways(&relay, &mut h, "sat again").await;
+    drain_events(&mut h);
+
+    relay.suspend(&g_dev);
+    assert!(left(&mut h).await, "the host sees G go");
+    relay.expire_session(&g_dev);
+    drain_events(&mut g);
+    relay.resume(&g_dev);
+    assert!(seat_seen(&mut g, main, &h_dev, 20).await, "G is back on a fresh session and hears of no host");
+    settle_both_ways(&relay, &mut g, "back").await;
+    settle_both_ways(&relay, &mut h, "back").await;
+
+    // G's app dies with its seat: nobody hears a leave.
+    relay.swallow_direct(&g_dev, &h_dev);
+    relay.swallow_direct(&h_dev, &g_dev);
+    relay.set_broadcast_deaf(&h_dev, true);
+    g.cmd_tx.send(leave()).await.unwrap();
+    assert!(
+        wait_event(&mut g, std::time::Duration::from_secs(10), |ev| matches!(ev, NetworkEvent::VoiceChannelLeft { is_self: true, .. })).await,
+        "G left at its own end",
+    );
+    expect_relay_drained(&relay, &g, "left").await;
+    relay.drop_socket_silently(&g_dev);
+    relay.set_online(&g_dev, true);
+    relay.set_broadcast_deaf(&h_dev, false);
+    relay.release_direct(&g_dev, &h_dev);
+    drain_events(&mut h);
+    let told = seatlag_told(&h, &g, main).await;
+    knock_on_meeting(&g, &conf, "Gee").await;
+    assert!(wait_until(20, async || seatlag_told(&h, &g, main).await > told).await, "the host greets G on its return");
+    expect_in_waiting_room(&mut h, &conf, &g_dev).await;
+    settle_both_ways(&relay, &mut h, "greeted").await;
+    relay.release_direct(&h_dev, &g_dev);
+    h.cmd_tx.send(NodeCommand::ConferenceAdmit { conf_id: conf.clone(), peer_id: g_dev.clone() }).await.unwrap();
+    assert!(
+        wait_event(&mut g, std::time::Duration::from_secs(10), |ev| matches!(ev, NetworkEvent::ConferenceAdmitted { .. })).await,
+        "the host lets G in again",
+    );
+    settle_both_ways(&relay, &mut g, "in again").await;
+    drain_events(&mut g);
+    // ABSENCE: control, nothing but its own join will bring G the host's seat.
+    assert!(!seat_seen(&mut g, main, &h_dev, 2).await, "control: the host says it unasked");
+    seatlag_sit(&g, &room, main).await;
+    assert!(seat_seen(&mut g, main, &h_dev, 10).await, "G came back through the lobby and sits alone beside the host");
+    drop((h, g));
+}
+
+/// The app was off screen while the room stayed quiet, so the relay lists that room no
+/// more when it shows again: a member placed late still hears the seat.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn seatlag_a_seat_is_told_late_after_a_quiet_time_off_screen() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, mut b, mut c, sid, cid) = seatlag_world(&relay, [(121, 122), (123, 124), (125, 126)]).await;
+    seatlag_sit(&o, &sid, &cid).await;
+    settle_both_ways(&relay, &mut c, "up").await;
+    relay.set_background(&b, true);
+    assert!(wait_until(10, async || !o.sees_peer(&b.device_id).await).await, "the owner sees B go");
+    // Off screen over several seat sweeps (ABSENCE: C is no member and sits nowhere).
+    assert!(!seat_seen(&mut b, &cid, &c.device_id, 2).await);
+    relay.set_background(&b, false);
+    assert!(wait_until(10, async || o.sees_peer(&b.device_id).await).await, "and come back");
+    seatlag_sit(&b, &sid, &cid).await;
+    super::resolver::blind_for_test(&b.device_id, &c.device_id);
+    c.cmd_tx.send(join_cmd(&sid)).await.unwrap();
+    let o_dev = o.device_id.clone();
+    assert!(seat_seen(&mut c, &cid, &o_dev, 30).await, "C sees the owner's seat");
+    assert!(wait_until(20, async || b.sees_in_room(&sid, &c.device_id).await).await, "B sees C in the room");
+    super::resolver::unblind_for_test(&b.device_id, &c.device_id);
+    assert!(wait_until(15, async || seatlag_told(&b, &c, &cid).await > 0).await, "B can place C and never says its seat");
+    drop((o, b, c));
+}
+
+// m1-third-viewer
+
+/// HOL-SEC-322: what a 0.15.2 viewer reports of a feed reaches no app of ours, over
+/// Olm or MLS. The watch behind it on the same lane shows the report was read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn thirdv_an_older_viewers_feed_report_reaches_no_app() {
+    use super::types::{MessageEnvelope, StreamOrigin};
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (mut o, mut b, c, sid, cid) = seatlag_world(&relay, [(31, 32), (33, 34), (35, 36)]).await;
+    expect_mls_group(&[&o, &b], &sid, 20).await;
+    seatlag_sit(&b, &sid, &cid).await;
+    assert!(seat_seen(&mut o, &cid, &b.device_id, 15).await, "O sees B's seat");
+    seatlag_sit(&o, &sid, &cid).await;
+    assert!(seat_seen(&mut b, &cid, &o.device_id, 15).await, "B sees O's seat");
+    drain_events(&mut o);
+
+    let report = || MessageEnvelope::VoiceChannelScreenFeedState {
+        sid: sid.clone(),
+        cid: cid.clone(),
+        origin: Box::new(StreamOrigin { peer: o.device_id.clone(), kind: "screen".into(), stream: "abcd1234".into() }),
+        forwarder: c.device_id.clone(),
+        up: true,
+        target: None,
+    };
+    let watch = || MessageEnvelope::VoiceChannelScreenWatch {
+        sid: sid.clone(),
+        cid: cid.clone(),
+        want: true,
+        viewer_width: 1920,
+        viewer_height: 1080,
+        route: "direct".into(),
+        fwd_capable: false,
+        relay_private: false,
+        fwd_simulcast: false,
+        refused: String::new(),
+        audio_track: false,
+        target: None,
+    };
+    let sent = [report(), watch()];
+    for olm in [true, false] {
+        for envelope in sent.clone() {
+            b.cmd_tx
+                .send(NodeCommand::TestEnvelope {
+                    olm_device: olm.then(|| o.device_id.clone()),
+                    mls_server: (!olm).then(|| sid.clone()),
+                    envelope: Box::new(envelope),
+                })
+                .await
+                .unwrap();
+        }
+        let mut heard = Vec::new();
+        let through = wait_event(&mut o, std::time::Duration::from_secs(10), |ev| {
+            if let NetworkEvent::VoiceChannelSignal { peer_id, signal_type, .. } = ev
+                && *peer_id == b.device_id
+            {
+                heard.push(signal_type.clone());
+            }
+            heard.last().is_some_and(|t| t == "screen_watch")
+        })
+        .await;
+        assert!(through, "the watch came through (olm: {olm}), heard {heard:?}");
+        assert_eq!(heard, ["screen_watch"], "a feed report reached the app (olm: {olm})");
+    }
+    drop((o, b, c));
 }
 
 // cards: photos sent while their reader is cut off stay on a card

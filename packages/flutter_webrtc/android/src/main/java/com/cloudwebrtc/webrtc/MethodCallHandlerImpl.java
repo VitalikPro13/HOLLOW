@@ -134,6 +134,10 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
 
   private JavaAudioDeviceModule audioDeviceModule;
 
+  // JavaAudioDeviceModule has no mute getter, so mirror the last value set
+  // via the "setMicrophoneMuted" method call.
+  private boolean microphoneMuted = false;
+
   private FlutterRTCFrameCryptor frameCryptor;
 
   private FlutterDataPacketCryptor dataPacketCryptor;
@@ -160,6 +164,28 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
   // Same channel name + payload contract as the macOS SCK send path.
   private EventChannel screenShareAudioChannel;
   private EventChannel.EventSink screenShareAudioSink;
+  // WARP (WebRTC Abridged Roundtrip Protocol, draft-uberti-tsvwg-warp) is opted
+  // into through the `enableWARP` initialize() option. The part of it that
+  // libwebrtc implements is `WebRTC-IceHandshakeDtls`, the DTLS handshake
+  // piggybacked on the ICE STUN binding exchange. Field trials are process-global
+  // and are read when a peer connection builds its transports, so they are passed
+  // to PeerConnectionFactory.initialize() before any peer connection exists.
+  private static final String FIELD_TRIAL_ICE_HANDSHAKE_DTLS =
+          "WebRTC-IceHandshakeDtls/Enabled/";
+
+  // `WebRTC-ForcePlayoutDelay` renders every frame as soon as it is decoded instead
+  // of holding it back for the jitter buffer target delay. Opted into through the
+  // `zeroPlayoutDelay` initialize() option, and read at the same moment as the
+  // trial above.
+  private static final String FIELD_TRIAL_FORCE_PLAYOUT_DELAY =
+          "WebRTC-ForcePlayoutDelay/min_ms:0,max_ms:0/";
+
+  // FlexFEC (flexfec-03) for video senders, opted into through the
+  // `enableFlexFec` initialize() option. Receiving FlexFEC needs no trial.
+  private static final String FIELD_TRIAL_FLEXFEC =
+          "WebRTC-FlexFEC-03/Enabled/WebRTC-FlexFEC-03-Advertised/Enabled/";
+
+  private static boolean warpEnabled = false;
 
   public static class LogSink implements Loggable {
     @Override
@@ -267,6 +293,17 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
 
   void dispose() {
     releaseCallAudio();
+    for (int i = 0; i < renders.size(); i++) {
+      FlutterRTCVideoRenderer renderer = renders.valueAt(i);
+      if (renderer != null) {
+        try {
+          renderer.Dispose();
+        } catch (Exception e) {
+          Log.w(TAG, "dispose(): error disposing renderer", e);
+        }
+      }
+    }
+    renders.clear();
     for (final MediaStream mediaStream : localStreams.values()) {
       try {
         streamDispose(mediaStream);
@@ -313,18 +350,35 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
     }
     appCallAudioKeys.clear();
   }
-
-  private void initialize(boolean bypassVoiceProcessing, int networkIgnoreMask, boolean forceSWCodec, List<String> forceSWCodecList,
-  @Nullable ConstraintsMap androidAudioConfiguration, Severity logSeverity, @Nullable Integer audioSampleRate, @Nullable Integer audioOutputSampleRate) {
+  private void initialize(boolean bypassVoiceProcessing, boolean androidUseHardwareAudioProcessing, int networkIgnoreMask, boolean forceSWCodec, List<String> forceSWCodecList,
+  @Nullable ConstraintsMap androidAudioConfiguration, Severity logSeverity, @Nullable Integer audioSampleRate, @Nullable Integer audioOutputSampleRate, boolean enableWARP, boolean zeroPlayoutDelay, boolean enableFlexFec) {
     if (mFactory != null) {
       return;
     }
 
-    PeerConnectionFactory.initialize(
+    warpEnabled = enableWARP;
+
+    InitializationOptions.Builder initializationOptionsBuilder =
             InitializationOptions.builder(context)
                     .setEnableInternalTracer(true)
-                    .setInjectableLogger(logSink, logSeverity)
-                    .createInitializationOptions());
+                    .setInjectableLogger(logSink, logSeverity);
+
+    String fieldTrials = "";
+    if (enableWARP) {
+      fieldTrials += FIELD_TRIAL_ICE_HANDSHAKE_DTLS;
+    }
+    if (zeroPlayoutDelay) {
+      fieldTrials += FIELD_TRIAL_FORCE_PLAYOUT_DELAY;
+    }
+    if (enableFlexFec) {
+      fieldTrials += FIELD_TRIAL_FLEXFEC;
+    }
+    if (!fieldTrials.isEmpty()) {
+      initializationOptionsBuilder.setFieldTrials(fieldTrials);
+      Log.d(TAG, "enabled field trials: " + fieldTrials);
+    }
+
+    PeerConnectionFactory.initialize(initializationOptionsBuilder.createInitializationOptions());
 
     getUserMediaImpl = new GetUserMediaImpl(this, context);
 
@@ -365,7 +419,7 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
                         .setUseStereoOutput(true)
                         .setAudioSource(MediaRecorder.AudioSource.MIC);
     } else {
-      boolean useHardwareAudioProcessing = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q;
+      boolean useHardwareAudioProcessing = androidUseHardwareAudioProcessing && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q;
       boolean useLowLatency = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O;
       audioDeviceModuleBuilder.setUseHardwareAcousticEchoCanceler(useHardwareAudioProcessing)
                         .setUseLowLatency(useLowLatency)
@@ -543,6 +597,14 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
           enableBypassVoiceProcessing = (boolean)options.get("bypassVoiceProcessing");
         }
 
+        // Defaults to true, matching the previous behaviour. Set to false to leave the
+        // platform hardware AEC/NS off so the WebRTC software APM handles echo/noise
+        // instead. Useful on devices whose built-in AEC is unreliable (#1433).
+        boolean androidUseHardwareAudioProcessing = true;
+        if(options.get("androidUseHardwareAudioProcessing") != null) {
+          androidUseHardwareAudioProcessing = (boolean)options.get("androidUseHardwareAudioProcessing");
+        }
+
         Severity logSeverity = Severity.LS_NONE;
         if (constraintsMap.hasKey("logSeverity")
                 && constraintsMap.getType("logSeverity") == ObjectType.String) {
@@ -562,7 +624,31 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
           audioOutputSampleRate = constraintsMap.getInt("audioOutputSampleRate");
         }
 
-        initialize(enableBypassVoiceProcessing, networkIgnoreMask, forceSWCodec, forceSWCodecList, androidAudioConfiguration, logSeverity, audioSampleRate, audioOutputSampleRate);
+        // WARP (draft-uberti-tsvwg-warp): shortens the connection setup by running
+        // the DTLS handshake inside the ICE STUN binding exchange. Has to be known
+        // here, the field trial is read before any peer connection is built.
+        boolean enableWARP = false;
+        if (constraintsMap.hasKey("enableWARP")
+                && constraintsMap.getType("enableWARP") == ObjectType.Boolean) {
+          enableWARP = constraintsMap.getBoolean("enableWARP");
+        }
+
+        // Render frames as soon as they are decoded, trading jitter buffer smoothing
+        // for latency. Same timing constraint as WARP: it is a field trial.
+        boolean zeroPlayoutDelay = false;
+        if (constraintsMap.hasKey("zeroPlayoutDelay")
+                && constraintsMap.getType("zeroPlayoutDelay") == ObjectType.Boolean) {
+          zeroPlayoutDelay = constraintsMap.getBoolean("zeroPlayoutDelay");
+        }
+
+        // Let video senders negotiate FlexFEC. A field trial as well.
+        boolean enableFlexFec = false;
+        if (constraintsMap.hasKey("enableFlexFec")
+                && constraintsMap.getType("enableFlexFec") == ObjectType.Boolean) {
+          enableFlexFec = constraintsMap.getBoolean("enableFlexFec");
+        }
+
+        initialize(enableBypassVoiceProcessing, androidUseHardwareAudioProcessing, networkIgnoreMask, forceSWCodec, forceSWCodecList, androidAudioConfiguration, logSeverity, audioSampleRate, audioOutputSampleRate, enableWARP, zeroPlayoutDelay, enableFlexFec);
         result.success(null);
         break;
       }
@@ -864,7 +950,12 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
           stream = getStreamForId(streamId, ownerTag);
         }
         if (trackId != null && !trackId.equals("0")){
-          render.setStream(stream, trackId, ownerTag);
+          MediaStreamTrack track = getTrackForId(trackId, ownerTag);
+          if (track instanceof VideoTrack) {
+            render.setTrack((VideoTrack) track, streamId, ownerTag);
+          } else {
+            render.setStream(stream, trackId, ownerTag);
+          }
         } else {
           render.setStream(stream, ownerTag);
         }
@@ -938,6 +1029,29 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
         } else {
           resultError("setVolume", "receiver not found", result);
         }
+        break;
+      }
+      case "silenceReceivers": {
+        // Hollow fork: volume 0 on whole audio sections, landed before the
+        // answer (see PeerConnectionObserver.silenceReceivers).
+        String peerConnectionId = call.argument("peerConnectionId");
+        List<String> mids = call.argument("mids");
+        PeerConnectionObserver pco =
+            peerConnectionId == null ? null : mPeerConnectionObservers.get(peerConnectionId);
+        if (pco == null || mids == null) {
+          resultError("silenceReceivers", "audio section not found", result);
+          break;
+        }
+        // Behind every volume still queued, else a raise asked for earlier
+        // lands after the silence; then back here, where the lookup is safe.
+        runAudioTrackOp("silenceReceivers", () ->
+            new Handler(Looper.getMainLooper()).post(() -> {
+              if (pco.silenceReceivers(mids)) {
+                result.success(null);
+              } else {
+                resultError("silenceReceivers", "audio section not found", result);
+              }
+            }));
         break;
       }
       case "setVoiceChain": {
@@ -1259,6 +1373,29 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
         rtpSenderSetParameters(peerConnectionId, rtpSenderId, parameters, result);
         break;
       }
+      case "rtpSenderSetFecProtection": {
+        String peerConnectionId = call.argument("peerConnectionId");
+        String rtpSenderId = call.argument("rtpSenderId");
+        Map<String, Object> fecProtection = call.argument("fecProtection");
+        PeerConnectionObserver pco = mPeerConnectionObservers.get(peerConnectionId);
+        if (pco == null || pco.getPeerConnection() == null) {
+          resultError("rtpSenderSetFecProtection", "peerConnection is null", result);
+        } else {
+          pco.rtpSenderSetFecProtection(rtpSenderId, fecProtection, result);
+        }
+        break;
+      }
+      case "rtpSenderGetFecProtection": {
+        String peerConnectionId = call.argument("peerConnectionId");
+        String rtpSenderId = call.argument("rtpSenderId");
+        PeerConnectionObserver pco = mPeerConnectionObservers.get(peerConnectionId);
+        if (pco == null || pco.getPeerConnection() == null) {
+          resultError("rtpSenderGetFecProtection", "peerConnection is null", result);
+        } else {
+          pco.rtpSenderGetFecProtection(rtpSenderId, result);
+        }
+        break;
+      }
       case "rtpSenderReplaceTrack": {
         String peerConnectionId = call.argument("peerConnectionId");
         String rtpSenderId = call.argument("rtpSenderId");
@@ -1303,6 +1440,11 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
         } else {
           result.notImplemented();
         }
+        break;
+      }
+      case "hollowHardwareVp8Encodes": {
+        result.success(videoEncoderFactory != null && videoEncoderFactory.hardwareVp8Encodes(
+                call.argument("width"), call.argument("height"), call.argument("fps")));
         break;
       }
       case "getRtpSenderCapabilities": {
@@ -1396,6 +1538,25 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
             result.success(null);
           });
         });
+        break;
+      }
+      case "setMicrophoneMuted": {
+        Boolean muted = call.argument("muted");
+        if (muted == null) {
+          resultError("setMicrophoneMuted", "muted is required", result);
+          break;
+        }
+        if (audioDeviceModule == null) {
+          resultError("setMicrophoneMuted", "audioDeviceModule is null", result);
+          break;
+        }
+        audioDeviceModule.setMicrophoneMute(muted);
+        microphoneMuted = muted;
+        result.success(null);
+        break;
+      }
+      case "isMicrophoneMuted": {
+        result.success(microphoneMuted);
         break;
       }
       case "setLogSeverity": {
@@ -1515,6 +1676,13 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
     }
     List<IceServer> iceServers = createIceServers(iceServersArray);
     RTCConfiguration conf = new RTCConfiguration(iceServers);
+
+    // Enable SNAP (SCTP INIT in SDP), part of WARP.
+    // see https://www.ietf.org/archive/id/draft-hancke-tsvwg-snap-00.html
+    if (warpEnabled) {
+      conf.enableSctpSnap = true;
+    }
+
     if (map == null) {
       return conf;
     }
@@ -1558,6 +1726,11 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
             break;
         }
       }
+    }
+
+    if (map.hasKey("enableSctpSnap")
+            && map.getType("enableSctpSnap") == ObjectType.Boolean) {
+      conf.enableSctpSnap = map.getBoolean("enableSctpSnap");
     }
 
     // rtcpMuxPolicy (public api)
@@ -1751,7 +1924,7 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
             = mFactory.createPeerConnection(
             conf,
             parseMediaConstraints(constraints),
-            observer);
+            new SafePeerConnectionObserver(observer));
     observer.setPeerConnection(peerConnection);
     mPeerConnectionObservers.put(peerConnectionId, observer);
     return peerConnectionId;
@@ -1776,6 +1949,28 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
     synchronized (localTracks) {
       return localTracks.get(trackId);
     }
+  }
+
+  @Override
+  public void onRemoteTrackAdded(
+      String peerConnectionId, String streamId, MediaStreamTrack track) {
+    if (!(track instanceof VideoTrack)) {
+      return;
+    }
+    final String trackId = track.id();
+    mainHandler.post(() -> {
+      // The peer connection may have been disposed meanwhile (on this
+      // thread), and its tracks with it.
+      if (track.isDisposed()) {
+        return;
+      }
+      for (int i = 0; i < renders.size(); i++) {
+        FlutterRTCVideoRenderer renderer = renders.valueAt(i);
+        if (renderer.checkVideoTrack(trackId, peerConnectionId)) {
+          renderer.setTrack((VideoTrack) track, streamId, peerConnectionId);
+        }
+      }
+    });
   }
 
   public MediaStreamTrack getRemoteTrack(String trackId) {

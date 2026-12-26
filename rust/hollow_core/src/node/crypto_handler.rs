@@ -7318,18 +7318,24 @@ mod tests {
         ] {
             assert!(between(&swarm, arm, until).contains("channel_signal_accepted("), "swarm.rs: {arm} skips the signal gate");
         }
-        let voice = read("voice_handler.rs");
-        for (name, src, arm) in [
-            ("swarm.rs", &swarm, "HavenMessage::VoiceChannelJoin { server_id, channel_id } => {"),
-            ("voice_handler.rs", &voice, "pub(crate) async fn handle_envelope_voice_channel_join("),
+        // Every join a device says is heard by one function, which asks one judge first.
+        let (voice, seats) = (read("voice_handler.rs"), read("voice_seats.rs"));
+        for (arm, until) in [
+            ("HavenMessage::VoiceChannelJoin { server_id, channel_id } => {", "\n        }\n"),
+            ("                            MessageEnvelope::VoiceChannelJoin { sid, cid } => {", "MessageEnvelope::VoiceChannelLeave {"),
         ] {
-            assert!(between(src, arm, "voice_channel_participants.entry(").contains("voice_join_refusal("), "{name}: a voice join skips the seat gate");
+            assert!(between(&swarm, arm, until).contains(".hear_join("), "{arm}: a voice join skips the seat gate");
         }
-        assert!(
-            between(&swarm, "HavenMessage::VoiceChannelJoin { server_id, channel_id } => {", "voice_channel_participants.entry(")
-                .contains("conference::seated("),
-            "swarm.rs: a meeting voice join skips the roster's seat rule",
-        );
+        assert!(between(&seats, "pub(crate) async fn hear_join(", "self.seat(").contains("= join_refusal("), "voice_seats.rs: a join is seated unjudged");
+        assert!(between(&seats, "pub(crate) async fn sweep(", "self.seat(").contains("join_refusal("), "voice_seats.rs: a seat that waited is not judged again");
+        let judge = between(&voice, "pub(crate) fn join_refusal(", "\n}\n");
+        assert!(judge.contains("voice_join_refusal("), "voice_handler.rs: a server seat skips its judge");
+        assert!(judge.contains("conference::seated("), "voice_handler.rs: a meeting voice join skips the roster's seat rule");
+        let product = |src: &str| src.split("mod tests {").next().unwrap_or(src).to_string();
+        assert_eq!(product(&seats).matches("self.seat(").count(), 2, "voice_seats.rs: a third door to a seat");
+        assert_eq!(product(&seats).matches("participants.entry(").count(), 1, "voice_seats.rs: a seat taken past `seat`");
+        assert_eq!(product(&voice).matches("participants.entry(").count(), 1, "voice_handler.rs: only our own join seats here");
+        assert_eq!(swarm.matches("voice_channel_participants.entry(").count(), 0, "swarm.rs: a seat taken past its judge");
         let olm = between(&swarm, "Ok(MessageEnvelope::ChannelMessage { inner }) => {", "Ok(MessageEnvelope::ChannelSyncBatch");
         assert!(olm.contains("message_ops::handle_envelope_channel_message("), "swarm.rs: the Olm arm has its own ingest again");
         // HOL-SEC-272: both live arms drop a post for a server we hold no state for.

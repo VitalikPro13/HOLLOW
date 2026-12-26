@@ -328,6 +328,8 @@ function Get-FleetAgentLaunch($agent) {
             if ($env:HOLLOW_WEBRTC_LOG -match '^[a-z]+$') { $set += "`$env:HOLLOW_WEBRTC_LOG='$($env:HOLLOW_WEBRTC_LOG)'; " }
             # The forwarder lane (wiki fleet_probe): viewers report route=relay.
             if ($env:HOLLOW_FORCE_RELAY_ROUTE -eq '1') { $set += "`$env:HOLLOW_FORCE_RELAY_ROUTE='1'; " }
+            # A share measurement's capturer choice (DesktopCaptureSupport, m1-webrtc 5d).
+            if ($env:HOLLOW_SHARE_CAPTURER -match '^[a-z-]+$') { $set += "`$env:HOLLOW_SHARE_CAPTURER='$($env:HOLLOW_SHARE_CAPTURER)'; " }
             $line = "Set-Location '$tree'; New-Item -ItemType Directory -Force .team | Out-Null; ${set}& .\scripts\fleet_agent_attach.ps1 $agent $($script:FleetAgentSession) 2>> .team\agent-$agent.err"
             return [pscustomobject]@{ Ssh = $sshArgs + @($target); Line = $line; Target = $target; Local = $false }
         }

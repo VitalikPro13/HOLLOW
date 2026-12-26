@@ -234,6 +234,11 @@ fullscreen; the frameless restore is checked by hand. `media_fullscreen.json` ne
 `UI_PROBE_FIXTURES` = a folder with a plaintext `probe_video.mp4` and `probe_image.png`: the probe
 data's own files are at-rest ciphertext, and `build/ui_probe` is wiped per run.
 
+Display op (Dec 20, m1-fps): **`display`** (`w`, `h`) makes this peer's screen watches report that
+display (`debugLargestDisplay` in `viewer_display.dart`) instead of its monitor. Every fleet monitor
+is 1920x1080, so a viewer the sharer serves the forwarder's low layer (display at most half the
+branch's cap) exists only this way; `.team`-side example: m1-fps `qon_template.json` (c = 800x450).
+
 Deep link op (Dec 12, a18-confvoice): **`deep_link`** (`value` = a link, a `${CAPTURED}` meeting link
 too) feeds it to `DeepLinkService.handleUrl` as if the OS had delivered it, after attaching the
 probe's container (the probe never ran `main()`); its confirm dialogs then show as in the app.
@@ -318,6 +323,11 @@ the way to scroll a phone list by finger. Two scenarios use it or came with it:
   70 px drag from `x: 6` settles back, a 300 px one pops to Chats. STALE since 2026-10-07: its
   expression-panel steps (the chat's `PopScope` blocking the swipe, "Show keyboard") describe the
   keyboard-slot panel, which is now a modal sheet (wiki `ui_mobile`); rewrite them before the next run.
+- `fleet/vc_join_during_call.json` (desktop, a, b and c, 3 strangers): c joins the server while a and b
+  sit in its voice room; c's sidebar must name both BEFORE it enters, then every sidebar shows three
+  muted rows and every bar says Relayed (ONE connected leg is enough for that badge: read `ICE route
+  to` in each log for a leg to each). Then the reverse: c is kicked, joins again and sits first, a and
+  b enter after it. Who dials follows the random ids, so run it twice or more.
 - `fleet/chat_panel_fixes.json` (desktop, a and b, creates and deletes `chat-probe`): the DM profile
   panel at its default width, dragged narrow and to the minimum (avatar shrinks with the banner,
   icon strip moves under the name, Verify stacks under its text) and to the maximum through
@@ -986,9 +996,11 @@ instances' bus daemon until the fleet stops.
 - **stdio to files, never a pipe.** `-RedirectStandardError` on Start-Process gave each instance
   a pipe owned by the launching pwsh; when it exited, every Rust log line panicked on EPIPE and
   the node died while the window stayed up (memory `feedback_linux_stderr_epipe_panic`, fixed in
-  `hollow_log!` too). `native-stderr.log` is also where libwebrtc's own warnings land
-  (`[WEBRTC-NATIVE]`, `HOLLOW_WEBRTC_LOG=info` widens them), because the probe never runs
-  `main()` and so never installs the Dart forwarder.
+  `hollow_log!` too). libwebrtc's own warnings (`[WEBRTC-NATIVE]`, `HOLLOW_WEBRTC_LOG=info`
+  widens them) land in `hollow_debug.log` as in the real app: the probe starts the Dart
+  forwarder (`WebRtcNativeLog.start()`) itself since Dec 19, 2026, and libwebrtc keeps ONE sink,
+  so `native-stderr.log` holds only what came before it (before, the probe never ran `main()`
+  and those lines were only on stderr, and on Windows nowhere).
 - **No window tiling**; screenshots are painted inside the app as everywhere else.
 - **Yama `ptrace_scope=1`**: `gdb -p` on an instance is refused without sudo. Thread names in
   `/proc/<pid>/task/*/comm` and `pw-dump` did the job instead.
@@ -1048,6 +1060,12 @@ Each of these cost a run (the launcher, `build/fleet_out/<peer>/launch-inner.sh`
   Xwayland, or `dbus-run-session` keeps the bus and the next launch of that peer dies on
   "unable to lock lockfile .../hollow-fleet-<peer>.lock". The `/tmp/.X<n>-lock` files those kills
   leave are harmless (mutter takes the next free display).
+- **Three peers in one room with a share need this VM's cores divided** (Dec 24). A wake-up across
+  cores is dear under VirtualBox: 60 % system time, load 18, single native calls of seconds. Pin each
+  app to two cores and the sound servers to the rest (`taskset -acp`), and keep the app windows out
+  of the shared screen, or each one films itself. The room then runs, at load 14 to 18.
+- **`wait` counts drawn frames** (50 ms each, seconds under load) and dies on the driver's 180 s
+  limit. A wait on the clock is a soft `wait_for` for a text that never comes.
 - Cleaning up by hand: never `pkill -f <pattern>` inside an `ssh host '...'` command line, the
   pattern matches that command's own shell and kills the SSH session; put the kills in a script.
 
@@ -1456,6 +1474,9 @@ Linux and the macOS desktop: pause/resume (`kill`) and the proxy route only; bac
   open`), Share audio on or off. A person's click on Share makes Hollow the foreground process, so
   the app is unaffected. Fleet scenarios share `Screen 1` (a source switch = a new capture of
   Screen 1); a test window is never worth it (a raise would also take the PC owner's foreground).
+  On Dec 24, 2026 a hidden peer did share a topmost window of another process, 14 of 14 times,
+  0.15.2 as the sharer too, so try it before you plan around this. To measure what a viewer SEES
+  there, a program of your own must `ShowWindow` its window by class.
 - **A step's `peer` field is the routing key and never reaches the app** (`Send-FleetStep`
   strips it): the session ops name the other identity `contact`.
 - **The iOS Simulator and the desktops share their host's network stack**, so `net_off` there

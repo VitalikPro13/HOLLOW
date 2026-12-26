@@ -2,11 +2,22 @@ import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
+import 'package:hollow/src/core/services/frame_cryptor_service.dart';
+
+/// Opens every voice, for tests of how loud one plays: the app opens one per
+/// leg and plays nothing without a decryptor (`voice_opens_test.dart`).
+class OpensEveryVoice extends FrameCryptorService {
+  OpensEveryVoice({FrameCryptorFactory? factory})
+      : super(factory: factory ?? FakeFrameCryptorFactory());
+
+  @override
+  bool opens(String peerId, String receiverId, {String kind = 'audio'}) => true;
+}
 
 /// The native side of SFrame, recording every call in order.
 class FakeFrameCryptorFactory implements FrameCryptorFactory {
   /// Made inside a test, it fails that test if native would have crashed.
-  FakeFrameCryptorFactory() {
+  FakeFrameCryptorFactory({List<String>? calls}) : calls = calls ?? [] {
     try {
       addTearDown(() {
         if (nativeTrackRule) {
@@ -19,7 +30,7 @@ class FakeFrameCryptorFactory implements FrameCryptorFactory {
     }
   }
 
-  final calls = <String>[];
+  final List<String> calls;
   final keys = FakeKeyProvider();
   KeyProviderOptions? options;
   int _made = 0;
@@ -103,11 +114,15 @@ class FakeKeyProvider implements KeyProvider {
   List<String> calls = [];
   final slots = <int, Uint8List>{};
 
+  /// Native refuses every key.
+  bool fail = false;
+
   @override
   String get id => 'keys';
 
   @override
   Future<void> setSharedKey({required Uint8List key, int index = 0}) async {
+    if (fail) throw StateError('no key set');
     slots[index] = Uint8List.fromList(key);
     calls.add('setSharedKey:$index');
   }
@@ -139,6 +154,12 @@ class FakeFrameCryptor extends FrameCryptor {
   RTCRtpReceiver? receiver;
   bool disposed = false;
 
+  /// Native refuses to move it to another key.
+  bool stuck = false;
+
+  /// The key slot it seals or opens with; null = never told one.
+  int? slot;
+
   @override
   String get participantId => _participantId;
 
@@ -153,12 +174,14 @@ class FakeFrameCryptor extends FrameCryptor {
 
   @override
   Future<bool> setKeyIndex(int index) async {
+    if (stuck) throw StateError('no such cryptor');
+    slot = index;
     calls.add('$name.setKeyIndex:$index');
     return true;
   }
 
   @override
-  Future<int> get keyIndex async => 0;
+  Future<int> get keyIndex async => slot ?? 0;
 
   @override
   Future<void> updateCodec(String codec) async {}

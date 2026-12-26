@@ -263,11 +263,6 @@ pub(crate) fn fwd_envelope_for(envelope: MessageEnvelope, forwarder: &str) -> Me
     if !names_no_person(forwarder) {
         return envelope;
     }
-    strip_fwd_envelope(envelope)
-}
-
-/// [`strip_private_hosts`] on the SDP a client or feeding forwarder sends.
-pub(crate) fn strip_fwd_envelope(envelope: MessageEnvelope) -> MessageEnvelope {
     match envelope {
         MessageEnvelope::FwdIngestOffer { origin, sdp } => {
             MessageEnvelope::FwdIngestOffer { origin, sdp: strip_private_hosts(&sdp) }

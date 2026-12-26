@@ -62,9 +62,10 @@ section after the Windows fleet); these rules hold for every command that runs O
 
 Every job on a shared machine runs inside a lease, taken on the Mac:
 `bash scripts/lease.sh run <resource> --who <your session/track> -- <command>`. Resources:
-`mac-build` (2 slots: cargo builds, nextest, flutter test, Xcode on the mini), `mac-ios-sims`,
+`mac-build` (2 slots: cargo builds, nextest, flutter test, Xcode on the mini), `mac-light` (1 slot:
+targeted flutter tests and analyze ONLY; it stands back by itself while a fleet, simulator or emulator
+lease is held or memory is under 40%), `mac-ios-sims`,
 `mac-android`, `mac-desktop-app`, `pc-fleet`, `pc-build` (2 slots: every Rust job on the PC),
-`cloud-build` (the rented OVH VM: 2 slots at c3-32-flex, 4 at c3-64-flex; see "Rust on the OVH VM"),
 `linux-vm`, `hollowsrv`, `vps-relay-tests`. It waits its turn first-come-first-served; waiting is normal, never
 a reason to skip the lease or go around it. A job that must outlive one shell (a background fleet):
 `acquire` (prints an id, `--ttl` minutes, default 60), `renew` while it runs, `release` after.
@@ -142,8 +143,44 @@ a reason to skip the lease or go around it. A job that must outlive one shell (a
 - On the relay box only read-only checks unless your job says deploy: `sudo bash
   relay-uws/deploy/check-host.sh` must print only ok lines; never print or copy a secret.
 
+## Full suites run on GitHub (Vitalik, Dec 25 2026)
+
+`bash scripts/ci_remote.sh public <clean worktree of a commit> <run name>` pushes one commit
+without history to a test repo and runs the full Rust and Dart suites there, with analyze, clippy
+and the forwarder tests: 11 minutes for the two suites on 32 free runners, while the Mac and the PC
+stay free. Defaults: public 20 Rust + 12 Dart, private 8 + 4.
+- **A green run is NOT a green CI**: relay, supply chain, voice chain, native tests and commit headers
+  run only in HOLLOW's own CI.
+- **Only a session's LEAD pushes.** A builder asks its lead; a runner may watch a run and digest it
+  (`gh run view <id> -R VitalikPro13/hollow-testing[-private]`; failures: `gh api
+  repos/VitalikPro13/<repo>/actions/jobs/<job>/logs`, then grep `TRY 3 FAIL` for Rust, the cross mark
+  for Dart).
+- **public is PUBLISHED for good**; a force-push erases nothing. Never there: a fix for a flaw a
+  release still has (numbered or not), a tree BASED on one, storage or other embargoed work, `.team`,
+  names. The script refuses unpublished HOL-SEC numbers and wants `--may-be-seen` for any
+  commits public main lacks: read the list it prints first. A tree with loose files is refused.
+- **Work that may not be public is tested on OUR machines** (Vitalik, Dec 25 2026: a private run took
+  $1.33 of the $18 a month): Rust on the PC (about 41 min at `-j 7`), Dart on the Mac. The private
+  repo stays for the rare case he asks for, or when both machines are taken before a release.
+- Push from a throwaway `git worktree add --detach <dir> <commit>`, never from a tree somebody writes in.
+- A test that fails there and passes here: run it alone on both before calling it flaky.
+- Linux only. Windows behaviour (stack size, paths, keystore) still needs ONE suite on the PC per
+  release, media and phones need the real machines.
+
 ## Mutation passes
 
+- **Rust builds ONCE** (Vitalik, Dec 25 2026; two passes of 62 and 71 rules took minutes instead of
+  3.5 to 5 h): the rules become switches in a COPY of the crate, never in the worktree:
+  `(!crate::mutant(12) && the_rule)`, where `mutant(n)` reads `HOLLOW_MUT` once. Build the one test
+  binary, run it with no switch first (it must be green), then once per rule, two at a time.
+  - A rule that is a type, a constant or a build flag cannot be a switch: it gets its own build.
+  - A switch whose text no longer matches the source stops the pass. A timeout is NAMED in the
+    report, not counted as caught, and run again alone.
+  - A survivor also runs against the wider test set. A test that fails only there is run alone with
+    and without the switch before it counts.
+  - Give the slot back between groups of 6 to 8 rules. Examples: `~/dev/wt/c-109/.team/mut_*.sh`
+    with `mut_apply.py`, `~/dev/wt/c-187/.team/scripts/sw_*.sh` with `switch.py`.
+  The rules below are for passes that must edit the source each time (Dart, scripts, constants).
 - ONE background script applies one mutation at a time, runs the named tests, expects FAIL, and
   restores the file in a `finally`/`trap`, then verifies the file's hash. Never hard-kill a running
   mutation script (it leaves the mutant in the source); if you must stop, let it restore first.
@@ -226,9 +263,9 @@ a reason to skip the lease or go around it. A job that must outlive one shell (a
 ### Rust on the PC (when `lease.sh pick rust` says `pc-build`)
 Before EACH Rust job run `bash scripts/lease.sh pick rust --tree <worktree>` (add `--suite` for a
 full suite, `--heavy` for a mutation pass, `--unix` for a unix-only crate such as hollow_blobd): it
-prints `cloud-build`, `pc-build` or `mac-build`, the one with the most free capacity per slot (ties:
-the VM, then the PC, then the Mac), and says on stderr why it skipped a machine (a hold, the Mac's
-disk under 40 GB free, the VM draining for a heavy job). A suite never goes to the Mac. On
+prints `pc-build` or `mac-build`, the one with the most free capacity per slot (ties: the PC), and
+says on stderr why it skipped a machine (a hold, the Mac's disk under 40 GB free, the PC's D: under
+25 GB). A suite and a mutation pass always go to the PC, a unix-only crate to the Mac. On
 `mac-build` run it in the Mac worktree under that lease as usual. While `pc-build` is on hold, pass
 the same `--tree <worktree>` to `lease.sh run|acquire pc-build`: a tree containing the commit the
 hold names may run, any other is refused (exit 5); never `--force` past a hold. Run a PC job inside `bash scripts/lease.sh run pc-build --who <track> -- ssh ... pc "..."` so the lease
@@ -267,25 +304,6 @@ for a cold build (about 25 GB) before starting one.
   run (a background Bash on the Mac); never a scheduled task or other persistence on the PC.
 - If `pc` (LAN) times out, use `pc-ts` (Tailscale) for every step, and `PC_HOST=pc-ts` for
   pc_sync.sh.
-
-### Rust on the OVH VM (when `lease.sh pick rust` says `cloud-build`)
-- It starts, stops and resizes itself: NEVER `scripts/cloud_vm.sh up/down/resize` by hand. A
-  cloud-build lease while it is down starts it (about 70 s); it is deleted after 5 idle minutes.
-- Two sizes: c3-32-flex (16 vCPU, 2 slots) for everyday work, c3-64-flex (32 vCPU, 4 slots) only
-  for a `--heavy` lease. `scripts/cloud_mutate.sh` is always heavy; `scripts/cloud_suite.sh` only
-  with `HOLLOW_HEAVY=1` when the brief says so. A heavy lease waits while the VM drains and
-  reboots into the big size; its lease lines and `lease.sh status` say how long, so report that
-  wait under NOTES and never cancel it for being slow.
-- Full suite: `HOLLOW_LEASE_WHO=<who> bash scripts/cloud_suite.sh <name> <worktree> [filter]`
-  (syncs, runs detached on the VM, log back in `<worktree>/.team/cloud_suite_<time>.log`, exit code
-  = nextest's; FLAKY = load noise, FAIL on every try = real). Mutation pass:
-  `HOLLOW_LEASE_WHO=<who> bash scripts/cloud_mutate.sh <name> <worktree> <mutants.json> [K]`
-  (results in `<worktree>/.team/cloud_mut_<time>/results.txt`). Anything else:
-  `bash scripts/lease.sh run cloud-build --who <who> -- bash -c 'bash scripts/cloud_sync.sh <name>
-  <worktree> && ssh -o ServerAliveInterval=15 ovh ". ~/.hollow_env; cd ~/wt/<name>/... && ..."'`.
-- Before a new tree, a seed copy or a mutation pass: `ssh ovh df -h /` must leave 15 GB free.
-  Status and spend: `bash scripts/cloud_vm.sh status`. Details: memory
-  `reference_ovh_cloud_build_vm.md`.
 
 ## Mac mini (iOS Simulators, macOS app, Android emulators)
 
@@ -326,8 +344,8 @@ for a cold build (about 25 GB) before starting one.
 ## Linux machines
 
 - The VM refusing SSH means it is off: start it headless (the command is in the VM memory file) and
-  poll until ssh answers; never skip the test. The old Mac and the laptop cannot be powered on from
-  here: report STUCK.
+  poll until ssh answers; never skip the test. The laptop cannot be powered on from here: report
+  STUCK.
 - Use the VM only through its ssh alias. Check `df -h` before a build (the disk filled once) and
   delete your `~/<name>` tree after.
 - When your job is done with the VM, shut it down (`VBoxManage controlvm Ubuntu24 acpipowerbutton`,

@@ -2094,6 +2094,7 @@ Widget chatComposerField(
   bool autofocus = true,
   TextInputAction? textInputAction,
   VoidCallback? onEditingComplete,
+  EditableTextContextMenuBuilder? contextMenuBuilder,
 }) {
   return ChatTextScale(
     child: HollowTextField(
@@ -2115,6 +2116,7 @@ Widget chatComposerField(
       onChanged: onChanged,
       textInputAction: textInputAction,
       onEditingComplete: onEditingComplete,
+      contextMenuBuilder: contextMenuBuilder,
     ),
   );
 }
@@ -2149,6 +2151,10 @@ class ChatComposerRow extends StatelessWidget {
   /// Off on a phone, where focus raises the keyboard over half the chat.
   final bool autofocus;
 
+  /// A touch composer's menu Paste stages images and copied files here
+  /// (keyboards paste through the key handler instead).
+  final void Function(List<PastedFile> files)? onPasteFiles;
+
   /// Whether [onKey] sends on Enter. Only then does the field declare
   /// [enterSubmitsAction]; a composer whose return adds a line (the mobile
   /// shell, also on a narrow desktop) keeps the newline key.
@@ -2170,6 +2176,7 @@ class ChatComposerRow extends StatelessWidget {
     this.beforeSend,
     this.autofocus = true,
     this.enterSends = false,
+    this.onPasteFiles,
   });
 
   @override
@@ -2203,6 +2210,10 @@ class ChatComposerRow extends StatelessWidget {
                 onEditingComplete: enterSends && enterSubmitsAction != null
                     ? () => runPlatformEnter(controller, onKey)
                     : null,
+                contextMenuBuilder: onPasteFiles == null
+                    ? null
+                    : (context, state) => composerContextMenu(context, state,
+                        onPasteFiles: onPasteFiles!),
                 trailing: Padding(
                   padding: const EdgeInsets.only(right: HollowSpacing.xs),
                   child: Builder(

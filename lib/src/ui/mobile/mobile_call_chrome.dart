@@ -13,6 +13,7 @@ import 'package:hollow/src/core/providers/server_provider.dart';
 import 'package:hollow/src/core/providers/voice_channel_provider.dart';
 import 'package:hollow/src/core/services/audio_route.dart';
 import 'package:hollow/src/core/services/os_call_service.dart';
+import 'package:hollow/src/core/services/share_frame_rate.dart';
 import 'package:hollow/src/theme/hollow_colors.dart';
 import 'package:hollow/src/theme/hollow_spacing.dart';
 import 'package:hollow/src/theme/hollow_theme.dart';
@@ -180,20 +181,22 @@ Future<void> toggleMobileShare(BuildContext context, WidgetRef ref,
   }
   final choice = await showMobileScreenShareSheet(context);
   if (choice == null || !context.mounted) return;
+  final fps = await PhoneShareRate.pick();
+  if (!context.mounted) return;
   // Android ignores these and captures at the display's size; the encoder cap
-  // does the real downscaling.
+  // does the real downscaling and pacing.
   try {
     if (dm) {
       await ref.read(callProvider.notifier).startScreenShare(
             sourceId: 'screen',
             width: 1080,
             height: 1920,
-            fps: 30,
+            fps: fps,
             shareAudio: choice.shareAudio,
           );
     } else {
       await ref.read(voiceChannelProvider.notifier).startScreenShare(
-          'screen', 1080, 1920, 30,
+          'screen', 1080, 1920, fps,
           shareAudio: choice.shareAudio);
     }
   } catch (_) {

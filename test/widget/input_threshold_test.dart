@@ -149,6 +149,10 @@ void main() {
     tester.view.physicalSize = const Size(900, 2400);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.reset);
+    // The page's dispose closes the meter through real futures, and its
+    // release arms the resume timer; Flutter 3.50 checks for pending timers
+    // after teardowns, so let that close finish on the fake clock first.
+    addTearDown(() => settle(tester));
     await tester.pumpWidget(ProviderScope(
       overrides: hollowTestOverrides(extra: [
         audioInputDeviceProvider.overrideWith(_NoInput.new),
@@ -255,6 +259,10 @@ void main() {
     tester.view.physicalSize = const Size(900, 2400);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.reset);
+    // The page's dispose closes the meter through real futures, and its
+    // release arms the resume timer; Flutter 3.50 checks for pending timers
+    // after teardowns, so let that close finish on the fake clock first.
+    addTearDown(() => settle(tester));
     await tester.pumpWidget(ProviderScope(
       overrides: hollowTestOverrides(extra: [
         audioInputDeviceProvider.overrideWith(_NoInput.new),

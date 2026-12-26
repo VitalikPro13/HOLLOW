@@ -39,9 +39,9 @@ closed by the app, so its answer is written only after the unlock.
 
 ## Residual
 
-Saving a backup, a sticker pack or a server template still opens its dialog without this
-check. A phone backup takes long enough to prepare that its sheet can still open over the
-cover. That is a planned fix.
+In 0.15.2 a backup, a sticker pack or a server template still opened its dialog without this
+check, and a phone backup takes long enough to prepare that its sheet could open over the
+cover. That is HOL-SEC-326, fixed in 0.15.3.
 
 ## Test
 

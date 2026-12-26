@@ -7,7 +7,6 @@ use crate::crdt::server_state::ServerState;
 use crate::crypto::{MlsManager, OlmManager, CryptoStore};
 use crate::identity::native_identity::NativeKeypair;
 use super::crypto_handler::{
-    send_mls_broadcast,
     send_encrypted_message, send_encrypted_message_in_room,
     send_message_to_peer, send_raw_to_identity,
 };
@@ -246,6 +245,13 @@ async fn call_send_signal(
     db_passphrase: &str,
 ) {
     let Some(msg) = build_call_signal(&signal_type, payload.clone()) else { return; };
+    match &msg {
+        HavenMessage::CallAccept { call_id, .. } => call_book.note_answer(call_id, true),
+        HavenMessage::CallEnd { call_id } | HavenMessage::CallReject { call_id } | HavenMessage::CallBusy { call_id } => {
+            call_book.note_answer(call_id, false);
+        }
+        _ => {}
+    }
     let targets = call_targets(call_book, ws_room_peers, &peer_id, &msg);
     if targets.is_empty() {
         hollow_log!("[HOLLOW-CALL] {signal_type} for {peer_id} not sent: nobody has taken the call yet");
@@ -574,6 +580,7 @@ fn build_call_json_signal(signal_type: &str, payload: &str) -> Option<HavenMessa
             want: v["want"].as_bool().unwrap_or(false),
             viewer_width: v["viewer_width"].as_u64().unwrap_or(0) as u32,
             viewer_height: v["viewer_height"].as_u64().unwrap_or(0) as u32,
+            audio_track: v["audio_track"].as_bool().unwrap_or(false),
         }),
         "recording_start" | "recording_stop" => parsed.map(|v| HavenMessage::CallRecordingState {
             call_id: jstr(&v, "call_id"),
@@ -815,13 +822,14 @@ pub(crate) async fn handle_call_signal_message(
                 "role": role,
             }).to_string());
         }
-        HavenMessage::CallScreenWatch { call_id, want, viewer_width, viewer_height } => {
-            hollow_log!("[HOLLOW-CALL] CallScreenWatch from {peer_str} call={call_id} want={want} viewer={viewer_width}x{viewer_height}");
+        HavenMessage::CallScreenWatch { call_id, want, viewer_width, viewer_height, audio_track } => {
+            hollow_log!("[HOLLOW-CALL] CallScreenWatch from {peer_str} call={call_id} want={want} viewer={viewer_width}x{viewer_height} audio_track={audio_track}");
             emit!("screen_watch", serde_json::json!({
                 "call_id": call_id,
                 "want": want,
                 "viewer_width": viewer_width,
                 "viewer_height": viewer_height,
+                "audio_track": audio_track,
             }).to_string());
         }
         HavenMessage::CallRecordingState { call_id, recording } => {
@@ -892,6 +900,12 @@ fn call_signal_admitted(
         }
         HavenMessage::CallAnsweredElsewhere { .. } => forget_if_ours(book, &call_id, peer_str),
         HavenMessage::CallInvite { .. } => true,
+        // A caller's media signals wait for our accept; its mute badge may come
+        // while we still ring. The call screen refuses them too (HOL-SEC-312).
+        _ if book.not_accepted(&call_id) && !matches!(signal, HavenMessage::CallAudioState { .. }) => {
+            hollow_log!("[HOLLOW-SECURITY] Dropped {} from {peer_str} call={call_id}: we are not in that call", signal.wire_kind());
+            false
+        }
         _ => {
             let ok = book.is_call_device(&call_id, peer_str);
             if !ok {
@@ -1455,7 +1469,7 @@ impl SeatSweep {
     }
 }
 
-/// The (server, channel, device, reason) of each seat in our servers' voice calls that
+/// The (server, channel, device, reason) of each seat in a server's voice calls that
 /// [`voice_join_refusal`] would refuse now. Our own seat leaves through
 /// [`auto_leave_invisible_voice_channels`]; a meeting's seats are judged by its group.
 pub(crate) fn unqualified_seats(
@@ -1470,9 +1484,10 @@ pub(crate) fn unqualified_seats(
             continue;
         }
         let Some((sid, cid)) = vc_key.split_once(':') else { continue };
-        let Some(state) = server_states.get(sid) else { continue };
+        // A server we are out of included: who sits down or leaves there is no longer said to us.
+        let state = server_states.get(sid);
         for device in devices.iter().filter(|d| *d != local_peer_str && *d != device_peer_id) {
-            if let Some(reason) = seat_refusal(Some(state), device, cid, crate::crdt::hold::Hold::Keep) {
+            if let Some(reason) = seat_refusal(state, device, cid, crate::crdt::hold::Hold::Keep) {
                 gone.push((sid.to_string(), cid.to_string(), device.clone(), reason));
             }
         }
@@ -1643,8 +1658,8 @@ fn build_vc_signal_envelope(
             fwd_capable: v["fwd_capable"].as_bool().unwrap_or(false),
             relay_private: v["relay_private"].as_bool().unwrap_or(false),
             fwd_simulcast: v["fwd_simulcast"].as_bool().unwrap_or(false),
-            fwd_feed: v["fwd_feed"].as_bool().unwrap_or(false),
             refused: refused_forwarder(jstr(&v, "refused")),
+            audio_track: v["audio_track"].as_bool().unwrap_or(false),
             target: None,
         }),
         "screen_assign" => parsed.and_then(|v| {
@@ -1654,7 +1669,7 @@ fn build_vc_signal_envelope(
                 sid, cid,
                 origin,
                 forwarder: jstr(&v, "forwarder"),
-                feed_target: jstr(&v, "feed_target"),
+                feed_target: String::new(),
                 target: None,
             })
         }),
@@ -1665,7 +1680,7 @@ fn build_vc_signal_envelope(
                 sid, cid,
                 origin,
                 forwarder: jstr(&v, "forwarder"),
-                up: v["up"].as_bool().unwrap_or(false),
+                up: false,
                 target: None,
             })
         }),
@@ -2043,7 +2058,7 @@ pub(crate) fn vc_rate_check(
 /// Whether `peer_id` may learn that we sit in `cid` of `room`. A server room: a member
 /// who can see the channel (J3; no state = nobody). A meeting: a device seated in its
 /// group, never a knocker in the waiting room (the group is the membership).
-fn may_hear_our_seat(
+pub(crate) fn may_hear_our_seat(
     server_states: &HashMap<String, ServerState>,
     mls: Option<&MlsManager>,
     room: &str,
@@ -2076,11 +2091,11 @@ fn our_seats_in<'a>(
 
 /// Tells `peer_id`, a device that is behind on us (it just came into `room`, or the
 /// relay's fresh `members` lists it as new), which voice channels of `room` we sit in.
-/// Until it hears this it refuses every VC signal from us. One plaintext join carried
-/// in Olm, idempotent at the receiver: a device just back likely holds a stale MLS
-/// epoch. Nothing while our session is hidden (frozen view).
+/// Until it hears this it refuses every VC signal from us. A device that may not hear a
+/// seat yet is told by [`super::voice_seats::Seats::sweep`] once it may.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn reannounce_voice_seats(
+    book: &mut super::voice_seats::SeatBook,
     voice_channel_participants: &HashMap<String, std::collections::HashSet<String>>,
     server_states: &HashMap<String, ServerState>,
     mls: Option<&MlsManager>,
@@ -2091,24 +2106,9 @@ pub(crate) fn reannounce_voice_seats(
     peer_id: &str,
     why: &str,
 ) {
-    if super::ws_client::backgrounded() {
-        return;
-    }
+    book.on_arrived(voice_channel_participants, room, peer_id);
     for vc_cid in our_seats_in(voice_channel_participants, local_peer_str, device_peer_id, room) {
-        if !may_hear_our_seat(server_states, mls, room, vc_cid, peer_id) {
-            continue;
-        }
-        hollow_log!("[HOLLOW-VC] Re-announcing our presence in {vc_cid} to {peer_id} ({why})");
-        // The room is KNOWN here, so send into it directly rather than through
-        // `ws_room_for_peer` (first-match is the silent one-way-loss trap).
-        super::olm_lane::carry(
-            ws_cmd_tx, peer_id, Some(room),
-            &HavenMessage::VoiceChannelJoin {
-                server_id: room.to_string(),
-                channel_id: vc_cid.to_string(),
-            },
-            super::olm_lane::NoSession::Queue,
-        );
+        super::voice_seats::tell_seat(book, server_states, mls, ws_cmd_tx, room, vc_cid, peer_id, why);
     }
 }
 
@@ -2133,12 +2133,14 @@ pub(crate) fn announce_seats_to_room(
     device_peer_id: &str,
     room: &str,
     room_set: &std::collections::HashSet<String>,
+    book: &mut super::voice_seats::SeatBook,
 ) -> std::collections::HashSet<String> {
     let mut carried = std::collections::HashSet::new();
     let seats: Vec<String> = our_seats_in(voice_channel_participants, local_peer_str, device_peer_id, room)
         .map(str::to_string)
         .collect();
     for cid in seats {
+        book.on_announced(voice_channel_participants, server_states, ws_room_peers, room, &cid, device_peer_id);
         let envelope = MessageEnvelope::VoiceChannelJoin { sid: room.to_string(), cid: cid.clone() };
         if super::conference::is_conference_sid(room) {
             if let Some(m) = mls.as_mut().filter(|m| m.has_group(room)) {
@@ -2188,69 +2190,25 @@ fn is_vc_participant(
         .unwrap_or(false)
 }
 
-/// Handle `MessageEnvelope::VoiceChannelJoin` (MLS path).
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn handle_envelope_voice_channel_join(
-    mls: &mut MlsManager,
-    crypto_store: &CryptoStore,
+/// Why `device` may not sit in `cid` of `room` now, or `None`: the ONE judge of a seat a
+/// device takes, whichever lane its join came on and however long it waited. A meeting
+/// holds no server state, so its group is the membership: a seat in it NOW, since a past
+/// epoch still decrypts for a device a commit already took out.
+pub(crate) fn join_refusal(
     server_states: &HashMap<String, ServerState>,
-    voice_channel_participants: &mut HashMap<String, std::collections::HashSet<String>>,
-    voice_channel_gossip_mode: &mut HashMap<String, bool>,
-    gossip_overlays: &HashMap<String, super::gossip::GossipOverlay>,
-    ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
-    event_tx: &mpsc::Sender<NetworkEvent>,
-    local_peer_str: &str,
-    device_peer_id: &str,
-    sender_peer_id: String,
-    sid: String,
-    cid: String,
-) {
-    // Self-echo guard: match BOTH our id forms (an echo carries our DEVICE id;
-    // the master compare alone would admit it as a remote participant).
-    if sender_peer_id == local_peer_str || sender_peer_id == device_peer_id { return; }
-    // Conferences are virtual servers with no CRDT state, so the group is the
-    // membership: a seat in it now, since a past epoch still decrypts for a device
-    // a commit already took out. Channel is always the synthetic "main".
-    let refusal = if super::conference::is_conference_sid(&sid) {
-        if !super::conference::seated(&mls.group_leaves(&sid), &sender_peer_id) {
-            Some("no seat in the meeting group")
-        } else {
-            (cid != super::conference::CONF_CHANNEL).then_some("not the meeting channel")
-        }
+    mls: Option<&MlsManager>,
+    room: &str,
+    device: &str,
+    cid: &str,
+) -> Option<&'static str> {
+    if !super::conference::is_conference_sid(room) {
+        return voice_join_refusal(server_states.get(room), device, cid);
+    }
+    if !mls.is_some_and(|m| super::conference::seated(&m.group_leaves(room), device)) {
+        Some("no seat in the meeting group")
     } else {
-        voice_join_refusal(server_states.get(&sid), &sender_peer_id, &cid)
-    };
-    if let Some(reason) = refusal {
-        hollow_log!("[HOLLOW-SECURITY] BLOCKED VoiceChannelJoin from {sender_peer_id} for {sid}/{cid}: {reason}");
-        return;
+        (cid != super::conference::CONF_CHANNEL).then_some("not the meeting channel")
     }
-    hollow_log!("[HOLLOW-VC] {sender_peer_id} joined voice channel {cid} in {sid}");
-    let vc_key = format!("{sid}:{cid}");
-    // Conference participant sync: a freshly-admitted member's join is the FIRST
-    // thing existing participants hear from them, and there is no CRDT or room
-    // history to learn the pre-existing roster from. Reply with our own join over
-    // the meeting's group, which their join just proved they read.
-    if super::conference::is_conference_sid(&sid)
-        && voice_channel_participants
-            .get(&vc_key)
-            .is_some_and(|p| p.contains(device_peer_id) || p.contains(local_peer_str))
-    {
-        let ours = MessageEnvelope::VoiceChannelJoin { sid: sid.clone(), cid: cid.clone() };
-        if let Err(e) = send_mls_broadcast(mls, ws_cmd_tx, &sid, &ours, crypto_store, None) {
-            hollow_log!("[HOLLOW-VC] Meeting roster reply to {sender_peer_id} failed: {e}");
-        }
-    }
-    voice_channel_participants.entry(vc_key.clone()).or_default()
-        .insert(sender_peer_id.clone());
-    let _ = event_tx.send(NetworkEvent::VoiceChannelJoined {
-        server_id: sid.clone(), channel_id: cid.clone(),
-        peer_id: sender_peer_id, is_self: false,
-    }).await;
-    check_voice_mode_transition(
-        &vc_key, &sid, &cid,
-        voice_channel_participants, voice_channel_gossip_mode,
-        gossip_overlays, device_peer_id, event_tx,
-    ).await;
 }
 
 /// Why `sender` (a device) may not sit in voice channel `cid` of a server, or
@@ -2655,8 +2613,8 @@ pub(crate) async fn handle_envelope_voice_channel_screen_watch(
     fwd_capable: bool,
     relay_private: bool,
     fwd_simulcast: bool,
-    fwd_feed: bool,
     refused: String,
+    audio_track: bool,
 ) {
     let vc_key = format!("{sid}:{cid}");
     if !is_vc_participant(voice_channel_participants, &vc_key, &sender_peer_id) {
@@ -2664,7 +2622,7 @@ pub(crate) async fn handle_envelope_voice_channel_screen_watch(
         return;
     }
     let refused = refused_forwarder(refused);
-    hollow_log!("[HOLLOW-VC] Screen watch from {sender_peer_id}: want={want} viewer={viewer_width}x{viewer_height} route={route} fwd_capable={fwd_capable} relay_private={relay_private} fwd_simulcast={fwd_simulcast} fwd_feed={fwd_feed} refusal={}", !refused.is_empty());
+    hollow_log!("[HOLLOW-VC] Screen watch from {sender_peer_id}: want={want} viewer={viewer_width}x{viewer_height} route={route} fwd_capable={fwd_capable} relay_private={relay_private} fwd_simulcast={fwd_simulcast} audio_track={audio_track} refusal={}", !refused.is_empty());
     // Only the fields Dart reads, named one by one: whatever else a peer's watch
     // carried (an old client's `relay_with` list) never reaches the sharer.
     let mut payload = serde_json::json!({
@@ -2675,7 +2633,7 @@ pub(crate) async fn handle_envelope_voice_channel_screen_watch(
         "fwd_capable": fwd_capable,
         "relay_private": relay_private,
         "fwd_simulcast": fwd_simulcast,
-        "fwd_feed": fwd_feed,
+        "audio_track": audio_track,
     });
     if !refused.is_empty() {
         payload["refused"] = serde_json::Value::String(refused);
@@ -2721,44 +2679,6 @@ pub(crate) async fn handle_envelope_voice_channel_screen_assign(
     let _ = event_tx.send(NetworkEvent::VoiceChannelSignal {
         server_id: sid, channel_id: cid, peer_id: sender_peer_id,
         signal_type: "screen_assign".to_string(), payload,
-    }).await;
-}
-
-/// Feeder election: a delegated feeder reports whether its leg into another
-/// forwarder is up, so the owner knows when it may stop supplying that forwarder
-/// itself (make-before-break handover).
-///
-/// Gated exactly like the assign it answers: VC participant, plus an origin that
-/// names ourselves, since the direction is feeder to OWNER.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn handle_envelope_voice_channel_screen_feed_state(
-    voice_channel_participants: &HashMap<String, std::collections::HashSet<String>>,
-    event_tx: &mpsc::Sender<NetworkEvent>,
-    sender_peer_id: String,
-    sid: String,
-    cid: String,
-    origin: Box<StreamOrigin>,
-    forwarder: String,
-    up: bool,
-    local_peer_str: &str,
-) {
-    let vc_key = format!("{sid}:{cid}");
-    if !is_vc_participant(voice_channel_participants, &vc_key, &sender_peer_id) {
-        hollow_log!("[HOLLOW-SECURITY] BLOCKED VC feed state from non-participant {sender_peer_id} in {cid}");
-        return;
-    }
-    if !super::resolver::same_identity(&origin.peer, local_peer_str) {
-        hollow_log!("[HOLLOW-SECURITY] BLOCKED VC feed state from {sender_peer_id} — it names a stream that is not ours");
-        return;
-    }
-    let payload = serde_json::json!({
-        "origin": origin_json_value(&origin),
-        "forwarder": forwarder,
-        "up": up,
-    }).to_string();
-    let _ = event_tx.send(NetworkEvent::VoiceChannelSignal {
-        server_id: sid, channel_id: cid, peer_id: sender_peer_id,
-        signal_type: "screen_feed_state".to_string(), payload,
     }).await;
 }
 
@@ -2834,10 +2754,33 @@ mod tests {
         assert!(serde_json::to_value(&env).unwrap().get("refused").is_none());
     }
 
-    /// Both swarm arms (Olm and MLS) hand the watch's refusal on; no current
+    /// HOL-SEC-322: no share of ours is ever fed by a member and we feed nobody's,
+    /// whatever our own app hands the node.
+    #[test]
+    fn our_signals_never_offer_or_ask_a_feed() {
+        let build = |t: &str, p: serde_json::Value| {
+            serde_json::to_value(build_vc_signal_envelope(t, "s", "c", &p.to_string()).unwrap()).unwrap()
+        };
+        let origin = serde_json::json!({"peer": "p", "kind": "screen", "stream": "ab"});
+        let watch = build("screen_watch", serde_json::json!({"want": true, "fwd_capable": true, "fwd_feed": true}));
+        assert!(watch.get("fwd_feed").is_none() && watch["fwd_capable"] == true, "{watch}");
+        let assign = build("screen_assign", serde_json::json!({"origin": origin, "forwarder": "f", "feed_target": "g"}));
+        assert!(assign.get("feed_target").is_none() && assign["forwarder"] == "f", "{assign}");
+        let state = build("screen_feed_state", serde_json::json!({"origin": origin, "forwarder": "g", "up": true}));
+        assert_eq!((&state["up"], &state["forwarder"]), (&serde_json::json!(false), &serde_json::json!("g")));
+        let register = super::super::forwarder_client::build_fwd_signal_envelope(
+            "fwd_stream_register",
+            &serde_json::json!({"origin": origin, "allowed_viewers": ["v"], "feeder": "m"}).to_string(),
+        )
+        .unwrap();
+        let register = serde_json::to_value(register).unwrap();
+        assert!(register.get("feeder").is_none() && register["allowed_viewers"][0] == "v", "{register}");
+    }
+
+    /// Both swarm arms (Olm and MLS) hand the watch's refusal and `audio_track` on; no current
     /// sender puts a targeted watch on MLS, so only this guard sees that arm.
     #[test]
-    fn both_swarm_arms_pass_a_watchs_refusal_on() {
+    fn both_swarm_arms_pass_a_watchs_last_fields_on() {
         let swarm = std::fs::read_to_string(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/node/swarm.rs"),
         )
@@ -2849,7 +2792,7 @@ mod tests {
             .collect();
         assert_eq!(arms.len(), 2, "the Olm and the MLS arm");
         for args in arms {
-            assert!(args.trim_end().ends_with("fwd_feed, refused,"), "an arm drops the refusal: {args}");
+            assert!(args.trim_end().ends_with("fwd_simulcast, refused, audio_track,"), "an arm drops a field: {args}");
         }
     }
 
@@ -2867,7 +2810,7 @@ mod tests {
         for refused in ["not a peer", fwd] {
             handle_envelope_voice_channel_screen_watch(
                 &participants, &tx, "viewer-dev".into(), "srv".into(), "vc".into(), true,
-                0, 0, "direct_failed".into(), false, false, false, false, refused.into(),
+                0, 0, "direct_failed".into(), false, false, false, refused.into(), false,
             ).await;
             match rx.try_recv() {
                 Ok(NetworkEvent::VoiceChannelSignal { payload, .. }) => {
@@ -2968,8 +2911,13 @@ mod tests {
         let send = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/node/voice_handler.rs"))
             .unwrap()
             .replace("\r\n", "\n");
-        let reannounce = send.find("Re-announcing our presence in {vc_cid}").unwrap();
-        assert!(send[reannounce - 400..reannounce].contains("may_hear_our_seat("), "J3: a seat announce skips its gate");
+        let seats = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/node/voice_seats.rs"))
+            .unwrap()
+            .replace("\r\n", "\n");
+        let tell = seats.find("pub(crate) fn tell_seat(").unwrap();
+        let said = seats[tell..].find("Re-announcing our presence in {cid}").unwrap();
+        assert!(seats[tell..tell + said].contains("!may_hear_our_seat("), "J3: a seat announce skips its gate");
+        assert_eq!(seats.matches("HavenMessage::VoiceChannelJoin {").count(), 1, "a seat announce skips the J3 helper");
         let gate = send.find("fn may_hear_our_seat(").unwrap();
         assert!(send[gate..gate + 700].contains("s.is_member(peer_id) && s.can_see_channel(peer_id, cid)"), "J3");
         assert!(send[gate..gate + 700].contains("conference::seated("), "a meeting seat reaches only seated devices");
@@ -2999,7 +2947,7 @@ mod tests {
         assert!(super::super::conference::seated(&mgr.group_leaves(room), &member), "fixture: our device holds the group's leaf");
         let sent = |mls: Option<&MlsManager>, to: &str| {
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-            reannounce_voice_seats(&seated, &states, mls, &tx, "me", "me", room, to, "test");
+            reannounce_voice_seats(&mut Default::default(), &seated, &states, mls, &tx, "me", "me", room, to, "test");
             let mut n = 0;
             while let Ok(cmd) = rx.try_recv() {
                 if let super::super::ws_client::WsCommand::Carry { json, room: r, .. } = cmd {
@@ -3038,7 +2986,7 @@ mod tests {
         let elsewhere = HashMap::from([(format!("srv:{cid}"), std::collections::HashSet::from([admin.to_string()]))]);
         let announced = |seats: &HashMap<String, std::collections::HashSet<String>>, room: &str, to: &str| {
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-            reannounce_voice_seats(seats, &states, None, &tx, me, me, room, to, "test");
+            reannounce_voice_seats(&mut Default::default(), seats, &states, None, &tx, me, me, room, to, "test");
             let mut n = 0;
             while let Ok(cmd) = rx.try_recv() {
                 if let super::super::ws_client::WsCommand::Carry { device, room: r, .. } = cmd {
@@ -3165,7 +3113,7 @@ mod tests {
         let mut mls = Some(mgr);
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
 
-        let told = announce_seats_to_room(&mut mls, &crypto_store, &tx, &states, &rooms, &seats, me, me, "srv", &fresh);
+        let told = announce_seats_to_room(&mut mls, &crypto_store, &tx, &states, &rooms, &seats, me, me, "srv", &fresh, &mut Default::default());
         let (mut carried, mut groups) = (Vec::new(), Vec::new());
         while let Ok(cmd) = rx.try_recv() {
             match cmd {
@@ -3237,7 +3185,8 @@ mod tests {
 
     /// HOL-SEC-037 (M3). The origin guard also took an origin naming ourselves, so
     /// any participant could assign viewers to our own sibling's share and point
-    /// our view of it at a forwarder of its choosing.
+    /// our view of it at a forwarder of its choosing. The audit cites this name; the
+    /// report it speaks of (a feed's) is gone (HOL-SEC-322).
     #[tokio::test]
     #[allow(clippy::await_holding_lock)] // the resolver guard is process-global
     async fn authz_a_share_is_assigned_by_its_originator_and_reported_to_its_owner() {
@@ -3261,16 +3210,6 @@ mod tests {
         assign(sibling, sibling).await;
         assert!(rx.try_recv().is_ok(), "the originator assigns its own viewers");
 
-        let report = |of: &str| {
-            handle_envelope_voice_channel_screen_feed_state(
-                &participants, &tx, mallory.into(), "s".into(), "c".into(), origin(of),
-                "fwd".into(), true, me,
-            )
-        };
-        report(mallory).await;
-        assert!(rx.try_recv().is_err(), "a feeder reports on OUR stream, to us");
-        report(sibling).await;
-        assert!(rx.try_recv().is_ok());
         super::super::resolver::clear_all();
     }
 
@@ -3306,7 +3245,7 @@ mod tests {
             let (s, i, c) = at();
             handle_envelope_voice_channel_screen_ice(p, &tx, s, i, c, "candidate:1".into(), "0".into(), 0, "sender".into(), None, me).await;
             let (s, i, c) = at();
-            handle_envelope_voice_channel_screen_watch(p, &tx, s, i, c, true, 1280, 720, "direct".into(), false, false, false, false, String::new()).await;
+            handle_envelope_voice_channel_screen_watch(p, &tx, s, i, c, true, 1280, 720, "direct".into(), false, false, false, String::new(), false).await;
             let (s, i, c) = at();
             handle_envelope_voice_channel_leg_restart(p, &tx, s, i, c).await;
             let (s, i, c) = at();

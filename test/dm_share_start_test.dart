@@ -15,6 +15,7 @@ import 'package:hollow/src/rust/frb_generated.dart';
 /// HOL-SEC-195, the DM call twin: a call that ended while the capture picker
 /// was up got its capture started anyway, running with no call to end it.
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
   final api = _Api();
   late Completer<MediaStream> picker;
   late int pickerOpens;

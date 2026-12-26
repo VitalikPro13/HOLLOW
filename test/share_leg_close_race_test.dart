@@ -15,6 +15,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
+import 'package:hollow/src/core/providers/forwarder_info_provider.dart';
 import 'package:hollow/src/core/providers/voice_channel_provider.dart';
 import 'package:hollow/src/core/providers/webrtc_provider.dart';
 import 'package:hollow/src/core/services/frame_cryptor_service.dart';
@@ -40,6 +41,8 @@ void main() {
     RustLib.initMock(api: api);
     SoundService.enabled = false;
   });
+  setUp(() => FakeJsepPc.modelOfferToReceive = true);
+  tearDown(() => FakeJsepPc.modelOfferToReceive = false);
 
   group('a leg built from a shared capture', () {
     late List<_Pc> pcs;
@@ -165,6 +168,17 @@ void main() {
       expect(s.pc, same(live));
     });
 
+    test('offers 60 fps at the higher cap, the low layer at its own', () async {
+      final s = leg();
+      await s.createOfferFromStream(_capture(), fps: 60, simulcast: true);
+      final sent = {
+        for (final e in pcs.single.initEncodings) e.rid: e.maxBitrate,
+      };
+      expect(sent, {'q': 3000 * 1000, 'f': 9000 * 1000},
+          reason: 'the init encodings are the only cap an offer carries');
+      await s.close();
+    });
+
     test('an undisturbed build still offers', () async {
       final s = leg();
       final sdp = await s.createOfferFromStream(_capture());
@@ -185,14 +199,20 @@ void main() {
       api.signals.clear();
     });
 
-    ({ProviderContainer c, VoiceChannelNotifier vc}) room() {
+    ({ProviderContainer c, VoiceChannelNotifier vc}) room(
+        {bool relayForwarder = false}) {
       final c = ProviderContainer(overrides: [
+        if (relayForwarder) forwarderInfoProvider.overrideWith(_Vps.new),
         voiceChannelProvider.overrideWith(_SharingRoom.new),
         webRtcProvider.overrideWith(_Dc.new),
       ]);
       addTearDown(c.dispose);
       return (c: c, vc: c.read(voiceChannelProvider.notifier));
     }
+
+    Future<void> relayWatch(VoiceChannelNotifier vc, String viewer) =>
+        vc.handleSignal(viewer, 'screen_watch',
+            jsonEncode({'want': true, 'route': 'relay'}), 'srv', 'vc');
 
     test('a direct leg re-offered while the room is left is never built',
         () async {
@@ -515,8 +535,8 @@ void main() {
       await r.vc.stopScreenShare();
     });
 
-    test('an ingest after a stale cryptor for its forwarder is sealed or '
-        'never offered', () async {
+    test('an ingest a key change listed first is sealed or never offered',
+        () async {
       final r = room();
       final mesh = await _keyedMesh();
       final factory = mesh.frameCryptor!.factory as FakeFrameCryptorFactory;
@@ -526,8 +546,8 @@ void main() {
           forwarderIngests: {'fwd-vps': _Leg()}, captureStream: _capture());
       r.vc.debugAdoptShare(originPeer: 'me');
 
-      // The new ingest registers; a late enable of a closed leg to the same
-      // forwarder lands after the reoffer's drop.
+      // The new ingest registers. A key change seals it through its own listing
+      // of the leg's senders, whose wrapper is another object than ours.
       final registered = Completer<void>();
       api.gateForwarderSignal = 2;
       api.forwarderGate = registered;
@@ -535,7 +555,7 @@ void main() {
       await pumpEventQueue();
       expect(api.forwarderSignals, 2, reason: 'held in the second register');
       await mesh.frameCryptor!.enableForSender(
-          ingestCryptorName('fwd-vps'), FakeRtpSender('screen-1'),
+          ingestCryptorName('fwd-vps', 2), FakeRtpSender('screen-1'),
           kind: 'screen_video');
       registered.complete();
       await reoffer;
@@ -545,7 +565,7 @@ void main() {
           isTrue,
           reason: 'an unsealed ingest hands the share to the forwarder in clear');
       expect(factory.seals(toFwd), isTrue,
-          reason: 'the ingest takes its stale cryptor over');
+          reason: 'the ingest takes that cryptor over');
       await r.vc.stopScreenShare();
     });
 
@@ -756,43 +776,6 @@ void main() {
       await r.vc.stopScreenShare();
     });
 
-    test('a feed taking over a forwarder drops only our ingest cryptor there',
-        () async {
-      final r = room();
-      final mesh = await _keyedMesh();
-      final factory = mesh.frameCryptor!.factory as FakeFrameCryptorFactory;
-      final toDirect = FakeRtpSender('screen-1');
-      final toIngest = FakeRtpSender('screen-1');
-      r.vc.debugDirectLegFactory = () => _SealLeg(toDirect);
-      r.vc.debugAdoptCall(mesh,
-          forwarderIngests: {'h': _Leg(), 'f1': _SealLeg(toIngest)},
-          peerForwarders: {'h', 'f1'},
-          audioConnected: {'h', 'f1'},
-          captureStream: _capture());
-      r.vc.debugAdoptShare(originPeer: 'me');
-      await r.vc.onEpochChanged('srv', 2, Uint8List(32));
-      await r.vc.debugSendScreenShareTo('f1');
-      expect(factory.seals(toIngest), isTrue);
-      expect(factory.seals(toDirect), isTrue);
-      r.vc.debugFeedTarget('h', 'f1');
-
-      await r.vc.handleSignal(
-          'h',
-          'screen_feed_state',
-          jsonEncode({
-            'origin': {'peer': 'me'},
-            'forwarder': 'f1',
-            'up': true,
-          }),
-          'srv',
-          'vc');
-
-      expect(factory.seals(toIngest), isFalse,
-          reason: 'the ingest the feed replaced keeps no cryptor');
-      expect(factory.seals(toDirect), isTrue);
-      await r.vc.stopScreenShare();
-    });
-
     test('healing a branch head seals its ingest under one cryptor', () async {
       final r = room();
       final mesh = await _keyedMesh();
@@ -841,6 +824,301 @@ void main() {
       expect(factory.seals(toIngest), isTrue);
       expect(factory.seals(toDirect), isTrue,
           reason: 'the ingest drop took the direct leg\'s cryptor with it');
+      await r.vc.stopScreenShare();
+    });
+
+    /// A room whose ingest to the relay's forwarder is up and sealed; every
+    /// further ingest is a sealable leg in `legs`.
+    Future<
+        ({
+          VoiceChannelNotifier vc,
+          FakeFrameCryptorFactory factory,
+          _SealLeg old,
+          List<_SealLeg> legs,
+        })> ingesting() async {
+      final r = room(relayForwarder: true);
+      final mesh = await _keyedMesh();
+      final legs = <_SealLeg>[];
+      r.vc.debugIngestLegFactory = () {
+        // libwebrtc names a sender after its track: every leg has the same id.
+        legs.add(_SealLeg(FakeRtpSender('screen-1')));
+        return legs.last;
+      };
+      r.vc.debugAdoptCall(mesh, captureStream: _capture());
+      r.vc.debugAdoptShare(originPeer: 'me');
+      await relayWatch(r.vc, 'y');
+      final factory = mesh.frameCryptor!.factory as FakeFrameCryptorFactory;
+      final old = legs.removeLast();
+      expect(factory.seals(old.sender), isTrue);
+      expect(api.signals, contains('fwd_ingest_offer'));
+      api.signals.clear();
+      return (vc: r.vc, factory: factory, old: old, legs: legs);
+    }
+
+    for (final (how, end) in <(
+      String,
+      Future<void> Function(VoiceChannelNotifier vc, _SealLeg old)
+    )>[
+      ('its branch ended', (vc, _) => vc.handleForwarderSignal(
+          'fwd-vps',
+          'fwd_error',
+          jsonEncode({
+            'origin': {'peer': 'me'},
+            'code': 'shutting_down',
+          }))),
+      ('its size changed', (vc, _) => vc.debugReofferIngest('fwd-vps')),
+      ('its leg died', (_, old) async => old.onDisconnected!()),
+    ]) {
+      test('a new ingest stays sealed when the old one closes late, $how',
+          () async {
+        final r = await ingesting();
+        r.old.closeGate = Completer<void>();
+        final ending = end(r.vc, r.old);
+        await pumpEventQueue();
+        expect(r.old.closes, 1);
+        expect(r.factory.seals(r.old.sender), isTrue,
+            reason: 'a leg still closing still sends');
+
+        // Another viewer lands on the same forwarder meanwhile.
+        await relayWatch(r.vc, 'z');
+        expect(api.signals, contains('fwd_ingest_offer'));
+        final fresh = r.legs.single;
+        expect(r.factory.seals(fresh.sender), isTrue);
+
+        // The room's key changes with both legs there.
+        await r.vc.onEpochChanged('srv', 2, Uint8List(32));
+        r.old.closeGate!.complete();
+        await ending;
+        await pumpEventQueue();
+
+        expect(fresh.closes, 0);
+        expect(r.factory.seals(fresh.sender), isTrue,
+            reason: 'the forwarder ends DTLS: it now reads the share in clear');
+        expect(r.factory.seals(r.old.sender), isFalse,
+            reason: 'a closed ingest keeps no cryptor');
+        await r.vc.stopScreenShare();
+        expect(r.factory.seals(fresh.sender), isFalse);
+      });
+    }
+
+    test('an ingest build that fails late leaves the next one sealed',
+        () async {
+      final r = await ingesting();
+      final failing = _SealLeg(FakeRtpSender('screen-1'))
+        ..sdp = null
+        ..closeGate = Completer<void>();
+      final fresh = _SealLeg(FakeRtpSender('screen-1'));
+      final next = [failing, fresh];
+      r.vc.debugIngestLegFactory = () => next.removeAt(0);
+      final reoffer = r.vc.debugReofferIngest('fwd-vps');
+      await pumpEventQueue();
+      expect(failing.closes, 1);
+      await relayWatch(r.vc, 'z');
+      expect(r.factory.seals(fresh.sender), isTrue);
+      failing.closeGate!.complete();
+      await reoffer;
+
+      expect(fresh.closes, 0);
+      expect(r.factory.seals(fresh.sender), isTrue);
+      await r.vc.stopScreenShare();
+    });
+
+    test('an ingest that fails to close keeps its seal', () async {
+      final r = await ingesting();
+      r.old.closeFails = true;
+      await r.vc.stopScreenShare();
+
+      expect(r.old.closes, 1);
+      expect(r.factory.seals(r.old.sender), isTrue,
+          reason: 'it may still be sending');
+      expect(api.signals, contains('fwd_stream_unregister'));
+    });
+
+    test('a leave waits for an ingest still closing before the seals go',
+        () async {
+      final r = await ingesting();
+      r.old.closeGate = Completer<void>();
+      final reoffer = r.vc.debugReofferIngest('fwd-vps');
+      await pumpEventQueue();
+      var left = false;
+      final leave = r.vc.leaveChannel().then((_) => left = true);
+      await pumpEventQueue();
+      expect(left, isFalse, reason: 'the leave drops every cryptor of the room');
+      r.old.closeGate!.complete();
+      await reoffer;
+      await leave;
+      expect(left, isTrue);
+    });
+
+    test('an answer that arrives before our offer left is ignored', () async {
+      final r = await ingesting();
+      final fresh = _SealLeg(FakeRtpSender('screen-1'), Completer<void>());
+      r.vc.debugIngestLegFactory = () => fresh;
+      final reoffer = r.vc.debugReofferIngest('fwd-vps');
+      await pumpEventQueue();
+      expect(fresh.offeredFrom, isNotNull);
+      expect(r.factory.seals(fresh.sender), isFalse,
+          reason: 'precondition: made, not sealed yet');
+      Future<void> answer() => r.vc.handleForwarderSignal(
+          'fwd-vps',
+          'fwd_ingest_answer',
+          jsonEncode({
+            'origin': {'peer': 'me'},
+            'sdp': 'v=0',
+          }));
+
+      await answer();
+      expect(fresh.answers, isEmpty,
+          reason: 'an answer connects the leg, and it would send in clear');
+      fresh.fakePc.gate!.complete();
+      await reoffer;
+      expect(r.factory.seals(fresh.sender), isTrue);
+      await answer();
+      expect(fresh.answers, hasLength(1));
+      await r.vc.stopScreenShare();
+    });
+
+    for (final (what, sframe) in [
+      ('is gone', null),
+      ('holds no key', FrameCryptorService(factory: FakeFrameCryptorFactory())),
+    ]) {
+      test('an ingest is not offered once the room key service $what',
+          () async {
+        final r = await ingesting();
+        final leg = _SealLeg(FakeRtpSender('screen-1'))
+          ..offerGate = Completer<void>();
+        r.vc.debugIngestLegFactory = () => leg;
+        final reoffer = r.vc.debugReofferIngest('fwd-vps');
+        await pumpEventQueue();
+        r.vc.service!.frameCryptor = sframe;
+        leg.offerGate!.complete();
+        await reoffer;
+
+        expect(api.signals, isNot(contains('fwd_ingest_offer')),
+            reason: 'the forwarder would read the share in clear');
+        await r.vc.stopScreenShare();
+      });
+    }
+
+    test('an ingest build that fails after its branch ended leaves the next '
+        'branch there alone', () async {
+      final r = await ingesting();
+      final failing = _SealLeg(FakeRtpSender('screen-1'))
+        ..sdp = null
+        ..sdpGate = Completer<void>();
+      final fresh = _SealLeg(FakeRtpSender('screen-1'));
+      final next = [failing, fresh];
+      r.vc.debugIngestLegFactory = () => next.removeAt(0);
+      final reoffer = r.vc.debugReofferIngest('fwd-vps');
+      await pumpEventQueue();
+      await r.vc.handleForwarderSignal(
+          'fwd-vps',
+          'fwd_error',
+          jsonEncode({
+            'origin': {'peer': 'me'},
+            'code': 'shutting_down',
+          }));
+      await relayWatch(r.vc, 'z');
+      expect(fresh.offeredFrom, isNotNull);
+      failing.sdpGate!.complete();
+      await reoffer;
+      expect(fresh.closes, 0);
+      await r.vc.stopScreenShare();
+      expect(fresh.closes, 1, reason: 'its branch was dropped, not closed');
+    });
+
+    test('an ingest build that fails as the share stops still ends the stream',
+        () async {
+      final r = await ingesting();
+      final failing = _SealLeg(FakeRtpSender('screen-1'))
+        ..sdp = null
+        ..sdpGate = Completer<void>();
+      r.vc.debugIngestLegFactory = () => failing;
+      final audioStopped = Completer<void>();
+      r.vc.debugShareAudioStarter = (_) async => _Audio(audioStopped);
+      r.vc.debugAdoptShare(originPeer: 'me', shareAudio: true);
+      await r.vc.debugStartShareAudio();
+      final reoffer = r.vc.debugReofferIngest('fwd-vps');
+      await pumpEventQueue();
+      final stop = r.vc.stopScreenShare();
+      await pumpEventQueue();
+      failing.sdpGate!.complete();
+      await reoffer;
+      audioStopped.complete();
+      await stop;
+      expect(api.signals, contains('fwd_stream_unregister'),
+          reason: 'the forwarder keeps a stream nobody shares');
+    });
+
+    test('two size changes at once leave no ingest behind', () async {
+      final r = room(relayForwarder: true);
+      final legs = <_CapLeg>[];
+      r.vc.debugIngestLegFactory = () {
+        legs.add(_CapLeg());
+        return legs.last;
+      };
+      r.vc.debugAdoptCall(await _keyedMesh(), captureStream: _capture());
+      r.vc.debugAdoptShare(originPeer: 'me');
+      await relayWatch(r.vc, 'y');
+      final first = r.vc.debugReofferIngest('fwd-vps');
+      final second = r.vc.debugReofferIngest('fwd-vps');
+      await pumpEventQueue();
+      expect(legs.single.caps, hasLength(2));
+      legs.first.caps[0].complete(false);
+      await first;
+      expect(legs, hasLength(2));
+      legs.first.caps[1].complete(false);
+      await second;
+      expect(legs, hasLength(2), reason: 'the size is right by now');
+      expect(legs.last.closes, 0);
+      await r.vc.stopScreenShare();
+      expect([for (final l in legs) l.closes], [1, 1],
+          reason: 'a leg never closed keeps the capture running');
+    });
+
+    test('a size change under way as the branch ends keeps the seal until the '
+        'connection closed', () async {
+      final r = room(relayForwarder: true);
+      final mesh = await _keyedMesh();
+      final factory = mesh.frameCryptor!.factory as FakeFrameCryptorFactory;
+      final sender = FakeRtpSender('screen-1');
+      final pc = _GatePc(sender);
+      // The real service: its second close returns while the first still runs.
+      final leg = ScreenShareService(localPeerId: 'me', iceServers: const {})
+        ..debugAdoptOutgoingPc(pc,
+            maxWidth: 1280,
+            maxHeight: 720,
+            fps: 30,
+            connected: true,
+            simulcast: true,
+            answered: true);
+      r.vc.debugAdoptCall(mesh,
+          forwarderIngests: {'fwd-vps': leg}, captureStream: _capture());
+      r.vc.debugAdoptShare(originPeer: 'me');
+      await r.vc.onEpochChanged('srv', 2, Uint8List(32));
+      expect(factory.seals(sender), isTrue);
+      pc.statsGate = Completer<void>();
+      pc.closeGate = Completer<void>();
+
+      final reoffer = r.vc.debugReofferIngest('fwd-vps');
+      await pumpEventQueue();
+      final ending = r.vc.handleForwarderSignal(
+          'fwd-vps',
+          'fwd_error',
+          jsonEncode({
+            'origin': {'peer': 'me'},
+            'code': 'shutting_down',
+          }));
+      await pumpEventQueue();
+      expect(pc.closing, 1);
+      pc.statsGate!.complete();
+      await pumpEventQueue();
+      expect(factory.seals(sender), isTrue,
+          reason: 'the connection still closes and may still send');
+      pc.closeGate!.complete();
+      await ending;
+      await reoffer;
+      expect(factory.seals(sender), isFalse);
       await r.vc.stopScreenShare();
     });
 
@@ -895,9 +1173,9 @@ class _TrackedCapture extends _Capture {
 
 /// A leg whose connection lists [sender], optionally held on [sendersGate].
 class _SealLeg extends _Leg {
-  _SealLeg(RTCRtpSender sender,
-      [Completer<void>? sendersGate, bool listFails = false])
+  _SealLeg(this.sender, [Completer<void>? sendersGate, bool listFails = false])
       : fakePc = _SenderPc([sender], sendersGate, listFails);
+  final RTCRtpSender sender;
   final _SenderPc fakePc;
 
   @override
@@ -947,6 +1225,7 @@ class _Pc extends FakeJsepPc {
   _Pc(super.name);
   static Completer<void>? offerGate;
   bool disposed = false;
+  List<RTCRtpEncoding> initEncodings = const [];
 
   @override
   Future<RTCSessionDescription> createOffer(
@@ -961,6 +1240,7 @@ class _Pc extends FakeJsepPc {
       {MediaStreamTrack? track,
       RTCRtpMediaType? kind,
       RTCRtpTransceiverInit? init}) async {
+    initEncodings = init?.sendEncodings ?? const [];
     await addTrack(track!);
     return all.last;
   }
@@ -1035,6 +1315,7 @@ class _Leg extends ScreenShareService {
     int fps = 60,
     ScreenContentProfile profile = ScreenContentProfile.motion,
     bool simulcast = false,
+    MediaStreamTrack? sound,
   }) async {
     offeredFrom = stream;
     final before = closes;
@@ -1056,11 +1337,69 @@ class _Leg extends ScreenShareService {
   @override
   Future<void> stopScreenAudioCapture() async {}
 
+  bool closeFails = false;
+
   @override
   Future<void> close() async {
     closes++;
     await closeGate?.future;
+    if (closeFails) throw StateError('native: close failed');
   }
+
+  final answers = <String>[];
+
+  @override
+  Future<void> handleAnswer(String sdp) async => answers.add(sdp);
+}
+
+/// A leg whose size change waits for the test.
+class _CapLeg extends _Leg {
+  final caps = <Completer<bool>>[];
+
+  @override
+  Future<bool> updateResolutionCap(int maxWidth, int maxHeight) {
+    caps.add(Completer<bool>());
+    return caps.last.future;
+  }
+}
+
+/// A connection whose stats and close wait for the test.
+class _GatePc extends Fake implements RTCPeerConnection {
+  _GatePc(this.sender);
+  final RTCRtpSender sender;
+  Completer<void>? statsGate;
+  Completer<void>? closeGate;
+  int closing = 0;
+
+  @override
+  Function(RTCPeerConnectionState state)? onConnectionState;
+
+  @override
+  Function(RTCIceCandidate candidate)? onIceCandidate;
+
+  @override
+  Future<List<RTCRtpSender>> getSenders() async =>
+      closing > 0 ? throw StateError('native: closed') : [sender];
+
+  @override
+  Future<List<StatsReport>> getStats([MediaStreamTrack? track]) async {
+    await statsGate?.future;
+    return [];
+  }
+
+  @override
+  Future<void> close() async {
+    closing++;
+    await closeGate?.future;
+  }
+
+  @override
+  Future<void> dispose() async {}
+}
+
+class _Vps extends ForwarderInfoNotifier {
+  @override
+  ForwarderInfo build() => const ForwarderInfo(peerId: 'fwd-vps', online: true);
 }
 
 class _Mesh extends VoiceChannelService {

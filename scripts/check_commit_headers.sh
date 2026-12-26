@@ -13,7 +13,7 @@ set -euo pipefail
 
 TYPES='feat|fix|perf|refactor|test|docs|ci|build|chore|revert'
 # Keep in step with the scope list in the comrules skill.
-SCOPES='relay|forwarder|push|turn|auth|identity|roster|devices|crypto|mls|olm|crdt|sync|storage|servers|channels|dm|friends|calls|voice|share|media|files|assets|profiles|notifications|ui|settings|mobile|windows|linux|macos|android|ios|updater|release|fleet|harness|deps|legal|website'
+SCOPES='relay|forwarder|push|turn|auth|identity|roster|devices|crypto|mls|olm|crdt|sync|storage|vault|servers|channels|messages|chat|split|dm|friends|calls|voice|share|media|files|assets|profiles|notifications|ui|settings|mobile|windows|linux|macos|android|ios|updater|release|fleet|harness|deps|legal|website'
 SELF=scripts/check_commit_headers.sh
 
 # Prints why <subject> is refused, or nothing.

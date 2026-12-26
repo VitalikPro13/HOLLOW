@@ -20,7 +20,7 @@ an environment or an Apple account: that is the dry run that proves the pipeline
 ### The rule the jobs follow
 
 No job that holds a key runs code we did not write. Building runs pub packages,
-CocoaPods podspecs (Ruby), cargo build scripts, Xcode script phases and CMake; any of
+Swift package manifests, cargo build scripts, Xcode script phases and CMake; any of
 them could read a secret the job holds (a hosted runner gives every step passwordless
 sudo, so step-scoped secrets are no wall). So every build runs in a job with no secret
 and no environment, and a signing job runs only Apple's tools (`codesign`, `security`,
@@ -133,20 +133,20 @@ files with the two hashes `macos-release` wrote to the run's summary page.
 | Input | Pin |
 |---|---|
 | Xcode | `/Applications/Xcode_26.6.app` on `macos-26` (the `XCODE_APP` env) |
-| Flutter | tag `3.47.9`, checked against commit `c197ca51...` (`FLUTTER_COMMIT`) |
+| Flutter | tag `3.50.3`, checked against commit `493b58a7...` (`FLUTTER_COMMIT`) |
 | Rust | `HOLLOW_RUST_TOOLCHAIN = 1.99.1`: the job installs exactly it and checks `rustc --version`; cargokit (`rust_builder/cargokit`) builds hollow_core with it (an installed exact version counts as installed, so it is never fetched again); after the build `scripts/apple_ci_rustc_check.sh` requires every `/rustc/<commit>/` path in the built hollow_core to name that rustc's commit |
 | Dart packages | `flutter pub get --enforce-lockfile`, then `git diff --exit-code pubspec.lock` |
 | Crates | `--locked` on release builds (`rust/hollow_core/cargokit.yaml`), then `git diff --exit-code Cargo.lock` |
-| mdk, WebRTC-SDK pods | `third_party/apple_pods/*.podspec.json`: tagged release assets with `sha256` (mdk = the v0.36.0 release); `Podfile.lock` must not move |
+| Swift packages (Firebase, flutterfire, file_picker's DK* packages, fvp, every other Swift plugin) | the committed `ios/` and `macos/Runner.xcworkspace/xcshareddata/swiftpm/Package.resolved`: `scripts/apple_spm_resolve.sh` resolves with `-onlyUsePackageVersionsFromResolvedFile` (the iOS archive passes it too), then `git diff --exit-code` on both |
+| WebRTC, mdk | the `binaryTarget` checksums in the flutter_webrtc fork's and fvp's `Package.swift`, which Swift Package Manager verifies before it unpacks anything |
 | opus, libogg (screen audio helper) | `URL_HASH SHA256` in its CMakeLists |
 | Apple intermediates | Developer ID G2 + Developer ID CA (macOS), WWDR G3 (iOS): sha256 in `scripts/apple_ci_keychain.sh` |
 | DMG layout | `scripts/macos_dmg/layout.sha256`; `make_layout.py`'s two pip packages are pinned by hash in `make_layout.requirements.txt` (offline tool, never CI) |
 | Actions | commit SHAs |
 
-Two plugins (super_native_extensions, irondash) carry their own cargokit, which
-downloads their prebuilt binaries checked against the public key in their
-`cargokit.yaml`, and builds from source with the runner's `stable` only if none fits.
-Nothing is cached between runs. To bump Rust: change `HOLLOW_RUST_TOOLCHAIN` in the
+hollow_core is the apps' own `hollow_core` framework target, whose first phase runs
+cargokit; no other Rust is built on Apple (super_clipboard's native halves are vendored
+without their iOS and macOS plugins). Nothing is cached between runs. To bump Rust: change `HOLLOW_RUST_TOOLCHAIN` in the
 workflow after the new version passed `ci.yml`.
 
 ## Environments, secrets and variables

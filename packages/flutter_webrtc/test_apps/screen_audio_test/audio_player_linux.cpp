@@ -7,6 +7,7 @@
 
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <thread>
 #include <vector>
 
@@ -57,6 +58,12 @@ bool AudioPlayer::Start() {
   ba.prebuf = kBytesPerBuf;
   ba.minreq = kBytesPerBuf;
   ba.fragsize = (uint32_t)-1;
+
+  // The sound server stores volume, mute and output per application id, else
+  // per name, and the app's own sounds, also "Hollow", store theirs at half
+  // volume. The name stays: the share capture leaves out what is called
+  // "Hollow".
+  setenv("PULSE_PROP_application.id", "com.anonlisten.hollow.share_sound", 1);
 
   int error = 0;
   ls->pa = pa_simple_new(nullptr, "Hollow", PA_STREAM_PLAYBACK,

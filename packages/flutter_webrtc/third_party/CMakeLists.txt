@@ -81,19 +81,29 @@ endif()
 set(LIBWEBRTC_ASSET "libwebrtc-${LIBWEBRTC_OS}-${LIBWEBRTC_ARCH}-release")
 set(ZIPFILE "${LIBWEBRTC_THIRD_PARTY_DIR}/downloads/${LIBWEBRTC_ASSET}.zip")
 
-# Hollow ships a CUSTOM libwebrtc build (screen-content patches: desktop
-# is_screencast + RTCVideoTrack::SetContentHint) vendored in git at
-# third_party/libwebrtc/. When it is present, NEVER run the stock downloader:
-# extraction REMOVE_RECURSEs the vendored dir and would replace the patched
-# binaries/headers with stock ones, which no longer match the plugin sources
-# (SetContentHint would fail to compile/link). Downloader remains only as a
+# Hollow ships a CUSTOM libwebrtc build (BUILDING.md: four patch files and
+# appended vtable slots) vendored in git at third_party/libwebrtc/. When it is
+# present, NEVER run the stock downloader: extraction REMOVE_RECURSEs the
+# vendored dir and would replace the patched binaries/headers with stock ones,
+# which no longer match the plugin sources. The downloader remains only as a
 # bootstrap fallback for checkouts that somehow lack the vendored build.
-if(CMAKE_SYSTEM_NAME STREQUAL "Windows")
-  set(_libwebrtc_vendored_bin "${LIBWEBRTC_THIRD_PARTY_DIR}/libwebrtc/lib/libwebrtc.dll.lib")
-else()
-  set(_libwebrtc_vendored_bin "${LIBWEBRTC_THIRD_PARTY_DIR}/libwebrtc/lib/libwebrtc.so")
+set(LIBWEBRTC_DIR "${LIBWEBRTC_THIRD_PARTY_DIR}/libwebrtc")
+# HOLLOW: upstream's FLUTTER_WEBRTC_LIBWEBRTC_DIR (#2314) would pair another
+# binary with these headers (a vtable or struct layout mismatch at runtime),
+# so it is inert: honoured only when it names this very folder.
+if(DEFINED ENV{FLUTTER_WEBRTC_LIBWEBRTC_DIR})
+  get_filename_component(_libwebrtc_env_dir "$ENV{FLUTTER_WEBRTC_LIBWEBRTC_DIR}" REALPATH)
+  get_filename_component(_libwebrtc_own_dir "${LIBWEBRTC_DIR}" REALPATH)
+  if(NOT _libwebrtc_env_dir STREQUAL _libwebrtc_own_dir)
+    message(WARNING "libwebrtc: FLUTTER_WEBRTC_LIBWEBRTC_DIR ignored; this plugin builds only against its vendored libwebrtc")
+  endif()
 endif()
-if(EXISTS "${_libwebrtc_vendored_bin}" AND EXISTS "${LIBWEBRTC_THIRD_PARTY_DIR}/libwebrtc/include/libwebrtc.h")
+if(CMAKE_SYSTEM_NAME STREQUAL "Windows")
+  set(_libwebrtc_vendored_bin "${LIBWEBRTC_DIR}/lib/libwebrtc.dll.lib")
+else()
+  set(_libwebrtc_vendored_bin "${LIBWEBRTC_DIR}/lib/libwebrtc.so")
+endif()
+if(EXISTS "${_libwebrtc_vendored_bin}" AND EXISTS "${LIBWEBRTC_DIR}/include/libwebrtc.h")
   message(STATUS "libwebrtc: using vendored Hollow custom build (stock download skipped)")
   return()
 endif()

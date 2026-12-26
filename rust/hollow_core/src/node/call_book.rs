@@ -19,6 +19,14 @@ const MAX_RINGS: usize = 16;
 /// Longest presence field a sibling may hand us.
 const MAX_FIELD: usize = 128;
 
+/// A call that rang us.
+struct Incoming {
+    device: String,
+    at: Instant,
+    /// We took it and have not ended it.
+    accepted: bool,
+}
+
 struct Ring {
     master: String,
     rung: BTreeSet<String>,
@@ -55,7 +63,7 @@ pub(crate) struct CallBook {
     rings: HashMap<String, Ring>,
     /// Calls that rang us: the caller's device, which every answer goes back to
     /// (the UI addresses the caller by master, and the caller may have several).
-    incoming: HashMap<String, (String, Instant)>,
+    incoming: HashMap<String, Incoming>,
     own: Option<CallPresence>,
     siblings: HashMap<String, CallPresence>,
 }
@@ -70,25 +78,40 @@ impl CallBook {
     /// that call id: a second invite must never re-point where the call's answers go.
     #[must_use]
     pub(crate) fn note_incoming(&mut self, call_id: &str, device: &str) -> bool {
-        if let Some((held, at)) = self.incoming.get_mut(call_id) {
-            if held != device {
+        if let Some(held) = self.incoming.get_mut(call_id) {
+            if held.device != device {
                 return false;
             }
-            *at = Instant::now();
+            held.at = Instant::now();
             return true;
         }
         if self.incoming.len() >= MAX_RINGS
-            && let Some(oldest) = self.incoming.iter().min_by_key(|(_, (_, at))| *at).map(|(k, _)| k.clone())
+            && let Some(oldest) = self.incoming.iter().min_by_key(|(_, c)| c.at).map(|(k, _)| k.clone())
         {
             self.incoming.remove(&oldest);
         }
-        self.incoming.insert(call_id.to_string(), (device.to_string(), Instant::now()));
+        self.incoming
+            .insert(call_id.to_string(), Incoming { device: device.to_string(), at: Instant::now(), accepted: false });
         true
+    }
+
+    /// Our own answer to a call that rang us: an accept, or any way we end it.
+    pub(crate) fn note_answer(&mut self, call_id: &str, accepted: bool) {
+        if let Some(call) = self.incoming.get_mut(call_id) {
+            call.accepted = accepted;
+        }
+    }
+
+    /// Whether `call_id` rang us and we are not in it. A call this book does not
+    /// hold (ours, an evicted one, one from before a node restart) reads false:
+    /// the call screen's own rule covers those.
+    pub(crate) fn not_accepted(&self, call_id: &str) -> bool {
+        self.incoming.get(call_id).is_some_and(|c| !c.accepted)
     }
 
     /// The device that rang us for `call_id`.
     pub(crate) fn caller_device(&self, call_id: &str) -> Option<&str> {
-        self.incoming.get(call_id).map(|(d, _)| d.as_str())
+        self.incoming.get(call_id).map(|c| c.device.as_str())
     }
 
     pub(crate) fn forget_incoming(&mut self, call_id: &str) {
@@ -322,6 +345,24 @@ mod tests {
         assert!(book.note_incoming("c1", "caller-d1"), "the same device again is the same call");
         book.forget_incoming("c1");
         assert!(book.note_incoming("c1", "caller-d2"), "a call id nobody holds is free");
+    }
+
+    #[test]
+    fn a_call_that_rang_us_is_ours_only_between_our_accept_and_our_end() {
+        let mut book = CallBook::default();
+        assert!(!book.not_accepted("c1"), "a call the book does not hold is the call screen's to judge");
+        assert!(book.note_incoming("c1", "caller"));
+        assert!(book.not_accepted("c1"));
+        book.note_answer("c1", true);
+        assert!(!book.not_accepted("c1"));
+        assert!(book.note_incoming("c1", "caller"));
+        assert!(!book.not_accepted("c1"), "the caller ringing again does not take our accept back");
+        book.note_answer("c1", false);
+        assert!(book.not_accepted("c1"));
+        book.note_answer("unknown", true);
+        assert_eq!(book.caller_device("unknown"), None);
+        book.start_ring("ours", "friend", &devs(&["d1"]));
+        assert!(!book.not_accepted("ours"), "a call we dial waits for no accept of ours");
     }
 
     #[test]

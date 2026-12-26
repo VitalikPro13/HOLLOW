@@ -303,21 +303,12 @@ Used by: `handle_envelope_voice_channel_sdp_offer`, `handle_envelope_voice_chann
 
 These handlers process `MessageEnvelope` variants that arrive via the MLS-encrypted path. They are called from `swarm.rs` after MLS decryption and envelope deserialization.
 
-### handle_envelope_voice_channel_join()
+### A remote join: `voice_seats::Seats::hear_join`
 
-`voice_handler.rs:handle_envelope_voice_channel_join(server_states, voice_channel_participants, voice_channel_gossip_mode, gossip_overlays, event_tx, local_peer_str, sender_peer_id, sid, cid)`
-
-Processes a remote peer joining a voice channel via MLS.
-
-Security checks:
-1. Ignores if the sender matches EITHER of our own id forms (`local_peer_str` OR `device_peer_id`) — an echo carries our DEVICE id, so the master compare alone would admit our own join as a remote participant
-2. Validates sender is a server member via `server_states[sid].members.contains_key(sender_peer_id)`. Blocks non-members with security log.
-3. Validates the target channel is a Voice type channel via `server_states[sid].channels[cid].channel_type == ChannelType::Voice`. Blocks non-voice channels with security log.
-
-If valid:
-1. Adds sender to `voice_channel_participants[vc_key]`
-2. Emits `NetworkEvent::VoiceChannelJoined { server_id, channel_id, peer_id, is_self: false }`
-3. Calls `check_voice_mode_transition()`
+Both lanes go here straight from their `swarm.rs` arms, `MessageEnvelope::VoiceChannelJoin` (MLS) and the carried `HavenMessage::VoiceChannelJoin`:
+1. Ignores EITHER of our own id forms (`local_peer_str` OR `device_peer_id`): an echo carries our DEVICE id, so the master compare alone would admit our own join as a remote participant.
+2. Asks `voice_handler::join_refusal`: a counted device of a member who can see the voice channel (`voice_join_refusal`), or, in a meeting, a device seated in its group. A refused join is logged and may wait for our view (`SeatBook::hold_early`).
+3. `Seats::seat`: adds it to `voice_channel_participants[vc_key]`, ALWAYS emits `NetworkEvent::VoiceChannelJoined { is_self: false }` (Dart counts an arrival only once, `onPeerJoined`), calls `check_voice_mode_transition()`, and answers a newly seated device in our own channel with our seat, in Olm to that device alone, meetings too (`conferences`, reply-on-join sync).
 
 ### handle_envelope_voice_channel_leave()
 
@@ -400,7 +391,7 @@ Processes camera state change. Participant check, then emits with `signal_type =
 
 When MLS is unavailable, voice channel signals arrive as plaintext `HavenMessage` variants processed directly in `swarm.rs:handle_incoming_request()`. These mirror the MLS envelope handlers but are separate code paths:
 
-- `HavenMessage::VoiceChannelJoin { server_id, channel_id }` — same member + voice channel validation, adds to participants, emits VoiceChannelJoined, calls `check_voice_mode_transition()`
+- `HavenMessage::VoiceChannelJoin { server_id, channel_id }` — `voice_seats::Seats::hear_join`, the same as the MLS lane
 - `HavenMessage::VoiceChannelLeave { server_id, channel_id }` — removes from participants, cleans up empty sets, emits VoiceChannelLeft, calls `check_voice_mode_transition()`
 - `HavenMessage::VoiceChannelAudioState { server_id, channel_id, muted, deafened }` — participant check, emits VoiceChannelSignal
 - `HavenMessage::VoiceChannelScreenState { server_id, channel_id, enabled, quality }` — participant check, emits VoiceChannelSignal
@@ -471,7 +462,7 @@ All emit `NetworkEvent::CallSignal { peer_id, signal_type, payload }`:
 
 ## PeerJoined Voice Channel Sync
 
-When a new peer joins a WS room (`PeerJoined` event in swarm.rs), the existing node sends `HavenMessage::VoiceChannelJoin` for every voice channel the local user is currently in. This ensures newly connected peers immediately learn about existing voice channel participants. The sync iterates `voice_channel_participants`, splits each vc_key back into server_id and channel_id, and sends individual plaintext join messages.
+When a new peer joins a WS room (`PeerJoined` event in swarm.rs), the existing node sends `HavenMessage::VoiceChannelJoin` for every voice channel the local user is currently in. This ensures newly connected peers immediately learn about existing voice channel participants. Each goes through `voice_seats::tell_seat` (`may_hear_our_seat`, nothing while hidden) and rides Olm. A device that may not hear a seat yet is told by the 500 ms sweep once it may (`couplings_gotchas` "A seat may reach a device before it can place us").
 
 ## Call Signal Whitelist + CallAudioState (2026-06)
 
@@ -518,11 +509,31 @@ SSRC, is a new source); a packet from shortly before its source began on the leg
 viewer; 0 of 24,720 packets authenticated on the old code). Layered sources forward exactly one
 layer, switching ONLY on the target layer's VP8 keyframe-start with seq/ts/PictureID/
 TL0PICIDX/KEYIDX continuity via str0m's `Vp8Patch` (make-before-break: the old layer flows
-until the keyframe lands). Per-layer PLI end to end. Pump policy: dry-layer fallback (wanted
-layer silent >2.5 s while another flows — e.g. the allocator disabled `f` under BWE pressure
-— ride what flows; field-fired 2026-08-14 with the picture continuing) + upgrade-home
-hysteresis (ideal layer flowing ≥5 s AND fresh <1 s — the freshness gate is load-bearing: a
-fully dry layer never resets its "flowing since" mark).
+until the keyframe lands). Per-layer PLI end to end. Pump policy = `LayerPolicy` (simulcast.rs, pure, the
+caller passes the clock; runs on every fanned packet at most every 100 ms):
+`PauseWatch` fallback, PLI at once: the wanted layer silent >=300 ms while another layer ended
+>=8 frames meanwhile (libwebrtc pauses `f` outright on a BWE dip and q keeps encoding the same
+frames, so that IS the pause; m1-fps, Dec 20: the old 2.5 s rule plus a keyframe froze viewers
+~2.8 s per dip, field-measured), 1 s before anything was forwarded, 2.5 s only when another
+layer delivered >=3 frames meanwhile (a phone's still screen sends nothing on ANY layer and the
+first frame after belongs to whichever encoder finishes first: the old bare 2.5 s rule moved
+full viewers to 540p after every still moment). Frames of the layer we wait for never count; a
+fallback restarts the quiet time AND the ideal layer's flow mark (else the just-paused layer is
+picked straight back). A fallback still waiting for its keyframe is CANCELLED when the left
+layer delivers 2 frames (one could be a late packet from before the gap), and the climb-back
+gate goes back to what it was: a 300 ms hiccup no longer costs 5 s at 540p and a tripled gate.
+A viewer's PLI asks the layer being forwarded, or EVERY layer while a switch is pending (the
+one we leave and the one we wait for may each be paused; libwebrtc ignores a keyframe ask for
+a paused layer, and asking only one froze a viewer in either direction). A switch advances ts
+by the wall time since the last forwarded packet, at least one frame of the stream's own rate
+(`on_packet_at`; the old fixed 30 fps step scheduled a 60 fps switch in the past). Upgrade-home
+hysteresis: the ideal layer flowing >=5 s (gate grows x3 per climb-back that does not stick,
+max 60 s) AND seen within 300 ms (`IDEAL_FRESH`: a pause is judged in that time; the freshness
+gate is load-bearing, a fully dry layer never resets its "flowing since" mark). Proof: unit
+tests on a fixed clock in simulcast.rs (`Bench`: cadence, cancel, gate, freshness) and engine
+tests on real str0m pumps in leg.rs (`a_paused_full_layer_moves_its_viewer_to_the_low_layer_at_once`,
+`a_still_screen_on_both_layers_keeps_the_viewer_on_the_full_layer`,
+`a_viewer_pli_while_the_climb_back_target_paused_reaches_a_running_layer`).
 
 **Upload spreading (voice_channel_provider):** a step-3-capable DIRECT viewer past
 `maxDirectShareCopies` (=1, SOFT) is served through a branch — `_pickSpreadTargetFor`: peer
@@ -624,19 +635,20 @@ arm, VC rate-limiter list, `is_vc_participant` gate, and the `inbound_origin_ok`
 offer-direction form (`handle_envelope_voice_channel_screen_assign`).
 
 **§9 wire additions (2026-08-15), all additive + serde-pinned:**
-- `vc_screen_watch` gained `fwd_feed` — this watcher's engine can also FEED another
-  forwarder (feeder election). Absent (old client) = false = never asked.
-- `vc_screen_assign` gained `feed_target` — owner→branch head, "also feed your copy
-  into forwarder X"; empty = stop/never. Rides the same originator-authenticated
-  trust as the assign itself.
-- NEW `vc_screen_feed_state {sid, cid, origin, forwarder, up}` (feeder→owner) with
-  the full new-variant touch list. `up:false` is the SAFE default so a missing/old
-  reply leaves the owner supplying that forwarder itself (make-before-break).
+- Feeder election (a viewer supplies another forwarder in the sharer's place) is GONE since
+  0.15.3 (HOL-SEC-322, `rules_media_calls`). Clients of 0.10.0 to 0.15.2 still speak its fields:
+  - `vc_screen_watch.fwd_feed`: no longer a field; serde drops it, we never send it, so a
+    0.15.2 sharer never elects us.
+  - `vc_screen_assign.feed_target`: read, never sent (`build_vc_signal_envelope` leaves it empty).
+    Dart answers the first one of a share "down" and does nothing else.
+  - `vc_screen_feed_state {sid, cid, origin, forwarder, up}`: sent only as that answer, always
+    `up: false`; a received one is dropped in both swarm arms.
 - `vc_reneg_offer` gained `ice_restart` — this renegotiation exists ONLY to apply an
   ICE restart, so the answerer must SKIP its camera-track safety net
   (`_checkRemoteVideoTrack`); without it that net invents a camera tile for the
   peer's inactive video transceiver. Absent = false = today's behaviour.
-- `fwd_stream_register` gained `feeder` (owner-delegated ingest supplier).
+- `fwd_stream_register.feeder` (owner-delegated ingest supplier): the engine still honours it for
+  0.15.2 sharers (`admit_ingest_offer`); `build_fwd_signal_envelope` never names one.
 - **REMOVED:** `source_quality` on BOTH `vc_screen_watch` and `call_screen_watch`
   (see the "Source quality" removal in `ui_voice_channel_pane.md`). Serde drops the
   unknown key, so an older client's request is simply ignored → it gets the clamp.

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
@@ -18,6 +19,41 @@ void main() {
   setUp(api.signals.clear);
 
   // 'a' < 'b': a yields, b keeps its own dial.
+  test('a send racing a channel close never reaches the zone handler', () async {
+    final errors = <Object>[];
+    await runZonedGuarded(() async {
+      final r = _Rig('b');
+      final dial = r.service.connectToPeer('a');
+      await r.pump();
+      r.finishAll();
+      await dial;
+      await r.openAll();
+      final dc = r.live.single.channel!;
+      dc.closedUnderneath = true;
+      expect(r.service.sendGossipOp('a', Uint8List.fromList([1, 2, 3])), isTrue);
+      await r.pump();
+      expect(dc.sends, greaterThan(0));
+      await r.service.dispose();
+    }, (e, _) => errors.add(e));
+    expect(errors, isEmpty, reason: 'an unawaited send failure escaped');
+  });
+
+  test('our own close is no lost link: no disconnect notice, no redial', () async {
+    final r = _Rig('b');
+    final dial = r.service.connectToPeer('a');
+    await r.pump();
+    r.finishAll();
+    await dial;
+    await r.openAll();
+    api.disconnects = 0;
+    final offers = api.sent('offer').length;
+    await r.service.disconnectPeer('a');
+    await r.pump();
+    expect(api.disconnects, 0, reason: 'our own close read as a lost link');
+    expect(api.sent('offer'), hasLength(offers), reason: 'our own close redialled');
+    expect(r.live, isEmpty);
+  });
+
   for (final lane in _Lane.values) {
     group('${lane.name} lane', () {
       test('an offer during our dial: the lower id yields and answers', () async {
@@ -258,11 +294,25 @@ class _FakeDc extends RTCDataChannel {
   @override
   String? get label => 'fake';
 
-  @override
-  Future<void> send(RTCDataChannelMessage message) async {}
+  /// flutter_webrtc 1.6.2+: a send on a channel that closed under the caller
+  /// (its state read Open a moment earlier) throws.
+  bool closedUnderneath = false;
+  int sends = 0;
 
   @override
-  Future<void> close() async => _state = RTCDataChannelState.RTCDataChannelClosed;
+  Future<void> send(RTCDataChannelMessage message) async {
+    sends++;
+    if (closedUnderneath) {
+      throw Exception('Can\'t send: The RTCDataChannel is closed');
+    }
+  }
+
+  /// As flutter_webrtc 1.8.0: closing tells the channel's own listener at once.
+  @override
+  Future<void> close() async {
+    if (_state == RTCDataChannelState.RTCDataChannelClosed) return;
+    fire(RTCDataChannelState.RTCDataChannelClosed);
+  }
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);

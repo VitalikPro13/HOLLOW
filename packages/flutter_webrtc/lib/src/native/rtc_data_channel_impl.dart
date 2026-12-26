@@ -39,6 +39,11 @@ class RTCDataChannelNative extends RTCDataChannel {
   int? _dataChannelId;
   RTCDataChannelState? _state;
   StreamSubscription<dynamic>? _eventSubscription;
+  bool _isClosed = false;
+
+  /// Whether close() has run on this channel. Owners use it to drop channels
+  /// they no longer have to close.
+  bool get isClosed => _isClosed;
 
   @override
   RTCDataChannelState? get state => _state;
@@ -60,6 +65,12 @@ class RTCDataChannelNative extends RTCDataChannel {
 
   /// RTCDataChannel event listener.
   void eventListener(dynamic event) {
+    // Nothing to report once the channel is closed. The controller guards
+    // below cover the other case, where the app's callback closes this channel
+    // or its peer connection while the event is being delivered.
+    if (_isClosed) {
+      return;
+    }
     final Map<dynamic, dynamic> map = event;
     switch (map['event']) {
       case 'dataChannelStateChanged':
@@ -126,6 +137,9 @@ class RTCDataChannelNative extends RTCDataChannel {
 
   @override
   Future<void> send(RTCDataChannelMessage message) async {
+    if (_isClosed) {
+      throw Exception('Can\'t send: The RTCDataChannel is closed');
+    }
     await WebRTC.invokeMethod('dataChannelSend', <String, dynamic>{
       'peerConnectionId': _peerConnectionId,
       'dataChannelId': _flutterId,
@@ -136,6 +150,18 @@ class RTCDataChannelNative extends RTCDataChannel {
 
   @override
   Future<void> close() async {
+    // The first call wins. Owners close their channels on dispose without
+    // knowing whether the app already did, and the platform side only knows
+    // the channel once.
+    if (_isClosed) {
+      return;
+    }
+    _isClosed = true;
+    _state = RTCDataChannelState.RTCDataChannelClosed;
+    onDataChannelState?.call(_state!);
+    if (!_stateChangeController.isClosed) {
+      _stateChangeController.add(_state!);
+    }
     // Cancel the native event subscription BEFORE closing the controllers:
     // events already queued on the microtask loop (e.g. the final "closed"
     // state change when the remote peer drops) would otherwise land on a

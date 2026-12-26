@@ -25,12 +25,15 @@ add_library(${PLUGIN_NAME} SHARED
   "../common/cpp/src/flutter_frame_capturer.cc"
   "../common/cpp/src/flutter_video_renderer.cc"
   "../common/cpp/src/flutter_screen_capture.cc"
+  "../common/cpp/src/flutter_share_audio.cc"
+  "../common/cpp/src/hollow_helper_pipe.cc"
+  "../common/cpp/src/hollow_share_feed.cc"
   "../common/cpp/src/flutter_webrtc.cc"
   "../common/cpp/src/flutter_webrtc_base.cc"
   "../common/cpp/src/flutter_capture_gain_processor.cc"
   "../common/cpp/src/hollow_voice_binding.cc"
   "../common/cpp/src/flutter_common.cc"
-  "loopback_capturer_factory.cc"
+  "hollow_helper_pipe_posix.cc"
   "hollow_pulse_devices.cc"
   "flutter_webrtc_plugin.cc"
   "flutter/core_implementations.cc"
@@ -43,7 +46,7 @@ include_directories(
   "${CMAKE_CURRENT_SOURCE_DIR}"
   "${CMAKE_CURRENT_SOURCE_DIR}/flutter/include"
   "${CMAKE_CURRENT_SOURCE_DIR}/../common/cpp/include"
-  "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/libwebrtc/include"
+  "${LIBWEBRTC_DIR}/include"
   "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/svpng"
 )
 
@@ -54,7 +57,7 @@ target_compile_definitions(${PLUGIN_NAME} PRIVATE FLUTTER_PLUGIN_IMPL)
 target_include_directories(${PLUGIN_NAME} INTERFACE
   "${CMAKE_CURRENT_SOURCE_DIR}"
   "${CMAKE_CURRENT_SOURCE_DIR}/../common/cpp/include"
-  "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/libwebrtc/include"
+  "${LIBWEBRTC_DIR}/include"
 )
 target_link_libraries(${PLUGIN_NAME} PRIVATE flutter)
 target_link_libraries(${PLUGIN_NAME} PRIVATE PkgConfig::GTK)
@@ -66,8 +69,18 @@ pkg_check_modules(PULSE REQUIRED IMPORTED_TARGET libpulse)
 target_link_libraries(${PLUGIN_NAME} PRIVATE PkgConfig::PULSE)
 
 
-target_link_libraries(${PLUGIN_NAME} PRIVATE
-  "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/libwebrtc/lib/libwebrtc.so"
+# GCC 14+ (and notably GCC 16) tightened transitive header inclusion, so the
+# bundled libwebrtc headers (e.g. third_party/libwebrtc/include/rtc_types.h)
+# now fail to compile because they use fixed-width integer types such as
+# uint32_t without including <cstdint>. Force-include <cstdint> for every
+# translation unit of this target so those headers build under strict
+# toolchains, instead of editing the downloaded third-party headers in place.
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(${PLUGIN_NAME} PRIVATE -include cstdint)
+endif()
+
+target_link_libraries(${PLUGIN_NAME} PRIVATE 
+  "${LIBWEBRTC_DIR}/lib/libwebrtc.so"
 )
 
 # dlopen/dlsym — flutter_screen_capture.cc probes for a usable X display before
@@ -77,7 +90,7 @@ target_link_libraries(${PLUGIN_NAME} PRIVATE ${CMAKE_DL_LIBS})
 
 # List of absolute paths to libraries that should be bundled with the plugin
 set(flutter_webrtc_bundled_libraries
-  "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/libwebrtc/lib/libwebrtc.so"
+  "${LIBWEBRTC_DIR}/lib/libwebrtc.so"
   PARENT_SCOPE
 )
 

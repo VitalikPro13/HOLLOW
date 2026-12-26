@@ -38,7 +38,7 @@ void main() {
         .setMockMethodCallHandler(channel, null));
 
     final stream = await ShareCapture.open(
-        sourceId: '0', width: 1920, height: 1080, fps: 30, shareAudio: false);
+        sourceId: '0', width: 1920, height: 1080, fps: 30);
 
     expect(stream.id, 'share-1');
     expect(calls, isNot(contains('getDesktopSources')),

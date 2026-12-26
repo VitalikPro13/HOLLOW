@@ -15,7 +15,7 @@ Attacker:    a member who posts a file; for a file whose manifest pins no hashes
              asked for a shard of it
 Found:       2026-12-23 (sweep after HOL-SEC-318)
 Affected:    v0.3.1-alpha to v0.15.2-beta
-Fix commit:  filled in when the fix is committed
+Fix commit:  c24ac671 (0.15.3)
 Disclosure:  published with 0.15.3
 ```
 

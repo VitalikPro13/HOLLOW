@@ -1,10 +1,10 @@
 #include "flutter_screen_capture.h"
+#include "flutter_utf8_sanitize.h"
 
 #if defined(_WIN32)
 // Hollow fork native paths kept across the 1.5.2 rebase: the data-channel
 // ScreenAudio render pipeline (screen_audio_capturer/opus_decoder/
-// wasapi_audio_renderer). The old in-track wasapi_loopback_capturer is gone —
-// upstream's loopback_capturer (#2060) supersedes it (see GetDisplayMedia).
+// wasapi_audio_renderer).
 // native_screen_capturer is NOT included: it depends on the custom-libwebrtc
 // CreateFromBGRA, absent in stock m144. Screen share now uses libwebrtc's own
 // desktop capturer. See project_flutter_webrtc_152_upgrade.
@@ -12,10 +12,6 @@
 #include "../../../windows/opus_decoder_wrapper.h"
 #include "../../../windows/wasapi_audio_renderer.h"
 #endif
-
-#include "loopback_capturer.h"
-#include "rtc_audio_source.h"
-#include "rtc_audio_track.h"
 
 #if defined(__linux__) && !defined(__ANDROID__)
 #include <dlfcn.h>
@@ -177,7 +173,7 @@ void FlutterScreenCapture::GetDesktopSources(
   for (auto source : sources_) {
     EncodableMap info;
     info[EncodableValue("id")] = EncodableValue(source->id().std_string());
-    info[EncodableValue("name")] = EncodableValue(source->name().std_string());
+    info[EncodableValue("name")] = EncodableValue(SanitizeUtf8ForFlutter(source->name().std_string()));
     info[EncodableValue("type")] =
         EncodableValue(source->type() == kWindow ? "window" : "screen");
     // TODO "thumbnailSize"
@@ -225,7 +221,7 @@ void FlutterScreenCapture::OnMediaSourceAdded(
   EncodableMap info;
   info[EncodableValue("event")] = "desktopSourceAdded";
   info[EncodableValue("id")] = EncodableValue(source->id().std_string());
-  info[EncodableValue("name")] = EncodableValue(source->name().std_string());
+  info[EncodableValue("name")] = EncodableValue(SanitizeUtf8ForFlutter(source->name().std_string()));
   info[EncodableValue("type")] =
       EncodableValue(source->type() == kWindow ? "window" : "screen");
   // TODO "thumbnailSize"
@@ -255,7 +251,7 @@ void FlutterScreenCapture::OnMediaSourceNameChanged(
   EncodableMap info;
   info[EncodableValue("event")] = "desktopSourceNameChanged";
   info[EncodableValue("id")] = EncodableValue(source->id().std_string());
-  info[EncodableValue("name")] = EncodableValue(source->name().std_string());
+  info[EncodableValue("name")] = EncodableValue(SanitizeUtf8ForFlutter(source->name().std_string()));
   base_->event_channel()->Success(EncodableValue(info));
 }
 
@@ -286,13 +282,6 @@ void FlutterScreenCapture::OnPaused(
 void FlutterScreenCapture::OnStop(scoped_refptr<RTCDesktopCapturer> capturer) {
   // std::cout << " OnStop: " << capturer->source()->id().std_string()
   //          << std::endl;
-  // Adopted from upstream 1.5.2: tear down the loopback audio session when the
-  // desktop capturer stops.
-  if (loopback_capturer_) {
-    loopback_capturer_->Stop();
-    loopback_capturer_.reset();
-    loopback_audio_source_ = nullptr;
-  }
 }
 
 void FlutterScreenCapture::OnError(scoped_refptr<RTCDesktopCapturer> capturer) {
@@ -335,6 +324,26 @@ void FlutterScreenCapture::GetDesktopSourceThumbnail(
             << std::endl;
   source->UpdateThumbnail();
   result->Success(EncodableValue(source->thumbnail().std_vector()));
+}
+
+// HOLLOW: the capturer for an enumerated source. Dart's optional
+// `hollowCapture` video constraint picks Windows.Graphics.Capture for windows
+// or screens (Windows 10 1903+, the wrapper falls back where unsupported),
+// whether a window share needs its window in front, and whether to drop the
+// capture border where Windows allows it. Without it: the legacy capturers.
+scoped_refptr<RTCDesktopCapturer> FlutterScreenCapture::CreateCapturerFor(
+    scoped_refptr<MediaSource> source, const EncodableMap& video_constraints) {
+  const EncodableMap hollow = findMap(video_constraints, "hollowCapture");
+  if (hollow.empty()) {
+    return base_->desktop_device_->CreateDesktopCapturer(source);
+  }
+  RTCDesktopCapturerOptions options;
+  options.allow_wgc_window_capturer = findBoolean(hollow, "wgcWindow");
+  options.allow_wgc_screen_capturer = findBoolean(hollow, "wgcScreen");
+  options.focus_window = !findBoolean(hollow, "noFocus");
+  options.wgc_border_required = !findBoolean(hollow, "borderless");
+  return base_->desktop_device_->CreateDesktopCapturerWithOptions(source,
+                                                                  options);
 }
 
 void FlutterScreenCapture::GetDisplayMedia(
@@ -382,80 +391,11 @@ void FlutterScreenCapture::GetDisplayMedia(
   EncodableMap params;
   params[EncodableValue("streamId")] = EncodableValue(uuid);
 
-  // AUDIO
-  //
-  // Adopted from upstream 1.5.2 (#2060). The loopback capturer is a custom
-  // RTCAudioSource fed by WASAPI ApplicationLoopbackAudio (full desktop, or a
-  // single app when source_id is a window HWND) — it does NOT touch the ADM.
-  // This replaces the Hollow fork's old data-channel screen-audio path; the
-  // audio now rides the normal WebRTC audio track, so every peer (incl. phones)
-  // receives it. CreateLoopbackCapturer returns nullptr on non-Windows.
-
-  bool capture_audio = false;
-  {
-    auto audio_it = constraints.find(EncodableValue("audio"));
-    if (audio_it != constraints.end()) {
-      if (TypeIs<bool>(audio_it->second)) {
-        capture_audio = GetValue<bool>(audio_it->second);
-      } else if (TypeIs<EncodableMap>(audio_it->second)) {
-        capture_audio = true;
-      }
-    }
-  }
-
-  if (capture_audio) {
-    // Stop any previous loopback session before starting a new one.
-    if (loopback_capturer_) {
-      loopback_capturer_->Stop();
-      loopback_capturer_.reset();
-    }
-
-    // Disable all audio processing for loopback capture.  Echo cancellation,
-    // AGC, and noise suppression are designed for microphone input; applied to
-    // system audio they treat the captured content as echo/noise and destroy it.
-    RTCAudioOptions loopback_opts;
-    loopback_opts.echo_cancellation = false;
-    loopback_opts.auto_gain_control = false;
-    loopback_opts.noise_suppression = false;
-    const std::string loopback_source_label =
-      "screen_loopback_input_" + base_->GenerateUUID();
-    loopback_audio_source_ = base_->factory_->CreateAudioSource(
-      loopback_source_label.c_str(), RTCAudioSource::SourceType::kCustom,
-        loopback_opts);
-
-    std::string audio_uuid = base_->GenerateUUID();
-    scoped_refptr<RTCAudioTrack> audio_track =
-        base_->factory_->CreateAudioTrack(loopback_audio_source_,
-                                          audio_uuid.c_str());
-
-    loopback_capturer_ = CreateLoopbackCapturer(source_id);
-
-    if (loopback_capturer_ && loopback_capturer_->Start(loopback_audio_source_)) {
-      EncodableMap audio_info;
-      audio_info[EncodableValue("id")] =
-          EncodableValue(audio_track->id().std_string());
-      audio_info[EncodableValue("label")] =
-          EncodableValue(audio_track->id().std_string());
-      audio_info[EncodableValue("kind")] =
-          EncodableValue(audio_track->kind().std_string());
-      audio_info[EncodableValue("enabled")] =
-          EncodableValue(audio_track->enabled());
-
-      EncodableList audioTracks;
-      audioTracks.push_back(EncodableValue(audio_info));
-      params[EncodableValue("audioTracks")] = EncodableValue(audioTracks);
-
-      stream->AddTrack(audio_track);
-      base_->local_tracks_[audio_track->id().std_string()] = audio_track;
-    } else {
-      // Loopback init failed or not supported — continue without audio.
-      loopback_capturer_.reset();
-      loopback_audio_source_ = nullptr;
-      params[EncodableValue("audioTracks")] = EncodableValue(EncodableList());
-    }
-  } else {
-    params[EncodableValue("audioTracks")] = EncodableValue(EncodableList());
-  }
+  // HOLLOW: a capture never carries audio, whatever the constraints ask. A
+  // share's sound is a track of its own (FlutterShareAudio): a capture is
+  // replaced while its share goes on, and system loopback carries the call's
+  // voices.
+  params[EncodableValue("audioTracks")] = EncodableValue(EncodableList());
 
   // VIDEO
 
@@ -613,7 +553,7 @@ void FlutterScreenCapture::GetDisplayMedia(
             ? base_->desktop_device_->CreateDesktopCapturer(
                   DesktopType::kAnyScreenContent, portal_restore_id,
                   /*show_cursor=*/true)
-            : base_->desktop_device_->CreateDesktopCapturer(source);
+            : CreateCapturerFor(source, video_constraints);
 
     if (!desktop_capturer.get()) {
       result->Error("Bad Arguments", "CreateDesktopCapturer failed!");
@@ -687,17 +627,6 @@ void FlutterScreenCapture::CleanupNativeCapturersForStream(
   if (it != native_capturers_.end()) {
     it->second->Stop();
     native_capturers_.erase(it);
-  }
-#endif
-
-#if defined(_WIN32)
-  // Loopback audio is a single session (upstream 1.5.2 model), not keyed by
-  // stream_id. Hollow shares one screen at a time, so tearing it down when the
-  // share stream is disposed is correct.
-  if (loopback_capturer_) {
-    loopback_capturer_->Stop();
-    loopback_capturer_.reset();
-    loopback_audio_source_ = nullptr;
   }
 #endif
 }

@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter_webrtc/flutter_webrtc.dart';
+import 'package:hollow/src/core/services/remote_audio_guard.dart';
 
 /// A peer connection that negotiates audio and video sections the way
 /// libwebrtc's Unified Plan does, for the parts the live mic swap and the
@@ -21,11 +22,18 @@ import 'package:flutter_webrtc/flutter_webrtc.dart';
 ///   transceiver can take the winning offer's section;
 /// - with [modelReceivers], each transceiver's receiver is listed and
 ///   `onTrack` fires when its section starts receiving (again), as
-///   libwebrtc's fired direction does.
+///   libwebrtc's fired direction does;
+/// - with [modelOfferToReceive], createOffer reads the legacy receive
+///   constraints as the plugin and libwebrtc do: none given asks to receive
+///   both kinds, true adds a recvonly transceiver when none receives, false
+///   takes the receiving half off every transceiver of the kind.
 /// SDP is a minimal text form (`m=<kind>`, `a=mid`, a direction) both ends
 /// parse.
 class FakeJsepPc implements RTCPeerConnection {
-  FakeJsepPc(this.name);
+  FakeJsepPc(this.name) {
+    // No plugin made this one: the guard's native call has nothing to reach.
+    RemoteAudioGuard.debugSilence ??= (_, _) async {};
+  }
 
   final String name;
   static int _mids = 0;
@@ -34,8 +42,14 @@ class FakeJsepPc implements RTCPeerConnection {
   /// Lists receivers and fires `onTrack`; off, both stay silent as before.
   static bool modelReceivers = false;
 
+  /// Applies the receive constraints of createOffer.
+  static bool modelOfferToReceive = false;
+
   @override
   Function(RTCTrackEvent event)? onTrack;
+
+  @override
+  Function(RTCIceCandidate candidate)? onIceCandidate;
 
   final List<FakeJsepTransceiver> all = [];
   RTCSignalingState _state = RTCSignalingState.RTCSignalingStateStable;
@@ -142,6 +156,24 @@ class FakeJsepPc implements RTCPeerConnection {
     return t.sender;
   }
 
+  /// Always a section of its own; [init] gives its direction.
+  @override
+  Future<RTCRtpTransceiver> addTransceiver(
+      {MediaStreamTrack? track,
+      RTCRtpMediaType? kind,
+      RTCRtpTransceiverInit? init}) async {
+    await _hop();
+    final n = _senders++;
+    final media = track?.kind ??
+        (kind == RTCRtpMediaType.RTCRtpMediaTypeVideo ? 'video' : 'audio');
+    final t = FakeJsepTransceiver(FakeJsepSender('$name-s$n')..track = track,
+        init?.direction ?? TransceiverDirection.SendRecv,
+        kind: media, receiver: FakeJsepReceiver('$name-r$n', media))
+      ..streams = init?.streams ?? const [];
+    all.add(t);
+    return t;
+  }
+
   @override
   Future<bool> removeTrack(RTCRtpSender sender) async {
     await _hop();
@@ -163,6 +195,7 @@ class FakeJsepPc implements RTCPeerConnection {
       [Map<String, dynamic>? constraints]) async {
     await _hop();
     if (createOfferHangs) await Completer<void>().future;
+    if (modelOfferToReceive) _applyReceive(constraints);
     final out = <String, _Section>{};
     for (final t in live) {
       if (t.mid.isEmpty) {
@@ -174,6 +207,35 @@ class FakeJsepPc implements RTCPeerConnection {
     }
     return RTCSessionDescription(_write(out), 'offer');
   }
+
+  void _applyReceive(Map<String, dynamic>? constraints) {
+    final asked = constraints == null
+        ? const {'OfferToReceiveAudio': true, 'OfferToReceiveVideo': true}
+        : constraints['mandatory'] as Map? ?? const {};
+    for (final (key, kind) in [
+      ('OfferToReceiveAudio', 'audio'),
+      ('OfferToReceiveVideo', 'video'),
+    ]) {
+      final want = asked[key];
+      final ofKind = live.where((t) => t.kind == kind && !t.stopping).toList();
+      if (want == true && !ofKind.any((t) => _receives(t.direction))) {
+        final n = _senders++;
+        all.add(FakeJsepTransceiver(
+            FakeJsepSender('$name-s$n'), TransceiverDirection.RecvOnly,
+            kind: kind, receiver: FakeJsepReceiver('$name-r$n', kind)));
+      } else if (want == false) {
+        for (final t in ofKind.where((t) => _receives(t.direction))) {
+          t.direction = _sends(t.direction)
+              ? TransceiverDirection.SendOnly
+              : TransceiverDirection.Inactive;
+        }
+      }
+    }
+  }
+
+  /// Whether this end plays sound its far end sends.
+  bool get hearsPeer => live.any((t) =>
+      t.kind == 'audio' && t.current != null && _receives(t.current!));
 
   @override
   Future<RTCSessionDescription> createAnswer(
@@ -223,6 +285,11 @@ class FakeJsepPc implements RTCPeerConnection {
   Future<void> setRemoteDescription(RTCSessionDescription d) async {
     await _hop();
     if (d.type == 'rollback') {
+      // The track event it brought is taken back and fires again next time.
+      for (final t in live) {
+        final now = t.current;
+        t.firedRecv = t.firedRecv && now != null && _receives(now);
+      }
       _remoteOffer = null;
       _state = RTCSignalingState.RTCSignalingStateStable;
       return;
@@ -230,7 +297,9 @@ class FakeJsepPc implements RTCPeerConnection {
     remoteApplied++;
     final parsed = _read(d.sdp!);
     if (d.type == 'offer') {
-      if (_state != RTCSignalingState.RTCSignalingStateStable) {
+      // A second offer in a row replaces the first, as in the engine.
+      if (_state != RTCSignalingState.RTCSignalingStateStable &&
+          _state != RTCSignalingState.RTCSignalingStateHaveRemoteOffer) {
         throw StateError('$name: setRemote(offer) in $_state');
       }
       parsed.forEach((mid, s) {
@@ -397,6 +466,16 @@ class FakeJsepSender implements RTCRtpSender {
   bool everSent = false;
 
   @override
+  RTCRtpParameters parameters = RTCRtpParameters(encodings: [RTCRtpEncoding()]);
+
+  @override
+  Future<bool> setParameters(RTCRtpParameters parameters) async => true;
+
+  @override
+  Future<void> replaceTrack(MediaStreamTrack? track) async =>
+      this.track = track;
+
+  @override
   dynamic noSuchMethod(Invocation invocation) => null;
 }
 
@@ -410,6 +489,9 @@ class FakeJsepTransceiver implements RTCRtpTransceiver {
 
   @override
   final FakeJsepReceiver receiver;
+
+  /// The streams it was added with (`addTransceiver`).
+  List<MediaStream> streams = const [];
 
   /// Whether `onTrack` fired since the section last stopped receiving.
   bool firedRecv = false;
@@ -438,6 +520,10 @@ class FakeJsepTransceiver implements RTCRtpTransceiver {
   @override
   Future<TransceiverDirection> getDirection() async =>
       stopping ? TransceiverDirection.Stopped : direction;
+
+  @override
+  Future<void> setDirection(TransceiverDirection direction) async =>
+      this.direction = direction;
 
   @override
   Future<void> stop() async => stopping = true;

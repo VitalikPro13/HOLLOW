@@ -27,6 +27,7 @@ import 'package:hollow/src/core/services/desktop_capture_support.dart';
 import 'package:hollow/src/core/services/frame_cryptor_service.dart';
 import 'package:hollow/src/core/services/screen_share_service.dart';
 import 'package:hollow/src/core/services/share_sframe.dart';
+import 'package:hollow/src/core/services/share_sound.dart';
 import 'package:hollow/src/core/services/sound_service.dart';
 import 'package:hollow/src/core/services/voice_service.dart';
 import 'package:hollow/src/core/services/webrtc_service.dart';
@@ -1033,6 +1034,7 @@ class _Leg extends ScreenShareService {
     int fps = 60,
     ScreenContentProfile profile = ScreenContentProfile.motion,
     bool simulcast = false,
+    MediaStreamTrack? sound,
   }) async {
     role = 'out';
     await gate?.future;
@@ -1040,7 +1042,7 @@ class _Leg extends ScreenShareService {
   }
 
   @override
-  Future<String> handleOffer(String sdp) async {
+  Future<String> handleOffer(String sdp, {ShareSoundHearing? sound}) async {
     role = 'in';
     handled = sdp;
     return _sdp('answer-$owner-$n');

@@ -13,7 +13,7 @@ Traces to:   R-RB-10
 Attacker:    any member of a server of six or more
 Found:       2026-12-23 (hostile review of the vault part of a file change)
 Affected:    v0.3.1-alpha to v0.15.2-beta
-Fix commit:  filled in when the fix is committed
+Fix commit:  c24ac671 (0.15.3)
 Disclosure:  published with 0.15.3
 ```
 

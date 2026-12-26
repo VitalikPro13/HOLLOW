@@ -133,8 +133,9 @@ class _MobileServerChannelListState
   /// Folded categories by their place in the list: names are not unique.
   final _folded = <int>{};
 
-  void _reload() =>
-      ref.invalidate(mobileServerChannelsProvider(widget.serverId));
+  /// The list follows this read; refreshing only the list would build it again
+  /// from the same channels, or from the same failure.
+  void _reload() => ref.invalidate(serverChannelsProvider(widget.serverId));
 
   @override
   Widget build(BuildContext context) {

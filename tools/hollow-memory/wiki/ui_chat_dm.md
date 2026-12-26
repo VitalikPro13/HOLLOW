@@ -288,8 +288,8 @@ Takes `KeyEvent`, `TextEditingController`, `FocusNode`, `onSend` callback, and o
 
 Every Enter check goes through `isEnterKey()` (main + numpad; the composer, edit field, emote and @mention overlays). macOS and Linux report the numpad key as `numpadEnter` (Windows as plain Enter), and an Enter the framework leaves unhandled reaches the text input client, which breaks the line in a multiline field: that was the macOS "numpad Enter makes a new line" bug (10-19). `test/widget/chat_enter_send_test.dart` scans lib/ for a lone `LogicalKeyboardKey.enter`.
 
-### _tryPasteImage()
-Async. Reads system clipboard via `super_clipboard` package. Checks for image formats in priority order: PNG, JPEG, GIF, BMP, WebP. If found, reads bytes, saves to a temp file as `clipboard_{timestamp}.{ext}`, and calls `onPasteImage(path, name)`.
+### Image paste (`pasteFromSystemClipboard`, `chat/clipboard_paste.dart`)
+Windows, Linux and Android read the clipboard through `super_clipboard` (copied files first, else image formats PNG, JPEG, GIF, WebP, BMP, TIFF); iOS and macOS through `packages/hollow_apple_clipboard`, item by item, each item's type picked by `appleImageReads` (iOS never reads a photo as PNG). Bytes go to the data root's temp as `clipboard_{ms}[_N].{ext}` and stage through `onPasteFiles`. Rules: rules_ui_flutter "Composer paste".
 
 ### Windows paste (#101)
 The engine's paste opens the Windows clipboard ONCE and fails ("Unable to open clipboard") if any other program holds it (clipboard history, clipboard managers, dictation apps like Handy that set the text, press Ctrl+V and restore). `HollowApp` installs `hollowAppActions()`: an overridable `PasteTextIntent` action (`SnapshotPasteTextAction`) for every field. It reads via Win32 FFI (`core/services/win32_clipboard.dart`, 3 opens 5 ms apart during the key event, then up to 1 s of 2 ms retries) and inserts through `userUpdateTextEditingValue` so formatters and `maxLength` still apply. The right-click menu's Paste still uses the engine read; Ctrl+Shift+V is not a paste key.

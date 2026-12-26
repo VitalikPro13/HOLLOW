@@ -10,7 +10,6 @@ list(APPEND FLUTTER_PLUGIN_LIST
   flutter_webrtc
   fvp
   irondash_engine_context
-  local_notifier
   record_linux
   screen_retriever_linux
   super_native_extensions

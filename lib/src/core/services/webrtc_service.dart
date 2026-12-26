@@ -16,6 +16,7 @@ import 'ice_route_probe.dart';
 import 'rtc_signal_pairing.dart';
 import 'rtc_stream_intake.dart';
 import 'sdp_sections.dart';
+import 'silent_leg.dart';
 import 'wire_transfer_id.dart';
 import 'setup_failure_grace.dart';
 
@@ -282,16 +283,26 @@ class WebRtcService {
     final packet = Uint8List(1 + payload.length);
     packet[0] = _kTypeScreenAudio;
     packet.setRange(1, packet.length, payload);
-    try {
-      dc.send(RTCDataChannelMessage.fromBinary(packet));
-      _screenAudioSent++;
-    } catch (e) {
-      // A failed send (e.g. transient buffer-full) must NOT kill the stream.
+    // A failed send (transient buffer-full, a channel closing under us) must
+    // NOT kill the stream.
+    _sendQuiet(dc, packet, onError: (e) {
       _screenAudioDropped++;
       if (_screenAudioDropped <= 5) {
         _log('[HOLLOW-WEBRTC-DART] screen-audio send failed (dropped): $e');
       }
-    }
+    });
+    _screenAudioSent++;
+  }
+
+  /// Sends [bytes] on [dc] without awaiting. A send on a channel that closed
+  /// meanwhile throws (flutter_webrtc 1.6.2+), and an unawaited failure would
+  /// reach the zone handler; a frame lost to a closing channel is what the
+  /// close means anyway, and every caller notices the close on its own.
+  static void _sendQuiet(RTCDataChannel dc, Uint8List bytes,
+      {void Function(Object error)? onError}) {
+    dc.send(RTCDataChannelMessage.fromBinary(bytes)).catchError((Object e) {
+      onError?.call(e);
+    });
   }
 
   /// Refreshes the cached SCTP buffered-bytes for [peerId] at most once every
@@ -421,7 +432,7 @@ class WebRtcService {
         _handleConnectionState(conn, state);
       };
 
-      final offer = await pc.createOffer();
+      final offer = await SilentLeg.data.createOffer(pc);
       await pc.setLocalDescription(offer);
       // We gave way to the peer's offer meanwhile; ours would only be ignored.
       if (!_isCurrent(conn)) return;
@@ -542,19 +553,20 @@ class WebRtcService {
                 .asUint8List());
       }
       firstChunk.add(Uint8List.sublistView(fileData, 0, firstDataLen));
-      dc.send(RTCDataChannelMessage.fromBinary(firstChunk.takeBytes()));
+      _sendQuiet(dc, firstChunk.takeBytes());
 
       int offset = firstDataLen;
 
       // Chunks go at full speed; getBufferedAmount() backpressure pauses only
       // when the SCTP send buffer exceeds the threshold.
-      while (offset < fileData.length) {
+      while (offset < fileData.length &&
+          dc.state == RTCDataChannelState.RTCDataChannelOpen) {
         final contDataLen = min(_kChunkSize - 65, fileData.length - offset);
         final chunk = BytesBuilder();
         chunk.addByte(_kTypeContinuation);
         chunk.add(idPadded);
         chunk.add(Uint8List.sublistView(fileData, offset, offset + contDataLen));
-        dc.send(RTCDataChannelMessage.fromBinary(chunk.takeBytes()));
+        _sendQuiet(dc, chunk.takeBytes());
 
         offset += contDataLen;
 
@@ -567,8 +579,8 @@ class WebRtcService {
         // Only the receiver emits progress; the file is already on disk here.
       }
 
-      // dc.send() does not throw on a closing channel, it silently drops the
-      // bytes, so verify the channel is still open.
+      // A send on a closing or closed channel loses its bytes without failing
+      // the transfer (_sendQuiet), so verify the channel is still open.
       if (dc.state != RTCDataChannelState.RTCDataChannelOpen) {
         _log('[HOLLOW-WEBRTC-DART] Data channel died during send of $transferId — triggering WSS fallback');
         await _reportTransferFailed(transferId, peerId, 'Data channel closed during send');
@@ -629,7 +641,7 @@ class WebRtcService {
     final frame = Uint8List(payload.length + 1);
     frame[0] = _kTypeGossipOp;
     frame.setRange(1, frame.length, payload);
-    ch.send(RTCDataChannelMessage.fromBinary(frame));
+    _sendQuiet(ch, frame);
     return true;
   }
 
@@ -734,6 +746,12 @@ class WebRtcService {
       _log('[HOLLOW-SECURITY] Offer from $peerId over the media section cap, dropped');
       return;
     }
+    // This leg carries files and packets. No release ever sent media on it;
+    // those up to 0.15.2 list receive-only sections, which pass.
+    if (sdpSendsMedia(sdp)) {
+      _log('[HOLLOW-SECURITY] Offer from $peerId would send media on a data leg, dropped');
+      return;
+    }
 
     // Glare tiebreaker: compare MASTER identities, not raw peer ids. The
     // relay reports DEVICE ids and a multi-device peer can surface as
@@ -780,7 +798,7 @@ class WebRtcService {
         await existing.pc.setRemoteDescription(
             RTCSessionDescription(sdp, 'offer'));
 
-        final answer = await existing.pc.createAnswer();
+        final answer = await SilentLeg.data.createAnswer(existing.pc);
         await existing.pc.setLocalDescription(answer);
 
         await network_api.webrtcSendSignal(
@@ -900,7 +918,7 @@ class WebRtcService {
     try {
       await pc.setRemoteDescription(RTCSessionDescription(sdp, 'offer'));
 
-      final answer = await pc.createAnswer();
+      final answer = await SilentLeg.data.createAnswer(pc);
       await pc.setLocalDescription(answer);
 
       await network_api.webrtcSendSignal(
@@ -914,6 +932,9 @@ class WebRtcService {
 
       // Flush any ICE candidates that arrived before the offer was processed.
       await _flushPendingIce(peerId, connId);
+    } on LegHearsPeer {
+      await _cleanupConnection(peerId);
+      rethrow;
     } finally {
       // A move after it was stored: the re-judge rebuilds it, a throw or not.
       if (epoch != _legEpoch) {
@@ -936,6 +957,11 @@ class WebRtcService {
     _log('[HOLLOW-WEBRTC-DART] Handling answer from $peerId (conn=$connId, key=${conn.peerId})');
     if (sdpOverSectionCap(payload)) {
       _log('[HOLLOW-SECURITY] Answer from $peerId over the media section cap, dropped');
+      return;
+    }
+    // Our offer lists no media, so an honest answer cannot either.
+    if (sdpListsMedia(payload)) {
+      _log('[HOLLOW-SECURITY] Answer from $peerId lists media on a data leg, dropped');
       return;
     }
 
@@ -1020,8 +1046,7 @@ class WebRtcService {
       conn.keepaliveTimer = Timer.periodic(_kKeepaliveInterval, (_) {
         if (conn.dataChannel?.state == RTCDataChannelState.RTCDataChannelOpen) {
           _pingSentAt[peerId] = DateTime.now();
-          conn.dataChannel!.send(
-              RTCDataChannelMessage.fromBinary(Uint8List.fromList([_kTypePing])));
+          _sendQuiet(conn.dataChannel!, Uint8List.fromList([_kTypePing]));
         }
       });
     }
@@ -1131,8 +1156,7 @@ class WebRtcService {
     if (data.length == 1 && typeByte == _kTypePing) {
       final conn = _connections[peerId];
       if (conn?.dataChannel?.state == RTCDataChannelState.RTCDataChannelOpen) {
-        conn!.dataChannel!.send(
-            RTCDataChannelMessage.fromBinary(Uint8List.fromList([_kTypePong])));
+        _sendQuiet(conn!.dataChannel!, Uint8List.fromList([_kTypePong]));
       }
       return;
     }

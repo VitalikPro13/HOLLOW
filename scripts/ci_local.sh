@@ -90,7 +90,13 @@ supply_osv() {
         -L rust/hollow_dpdf/Cargo.lock \
         -L rust/hollow_art/Cargo.lock \
         -L rust/hollow_manifest/Cargo.lock \
-        -L rust/hollow_blobd/Cargo.lock
+        -L rust/hollow_blobd/Cargo.lock \
+        -L rust/hollow_core/fuzz/Cargo.lock
+    osv-scanner scan source --config osv-scanner-vendored.toml \
+        -L packages/super_native_extensions/rust/Cargo.lock \
+        -L packages/super_native_extensions/cargokit/build_tool/pubspec.lock \
+        -L packages/irondash_engine_context/android/rust/Cargo.lock \
+        -L packages/irondash_engine_context/cargokit/build_tool/pubspec.lock
 }
 # CI scans every commit; locally the working tree counts too, since it is what
 # the next commit will hold.
@@ -126,7 +132,15 @@ relay_suites() {
 relay_quick='bash relay-uws/test/release_feed/run_tests.sh && bash relay-uws/test/release_feed/build_tree_tests.sh && bash relay-uws/test/installer/run_tests.sh'
 relay_full="bash relay-uws/test/run_tests.sh && RELAY_LIVE_JOBS=2 SANITIZE=1 bash relay-uws/test/run_tests.sh && cmake -S relay-uws -B relay-uws/build -DCMAKE_BUILD_TYPE=Release >/dev/null && cmake --build relay-uws/build -j\$(nproc) >/dev/null && $relay_quick"
 
-dart_analyze() { flutter pub get >/dev/null && flutter analyze --no-fatal-warnings --no-fatal-infos; }
+# ci.yml's rule: any finding fails, except the Material/Cupertino import deprecation.
+dart_analyze() {
+    local out rc=0
+    flutter pub get >/dev/null || return 1
+    out=$(flutter analyze --no-fatal-warnings --no-fatal-infos) || rc=$?
+    ! grep ' • ' <<<"$out" |
+        grep -v -E "'package:flutter/(material|cupertino)\.dart' is deprecated and shouldn't be used\." || return 1
+    return "$rc"
+}
 # The whole tree (tests read android/, ios/, flatpak/, .github/ ...) minus the relay
 # submodules, into a folder that keeps .dart_tool and build/ so native-asset hooks
 # are not rebuilt every run.

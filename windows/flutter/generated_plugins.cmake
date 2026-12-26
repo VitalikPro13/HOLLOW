@@ -12,7 +12,6 @@ list(APPEND FLUTTER_PLUGIN_LIST
   fvp
   irondash_engine_context
   local_auth_windows
-  local_notifier
   record_windows
   screen_retriever_windows
   super_native_extensions

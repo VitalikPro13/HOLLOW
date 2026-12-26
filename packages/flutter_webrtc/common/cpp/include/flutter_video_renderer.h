@@ -37,6 +37,10 @@ class FlutterVideoRenderer
   // Drops the last frame of a disposed renderer, which stays alive (with the
   // pixels it last handed out) until the engine stops reading its texture.
   void ReleaseFrame();
+  // Stops frame delivery and closes the event channel. Call on the platform
+  // thread when the texture is disposed; the renderer itself may outlive this
+  // until the engine has released the texture.
+  void Dispose();
 
   int64_t texture_id() { return texture_id_; }
 

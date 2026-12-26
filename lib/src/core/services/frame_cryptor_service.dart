@@ -43,6 +43,17 @@ List<T> cryptorTargets<T>(List<T> listed, String Function(T) id,
   ];
 }
 
+/// Whoever plays the sound a [FrameCryptorService] opens. Sealed sound that no
+/// decryptor touches is played as noise, so it has to be silent by then.
+abstract interface class SealedPlayback {
+  /// The decryptor on [receiverId] is about to go, and `opens` already says so.
+  /// It goes once this answers, or after a second.
+  Future<void> onClosing(String receiverId);
+
+  /// A decryptor sits on [receiverId] and is enabled.
+  void onOpened(String receiverId);
+}
+
 /// Reusable service managing SFrame encryption for WebRTC audio and video,
 /// wrapping flutter_webrtc's FrameCryptor and KeyProvider. One instance per
 /// call session or voice channel session.
@@ -82,6 +93,21 @@ class FrameCryptorService {
   /// libwebrtc names a new sender after its track, so a camera re-added on
   /// the same track gets the id of the sender it replaced (HOL-SEC-276).
   final Map<String, Object> _boundTo = {};
+
+  final Map<String, SealedPlayback> _players = {};
+
+  /// [player] plays what is opened under the name [peerId] from now on.
+  void playsFor(String peerId, SealedPlayback player) =>
+      _players[peerId] = player;
+
+  /// [player] is done, unless another one took the name since.
+  void stopsPlaying(String peerId, SealedPlayback player) {
+    if (identical(_players[peerId], player)) _players.remove(peerId);
+  }
+
+  /// Whether an enabled decryptor of ours sits on [receiverId].
+  bool opens(String peerId, String receiverId, {String kind = 'audio'}) =>
+      _bound['rx:$peerId:$kind'] == receiverId;
 
   /// Serializes every mutation of the cryptor maps.
   ///
@@ -235,9 +261,9 @@ class FrameCryptorService {
       return identical(_boundTo['rx:$key'], receiver);
     }
 
+    FrameCryptor? cryptor;
     try {
-      final cryptor =
-          await _factory.createFrameCryptorForRtpReceiver(
+      cryptor = await _factory.createFrameCryptorForRtpReceiver(
         participantId: peerId,
         receiver: receiver,
         algorithm: Algorithm.kAesGcm,
@@ -252,10 +278,15 @@ class FrameCryptorService {
       _receiverCryptors[key] = cryptor;
       _bound['rx:$key'] = receiver.receiverId;
       _boundTo['rx:$key'] = receiver;
+      _players[peerId]?.onOpened(receiver.receiverId);
       _fcLog('[HOLLOW-SFRAME] Receiver decryption enabled for $key');
       return true;
     } catch (e) {
       _fcLog('[HOLLOW-SFRAME] Failed to enable receiver decryption for $key: $e');
+      // Else it stays attached natively, one more for every retry.
+      try {
+        await cryptor?.dispose();
+      } catch (_) {}
       return false;
     }
   }
@@ -267,7 +298,14 @@ class FrameCryptorService {
         if (_keyProvider == null) return;
         final previous = currentKeyIndex;
         currentKeyIndex = newIndex;
-        await _keyProvider!.setSharedKey(key: newKey, index: newIndex);
+        try {
+          await _keyProvider!.setSharedKey(key: newKey, index: newIndex);
+        } catch (_) {
+          // The slot may be empty or retired: a cryptor made on it now would
+          // seal for nobody.
+          currentKeyIndex = previous;
+          rethrow;
+        }
         _keyedSlots.add(newIndex);
         // CRITICAL: key material present means cryptors may be created. This
         // flag was historically only set in enableForSender while every VC
@@ -275,11 +313,17 @@ class FrameCryptorService {
         // a screen share flipped it on ONE side, and the first epoch change then
         // made that side encrypt while the other had no decryptor (issue #27).
         _enabled = true;
-        for (final cryptor in _senderCryptors.values) {
-          await cryptor.setKeyIndex(newIndex);
-        }
-        for (final cryptor in _receiverCryptors.values) {
-          await cryptor.setKeyIndex(newIndex);
+        for (final cryptor in [
+          ..._senderCryptors.values,
+          ..._receiverCryptors.values,
+        ]) {
+          // One that will not move must not keep the others on the old key,
+          // nor that key from retiring.
+          try {
+            await cryptor.setKeyIndex(newIndex);
+          } catch (e) {
+            _fcLog('[HOLLOW-SFRAME] A cryptor stayed on its old key: $e');
+          }
         }
         if (previous != newIndex && _keyedSlots.contains(previous)) {
           late final Timer timer;
@@ -343,9 +387,20 @@ class FrameCryptorService {
       {String kind = 'audio'}) async {
     final key = '$peerId:$kind';
     final receiver = _receiverCryptors.remove(key);
-    _bound.remove('rx:$key');
+    final receiverId = _bound.remove('rx:$key');
     _boundTo.remove('rx:$key');
     if (receiver == null) return;
+    final player = _players[peerId];
+    if (player != null && receiverId != null) {
+      try {
+        await player
+            .onClosing(receiverId)
+            .timeout(const Duration(seconds: 1));
+      } catch (e) {
+        _fcLog('[HOLLOW-SFRAME] $key was not silenced before its cryptor '
+            'went: $e');
+      }
+    }
     try {
       await receiver.setEnabled(false);
       await receiver.dispose();
@@ -436,17 +491,28 @@ class FrameCryptorService {
       _senderCryptors.containsKey('$peerId:$kind') &&
       identical(_boundTo['tx:$peerId:$kind'], sender);
 
+  /// The kinds [peerId]'s senders go out sealed under now.
+  Set<String> sealedKinds(String peerId) => {
+        for (final key in _senderCryptors.keys)
+          if (key.startsWith('$peerId:')) key.substring(peerId.length + 1),
+      };
+
+  /// The receiver id the (peerId, kind) decryptor sits on now.
+  String? boundReceiver(String peerId, {String kind = 'audio'}) =>
+      _bound['rx:$peerId:$kind'];
+
   /// The receiving mirror of [rebindSender], for a NEW inbound transceiver.
+  /// [fresh] makes the decryptor again on a receiver it already sits on.
   Future<SframeBind> rebindReceiver(String peerId, RTCRtpReceiver receiver,
-          {required String kind}) =>
+          {required String kind, bool fresh = false}) =>
       _serialize(() async {
         if (!_enabled) return SframeBind.unkeyed;
         final key = '$peerId:$kind';
         final held = _receiverCryptors.containsKey(key);
-        if (held && identical(_boundTo['rx:$key'], receiver)) {
+        if (held && !fresh && identical(_boundTo['rx:$key'], receiver)) {
           return SframeBind.kept;
         }
-        if (held && _bound['rx:$key'] == receiver.receiverId) {
+        if (held && !fresh && _bound['rx:$key'] == receiver.receiverId) {
           return SframeBind.kept;
         }
         await _disableReceiverUnlocked(peerId, kind: kind);
@@ -523,6 +589,7 @@ class FrameCryptorService {
       try { await cryptor.dispose(); } catch (_) {}
     }
     _receiverCryptors.clear();
+    _players.clear();
     _bound.clear();
     _boundTo.clear();
     try { await _keyProvider?.dispose(); } catch (_) {}

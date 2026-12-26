@@ -138,7 +138,7 @@ void main() {
     final toDirect = FakeRtpSender('screen-1');
     final toOldIngest = FakeRtpSender('screen-1');
     await fc.enableForSender('screen:f1', toDirect, kind: 'screen_video');
-    await fc.enableForSender(ingestCryptorName('f1'), toOldIngest,
+    await fc.enableForSender(ingestCryptorName('f1', 1), toOldIngest,
         kind: 'screen_video');
     ShareCapture.debugOpen = () async => _Capture('window-7', events);
 
@@ -307,6 +307,7 @@ class _Leg extends ScreenShareService {
     int fps = 60,
     ScreenContentProfile profile = ScreenContentProfile.motion,
     bool simulcast = false,
+    MediaStreamTrack? sound,
   }) async {
     offeredFrom = stream;
     await offerGate?.future;

@@ -9,12 +9,17 @@
 #include <mmdeviceapi.h>
 #endif
 
+#include <algorithm>
+#include <vector>
+
 #include "helper.h"
+#include "rtc_field_trials.h"
 
 #include <cstdio>
 #include <cstdlib>
 #include <string>
 #include "rtc_logging.h"
+#include "task_runner.h"
 #ifdef __linux__
 #include "../../../linux/hollow_pulse_devices.h"
 #endif
@@ -160,10 +165,67 @@ HollowAudioOpQueue::~HollowAudioOpQueue() {
   Shutdown();
 }
 
+// `WebRTC-ForcePlayoutDelay` renders every frame as soon as it is decoded
+// instead of holding it back for the jitter buffer target delay. Opted into
+// through the `zeroPlayoutDelay` initialize() option, and read at the same
+// moment as `WebRTC-IceHandshakeDtls` below.
+const char kFieldTrialForcePlayoutDelayKey[] = "WebRTC-ForcePlayoutDelay";
+
+// `WebRTC-ForcePlayoutDelay` is parametrized rather than a plain "Enabled"
+// flag: pin both ends of the playout delay to 0 ms.
+const char kFieldTrialZeroPlayoutDelayValue[] = "min_ms:0,max_ms:0";
+
+// Builds a "Key/Value/" field trial entry.
+static std::string FieldTrial(const std::string& key,
+                              const std::string& value) {
+  return key + "/" + value + "/";
+}
+
+// Builds a "Key/Enabled/" field trial entry.
+static std::string EnabledFieldTrial(const std::string& key) {
+  return FieldTrial(key, kRTCFieldTrialEnabledValue);
+}
+
 FlutterWebRTCBase::FlutterWebRTCBase(BinaryMessenger* messenger,
                                      TextureRegistrar* textures,
                                      TaskRunner *task_runner)
     : messenger_(messenger), task_runner_(task_runner), textures_(textures) {
+  event_channel_ = EventChannelProxy::Create(messenger_, task_runner_, kEventChannelName);
+}
+
+void FlutterWebRTCBase::EnsureWebRTCInitialized(bool enable_warp,
+                                                bool zero_playout_delay,
+                                                bool enable_flexfec) {
+  if (webrtc_initialized_) {
+    return;
+  }
+  webrtc_initialized_ = true;
+  warp_enabled_ = enable_warp;
+
+  // WARP (WebRTC Abridged Roundtrip Protocol, draft-uberti-tsvwg-warp) is
+  // opted into through the `enableWARP` initialize() option. The part of it
+  // that libwebrtc implements is `WebRTC-IceHandshakeDtls`, the DTLS handshake
+  // piggybacked on the ICE STUN binding exchange. Field trials are process
+  // global and are read when the peer connection factory builds its
+  // environment, which is why the factory is created here instead of in the
+  // constructor: the options only arrive with the initialize() call.
+  std::vector<libwebrtc::string> field_trials;
+  if (enable_warp) {
+    field_trials.push_back(
+        EnabledFieldTrial(kRTCFieldTrialIceHandshakeDtlsKey));
+  }
+  if (zero_playout_delay) {
+    field_trials.push_back(FieldTrial(kFieldTrialForcePlayoutDelayKey,
+                                      kFieldTrialZeroPlayoutDelayValue));
+  }
+  if (enable_flexfec) {
+    // FlexFEC (flexfec-03) for video senders, opted into through the
+    // `enableFlexFec` initialize() option. Receiving FlexFEC needs no trial.
+    field_trials.push_back(EnabledFieldTrial(kRTCFieldTrialFlexFec03Key));
+    field_trials.push_back(
+        EnabledFieldTrial(kRTCFieldTrialFlexFec03AdvertisedKey));
+  }
+
 #ifdef __linux__
   hollow_pulse::InitializeRouting();
 #endif
@@ -173,7 +235,13 @@ FlutterWebRTCBase::FlutterWebRTCBase(BinaryMessenger* messenger,
   // explanation anywhere (Linux PulseAudio, 2026-09-09). HOLLOW_WEBRTC_LOG
   // widens it (verbose, info) or silences it (none).
   InstallStderrLogSink();
-  LibWebRTC::Initialize();
+  if (field_trials.empty()) {
+    LibWebRTC::Initialize();
+  } else {
+    LibWebRTC::InitializeWithFieldTrials(
+        libwebrtc::vector<libwebrtc::string>(field_trials));
+  }
+
   factory_ = LibWebRTC::CreateRTCPeerConnectionFactory();
   factory_->Initialize();
   audio_device_ = factory_->GetAudioDevice();
@@ -187,7 +255,6 @@ FlutterWebRTCBase::FlutterWebRTCBase(BinaryMessenger* messenger,
     capture_gain_processor_ = new FlutterCaptureGainProcessor();
     audio_processing_->SetCapturePostProcessing(capture_gain_processor_);
   }
-  event_channel_ = EventChannelProxy::Create(messenger_, task_runner_, kEventChannelName);
 #ifdef __linux__
   // The engine terminates the audio device module when its last
   // PeerConnection is destroyed and re-initialises it for the next one
@@ -200,6 +267,18 @@ FlutterWebRTCBase::FlutterWebRTCBase(BinaryMessenger* messenger,
   anchor_peerconnection_ =
       factory_->Create(configuration_, RTCMediaConstraints::Create());
 #endif
+
+  audio_device_->OnDeviceChange([&] {
+    EncodableMap info;
+    info[EncodableValue("event")] = "onDeviceChange";
+    event_channel()->Success(EncodableValue(info), false);
+#ifdef _WIN32
+    // Arrives on a COM notification thread; the device list may have
+    // reordered under the index the default speaker is held by.
+    FlutterWebRTCBase* base = this;
+    task_runner_->EnqueueTask([base] { base->FollowDefaultPlayoutDevice(); });
+#endif
+  });
 }
 
 FlutterWebRTCBase::~FlutterWebRTCBase() {
@@ -209,7 +288,9 @@ FlutterWebRTCBase::~FlutterWebRTCBase() {
     factory_->Delete(anchor_peerconnection_);
     anchor_peerconnection_ = nullptr;
   }
-  LibWebRTC::Terminate();
+  if (webrtc_initialized_) {
+    LibWebRTC::Terminate();
+  }
   // Deleted after Terminate() so the audio pipeline no longer references it,
   // unless a detached voice handle create still runs: at exit it is left to the OS
   // rather than freed under that thread (no new create can start, they begin
@@ -317,6 +398,47 @@ void FlutterWebRTCBase::RemoveMediaTrackForId(const std::string& id) {
   auto it = local_tracks_.find(id);
   if (it != local_tracks_.end())
     local_tracks_.erase(it);
+  RemoveVideoSourceForId(id);
+}
+
+bool FlutterWebRTCBase::AddVideoProcessor(const std::string& track_id,
+                                          RTCVideoProcessor* processor) {
+  auto it = video_sources_.find(track_id);
+  if (it == video_sources_.end() || !processor)
+    return false;
+  auto& processors = it->second.processors;
+  if (std::find(processors.begin(), processors.end(), processor) ==
+      processors.end()) {
+    processors.push_back(processor);
+    it->second.source->AddProcessor(processor);
+  }
+  return true;
+}
+
+bool FlutterWebRTCBase::RemoveVideoProcessor(const std::string& track_id,
+                                             RTCVideoProcessor* processor) {
+  auto it = video_sources_.find(track_id);
+  if (it == video_sources_.end())
+    return false;
+  auto& processors = it->second.processors;
+  auto found = std::find(processors.begin(), processors.end(), processor);
+  if (found == processors.end())
+    return false;
+  processors.erase(found);
+  it->second.source->RemoveProcessor(processor);
+  return true;
+}
+
+void FlutterWebRTCBase::RemoveVideoSourceForId(const std::string& track_id) {
+  auto it = video_sources_.find(track_id);
+  if (it == video_sources_.end())
+    return;
+  // The source can outlive this entry through a peer connection sender, so
+  // detach the processors here or the source would keep calling them after
+  // their owner frees them.
+  for (auto processor : it->second.processors)
+    it->second.source->RemoveProcessor(processor);
+  video_sources_.erase(it);
 }
 
 FlutterPeerConnectionObserver* FlutterWebRTCBase::PeerConnectionObserversForId(
@@ -431,7 +553,7 @@ void FlutterWebRTCBase::ParseConstraints(
       value = GetValue<bool>(v) ? RTCMediaConstraints::kValueTrue
                                 : RTCMediaConstraints::kValueFalse;
     } else {
-      value = std::to_string(GetValue<int>(v));
+      continue;
     }
     if (type == kMandatory) {
       mediaConstraints->AddMandatoryConstraint(key.c_str(), value.c_str());
@@ -531,6 +653,12 @@ bool FlutterWebRTCBase::CreateIceServers(const EncodableList& iceServersArray,
 
 bool FlutterWebRTCBase::ParseRTCConfiguration(const EncodableMap& map,
                                               RTCConfiguration& conf) {
+  // Enable SNAP (SCTP INIT in SDP), part of WARP.
+  // see https://www.ietf.org/archive/id/draft-hancke-tsvwg-snap-00.html
+  if (warp_enabled_) {
+    conf.enable_sctp_snap = true;
+  }
+
   auto it = map.find(EncodableValue("iceServers"));
   if (it != map.end()) {
     const EncodableList iceServersArray = GetValue<EncodableList>(it->second);
@@ -627,6 +755,7 @@ void FlutterWebRTCBase::RemoveTracksForId(const std::string& id) {
   auto it = local_tracks_.find(id);
   if (it != local_tracks_.end())
     local_tracks_.erase(it);
+  RemoveVideoSourceForId(id);
 }
 
 libwebrtc::scoped_refptr<libwebrtc::RTCRtpSender>

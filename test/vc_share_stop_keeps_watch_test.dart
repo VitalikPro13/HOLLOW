@@ -19,6 +19,7 @@ import 'package:hollow/src/core/providers/webrtc_provider.dart';
 import 'package:hollow/src/core/services/frame_cryptor_service.dart';
 import 'package:hollow/src/core/services/screen_share_service.dart';
 import 'package:hollow/src/core/services/share_sframe.dart';
+import 'package:hollow/src/core/services/share_sound.dart';
 import 'package:hollow/src/core/services/sound_service.dart';
 import 'package:hollow/src/core/services/voice_channel_service.dart';
 import 'package:hollow/src/core/services/webrtc_service.dart';
@@ -151,6 +152,8 @@ void main() {
     final sframe = FrameCryptorService(factory: factory);
     await sframe.init();
     await sframe.rotateKey(1, Uint8List(32));
+    // Built, or bob goes back to a direct leg.
+    vc.debugIngestLegFactory = _IngestLeg.new;
     vc.debugAdoptCall(_Mesh()..frameCryptor = sframe,
         captureStream: _Capture());
     vc.debugAdoptShare(originPeer: 'me-device', shareAudio: true);
@@ -724,7 +727,7 @@ class _Leg extends ScreenShareService {
   Completer<void>? closeGate;
 
   @override
-  Future<String> handleOffer(String sdp) async =>
+  Future<String> handleOffer(String sdp, {ShareSoundHearing? sound}) async =>
       'v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n';
 
   @override
@@ -743,6 +746,7 @@ class _Leg extends ScreenShareService {
     int fps = 60,
     ScreenContentProfile profile = ScreenContentProfile.motion,
     bool simulcast = false,
+    MediaStreamTrack? sound,
   }) async =>
       'v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n';
 
@@ -751,6 +755,13 @@ class _Leg extends ScreenShareService {
     closes++;
     await closeGate?.future;
   }
+}
+
+class _IngestLeg extends _Leg {
+  @override
+  Future<String?> gatheredLocalSdp(
+          {Duration timeout = const Duration(seconds: 10)}) async =>
+      'v=0';
 }
 
 class _RenderingLeg extends _Leg {

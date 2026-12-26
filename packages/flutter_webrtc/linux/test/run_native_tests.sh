@@ -15,7 +15,17 @@
 #   data-channels  a peer opens data channels (and adds streams) on WebRTC's
 #                signaling thread while Dart sends and closes on the platform
 #                thread: the whole real plugin over a fake libwebrtc and engine
-#                (TSan + ASan): data_channel_race_test.cc.
+#                (TSan + ASan): data_channel_race_test.cc. Case logsink:
+#                libwebrtc's warnings reach Dart in the app's call order.
+#   share-audio  the share-audio tracks of the same plugin over the same fakes,
+#                with a real helper process (share_helper_stub.cc): a source
+#                change stops the old helper first, no capture or stream end
+#                touches them, a wedged helper is killed, none outlives the
+#                plugin, one that quits by itself is told to Dart, and the frames
+#                handed on are the time that passed (TSan + ASan); and the pipe alone, helper_pipe_test.cc
+#                (Windows: windows/test/helper_pipe_test.cmd). Case sharemute (in data-channels): a
+#                share connection's received audio starts at volume 0. Case
+#                silence (same mode): silenceReceivers answers once the zero landed.
 #   share-pick   #185: which processes a Windows WINDOW share captures
 #                (share_audio_pick.cc of screen_audio_capturer.exe): the top
 #                process of each family only, never Hollow or anything above
@@ -90,7 +100,8 @@
 #                log sink, and the macOS build of FlutterRTCDesktopCapturer.m
 #                filtering both the listing and desktopSourceAdded. No permission.
 #   broadcast-parser-darwin  the iPhone broadcast video socket parser
-#                (ios/Classes/Broadcast/HollowBroadcastFrameParser.h) keeps a
+#                (ios/flutter_webrtc/Sources/flutter_webrtc/include/
+#                flutter_webrtc/HollowBroadcastFrameParser.h) keeps a
 #                second frame that shares a read, skips junk, refuses bounds.
 #   broadcast-math-darwin  the iPhone broadcast extension's frame pacer (30 fps
 #                by presentation time), writer slot, output size, capture
@@ -116,9 +127,15 @@
 #                keeps a bounded number of channels, each sink survives a reader
 #                on another thread, and 20 s of glare teardowns never empty a
 #                pending engine task (the Dec 13 abort). Several processes, since
-#                a corrupted heap shows in some runs only (WebRTC pod, macOS;
-#                SOAK_SECONDS, CLASSES_DIR = another copy of macos/Classes,
-#                WEBRTC_FW = the pod's macOS slice, log-sink-severity-darwin too).
+#                a corrupted heap shows in some runs only (WebRTC, macOS;
+#                SOAK_SECONDS, CLASSES_DIR = another copy of
+#                macos/flutter_webrtc/Sources/flutter_webrtc,
+#                WEBRTC_FW = WebRTC's macOS slice, log-sink-severity-darwin too).
+#   audio-guard-ios-sim  the engine facts Hollow's RemoteAudioGuard rests on, on
+#                the real iPhone WebRTC slice: volume 0 set before a sender is
+#                named silences every sender nobody names, set after it does not
+#                (no hardware; boots an iPhone simulator, SIM_UDID = another,
+#                WEBRTC_IOS_SIM_FW = the folder holding WebRTC.framework).
 # No argument runs MODES, or every mode. Extra compiler flags (e.g.
 # -DHOLLOW_OLD_CALLER) ride CXXFLAGS_EXTRA; WRAPPER_DIR, COMMON_DIR, LINUX_DIR
 # and LIBWEBRTC_INCLUDE point at another copy of the sources under test. ASan
@@ -130,12 +147,26 @@ plugin="$(cd "$here/../.." && pwd)"
 repo="$(cd "$plugin/../.." && pwd)"
 wrapper="${WRAPPER_DIR:-$plugin/linux/flutter}"
 common="${COMMON_DIR:-$plugin/common/cpp}"
+# The Swift package layout (1.6.0+): each platform's sources, its public
+# headers beside them under include/flutter_webrtc.
+mac_src="$plugin/macos/flutter_webrtc/Sources/flutter_webrtc"
+mac_inc="$mac_src/include/flutter_webrtc"
+ios_inc="$plugin/ios/flutter_webrtc/Sources/flutter_webrtc/include/flutter_webrtc"
+# The macOS slice of WebRTC.xcframework: WEBRTC_FW, else the Swift package
+# artifact a macOS build of the app fetched.
+webrtc_fw() {
+  if [ -n "${WEBRTC_FW:-}" ]; then echo "$WEBRTC_FW"; return; fi
+  local xc
+  for xc in $(find "$repo/build/macos" -maxdepth 8 -type d -name WebRTC.xcframework 2>/dev/null); do
+    ls -d "$xc"/macos* 2>/dev/null | head -1 && return
+  done
+}
 linux="${LINUX_DIR:-$plugin/linux}"
 libwebrtc="${LIBWEBRTC_INCLUDE:-$plugin/third_party/libwebrtc/include}"
 out="${OUT_DIR:-$(mktemp -d)}"
 cxx="${CXX:-clang++}"
 
-all_modes="race lifetime events order renderer firstframe winrenderer runner vector string ice-servers data-channels share-pick share-target-linux voice-swap voice-glue voice-glue-darwin voice-swap-darwin voice-abi voice-abi-real voice-real-darwin input-gate input-gate-darwin rec-audio-darwin rec-call-tap-darwin adm-rate-darwin adm-device-darwin gum-source-darwin share-windows-darwin broadcast-parser-darwin broadcast-math-darwin broadcast-socket-darwin broadcast-log-darwin log-sink-severity-darwin event-race-darwin"
+all_modes="race lifetime events order renderer firstframe winrenderer runner vector string ice-servers data-channels share-audio share-pick share-target-linux voice-swap voice-glue voice-glue-darwin voice-swap-darwin voice-abi voice-abi-real voice-real-darwin input-gate input-gate-darwin rec-audio-darwin rec-call-tap-darwin adm-rate-darwin adm-device-darwin gum-source-darwin share-windows-darwin broadcast-parser-darwin broadcast-math-darwin broadcast-socket-darwin broadcast-log-darwin log-sink-severity-darwin event-race-darwin audio-guard-ios-sim"
 if [ "$#" -gt 0 ]; then
   modes="$*"
 else
@@ -225,7 +256,7 @@ data_channels() {
     mkdir "$dir/$san"
     pids=()
     for src in "$common"/src/*.cc "$wrapper/standard_codec.cc" \
-               "$here/portable_stub.cc" "$here/data_channel_race_test.cc"; do
+               "$linux/hollow_helper_pipe_posix.cc" "$here/portable_stub.cc" "$here/data_channel_race_test.cc"; do
       # Windows only.
       case "$src" in */flutter_voice_redirect.cc) continue ;; esac
       # shellcheck disable=SC2086
@@ -239,7 +270,7 @@ data_channels() {
     for pid in "${pids[@]}"; do wait "$pid" || return 1; done
     "$cxx" "-fsanitize=$san" "$dir/$san"/*.o -lpthread -ldl \
       -o "$dir/data_channels_$san" || return 1
-    for name in ${DATA_CHANNEL_CASES:-churn handler first refused leftover cap disposed streams track}; do
+    for name in ${DATA_CHANNEL_CASES:-churn handler first refused leftover cap disposed streams track logsink sharemute silence}; do
       if ! TSAN_OPTIONS="halt_on_error=1" ASAN_OPTIONS="halt_on_error=1:detect_leaks=0" \
            "${run[@]}" "$dir/data_channels_$san" "$name" 2>"$dir/err"; then
         rc=1
@@ -248,6 +279,36 @@ data_channels() {
       fi
     done
   done
+  return $rc
+}
+
+share_audio() {
+  local tmp rc=0
+  tmp="$(mktemp -d)"
+  "$cxx" -std=c++17 -O1 "$here/share_helper_stub.cc" -o "$tmp/helper" || return 1
+  # A subshell: data_channels leaves its RETURN trap behind.
+  (
+    export SHARE_HELPER="$tmp/helper"
+    export DATA_CHANNEL_CASES="${DATA_CHANNEL_CASES:-shareswitch sharepace shareslot shareinuse sharewedged sharemissing sharegone sharequits}"
+    data_channels
+  ) || rc=1
+  local san
+  for san in thread address; do
+    "$cxx" -std=c++17 -g -O1 -Wall "-fsanitize=$san" -I"$common/include" \
+      -I"$libwebrtc" "$here/helper_pipe_test.cc" \
+      "$common/src/hollow_helper_pipe.cc" "$common/src/hollow_share_feed.cc" "$linux/hollow_helper_pipe_posix.cc" \
+      -o "$tmp/helper_pipe_$san" -lpthread || { rc=1; continue; }
+    local -a run=(env)
+    [ "$(uname -s)" = Linux ] && run=(setarch "$(uname -m)" -R)
+    TSAN_OPTIONS="halt_on_error=1" ASAN_OPTIONS="halt_on_error=1:detect_leaks=0" \
+      "${run[@]}" "$tmp/helper_pipe_$san" "$tmp/helper" || rc=1
+  done
+  # Once more with no time for a kill to land.
+  "$cxx" -std=c++17 -g -O1 -Wall -DHOLLOW_HELPER_KILL_GRACE_MS=0 -I"$common/include" \
+    -I"$libwebrtc" "$here/helper_pipe_test.cc" "$common/src/hollow_helper_pipe.cc" \
+    "$common/src/hollow_share_feed.cc" "$linux/hollow_helper_pipe_posix.cc" -o "$tmp/helper_pipe_grace" -lpthread &&
+    "$tmp/helper_pipe_grace" "$tmp/helper" || rc=1
+  rm -rf "$tmp"
   return $rc
 }
 
@@ -369,8 +430,8 @@ voice_real_darwin() {
   if [ "$(uname -s)" != Darwin ]; then echo "SKIP: not macOS"; return 77; fi
   if [ -z "${HOLLOW_CORE_LIB:-}" ]; then echo "SKIP: HOLLOW_CORE_LIB not set"; return 77; fi
   local fw classes dir
-  fw="${WEBRTC_FW:-$(ls -d "$repo"/macos/Pods/WebRTC-SDK/WebRTC.xcframework/macos* 2>/dev/null | head -1)}"
-  if [ -z "$fw" ]; then echo "SKIP: no WebRTC pod (pod install in macos/)"; return 77; fi
+  fw="$(webrtc_fw)"
+  if [ -z "$fw" ]; then echo "SKIP: no WebRTC framework (build the macOS app once, or set WEBRTC_FW)"; return 77; fi
   classes="$plugin/common/darwin/Classes"
   dir="$(mktemp -d)"
   trap 'rm -rf "$dir"' RETURN
@@ -399,8 +460,8 @@ input_gate() {
 input_gate_darwin() {
   if [ "$(uname -s)" != Darwin ]; then echo "SKIP: not macOS"; return 77; fi
   local fw classes dir
-  fw="${WEBRTC_FW:-$(ls -d "$repo"/macos/Pods/WebRTC-SDK/WebRTC.xcframework/macos* 2>/dev/null | head -1)}"
-  if [ -z "$fw" ]; then echo "SKIP: no WebRTC pod (pod install in macos/)"; return 77; fi
+  fw="$(webrtc_fw)"
+  if [ -z "$fw" ]; then echo "SKIP: no WebRTC framework (build the macOS app once, or set WEBRTC_FW)"; return 77; fi
   classes="$plugin/common/darwin/Classes"
   dir="$(mktemp -d)"
   trap 'rm -rf "$dir"' RETURN
@@ -413,8 +474,8 @@ input_gate_darwin() {
 voice_glue_darwin() {
   if [ "$(uname -s)" != Darwin ]; then echo "SKIP: not macOS"; return 77; fi
   local fw classes dir
-  fw="${WEBRTC_FW:-$(ls -d "$repo"/macos/Pods/WebRTC-SDK/WebRTC.xcframework/macos* 2>/dev/null | head -1)}"
-  if [ -z "$fw" ]; then echo "SKIP: no WebRTC pod (pod install in macos/)"; return 77; fi
+  fw="$(webrtc_fw)"
+  if [ -z "$fw" ]; then echo "SKIP: no WebRTC framework (build the macOS app once, or set WEBRTC_FW)"; return 77; fi
   classes="$plugin/common/darwin/Classes"
   dir="$(mktemp -d)"
   trap 'rm -rf "$dir"' RETURN
@@ -427,8 +488,8 @@ voice_glue_darwin() {
 voice_swap_darwin() {
   if [ "$(uname -s)" != Darwin ]; then echo "SKIP: not macOS"; return 77; fi
   local fw classes dir san
-  fw="${WEBRTC_FW:-$(ls -d "$repo"/macos/Pods/WebRTC-SDK/WebRTC.xcframework/macos* 2>/dev/null | head -1)}"
-  if [ -z "$fw" ]; then echo "SKIP: no WebRTC pod (pod install in macos/)"; return 77; fi
+  fw="$(webrtc_fw)"
+  if [ -z "$fw" ]; then echo "SKIP: no WebRTC framework (build the macOS app once, or set WEBRTC_FW)"; return 77; fi
   classes="$plugin/common/darwin/Classes"
   dir="$(mktemp -d)"
   trap 'rm -rf "$dir"' RETURN
@@ -444,10 +505,10 @@ voice_swap_darwin() {
 rec_audio_darwin() {
   if [ "$(uname -s)" != Darwin ]; then echo "SKIP: not macOS"; return 77; fi
   local classes dir
-  classes="$plugin/macos/Classes"
+  classes="$mac_src"
   dir="$(mktemp -d)"
   trap 'rm -rf "$dir"' RETURN
-  clang -fobjc-arc -g -fsanitize=address -I"$classes" \
+  clang -fobjc-arc -g -fsanitize=address -I"$mac_inc" \
     -framework Foundation -framework AVFoundation -framework CoreMedia \
     -framework AudioToolbox -framework ScreenCaptureKit -framework CoreGraphics \
     "$plugin/macos/test/rec_audio_test.m" "$classes/MacRecordingAudio.m" \
@@ -457,16 +518,16 @@ rec_audio_darwin() {
 rec_call_tap_darwin() {
   if [ "$(uname -s)" != Darwin ]; then echo "SKIP: not macOS"; return 77; fi
   local fw classes dir
-  fw="${WEBRTC_FW:-$(ls -d "$repo"/macos/Pods/WebRTC-SDK/WebRTC.xcframework/macos* 2>/dev/null | head -1)}"
-  if [ -z "$fw" ]; then echo "SKIP: no WebRTC pod (pod install in macos/)"; return 77; fi
+  fw="$(webrtc_fw)"
+  if [ -z "$fw" ]; then echo "SKIP: no WebRTC framework (build the macOS app once, or set WEBRTC_FW)"; return 77; fi
   classes="$plugin/common/darwin/Classes"
   dir="$(mktemp -d)"
   trap 'rm -rf "$dir"' RETURN
-  clang -fobjc-arc -g -F"$fw" -I"$classes" -I"$plugin/macos/Classes" -framework WebRTC \
+  clang -fobjc-arc -g -F"$fw" -I"$classes" -I"$mac_inc" -framework WebRTC \
     -framework Foundation -framework AVFoundation -framework CoreMedia -framework AudioToolbox \
     -framework ScreenCaptureKit -Wl,-rpath,"$fw" \
     "$plugin/macos/test/rec_call_tap_test.m" "$classes/AudioManager.m" \
-    "$classes/AudioProcessingAdapter.m" "$plugin/macos/Classes/MacRecordingAudio.m" \
+    "$classes/AudioProcessingAdapter.m" "$mac_src/MacRecordingAudio.m" \
     -o "$dir/rec_call_tap_darwin" && "$dir/rec_call_tap_darwin" &&
     "$dir/rec_call_tap_darwin" coreaudio && "$dir/rec_call_tap_darwin" mic
 }
@@ -474,14 +535,14 @@ rec_call_tap_darwin() {
 adm_darwin() {
   if [ "$(uname -s)" != Darwin ]; then echo "SKIP: not macOS"; return 77; fi
   local fw classes dir rc
-  fw="${WEBRTC_FW:-$(ls -d "$repo"/macos/Pods/WebRTC-SDK/WebRTC.xcframework/macos* 2>/dev/null | head -1)}"
-  if [ -z "$fw" ]; then echo "SKIP: no WebRTC pod (pod install in macos/)"; return 77; fi
+  fw="$(webrtc_fw)"
+  if [ -z "$fw" ]; then echo "SKIP: no WebRTC framework (build the macOS app once, or set WEBRTC_FW)"; return 77; fi
   classes="$plugin/common/darwin/Classes"
   dir="$(mktemp -d)"
-  clang -fobjc-arc -g -F"$fw" -I"$classes" -I"$plugin/macos/Classes" -framework WebRTC \
+  clang -fobjc-arc -g -F"$fw" -I"$classes" -I"$mac_inc" -framework WebRTC \
     -framework Foundation -framework AVFoundation -framework CoreAudio -Wl,-rpath,"$fw" \
     "$plugin/macos/test/adm_device_test.m" "$classes/AudioManager.m" \
-    "$classes/AudioProcessingAdapter.m" "$plugin/macos/Classes/MacAdmDevices.m" \
+    "$classes/AudioProcessingAdapter.m" "$mac_src/MacAdmDevices.m" \
     -o "$dir/adm_device_darwin" || { rm -rf "$dir"; return 1; }
   rc=0
   "$dir/adm_device_darwin" "$1" || rc=$?
@@ -494,11 +555,11 @@ adm_darwin() {
 gum_source_darwin() {
   if [ "$(uname -s)" != Darwin ]; then echo "SKIP: not macOS"; return 77; fi
   local fw flutter_fw classes body
-  fw="${WEBRTC_FW:-$(ls -d "$repo"/macos/Pods/WebRTC-SDK/WebRTC.xcframework/macos* 2>/dev/null | head -1)}"
+  fw="$(webrtc_fw)"
   flutter_fw="$(ls -d "$(dirname "$(readlink -f "$(command -v flutter)")")"/cache/artifacts/engine/darwin-x64/FlutterMacOS.xcframework/macos* 2>/dev/null | head -1)"
   if [ -z "$fw" ] || [ -z "$flutter_fw" ]; then echo "SKIP: no WebRTC pod or FlutterMacOS framework"; return 77; fi
   classes="$plugin/common/darwin/Classes"
-  body="$(clang -E -fobjc-arc -F"$fw" -F"$flutter_fw" -I"$classes" -I"$plugin/macos/Classes" \
+  body="$(clang -E -fobjc-arc -F"$fw" -F"$flutter_fw" -I"$classes" -I"$mac_inc" \
     "$classes/FlutterRTCMediaStream.m" |
     awk '/^- \(void\)getUserAudio:/{on=1} /^- \(void\)getUserMedia:/{on=0} on')" || return 1
   if [ -z "$body" ]; then echo "getUserAudio not found in the preprocessed source"; return 1; fi
@@ -512,7 +573,7 @@ gum_source_darwin() {
 log_sink_severity_darwin() {
   if [ "$(uname -s)" != Darwin ]; then echo "SKIP: not macOS"; return 77; fi
   local fw dir
-  fw="${WEBRTC_FW:-$(ls -d "$repo"/ios/Pods/WebRTC-SDK/WebRTC.xcframework/macos* "$repo"/macos/Pods/WebRTC-SDK/WebRTC.xcframework/macos* 2>/dev/null | head -1)}"
+  fw="$(webrtc_fw)"
   if [ -z "$fw" ]; then echo "SKIP: no WebRTC pod"; return 77; fi
   dir="$(mktemp -d)"
   awk '/^-\(void\) initLoggerCallback:/{on=1} on{print} on&&/^}/{exit}' \
@@ -534,15 +595,15 @@ log_sink_severity_darwin() {
 event_race_darwin() {
   if [ "$(uname -s)" != Darwin ]; then echo "SKIP: not macOS"; return 77; fi
   local fw flutter_fw classes dir file i rc=0 pids=()
-  fw="${WEBRTC_FW:-$(ls -d "$repo"/macos/Pods/WebRTC-SDK/WebRTC.xcframework/macos* 2>/dev/null | head -1)}"
-  if [ -z "$fw" ]; then echo "SKIP: no WebRTC pod (pod install in macos/)"; return 77; fi
+  fw="$(webrtc_fw)"
+  if [ -z "$fw" ]; then echo "SKIP: no WebRTC framework (build the macOS app once, or set WEBRTC_FW)"; return 77; fi
   flutter_fw="$(ls -d "$(dirname "$(readlink -f "$(command -v flutter)")")"/cache/artifacts/engine/darwin-x64/FlutterMacOS.xcframework/macos* 2>/dev/null | head -1)"
   if [ -z "$flutter_fw" ]; then echo "SKIP: no macOS Flutter artifacts"; return 77; fi
-  classes="${CLASSES_DIR:-$plugin/macos/Classes}"
+  classes="${CLASSES_DIR:-$mac_src}"
   dir="$(mktemp -d)"
   for file in "$classes"/*.m "$plugin/macos/test/event_race_test.m"; do
     clang -c -g -O1 -w -fobjc-arc -fmodules -fmodules-cache-path="$dir/modules" \
-      -F"$fw" -F"$flutter_fw" -I"$classes" "$file" -o "$dir/$(basename "$file" .m).o" ||
+      -F"$fw" -F"$flutter_fw" -I"$classes/include/flutter_webrtc" "$file" -o "$dir/$(basename "$file" .m).o" ||
       { rm -rf "$dir"; return 1; }
   done
   clang -fobjc-arc -fmodules -F"$fw" -F"$flutter_fw" -framework WebRTC -framework FlutterMacOS \
@@ -560,11 +621,38 @@ event_race_darwin() {
   return $rc
 }
 
+audio_guard_ios_sim() {
+  if [ "$(uname -s)" != Darwin ]; then echo "SKIP: not macOS"; return 77; fi
+  local fw="${WEBRTC_IOS_SIM_FW:-}" xc sdk dir device booted=0 rc=0
+  if [ -z "$fw" ]; then
+    for xc in $(find "$repo/build/ios" -maxdepth 8 -type d -name WebRTC.xcframework 2>/dev/null); do
+      fw="$(ls -d "$xc"/ios-*simulator 2>/dev/null | grep -v maccatalyst | head -1)"
+    done
+  fi
+  if [ -z "$fw" ]; then echo "SKIP: no iOS simulator WebRTC (build the iOS app once, or set WEBRTC_IOS_SIM_FW)"; return 77; fi
+  device="${SIM_UDID:-$(xcrun simctl list devices available | sed -n 's/^ *iPhone.*(\([0-9A-F-]\{36\}\)).*/\1/p' | head -1)}"
+  if [ -z "$device" ]; then echo "SKIP: no iPhone simulator"; return 77; fi
+  sdk="$(xcrun --sdk iphonesimulator --show-sdk-path)"
+  dir="$(mktemp -d)"
+  clang -fobjc-arc -g -O1 -Wno-everything -target arm64-apple-ios17.0-simulator -isysroot "$sdk" \
+    -F"$fw" -framework WebRTC -framework Foundation -framework AudioToolbox -framework AVFoundation \
+    -Wl,-rpath,"$fw" "$plugin/ios/test/unnamed_sender_test.m" -o "$dir/unnamed_sender" ||
+    { rm -rf "$dir"; return 1; }
+  if ! xcrun simctl list devices booted | grep -q "$device"; then
+    xcrun simctl boot "$device" && booted=1
+    xcrun simctl bootstatus "$device" -b >/dev/null 2>&1
+  fi
+  xcrun simctl spawn "$device" "$dir/unnamed_sender" 2>/dev/null || rc=1
+  [ "$booted" = 1 ] && xcrun simctl shutdown "$device"
+  rm -rf "$dir"
+  return $rc
+}
+
 broadcast_parser_darwin() {
   if [ "$(uname -s)" != Darwin ]; then echo "SKIP: not macOS"; return 77; fi
   local dir
   dir="$(mktemp -d)"
-  clang -Wall -Wextra -g -fsanitize=address,undefined -I"$plugin/ios/Classes/Broadcast" \
+  clang -Wall -Wextra -g -fsanitize=address,undefined -I"$ios_inc" \
     "$plugin/ios/test/broadcast_frame_parser_test.c" -o "$dir/broadcast_parser" &&
     "$dir/broadcast_parser"
 }
@@ -600,21 +688,21 @@ broadcast_math_darwin() {
 share_windows_darwin() {
   if [ "$(uname -s)" != Darwin ]; then echo "SKIP: not macOS"; return 77; fi
   local fw flutter_fw classes dir rc src list added
-  fw="${WEBRTC_FW:-$(ls -d "$repo"/macos/Pods/WebRTC-SDK/WebRTC.xcframework/macos* 2>/dev/null | head -1)}"
+  fw="$(webrtc_fw)"
   flutter_fw="$(ls -d "$(dirname "$(readlink -f "$(command -v flutter)")")"/cache/artifacts/engine/darwin-x64/FlutterMacOS.xcframework/macos* 2>/dev/null | head -1)"
   if [ -z "$fw" ] || [ -z "$flutter_fw" ]; then echo "SKIP: no WebRTC pod or FlutterMacOS framework"; return 77; fi
   classes="$plugin/common/darwin/Classes"
   src="${DESKTOP_CAPTURER_SRC:-$classes/FlutterRTCDesktopCapturer.m}"
   dir="$(mktemp -d)"
   rc=0
-  clang -fobjc-arc -g -F"$fw" -I"$plugin/macos/Classes" -framework WebRTC -framework AppKit \
+  clang -fobjc-arc -g -F"$fw" -I"$mac_inc" -framework WebRTC -framework AppKit \
     -framework CoreGraphics -Wl,-rpath,"$fw" \
-    "$plugin/macos/test/share_windows_test.m" "$plugin/macos/Classes/MacShareableWindows.m" \
+    "$plugin/macos/test/share_windows_test.m" "$mac_src/MacShareableWindows.m" \
     -o "$dir/share_windows_darwin" && "$dir/share_windows_darwin" || rc=1
   # The two paths a window reaches Dart by, as the macOS build compiles them.
-  list="$(clang -E -fobjc-arc -F"$fw" -F"$flutter_fw" -I"$classes" -I"$plugin/macos/Classes" "$src" |
+  list="$(clang -E -fobjc-arc -F"$fw" -F"$flutter_fw" -I"$classes" -I"$mac_inc" "$src" |
     awk '/^- \(BOOL\)buildDesktopSourcesListWithTypes:/{on=1} /^#pragma mark/{on=0} on')" || rc=1
-  added="$(clang -E -fobjc-arc -F"$fw" -F"$flutter_fw" -I"$classes" -I"$plugin/macos/Classes" "$src" |
+  added="$(clang -E -fobjc-arc -F"$fw" -F"$flutter_fw" -I"$classes" -I"$mac_inc" "$src" |
     awk '/^- \(void\)didDesktopSourceAdded:/{on=1} /^- \(void\)didDesktopSourceRemoved:/{on=0} on')" || rc=1
   if ! printf '%s\n' "$list" | grep -q 'MacShareableWindows shareableSources:\[_window getSources\]'; then
     echo "  FAIL the window listing is not filtered by MacShareableWindows"; rc=1
@@ -653,6 +741,10 @@ for mode in $modes; do
       ;;
     data-channels)
       judge data_channels
+      continue
+      ;;
+    share-audio)
+      judge share_audio
       continue
       ;;
     share-pick)
@@ -729,6 +821,10 @@ for mode in $modes; do
       ;;
     event-race-darwin)
       judge event_race_darwin
+      continue
+      ;;
+    audio-guard-ios-sim)
+      judge audio_guard_ios_sim
       continue
       ;;
     broadcast-parser-darwin)

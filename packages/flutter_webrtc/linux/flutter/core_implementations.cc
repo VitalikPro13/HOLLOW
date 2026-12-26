@@ -45,6 +45,9 @@ static gboolean fl_texture_proxy_copy_pixels(FlPixelBufferTexture* texture,
                                              uint32_t* height,
                                              GError** error) {
   FlTextureProxy* proxy = FL_TEXTURE_PROXY(texture);
+  if (proxy->texture == nullptr) {
+    return TRUE;
+  }
   flutter::PixelBufferTexture& pixel_buffer =
       std::get<flutter::PixelBufferTexture>(*proxy->texture);
   const FlutterDesktopPixelBuffer* copy =

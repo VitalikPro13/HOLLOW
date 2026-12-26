@@ -1025,6 +1025,7 @@ async fn run_event_loop(
     let mut voice_seat_sweep = voice_handler::SeatSweep::default();
     // Rooms whose fresh `members` after our session resumed must hear our voice seats.
     let mut seats_owed_after_resume: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut seat_book = super::voice_seats::SeatBook::default();
 
     // -- WS stream transfer reassembly state --
     let mut pending_ws_transfers: HashMap<String, super::ws_stream_transfer::WsTransferState> = HashMap::new();
@@ -1633,11 +1634,22 @@ async fn run_event_loop(
             );
         }
         // A seat in a server's voice call ends with whatever granted it.
-        if !voice_channel_participants.is_empty() && voice_seat_sweep.due() {
+        let seats_due = voice_seat_sweep.due();
+        if seats_due {
+            seat_book.watch_screen();
+        }
+        if seats_due && (!voice_channel_participants.is_empty() || seat_book.has_early()) {
             voice_handler::unseat_unqualified(
                 &server_states, &mut voice_channel_participants, &mut voice_channel_gossip_mode,
                 &gossip_overlays, &event_tx, &local_peer_str, &device_peer_id,
             ).await;
+            // And begins, at either end, once the view that judges it catches up.
+            let step: BoxedStep<'_> = super::voice_seats::sweep_step(super::voice_seats::Seats {
+                book: &mut seat_book, participants: &mut voice_channel_participants, gossip_mode: &mut voice_channel_gossip_mode,
+                gossip_overlays: &gossip_overlays, server_states: &server_states, ws_room_peers: &ws_room_peers,
+                ws_cmd_tx: &ws_cmd_tx, event_tx: &event_tx, local_peer_str: &local_peer_str, device_peer_id: &device_peer_id,
+            }, mls.as_ref());
+            step.await;
         }
         lock_keeper.note_now(&server_states);
         // A server that lives on another relay sends nothing here, from this turn on.
@@ -1708,6 +1720,7 @@ async fn run_event_loop(
                     &mut gossip_overlays,
                     &mut voice_channel_participants,
                     &mut voice_channel_gossip_mode,
+                    &mut seat_book,
                     &mut call_book,
                     &mut conference_host,
                     &mut vc_signal_rate_tokens,
@@ -3504,14 +3517,25 @@ async fn run_event_loop(
 
                     // -- Voice channel commands --
                     NodeCommand::VoiceChannelJoin { server_id, channel_id } => {
+                        // Who sits there is settled before the room hears of us: their first
+                        // offers follow our join, and one from a device not seated yet is lost.
+                        let step: BoxedStep<'_> = super::voice_seats::sweep_step(super::voice_seats::Seats {
+                            book: &mut seat_book, participants: &mut voice_channel_participants, gossip_mode: &mut voice_channel_gossip_mode,
+                            gossip_overlays: &gossip_overlays, server_states: &server_states, ws_room_peers: &ws_room_peers,
+                            ws_cmd_tx: &ws_cmd_tx, event_tx: &event_tx, local_peer_str: &local_peer_str, device_peer_id: &device_peer_id,
+                        }, mls.as_ref());
+                        step.await;
                         voice_handler::handle_voice_channel_join(
-                            server_id, channel_id,
+                            server_id.clone(), channel_id.clone(),
                             &mut mls, &ws_cmd_tx, &ws_room_peers,
                             &server_states, &bundle_keypair, &crypto_store,
                             &mut voice_channel_participants, &mut voice_channel_gossip_mode,
                             &gossip_overlays, &mut mls_epoch_hint_cooldown,
                             &local_peer_str, &device_peer_id, &event_tx,
                         ).await;
+                        seat_book.on_announced(
+                            &voice_channel_participants, &server_states, &ws_room_peers, &server_id, &channel_id, &device_peer_id,
+                        );
                     }
 
                     NodeCommand::VoiceChannelLeave { server_id, channel_id } => {
@@ -3595,41 +3619,16 @@ async fn run_event_loop(
                         #[cfg(not(all(feature = "forwarder", not(any(target_os = "android", target_os = "ios")))))]
                         let _ = (origin_peer, kind, active);
                     }
-                    NodeCommand::EmbeddedForwarderOut { to_peer, envelope_json, via_target_room } => {
+                    NodeCommand::EmbeddedForwarderOut { to_peer, envelope_json } => {
                         #[cfg(all(feature = "forwarder", not(any(target_os = "android", target_os = "ios"))))]
                         super::embedded_forwarder::handle_engine_out(
                             &mut olm, &crypto_store, &event_tx, &ws_cmd_tx,
                             &mut pending_messages, &mut key_request_in_flight,
                             &device_keypair, &device_peer_id,
-                            to_peer, envelope_json, via_target_room,
+                            to_peer, envelope_json,
                         ).await;
                         #[cfg(not(all(feature = "forwarder", not(any(target_os = "android", target_os = "ios")))))]
-                        let _ = (to_peer, envelope_json, via_target_room);
-                    }
-                    NodeCommand::SetForwarderFeed { origin_peer, kind, stream, target_forwarder, active } => {
-                        #[cfg(all(feature = "forwarder", not(any(target_os = "android", target_os = "ios"))))]
-                        {
-                            // Joining the target's room is what makes the feed
-                            // offer deliverable (deterministic-room rule); we
-                            // stay in it for the life of the feed.
-                            if active {
-                                let _ = ws_cmd_tx.send(super::ws_client::WsCommand::JoinRoom {
-                                    room_code: format!("fwd:{target_forwarder}"),
-                                });
-                            } else {
-                                let _ = ws_cmd_tx.send(super::ws_client::WsCommand::LeaveRoom {
-                                    room_code: format!("fwd:{target_forwarder}"),
-                                });
-                            }
-                            embedded_fwd.set_feed(
-                                Box::new(StreamOrigin { peer: origin_peer, kind, stream }),
-                                target_forwarder,
-                                active,
-                                &cmd_tx,
-                            );
-                        }
-                        #[cfg(not(all(feature = "forwarder", not(any(target_os = "android", target_os = "ios")))))]
-                        let _ = (origin_peer, kind, stream, target_forwarder, active);
+                        let _ = (to_peer, envelope_json);
                     }
 
                     // -- Conference commands (node/conference.rs) --
@@ -3859,6 +3858,7 @@ async fn run_event_loop(
                                 &mut gossip_overlays,
                                 &mut voice_channel_participants,
                                 &mut voice_channel_gossip_mode,
+                                &mut seat_book,
                                 &mut call_book,
                                 &mut conference_host,
                                 &mut vc_signal_rate_tokens,
@@ -4263,6 +4263,7 @@ async fn run_event_loop(
                     // throttle, ask and transfer stays, and sends wait in ws_client's queue.
                     WsEvent::Suspended => {
                         hollow_log!("[HOLLOW-WS] Relay socket lost, session held: keeping every room and peer");
+                        seat_book.on_suspended();
                         push_repair.on_session_away();
                         mls_turn.on_session(false);
                         turn_book.on_session();
@@ -4411,6 +4412,7 @@ async fn run_event_loop(
                         }
                         // The fresh session's `members` list everyone as new: each hears our seats.
                         seats_owed_after_resume.clear();
+                        seat_book.on_session_lost();
                         voice_channel_gossip_mode.clear();
                         for overlay in gossip_overlays.values_mut() {
                             overlay.known_peers.clear();
@@ -4545,7 +4547,7 @@ async fn run_event_loop(
                         // a reconnecting peer's MLS epoch is very likely stale.
                         if !is_fwd_room && peer_id != local_peer_str && peer_id != device_peer_id {
                             voice_handler::reannounce_voice_seats(
-                                &voice_channel_participants, &server_states, mls.as_ref(), &ws_cmd_tx,
+                                &mut seat_book, &voice_channel_participants, &server_states, mls.as_ref(), &ws_cmd_tx,
                                 &local_peer_str, &device_peer_id, &room, &peer_id,
                                 "rejoined the room",
                             );
@@ -4882,6 +4884,7 @@ async fn run_event_loop(
                             m.lead.list_room(&room, false);
                         }
                         super::roster_reach::on_room_left(&device_peer_id, &room);
+                        seat_book.on_room_left(&room);
                     }
                     WsEvent::PeerLeft { room, peer_id } => {
                         hollow_log!("[HOLLOW-WS] Peer {peer_id} left room {room}");
@@ -4947,6 +4950,7 @@ async fn run_event_loop(
                                 }
                             }
                         }
+                        seat_book.on_device_gone(&room, &peer_id);
                         let vc_prefix = format!("{}:", room);
                         let vc_left: Vec<(String, String)> = voice_channel_participants.iter()
                             .filter(|(k, v)| k.starts_with(&vc_prefix) && v.contains(&peer_id))
@@ -5075,20 +5079,26 @@ async fn run_event_loop(
                         // Our voice seats, against this fresh list only: the whole room after our
                         // own resume (it dropped our seat), and each device new to the list (it is
                         // behind on us, a fresh session of ours included). A hidden session keeps
-                        // what it owes for the members it gets when it shows again.
+                        // what it owes: the relay lists a room again when we show only if its
+                        // presence changed, and the seat sweep tells the quiet ones.
+                        for gone in &vanished {
+                            seat_book.on_device_gone(&room, gone);
+                        }
                         if !is_fwd_room {
+                            seat_book.on_members(&room);
                             let fresh = ws_room_peers.get(&room).cloned().unwrap_or_default();
                             let told = if !super::ws_client::backgrounded() && seats_owed_after_resume.remove(&room) {
                                 voice_handler::announce_seats_to_room(
                                     &mut mls, &crypto_store, &ws_cmd_tx, &server_states, &ws_room_peers,
                                     &voice_channel_participants, &local_peer_str, &device_peer_id, &room, &fresh,
+                                    &mut seat_book,
                                 )
                             } else {
                                 std::collections::HashSet::new()
                             };
                             for peer in arrived.iter().filter(|p| !told.contains(*p)) {
                                 voice_handler::reannounce_voice_seats(
-                                    &voice_channel_participants, &server_states, mls.as_ref(), &ws_cmd_tx,
+                                    &mut seat_book, &voice_channel_participants, &server_states, mls.as_ref(), &ws_cmd_tx,
                                     &local_peer_str, &device_peer_id, &room, peer,
                                     "new in the room's members",
                                 );
@@ -5828,6 +5838,7 @@ async fn run_event_loop(
                                 &mut gossip_overlays,
                                 &mut voice_channel_participants,
                                 &mut voice_channel_gossip_mode,
+                                &mut seat_book,
                                 &mut call_book,
                                 &mut conference_host,
                                 &mut vc_signal_rate_tokens,
@@ -6347,6 +6358,7 @@ async fn run_event_loop(
                                             &mut gossip_overlays,
                                             &mut voice_channel_participants,
                                             &mut voice_channel_gossip_mode,
+                                            &mut seat_book,
                                             &mut call_book,
                                             &mut conference_host,
                                             &mut vc_signal_rate_tokens,
@@ -9844,6 +9856,7 @@ fn handle_incoming_request(
     gossip_overlays: &mut HashMap<String, super::gossip::GossipOverlay>,
     voice_channel_participants: &mut HashMap<String, std::collections::HashSet<String>>,
     voice_channel_gossip_mode: &mut HashMap<String, bool>,
+    seat_book: &mut super::voice_seats::SeatBook,
     call_book: &mut super::call_book::CallBook,
     conference_host: &mut HashMap<String, super::conference::ConferenceHostState>,
     vc_signal_rate_tokens: &mut HashMap<String, (u32, std::time::Instant)>,
@@ -9880,7 +9893,7 @@ fn handle_incoming_request(
         pending_link_snapshots, vault_shard_asks, link, decrypt_fail_cooldown, pending_mls_key_packages,
         pending_mls_removals, mls_epoch_hint_cooldown, ws_cmd_tx, ws_room_peers, webrtc_peers,
         pending_webrtc_sends, channel_sync_sent, channel_asks, slow_mode_clock, gossip_overlays, voice_channel_participants,
-        voice_channel_gossip_mode, call_book, conference_host, vc_signal_rate_tokens, mls_dirty,
+        voice_channel_gossip_mode, seat_book, call_book, conference_host, vc_signal_rate_tokens, mls_dirty,
         db_path, db_passphrase, local_peer_str, peer_str, is_invisible,
         pending_friend_accepts, pending_friend_requests, pending_friend_removals, answer_resent,
         pending_asset_asks, overlay_book, pending_file_asks,
@@ -11215,6 +11228,7 @@ async fn handle_incoming_request_inner(
     gossip_overlays: &mut HashMap<String, super::gossip::GossipOverlay>,
     voice_channel_participants: &mut HashMap<String, std::collections::HashSet<String>>,
     voice_channel_gossip_mode: &mut HashMap<String, bool>,
+    seat_book: &mut super::voice_seats::SeatBook,
     call_book: &mut super::call_book::CallBook,
     conference_host: &mut HashMap<String, super::conference::ConferenceHostState>,
     vc_signal_rate_tokens: &mut HashMap<String, (u32, std::time::Instant)>,
@@ -12864,11 +12878,11 @@ async fn handle_incoming_request_inner(
                         origin, &local_peer_str,
                     ).await;
                 }
-                Ok(MessageEnvelope::VoiceChannelScreenWatch { sid, cid, want, viewer_width, viewer_height, route, fwd_capable, relay_private, fwd_simulcast, fwd_feed, refused, .. }) => {
+                Ok(MessageEnvelope::VoiceChannelScreenWatch { sid, cid, want, viewer_width, viewer_height, route, fwd_capable, relay_private, fwd_simulcast, refused, audio_track, .. }) => {
                     voice_handler::handle_envelope_voice_channel_screen_watch(
                         voice_channel_participants, event_tx,
                         peer_str.to_string(), sid, cid, want,
-                        viewer_width, viewer_height, route, fwd_capable, relay_private, fwd_simulcast, fwd_feed, refused,
+                        viewer_width, viewer_height, route, fwd_capable, relay_private, fwd_simulcast, refused, audio_track,
                     ).await;
                 }
                 Ok(MessageEnvelope::VoiceChannelScreenAssign { sid, cid, origin, forwarder, feed_target, .. }) => {
@@ -12877,12 +12891,8 @@ async fn handle_incoming_request_inner(
                         peer_str.to_string(), sid, cid, origin, forwarder, feed_target,
                     ).await;
                 }
-                Ok(MessageEnvelope::VoiceChannelScreenFeedState { sid, cid, origin, forwarder, up, .. }) => {
-                    voice_handler::handle_envelope_voice_channel_screen_feed_state(
-                        voice_channel_participants, event_tx,
-                        peer_str.to_string(), sid, cid, origin, forwarder, up, &local_peer_str,
-                    ).await;
-                }
+                // An older viewer's word on a feed: we never ask for one (HOL-SEC-322).
+                Ok(MessageEnvelope::VoiceChannelScreenFeedState { .. }) => {}
                 Ok(MessageEnvelope::VoiceChannelRenegOffer { sid, cid, sdp, ice_restart, .. }) => {
                     voice_handler::handle_envelope_voice_channel_reneg_offer(
                         voice_channel_participants, event_tx,
@@ -12917,45 +12927,14 @@ async fn handle_incoming_request_inner(
                     if let Some(why) = super::sdp_gate::refusal(&sdp) {
                         hollow_log!("[HOLLOW-SECURITY] BLOCKED fwd_ingest_answer from {peer_str}: {why}");
                     } else {
-                        // Feeder election: when WE are feeding this forwarder,
-                        // its ingest answer belongs to OUR engine's feed leg
-                        // (structurally an egress answer), not to Dart — we
-                        // never offered an ingest of our own to it.
-                        #[cfg(all(feature = "forwarder", not(any(target_os = "android", target_os = "ios"))))]
-                        let consumed = {
-                            let (embedded_fwd, _) = fwd_bridge;
-                            embedded_fwd.handle_feed_answer(
-                                peer_str,
-                                MessageEnvelope::FwdIngestAnswer {
-                                    origin: origin.clone(),
-                                    sdp: sdp.clone(),
-                                },
-                            )
-                        };
-                        #[cfg(not(all(feature = "forwarder", not(any(target_os = "android", target_os = "ios")))))]
-                        let consumed = false;
-                        if consumed {
-                            // The fed forwarder ADMITTED our ingest; any refusal,
-                            // including an old binary that ignores the `feeder`
-                            // field, answers with fwd_error. Tell Dart so it can
-                            // report the feed up to the owner: make-before-break.
-                            let payload = serde_json::json!({
-                                "origin": {"peer": origin.peer, "kind": origin.kind, "stream": origin.stream},
-                            }).to_string();
-                            let _ = event_tx.send(NetworkEvent::ForwarderSignal {
-                                from_peer: peer_str.to_string(),
-                                signal_type: "fwd_feed_up".to_string(), payload,
-                            }).await;
-                        } else {
-                            let payload = serde_json::json!({
-                                "origin": {"peer": origin.peer, "kind": origin.kind, "stream": origin.stream},
-                                "sdp": sdp,
-                            }).to_string();
-                            let _ = event_tx.send(NetworkEvent::ForwarderSignal {
-                                from_peer: peer_str.to_string(),
-                                signal_type: "fwd_ingest_answer".to_string(), payload,
-                            }).await;
-                        }
+                        let payload = serde_json::json!({
+                            "origin": {"peer": origin.peer, "kind": origin.kind, "stream": origin.stream},
+                            "sdp": sdp,
+                        }).to_string();
+                        let _ = event_tx.send(NetworkEvent::ForwarderSignal {
+                            from_peer: peer_str.to_string(),
+                            signal_type: "fwd_ingest_answer".to_string(), payload,
+                        }).await;
                     }
                 }
                 Ok(MessageEnvelope::FwdEgressOffer { origin, sdp }) => {
@@ -13005,7 +12984,6 @@ async fn handle_incoming_request_inner(
                             let _ = cmd_tx.try_send(NodeCommand::EmbeddedForwarderOut {
                                 to_peer: peer_str.to_string(),
                                 envelope_json: serde_json::to_string(&refusal).unwrap_or_default(),
-                                via_target_room: false,
                             });
                         } else if !embedded_fwd.handle_inbound(peer_str, env, cmd_tx) {
                             hollow_log!("[HOLLOW-SECURITY] Forwarder-bound fwd_* signal received by client from {peer_str} — ignoring");
@@ -14483,14 +14461,15 @@ async fn handle_incoming_request_inner(
                                 hollow_log!("[HOLLOW-SECURITY] Dropping voice signal in {group_key}: encrypted by leaf {sender_peer_id}, relayed as {peer_str}");
                             }
                             MessageEnvelope::VoiceChannelJoin { sid, cid } => {
-                                voice_handler::handle_envelope_voice_channel_join(
-                                    mls_mgr, crypto_store, server_states, voice_channel_participants,
-                                    voice_channel_gossip_mode, gossip_overlays,
-                                    ws_cmd_tx, event_tx, local_peer_str, device_peer_id,
-                                    peer_str.to_string(), sid, cid,
-                                ).await;
+                                super::voice_seats::Seats {
+                                    book: seat_book, participants: voice_channel_participants, gossip_mode: voice_channel_gossip_mode,
+                                    gossip_overlays, server_states, ws_room_peers, ws_cmd_tx, event_tx, local_peer_str, device_peer_id,
+                                }
+                                .hear_join(Some(&*mls_mgr), &sid, &cid, peer_str)
+                                .await;
                             }
                             MessageEnvelope::VoiceChannelLeave { sid, cid } => {
+                                seat_book.drop_early(&sid, &cid, peer_str);
                                 voice_handler::handle_envelope_voice_channel_leave(
                                     voice_channel_participants, voice_channel_gossip_mode,
                                     gossip_overlays, event_tx, local_peer_str, device_peer_id,
@@ -14548,11 +14527,11 @@ async fn handle_incoming_request_inner(
                                     peer_str.to_string(), sid, cid, enabled, quality,
                                 ).await;
                             }
-                            MessageEnvelope::VoiceChannelScreenWatch { sid, cid, want, viewer_width, viewer_height, route, fwd_capable, relay_private, fwd_simulcast, fwd_feed, refused, .. } => {
+                            MessageEnvelope::VoiceChannelScreenWatch { sid, cid, want, viewer_width, viewer_height, route, fwd_capable, relay_private, fwd_simulcast, refused, audio_track, .. } => {
                                 voice_handler::handle_envelope_voice_channel_screen_watch(
                                     voice_channel_participants, event_tx,
                                     peer_str.to_string(), sid, cid, want,
-                                    viewer_width, viewer_height, route, fwd_capable, relay_private, fwd_simulcast, fwd_feed, refused,
+                                    viewer_width, viewer_height, route, fwd_capable, relay_private, fwd_simulcast, refused, audio_track,
                                 ).await;
                             }
 
@@ -14563,13 +14542,7 @@ async fn handle_incoming_request_inner(
                                 ).await;
                             }
 
-                            MessageEnvelope::VoiceChannelScreenFeedState { sid, cid, origin, forwarder, up, .. } => {
-                                voice_handler::handle_envelope_voice_channel_screen_feed_state(
-                                    voice_channel_participants, event_tx,
-                                    peer_str.to_string(), sid, cid, origin, forwarder, up,
-                                    local_peer_str,
-                                ).await;
-                            }
+                            MessageEnvelope::VoiceChannelScreenFeedState { .. } => {}
 
                             // -- Voice channel camera --
                             MessageEnvelope::VoiceChannelRenegOffer { sid, cid, sdp, ice_restart, .. } => {
@@ -17088,44 +17061,19 @@ async fn handle_incoming_request_inner(
         // to survive epoch staleness after reconnection.
 
         HavenMessage::VoiceChannelJoin { server_id, channel_id } => {
-            // Self-echo guard: both id forms (sender echoes carry our DEVICE id).
-            if peer_str == local_peer_str || peer_str == device_peer_id { return; }
-            // Conferences have no CRDT membership, so the equivalent check is MLS
-            // group membership (leaf credentials ARE device ids), which only an
-            // ADMITTED peer can hold. That is what lets the PeerJoined re-broadcast
-            // and the conference reply-on-join sync reach late joiners.
-            let refusal = if super::conference::is_conference_sid(&server_id) {
-                if !mls.as_ref().is_some_and(|m| super::conference::seated(&m.group_leaves(&server_id), peer_str)) {
-                    Some("not in the meeting group")
-                } else {
-                    (channel_id != super::conference::CONF_CHANNEL).then_some("not the meeting channel")
-                }
-            } else {
-                voice_handler::voice_join_refusal(server_states.get(&server_id), peer_str, &channel_id)
-            };
-            if let Some(reason) = refusal {
-                hollow_log!("[HOLLOW-SECURITY] BLOCKED plaintext VoiceChannelJoin from {peer_str} for {server_id}/{channel_id}: {reason}");
-            } else {
-                hollow_log!("[HOLLOW-VC] {peer_str} joined voice channel {channel_id} in {server_id} (plaintext)");
-                let vc_key = format!("{server_id}:{channel_id}");
-                voice_channel_participants.entry(vc_key.clone()).or_default()
-                    .insert(peer_str.to_string());
-                let _ = event_tx.send(NetworkEvent::VoiceChannelJoined {
-                    server_id: server_id.clone(), channel_id: channel_id.clone(),
-                    peer_id: peer_str.to_string(), is_self: false,
-                }).await;
-                voice_handler::check_voice_mode_transition(
-                    &vc_key, &server_id, &channel_id,
-                    &voice_channel_participants, voice_channel_gossip_mode,
-                    &gossip_overlays, device_peer_id, &event_tx,
-                ).await;
+            super::voice_seats::Seats {
+                book: seat_book, participants: voice_channel_participants, gossip_mode: voice_channel_gossip_mode,
+                gossip_overlays, server_states, ws_room_peers, ws_cmd_tx, event_tx, local_peer_str, device_peer_id,
             }
+            .hear_join(mls.as_ref(), &server_id, &channel_id, peer_str)
+            .await;
         }
 
         HavenMessage::VoiceChannelLeave { server_id, channel_id } => {
             // Self-echo guard: both id forms (see the join twin).
             if peer_str == local_peer_str || peer_str == device_peer_id { return; }
             hollow_log!("[HOLLOW-VC] {peer_str} left voice channel {channel_id} in {server_id} (plaintext)");
+            seat_book.drop_early(&server_id, &channel_id, peer_str);
             let vc_key = format!("{server_id}:{channel_id}");
             if let Some(participants) = voice_channel_participants.get_mut(&vc_key) {
                 participants.remove(peer_str);

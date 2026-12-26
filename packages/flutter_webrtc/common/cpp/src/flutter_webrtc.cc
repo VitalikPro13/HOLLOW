@@ -90,6 +90,7 @@ FlutterWebRTC::FlutterWebRTC(FlutterWebRTCPlugin* plugin)
       FlutterMediaStream::FlutterMediaStream(this),
       FlutterPeerConnection::FlutterPeerConnection(this),
       FlutterScreenCapture::FlutterScreenCapture(this),
+      FlutterShareAudio::FlutterShareAudio(this),
       FlutterDataChannel::FlutterDataChannel(this),
       FlutterFrameCryptor::FlutterFrameCryptor(this),
       FlutterDataPacketCryptor::FlutterDataPacketCryptor(this) {}
@@ -112,8 +113,24 @@ void FlutterWebRTC::HandleMethodCall(
       RTCLoggingSeverity severity = str2LogSeverity(severityStr);
       initLoggerCallback(severity);
     }
+    // The field trials `enableWARP`, `zeroPlayoutDelay` and `enableFlexFec`
+    // turn on are read when the peer connection factory is created, so the
+    // factory is built here rather than in the constructor.
+    EnsureWebRTCInitialized(findBoolean(options, "enableWARP"),
+                            findBoolean(options, "zeroPlayoutDelay"),
+                            findBoolean(options, "enableFlexFec"));
+    // Dart sends this once, before anything else: tracks still here belong to
+    // an isolate a hot restart ended.
+    DisposeAllShareAudioTracks();
     result->Success();
-  } else if (method_call.method_name().compare("createPeerConnection") == 0) {
+    return;
+  }
+
+  // Everything below needs the factory. If the Dart side never called
+  // initialize() with options, fall back to the default field trials.
+  EnsureWebRTCInitialized();
+
+  if (method_call.method_name().compare("createPeerConnection") == 0) {
     if (!method_call.arguments()) {
       result->Error("Bad Arguments", "Null arguments received");
       return;
@@ -142,6 +159,22 @@ void FlutterWebRTC::HandleMethodCall(
     const EncodableMap constraints = findMap(params, "constraints");
 
     GetDisplayMedia(constraints, std::move(result));
+  } else if (method_call.method_name().compare("createShareAudioTrack") == 0 ||
+             method_call.method_name().compare("setShareAudioSource") == 0 ||
+             method_call.method_name().compare("disposeShareAudioTrack") == 0) {
+    if (!method_call.arguments()) {
+      result->Error("Bad Arguments", "Null constraints arguments received");
+      return;
+    }
+    const EncodableMap params =
+        GetValue<EncodableMap>(*method_call.arguments());
+    if (method_call.method_name().compare("createShareAudioTrack") == 0) {
+      CreateShareAudioTrack(params, std::move(result));
+    } else if (method_call.method_name().compare("setShareAudioSource") == 0) {
+      SetShareAudioSource(params, std::move(result));
+    } else {
+      DisposeShareAudioTrack(findString(params, "trackId"), std::move(result));
+    }
   } else if (method_call.method_name().compare("getDesktopSources") == 0) {
     // types: ["screen", "window"]
     if (!method_call.arguments()) {
@@ -589,6 +622,10 @@ void FlutterWebRTC::HandleMethodCall(
     const EncodableMap params =
         GetValue<EncodableMap>(*method_call.arguments());
     const std::string track_id = findString(params, "trackId");
+    if (OwnsShareAudioTrack(track_id)) {
+      DisposeShareAudioTrack(track_id, std::move(result));
+      return;
+    }
     ForgetDesktopCaptureTrack(track_id);
     MediaStreamTrackDispose(track_id, std::move(result));
   } else if (method_call.method_name().compare("restartIce") == 0) {
@@ -703,6 +740,19 @@ void FlutterWebRTC::HandleMethodCall(
       return;
     }
     result->Success();
+  } else if (method_call.method_name().compare("silenceReceivers") == 0) {
+    if (!method_call.arguments()) {
+      result->Error("Bad Arguments", "silenceReceivers() Null arguments");
+      return;
+    }
+    const EncodableMap params =
+        GetValue<EncodableMap>(*method_call.arguments());
+    std::vector<std::string> mids;
+    for (const EncodableValue& mid : findList(params, "mids")) {
+      if (TypeIs<std::string>(mid)) mids.push_back(GetValue<std::string>(mid));
+    }
+    SilenceReceivers(findString(params, "peerConnectionId"), mids,
+                     std::move(result));
   } else if (method_call.method_name().compare("setVoiceChain") == 0) {
     // Hollow fork: the whole voice chain's settings (one versioned JSON) for
     // the capture post-processor; sent at every capture start and on every
@@ -1246,6 +1296,56 @@ void FlutterWebRTC::HandleMethodCall(
     }
 
     RtpSenderSetParameters(pc, rtpSenderId, parameters, std::move(result));
+  } else if (method_call.method_name().compare("rtpSenderSetFecProtection") ==
+             0) {
+    if (!method_call.arguments()) {
+      result->Error("Bad Arguments", "Null constraints arguments received");
+      return;
+    }
+    const EncodableMap params =
+        GetValue<EncodableMap>(*method_call.arguments());
+    const std::string peerConnectionId = findString(params, "peerConnectionId");
+
+    RTCPeerConnection* pc = PeerConnectionForId(peerConnectionId);
+    if (pc == nullptr) {
+      result->Error("rtpSenderSetFecProtection", "peerConnection is null");
+      return;
+    }
+
+    const std::string rtpSenderId = findString(params, "rtpSenderId");
+    if (rtpSenderId.empty()) {
+      result->Error("rtpSenderSetFecProtection",
+                    "rtpSenderId is null or empty");
+      return;
+    }
+
+    RtpSenderSetFecProtection(pc, rtpSenderId,
+                              findEncodableValue(params, "fecProtection"),
+                              std::move(result));
+  } else if (method_call.method_name().compare("rtpSenderGetFecProtection") ==
+             0) {
+    if (!method_call.arguments()) {
+      result->Error("Bad Arguments", "Null constraints arguments received");
+      return;
+    }
+    const EncodableMap params =
+        GetValue<EncodableMap>(*method_call.arguments());
+    const std::string peerConnectionId = findString(params, "peerConnectionId");
+
+    RTCPeerConnection* pc = PeerConnectionForId(peerConnectionId);
+    if (pc == nullptr) {
+      result->Error("rtpSenderGetFecProtection", "peerConnection is null");
+      return;
+    }
+
+    const std::string rtpSenderId = findString(params, "rtpSenderId");
+    if (rtpSenderId.empty()) {
+      result->Error("rtpSenderGetFecProtection",
+                    "rtpSenderId is null or empty");
+      return;
+    }
+
+    RtpSenderGetFecProtection(pc, rtpSenderId, std::move(result));
   } else if (method_call.method_name().compare("rtpTransceiverStop") == 0) {
     if (!method_call.arguments()) {
       result->Error("Bad Arguments", "Null constraints arguments received");
@@ -1634,6 +1734,7 @@ void FlutterWebRTC::HandleMethodCall(
       RTCLoggingSeverity severity = str2LogSeverity(severityStr);
       initLoggerCallback(severity);
     }
+    result->Success();
   }
 #ifdef _WIN32
   else if (method_call.method_name().compare("hollowWinStartScreenRecord") == 0) {
@@ -1776,6 +1877,53 @@ bool FlutterWebRTC::ReceiverSetVolume(const std::string& pc_id,
     for (const auto& track : redirected) track->SetVolume(0.0);
   });
   return true;
+}
+
+// Volume 0 on the audio sections `mids`, answered only once the engine holds
+// it: the caller names the sender next, and a zero landing after that leaves
+// the connection's default for unnamed senders at full volume.
+void FlutterWebRTC::SilenceReceivers(
+    const std::string& pc_id,
+    const std::vector<std::string>& mids,
+    std::unique_ptr<MethodResultProxy> result) {
+  RTCPeerConnection* pc = PeerConnectionForId(pc_id);
+  if (pc == nullptr) {
+    result->Error("silenceReceivers", "peerConnection not found");
+    return;
+  }
+  std::vector<scoped_refptr<RTCAudioTrack>> tracks;
+  size_t found = 0;
+  auto transceivers = pc->transceivers();
+  for (const std::string& mid : mids) {
+    for (scoped_refptr<RTCRtpTransceiver> transceiver :
+         transceivers.std_vector()) {
+      if (transceiver->mid().std_string() != mid) continue;
+      auto receiver = transceiver->receiver();
+      scoped_refptr<RTCMediaTrack> track = receiver->track();
+      if (!track || track->kind().std_string() != "audio") continue;
+#ifdef _WIN32
+      // The share redirect gives this volume back when it stops.
+      if (voice_redirect_) {
+        voice_redirect_->SetWantedVolume(pc_id, receiver->id().std_string(),
+                                         0.0);
+      }
+#endif
+      tracks.push_back(scoped_refptr<RTCAudioTrack>(
+          static_cast<RTCAudioTrack*>(track.get())));
+      ++found;
+      break;
+    }
+  }
+  if (found != mids.size()) {
+    result->Error("silenceReceivers", "audio section not found");
+    return;
+  }
+  auto reply = std::shared_ptr<MethodResultProxy>(std::move(result));
+  TaskRunner* runner = task_runner_;
+  audio_op_queue().Post("silenceReceivers", [tracks, reply, runner]() {
+    for (const auto& track : tracks) track->SetVolume(0.0);
+    runner->EnqueueTask([reply]() { reply->Success(); });
+  });
 }
 
 void FlutterWebRTC::initLoggerCallback(RTCLoggingSeverity severity) {

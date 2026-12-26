@@ -20,6 +20,7 @@ import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 import org.webrtc.ExternalAudioProcessingFactory;
+import org.webrtc.MediaStream;
 import org.webrtc.MediaStreamTrack;
 
 import io.flutter.embedding.engine.plugins.FlutterPlugin;
@@ -65,6 +66,10 @@ public class FlutterWebRTCPlugin implements FlutterPlugin, ActivityAware, EventC
 
     public MediaStreamTrack getTrackForId(String trackId, String peerConnectionId) {
         return methodCallHandler.getTrackForId(trackId, peerConnectionId);
+    }
+
+    public MediaStream getStreamForId(String streamId, String peerConnectionId) {
+        return methodCallHandler.getStreamForId(streamId, peerConnectionId);
     }
 
     public LocalTrack getLocalTrack(String trackId) {

@@ -66,6 +66,41 @@ void main() {
     expect(sframe.currentKeyIndex, 4);
   });
 
+  test('a key native refuses leaves new cryptors on the one that works',
+      () async {
+    final native = FakeFrameCryptorFactory();
+    final sframe = FrameCryptorService(factory: native);
+    await sframe.init();
+    await sframe.rotateKey(5, _key(5));
+    native.keys.fail = true;
+    await expectLater(sframe.rotateKey(6, _key(6)), throwsStateError);
+    expect(sframe.currentKeyIndex, 5);
+    native.calls.clear();
+    await sframe.enableForSender('peer', FakeRtpSender('tx', 'audio'));
+    expect(native.calls.first, endsWith('.setKeyIndex:5'));
+    native.keys.fail = false;
+    await sframe.rotateKey(6, _key(6));
+    expect(native.calls, contains('tx0.setKeyIndex:6'));
+  });
+
+  test('a cryptor that will not move holds back neither the others nor the '
+      'end of the old key', () async {
+    final native = FakeFrameCryptorFactory();
+    final sframe = FrameCryptorService(
+        factory: native, staleKeyGrace: const Duration(milliseconds: 40));
+    await sframe.init();
+    await sframe.rotateKey(3, _key(3));
+    await sframe.enableForSender('gone', FakeRtpSender('tx', 'audio'));
+    await sframe.enableForSender('b', FakeRtpSender('tx', 'audio'));
+    await sframe.enableForReceiver('b', FakeRtpReceiver('rx', 'audio'));
+    native.made.first.stuck = true;
+    await sframe.rotateKey(4, _key(4));
+    expect(native.calls,
+        containsAll(['tx1.setKeyIndex:4', 'rx2.setKeyIndex:4']));
+    await Future<void>.delayed(const Duration(milliseconds: 150));
+    expect(native.keys.slots[3], isNot(_key(3)));
+  });
+
   test('a slot the epochs came back to is not overwritten', () async {
     final native = FakeFrameCryptorFactory();
     final sframe = FrameCryptorService(

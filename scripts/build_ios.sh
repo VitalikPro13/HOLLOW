@@ -1,5 +1,5 @@
 #!/bin/bash
-# Hollow iOS release archive on the Mac mini (Vitalik's local flow): pub get, pods,
+# Hollow iOS release archive on the Mac mini (Vitalik's local flow): pub get, Swift packages,
 # `flutter build ipa`, then the archive opens in Xcode's Organizer for the upload to
 # App Store Connect. The GitHub flow (no secrets on the build machine) is
 # scripts/build_ios_release.sh in .github/workflows/release-apple.yml.
@@ -15,7 +15,9 @@ echo "==> Hollow iOS $VERSION"
 
 # A Dependabot pub bump once moved the lockfile under an Apple release.
 flutter pub get --enforce-lockfile
-(cd ios && pod install)
+bash scripts/drop_stale_apple_hook_caches.sh
+flutter build ios --config-only --release
+bash scripts/apple_spm_resolve.sh ios
 
 flutter build ipa --release
 
@@ -29,5 +31,7 @@ if [ "$NAME+$NUMBER" != "$VERSION" ]; then
   exit 1
 fi
 echo "==> archive $NAME ($NUMBER)"
+
+bash scripts/check_ios_archive.sh build/ios/archive/Runner.xcarchive
 
 open build/ios/archive/Runner.xcarchive

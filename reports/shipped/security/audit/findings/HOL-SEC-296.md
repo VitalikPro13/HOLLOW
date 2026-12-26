@@ -52,9 +52,13 @@ returned as an error.
 
 ## Residual
 
-A peer can still open any number of channels inside one connection, which costs memory
-until that connection is disposed. The plugin's observer of a closed connection is never
-freed, as before. Both are planned fixes.
+Both items left open in 0.15.2 are fixed in 0.15.3 (7b5f1346). A peer could still open any number
+of channels inside one connection, which cost memory until that connection was disposed. A
+connection that holds 16 channels now refuses the peer's next one. The plugin's observer of a
+closed connection was never freed. It now goes with the connection.
+
+The WebRTC library under the plugin had races of the same kind, which this fix did not touch.
+They are HOL-SEC-329, fixed in 0.15.3.
 
 ## Test
 

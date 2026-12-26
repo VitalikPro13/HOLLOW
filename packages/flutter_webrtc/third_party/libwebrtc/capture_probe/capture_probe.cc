@@ -8,6 +8,15 @@
 //           past its end; every frame must leave at the first frame's size.
 //   inflight  Stop() must wait out a capture already running, so no frame
 //           reaches a sink its owner tears down after Stop returns.
+//   focus   a window share asked not to raise its window keeps that only
+//           while WGC captures; the legacy capturer (WGC not asked, or its
+//           fallback) raises the window, since it streams what is on top.
+//   window-close  Windows, desktop session only: a WGC share of a real window
+//           must report an error (the share ends) once the window closes,
+//           not keep sending its last frame. Exit 3 = WGC unavailable here.
+//   wgc-<mode>  the same with the Windows.Graphics.Capture options on: on
+//           Windows the capturer then builds and frees its backend and COM on
+//           the capture thread (the WGC merge of wrapper #155).
 // Exit code 0 = PASS, 1 = FAIL. See BUILDING.md for how to build it.
 #include <atomic>
 #include <chrono>
@@ -18,7 +27,6 @@
 #include <mutex>
 #include <string>
 #include <thread>
-#include <unistd.h>
 #include <vector>
 
 #include "api/video/i420_buffer.h"
@@ -36,11 +44,36 @@
 #include "src/internal/vcm_capturer.h"
 #include "src/internal/video_capturer.h"
 
+// Everything the capturer's source includes, before the access macros below.
+#include "api/sequence_checker.h"
+#include "rtc_base/time_utils.h"
+#if __has_include("src/internal/hollow_frame_pacer.h")
+#include "src/internal/hollow_frame_pacer.h"
+#endif
+#if defined(WEBRTC_WIN)
+#if defined(RTC_ENABLE_WIN_WGC)
+#include <windows.foundation.metadata.h>
+#include <windows.graphics.capture.h>
+#include <windows.security.authorization.appcapabilityaccess.h>
+#include <wrl/client.h>
+#include <wrl/event.h>
+
+#include "modules/desktop_capture/win/wgc_capturer_win.h"
+#include "rtc_base/win/get_activation_factory.h"
+#include "rtc_base/win/hstring.h"
+#endif
+#include <windows.h>
+#include <timeapi.h>
+
+#include "rtc_base/win/scoped_com_initializer.h"
+#endif
 // The probe drives the capture thread and the frame callback directly; only
-// this file sees the capturer's private members.
+// this file sees the capturer's private members. The capturer's source is
+// compiled HERE: MSVC mangles access into a member's name, so a separately
+// built object would not link against these declarations.
 #define private public
 #define protected public
-#include "src/rtc_desktop_capturer_impl.h"
+#include "src/rtc_desktop_capturer_impl.cc"
 #undef protected
 #undef private
 
@@ -56,7 +89,7 @@ namespace {
 [[noreturn]] void Fail(const std::string& why) {
   std::printf("FAIL %s\n", why.c_str());
   std::fflush(stdout);
-  _exit(1);
+  std::_Exit(1);
 }
 
 // Ends the process if `done` is not set within `ms`: a deadlock never returns.
@@ -84,9 +117,13 @@ class Observer final : public DesktopCapturerObserver {
     paused++;
   }
   void OnStop(scoped_refptr<RTCDesktopCapturer>) override { Heard(); }
-  void OnError(scoped_refptr<RTCDesktopCapturer>) override { Heard(); }
+  void OnError(scoped_refptr<RTCDesktopCapturer>) override {
+    Heard();
+    errors++;
+  }
 
   std::atomic<int> paused{0};
+  std::atomic<int> errors{0};
   std::atomic<bool> off_signaling{false};
 
  private:
@@ -98,8 +135,20 @@ class Observer final : public DesktopCapturerObserver {
   webrtc::Thread* signaling_;
 };
 
+// `wgc` builds every capturer with the Windows.Graphics.Capture options on
+// (on Windows the backend, COM and their teardown then live on the capture
+// thread; elsewhere the options change nothing).
+bool g_wgc = false;
+
 scoped_refptr<RTCDesktopCapturer> NewCapturer(webrtc::Thread* signaling) {
   // No display server is needed: the probe never starts the real backend.
+  if (g_wgc) {
+    libwebrtc::RTCDesktopCapturerOptions options;
+    options.show_cursor = false;
+    options.allow_wgc_screen_capturer = true;
+    return new RefCountedObject<RTCDesktopCapturerImpl>(
+        libwebrtc::kScreen, -1, signaling, nullptr, options);
+  }
   return new RefCountedObject<RTCDesktopCapturerImpl>(
       libwebrtc::kScreen, -1, signaling, nullptr, false);
 }
@@ -297,10 +346,118 @@ int RunInflight(int rounds) {
   return 0;
 }
 
+// What a window capturer does with focus_window off, WGC asked or not.
+int RunFocus() {
+  auto signaling = webrtc::Thread::Create();
+  signaling->Start();
+  auto window_capturer = [&](bool focus, bool wgc) {
+    libwebrtc::RTCDesktopCapturerOptions options;
+    options.focus_window = focus;
+    options.allow_wgc_window_capturer = wgc;
+    return scoped_refptr<RTCDesktopCapturer>(
+        new RefCountedObject<RTCDesktopCapturerImpl>(
+            libwebrtc::kWindow, -1, signaling.get(), nullptr, options));
+  };
+  {
+    scoped_refptr<RTCDesktopCapturer> c = window_capturer(false, false);
+    if (Impl(c)->use_wgc_ || !Impl(c)->focus_window_) {
+      Fail("focus: the legacy window capturer was told not to raise");
+    }
+  }
+  {
+    scoped_refptr<RTCDesktopCapturer> c = window_capturer(true, false);
+    if (!Impl(c)->focus_window_) {
+      Fail("focus: the default no longer raises the window");
+    }
+  }
+  bool wgc_used = false;
+  {
+    scoped_refptr<RTCDesktopCapturer> c = window_capturer(false, true);
+    wgc_used = Impl(c)->use_wgc_;
+    if (Impl(c)->focus_window_ == wgc_used) {
+      Fail(wgc_used ? "focus: WGC raised a window asked not to"
+                    : "focus: WGC's fallback was told not to raise");
+    }
+  }
+  signaling->Stop();
+  std::printf("PASS focus: legacy raises, WGC %s\n",
+              wgc_used ? "used and leaves the window" : "unavailable, raises");
+  return 0;
+}
+
+#if defined(WEBRTC_WIN) && defined(RTC_ENABLE_WIN_WGC)
+void PumpFor(int ms) {
+  const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+  while (std::chrono::steady_clock::now() < until) {
+    MSG msg;
+    while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+      TranslateMessage(&msg);
+      DispatchMessageW(&msg);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+}
+
+int RunWindowClose() {
+  HWND hwnd = CreateWindowExW(0, L"STATIC", L"capture probe window",
+                              WS_OVERLAPPEDWINDOW | WS_VISIBLE, 100, 100, 480,
+                              320, nullptr, nullptr, GetModuleHandleW(nullptr),
+                              nullptr);
+  if (!hwnd) {
+    Fail("window-close: no window");
+  }
+  PumpFor(500);
+  auto signaling = webrtc::Thread::Create();
+  signaling->Start();
+  Observer observer(signaling.get());
+  libwebrtc::RTCDesktopCapturerOptions options;
+  options.allow_wgc_window_capturer = true;
+  options.focus_window = false;
+  scoped_refptr<RTCDesktopCapturer> c(
+      new RefCountedObject<RTCDesktopCapturerImpl>(
+          libwebrtc::kWindow,
+          reinterpret_cast<webrtc::DesktopCapturer::SourceId>(hwnd),
+          signaling.get(), nullptr, options));
+  if (!Impl(c)->use_wgc_) {
+    DestroyWindow(hwnd);
+    std::printf("SKIP window-close: WGC unavailable (run it in a desktop "
+                "session)\n");
+    return 3;
+  }
+  c->RegisterDesktopCapturerObserver(&observer);
+  if (Impl(c)->Start(30) != RTCDesktopCapturerImpl::CS_RUNNING) {
+    Fail("window-close: the WGC window share did not start");
+  }
+  PumpFor(1500);
+  if (observer.errors.load() != 0) {
+    Fail("window-close: an error before the window closed");
+  }
+  DestroyWindow(hwnd);
+  for (int waited = 0; waited < 3000 && observer.errors.load() == 0;
+       waited += 50) {
+    PumpFor(50);
+  }
+  const int errors = observer.errors.load();
+  c->Stop();
+  c->DeRegisterDesktopCapturerObserver();
+  c = nullptr;
+  signaling->Stop();
+  if (errors == 0) {
+    Fail("window-close: the share kept running after its window closed");
+  }
+  std::printf("PASS window-close: the share ended once its window closed\n");
+  return 0;
+}
+#endif
+
 }  // namespace
 
 int main(int argc, char** argv) {
-  const std::string mode = argc > 1 ? argv[1] : "";
+  std::string mode = argc > 1 ? argv[1] : "";
+  if (mode.rfind("wgc-", 0) == 0) {
+    g_wgc = true;
+    mode = mode.substr(4);
+  }
   if (mode == "freeze") {
     return RunFreeze(argc > 2 ? std::atoi(argv[2]) : 20);
   }
@@ -310,8 +467,17 @@ int main(int argc, char** argv) {
   if (mode == "inflight") {
     return RunInflight(argc > 2 ? std::atoi(argv[2]) : 20);
   }
+  if (mode == "focus") {
+    return RunFocus();
+  }
+#if defined(WEBRTC_WIN) && defined(RTC_ENABLE_WIN_WGC)
+  if (mode == "window-close") {
+    return RunWindowClose();
+  }
+#endif
   std::fprintf(stderr,
-               "usage: %s freeze [rounds] | canvas | inflight [rounds]\n",
+               "usage: %s [wgc-]freeze [rounds] | [wgc-]canvas | "
+               "[wgc-]inflight [rounds] | focus | window-close\n",
                argv[0]);
   return 2;
 }

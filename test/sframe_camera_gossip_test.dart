@@ -340,7 +340,7 @@ void main() {
     expect(_body(src, 'void _noteRemoteSdp('),
         contains('_fwdIn[peerId] = _forwardsIn(peerId, sdp);'));
     expect(
-        RegExp(r'_noteRemoteSdp\(peerId, sdp\);\n(?:[^\n]*\n){0,3}?\s*await (?:pc\.setRemoteDescription|_applyRemote\(pc, sdp)')
+        RegExp(r'_noteRemoteSdp\(peerId, sdp\);\n(?:[^\n]*\n){0,3}?\s*await (?:_audioGuard\(peerId, pc\)\s*\.setRemote\(|_applyRemote\(peerId, pc, sdp)')
             .allMatches(src)
             .length,
         4,

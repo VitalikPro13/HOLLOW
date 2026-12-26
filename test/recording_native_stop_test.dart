@@ -62,7 +62,8 @@ void main() {
     // Opening a Bluetooth headset's mic switches it to its call profile
     // (24 kHz) and WebRTC's macOS device module then plays the call at half
     // speed (NEW4, Dec 3): our voice comes from WebRTC's capture adapter.
-    const dir = 'packages/flutter_webrtc/macos/Classes';
+    const dir =
+        'packages/flutter_webrtc/macos/flutter_webrtc/Sources/flutter_webrtc';
     for (final name in ['MacScreenRecorder.m', 'MacRecordingAudio.m']) {
       final src = File('$dir/$name')
           .readAsStringSync()

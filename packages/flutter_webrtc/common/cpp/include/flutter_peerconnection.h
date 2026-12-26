@@ -15,7 +15,8 @@ class FlutterPeerConnectionObserver : public RTCPeerConnectionObserver {
                                 BinaryMessenger* messenger,
                                 TaskRunner* task_runner,
                                 const std::string& channel_name,
-                                std::string& peerConnectionId);
+                                std::string& peerConnectionId,
+                                bool mute_received_audio);
   ~FlutterPeerConnectionObserver() override;
 
   virtual void OnSignalingState(RTCSignalingState state) override;
@@ -34,6 +35,12 @@ class FlutterPeerConnectionObserver : public RTCPeerConnectionObserver {
   virtual void OnDataChannel(
       scoped_refptr<RTCDataChannel> data_channel) override;
   virtual void OnRenegotiationNeeded() override;
+  virtual void OnIceSelectedCandidatePairChanged(
+      scoped_refptr<RTCIceCandidate> local,
+      scoped_refptr<RTCIceCandidate> remote,
+      int64_t last_data_received_ms,
+      const string reason,
+      int64_t estimated_disconnected_time_ms) override;
 
   scoped_refptr<RTCMediaStream> MediaStreamForId(const std::string& id);
 
@@ -55,6 +62,7 @@ class FlutterPeerConnectionObserver : public RTCPeerConnectionObserver {
   std::map<std::string, scoped_refptr<RTCMediaTrack>> remote_tracks_;
   FlutterWebRTCBase* base_;
   std::string id_;
+  const bool mute_received_audio_;
 };
 
 class FlutterPeerConnection {
@@ -139,6 +147,18 @@ class FlutterPeerConnection {
                               std::string rtpSenderId,
                               const EncodableMap& parameters,
                               std::unique_ptr<MethodResultProxy> result);
+
+  // Sets the sender-wide FEC protection policy. A null `fecProtection`
+  // restores the adaptive default.
+  void RtpSenderSetFecProtection(RTCPeerConnection* pc,
+                                 std::string rtpSenderId,
+                                 const EncodableValue& fecProtection,
+                                 std::unique_ptr<MethodResultProxy> result);
+
+  // Returns {"fecProtection": map or null} for the sender.
+  void RtpSenderGetFecProtection(RTCPeerConnection* pc,
+                                 std::string rtpSenderId,
+                                 std::unique_ptr<MethodResultProxy> result);
 
   void RtpTransceiverStop(RTCPeerConnection* pc,
                           std::string transceiverId,

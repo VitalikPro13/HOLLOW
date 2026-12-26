@@ -28,6 +28,7 @@ import 'package:hollow/src/core/providers/settings_provider.dart'
         inputThresholdDbProvider,
         inputThresholdEnabledProvider,
         voiceChainSettingsProvider;
+import 'package:hollow/src/core/viewer_display.dart';
 import 'package:hollow/src/core/voice/voice_chain_settings.dart';
 import 'package:hollow/src/core/providers/overlay_mic_provider.dart';
 import 'package:hollow/src/core/providers/profile_draft_provider.dart';
@@ -424,6 +425,7 @@ class ProbeRunner {
         'look',
         'video_state',
         'share_frames',
+        'display',
         'audio_state',
         'window_state',
         'expect_window_same',
@@ -1102,6 +1104,13 @@ class ProbeRunner {
       case 'share_frames':
         return _shareFrames(step);
 
+      case 'display':
+        // The display this peer's screen watches report, e.g. a small one
+        // that rides a forwarder's low layer: {"op":"display","w":800,"h":450}.
+        final w = step['w'] as int, h = step['h'] as int;
+        debugLargestDisplay = (w, h);
+        return 'display ${w}x$h';
+
       case 'mem':
         return _mem(step);
 
@@ -1415,11 +1424,12 @@ class ProbeRunner {
     if (ms <= 0) return 'share frames ${jsonEncode(first)}';
     await settle(frames: ms ~/ 100, step: const Duration(milliseconds: 100));
     final second = await read();
+    // No decoder at the first read is a share that started late (a forwarder
+    // leg waits 2.5 s on a dry layer), not a stall, if frames came since.
     final stalled = [
       for (final origin in watched)
-        if (first[origin] == null ||
-            second[origin] == null ||
-            second[origin]! <= first[origin]!)
+        if (second[origin] == null ||
+            second[origin]! <= (first[origin] ?? 0))
           origin,
     ];
     final report = 'share frames before=${jsonEncode(first)} '

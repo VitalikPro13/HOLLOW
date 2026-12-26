@@ -14,7 +14,8 @@ enum ShareAudioOwner { voiceChannel, dmCall }
 /// the voice chain converges near -16 LUFS, so unity playback drowns the
 /// call. The volume slider (0 to 200%, where 100% is a -6 dB calibration and
 /// 200% is unity, so it cannot clip), voice ducking and deafen fuse into one
-/// target gain for the active [ScreenAudioReceiver], whose sink ramps it.
+/// target gain for the active [ScreenAudioReceiver], whose sink ramps it, and
+/// for every watched share whose sound comes as a track ([attachLeg]).
 ///
 /// Static because only one receiver is ever active, owned per call.
 class ShareAudioLevel {
@@ -33,11 +34,66 @@ class ShareAudioLevel {
   static bool _deafened = false;
   static Timer? _holdTimer;
 
+  static final Map<Object, void Function()> _legs = {};
+  static double _legGain = 0;
+  static Timer? _legRamp;
+
+  /// WebRTC takes a volume as one hard step, heard as a click under music, so
+  /// a track moves to a new level in this many.
+  static const _rampSteps = 5;
+  static const _rampBeat = Duration(milliseconds: 15);
+
+  /// The level a share's sound track plays at right now.
+  static double get legGain => _legGain;
+
+  /// [leg] plays a share's sound as a track from now on: [refresh] is called
+  /// whenever [legGain] moved.
+  static void attachLeg(Object leg, void Function() refresh) {
+    if (_legs.isEmpty) {
+      _legRamp?.cancel();
+      _legGain = _target;
+    }
+    _legs[leg] = refresh;
+    refresh();
+    _pushReceivingHold();
+  }
+
+  static void detachLeg(Object leg) {
+    if (_legs.remove(leg) == null) return;
+    if (_legs.isEmpty) _legRamp?.cancel();
+    _pushReceivingHold();
+  }
+
+  /// Sends every track its level again, after something else set it.
+  static void refreshLegs() {
+    for (final refresh in _legs.values.toList()) {
+      refresh();
+    }
+  }
+
+  static void _pushLegs() {
+    if (_legs.isEmpty) return;
+    _legRamp?.cancel();
+    final target = _target;
+    void to(double gain) {
+      _legGain = gain;
+      refreshLegs();
+    }
+
+    // Deafen and an emptied slider are at once.
+    if (target == 0 || _legGain == 0) return to(target);
+    var left = _rampSteps;
+    _legRamp = Timer.periodic(_rampBeat, (timer) {
+      to(_legGain + (target - _legGain) / left);
+      if (--left == 0) timer.cancel();
+    });
+  }
+
   /// The receiver providers attach their sink when share audio starts.
   static void attach(ScreenAudioReceiver receiver) {
     _receiver = receiver;
     _push();
-    _setServoHoldReceiving(true);
+    _pushReceivingHold();
   }
 
   /// Detach on teardown, identity-checked so a stale detach from a torn-down
@@ -45,7 +101,7 @@ class ShareAudioLevel {
   static void detach(ScreenAudioReceiver receiver) {
     if (identical(_receiver, receiver)) {
       _receiver = null;
-      _setServoHoldReceiving(false);
+      _pushReceivingHold();
     }
   }
 
@@ -75,9 +131,14 @@ class ShareAudioLevel {
   static bool get debugSendingHold => _sending.isNotEmpty;
 
   @visibleForTesting
-  static void debugReset() => _sending.clear();
+  static void debugReset() {
+    _sending.clear();
+    _legs.clear();
+    _legRamp?.cancel();
+  }
 
-  static void _setServoHoldReceiving(bool active) {
+  static void _pushReceivingHold() {
+    final active = _receiver != null || _legs.isNotEmpty;
     if (_holdReceiving == active) return;
     _holdReceiving = active;
     _pushServoHold();
@@ -129,5 +190,8 @@ class ShareAudioLevel {
     return _duckEnabled && _speakingHeld ? base * _duckFactor : base;
   }
 
-  static void _push() => _receiver?.setGain(_target);
+  static void _push() {
+    _receiver?.setGain(_target);
+    _pushLegs();
+  }
 }

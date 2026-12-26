@@ -208,6 +208,57 @@ class RTCRtpEncodingParameters : public RefCountInterface {
   virtual bool operator!=(scoped_refptr<RTCRtpEncodingParameters> o) const = 0;
 };
 
+// How a video sender decides how much forward error correction (FEC) to send.
+// Mirrors webrtc::RtpFecProtection::Mode.
+enum class RTCFecProtectionMode {
+  // Protection is derived from the observed loss and RTT. This is the behavior
+  // when no protection is set.
+  kAdaptive,
+  // protection_factor() is used regardless of loss and RTT.
+  kFixed,
+  // Adaptive, but never below protection_factor().
+  kMinimum,
+  // No FEC packets are sent even though FEC was negotiated.
+  kDisabled,
+};
+
+// Non-standard, sender-wide FEC protection policy for a video sender. Mirrors
+// webrtc::RtpFecProtection. It only takes effect when FEC was negotiated, e.g.
+// FlexFEC with the WebRTC-FlexFEC-03 and WebRTC-FlexFEC-03-Advertised field
+// trials enabled. Values are validated by RTCRtpSender::set_parameters().
+class RTCRtpFecProtection : public RefCountInterface {
+ public:
+  // Creates an adaptive policy with a protection factor of 0.
+  LIB_WEBRTC_API static scoped_refptr<RTCRtpFecProtection> Create();
+
+  virtual RTCFecProtectionMode mode() = 0;
+  virtual void set_mode(RTCFecProtectionMode value) = 0;
+
+  // Number of FEC packets relative to media packets, in [0.0, 1.0]. Used by
+  // kFixed and kMinimum. The rate is a request, not a cap: FEC packets are
+  // rounded to whole packets per block, with at least one for any nonzero
+  // factor.
+  virtual double protection_factor() = 0;
+  virtual void set_protection_factor(double value) = 0;
+
+  // Protection factor for key frames, in [0.0, 1.0]. When unset,
+  // key_frame_protection_factor() returns protection_factor().
+  virtual bool has_key_frame_protection_factor() = 0;
+  virtual double key_frame_protection_factor() = 0;
+  virtual void set_key_frame_protection_factor(double value) = 0;
+  virtual void clear_key_frame_protection_factor() = 0;
+
+  // Maximum number of frames covered by one FEC block, in [1, 6]. When unset,
+  // max_fec_frames() returns 0 and WebRTC picks the value for the mode.
+  virtual bool has_max_fec_frames() = 0;
+  virtual int max_fec_frames() = 0;
+  virtual void set_max_fec_frames(int value) = 0;
+  virtual void clear_max_fec_frames() = 0;
+
+ protected:
+  virtual ~RTCRtpFecProtection() {}
+};
+
 struct RTCRtpParameters : public RefCountInterface {
  public:
   // static scoped_refptr<RTCRtpParameters> Create();
@@ -238,6 +289,13 @@ struct RTCRtpParameters : public RefCountInterface {
 
   virtual bool operator==(scoped_refptr<RTCRtpParameters> o) const = 0;
   virtual bool operator!=(scoped_refptr<RTCRtpParameters> o) const = 0;
+
+  // Returns a copy of the sender's FEC protection policy, or nullptr when none
+  // is set. Changes to the copy take effect only through
+  // set_fec_protection() followed by RTCRtpSender::set_parameters().
+  virtual scoped_refptr<RTCRtpFecProtection> fec_protection() = 0;
+  // Sets the FEC protection policy; nullptr restores the adaptive default.
+  virtual void set_fec_protection(scoped_refptr<RTCRtpFecProtection> value) = 0;
 };
 
 }  // namespace libwebrtc

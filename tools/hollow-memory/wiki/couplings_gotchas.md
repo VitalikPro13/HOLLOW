@@ -247,17 +247,11 @@ final iceServers = turnUris.map((uri) => {
 {'video': {'optional': [{'sourceId': deviceId}], 'width': 640, 'height': 480}}
 ```
 
-### Forked flutter_webrtc: WASAPI audio track must NOT attach to returned stream
+### Forked flutter_webrtc: a desktop capture carries no audio
 
-**Rule:** When using `getDisplayMedia({audio: true})` on the forked flutter_webrtc (Windows), the WASAPI loopback audio track must NOT be attached to the returned MediaStream at the native C++ level. Dart adds it via `pc.addTrack(audioTrack, stream)` on the screen-share PC.
+**Rule:** On Windows and Linux `getDisplayMedia` answers with a video track only, whatever its `audio` constraint asks. A share's sound is the capture helper over `0x03`, or beside it the `ShareSound` track (rules_media_calls "Screen share"), never an audio track of the capture. Do not bring upstream's audio block back in a merge: #2060 (Windows, `application_loopback_capturer`) and #2115 (Linux, PulseAudio) are both left out (`HOLLOW_FORK.md`), guarded by `test/share_audio_track_test.dart`.
 
-**Why:** Calling `stream->AddTrack(audioTrack)` at the native level crashes libwebrtc's sender iteration. The crash is inside libwebrtc's internal transceiver management when it tries to enumerate senders after the track is added natively to the stream.
-
-**Where:**
-- Native C++: `../flutter-webrtc-1.4.1/` -- the WASAPI loopback capture in `getDisplayMedia`
-- Dart: `lib/src/core/services/screen_share_service.dart:createOffer()` -- adds audio tracks via `pc.addTrack()` after video
-
-**Correct approach:** At the C++ level, capture the WASAPI audio but return it as a separate track (not added to the stream). In Dart, iterate `getDisplayMedia` result's audio tracks and add each individually via `pc.addTrack(audioTrack, stream)`.
+**Why:** Upstream's block kept ONE capturer without a lock. A stream's dispose (platform thread) and the capturer's `OnStop` (signaling thread) both stopped it, which aborted the app on the first source switch (measured Dec 21, 2026, in a live call on Windows), and ending the old capture silenced the new one on both platforms. Its sound is plain system loopback for an entire-screen share, so it also carries the call's voices. Before libwebrtc m150 `stream->AddTrack` on that track crashed the sender iteration as well; since m150 it does not.
 
 ### Forked flutter_webrtc: rebuild cache invalidation
 
@@ -293,6 +287,48 @@ What it cost: the voice mesh's presence re-announce sat inside it.
 (`is_vc_participant`), and nothing else refills it — so a reconnected node
 could SEND voice signals and never receive one. `BLOCKED VC SDP offer from
 non-participant` on the side that was asking for the rebuild.
+
+### A seat may reach a device before it can place us (Dec 22)
+
+Seen in the app: C joins a server while A and B sit in a voice room there. A tells C its seat a
+second later, C's view does not place A yet, so C drops it as "not a member". B's view does not
+place C yet, so B tells nobody. Both announces happen only on arrival (`PeerJoined`,
+`RoomMembers`), so nothing was ever said again: C entered, showed an empty room and refused every
+offer as "from non-participant", while A and B saw C seated. Any order of the two views could do
+it: a roster not here yet, a `MemberAdded` still on its way, a label or role that opens a
+restricted channel, a meeting commit a member had not merged.
+
+Three rules in `node/voice_seats.rs` heal it, none with a new wire message:
+1. **Told once it may hear.** `SeatBook::told` holds, per seat of ours, the listed devices that
+   heard it. The 500 ms sweep tells every listed device not in it that passes `may_hear_our_seat`
+   now (32 a sweep). Only for rooms whose `members` arrived on this socket, and not until 3 s after
+   we show again: a list kept through a drop or while hidden names devices gone since (R-ME-14).
+   The relay answers `active` with a fresh `members` ONLY for rooms whose presence changed
+   meanwhile, so "wait for the next list" waits for ever in a quiet room. A drop or a time off
+   screen empties `told`: the others took our seat away with our `peer_left`.
+2. **Heard too early waits.** `hold_early` keeps a refused join for 60 s and the sweep judges it
+   again with the SAME `join_refusal`. Never kept: a device its roster removed, a bare master id, a
+   room we are not in. A leave, a departure, our own leave or a lost session forgets it.
+3. **A join is answered** with our own seat, to that device alone, when it newly seats it in the
+   channel we sit in, or when the device came back to the room while we still showed its old seat
+   (`SeatBook::returned`): the relay says no `peer_left` for an app that died and logged in anew,
+   so a set insert alone calls that join old news. The answer seats us there and may earn one
+   answer back, then both know: at most one each way, never a loop. This is what heals a 0.15.2
+   peer, which drops an early announce for good.
+
+A meeting's own join rides its group alone, so it marks nobody as told and the sweep sends each
+seated device an Olm copy: a member an epoch behind keeps it until it merges the commit.
+
+Seats of a server we are out of go too (`unqualified_seats`, no state held = every remote seat
+leaves, Dart hears `VoiceChannelLeft`). Until Dec 23 they stayed: a member kicked and back dialed
+whoever sat there before, that offer reached nobody, and when they really sat down the dialer took
+its dead leg for the live one, so they stayed silent to each other (seen in the app, only when the
+returning member's id is the lower one, since that side dials).
+
+Mixed rooms: two updated devices heal whoever was early. An updated joiner beside a 0.15.2 member
+heals when that member's announce came (it waits here); if the 0.15.2 member could not place the
+joiner on arrival it says nothing until either reconnects. A 0.15.2 joiner beside updated members
+heals when it enters the voice room (rule 3).
 
 ### A resumed session must say its voice seat again (Dec 2)
 
@@ -662,7 +698,7 @@ This is the single most dangerous gotcha in the codebase. It has caused data los
 
 **Posting** is still NOT cryptographically enforced (authorization gate, not a confidentiality boundary).
 
-**Where:** `MlsManager` (opaque-string group keys), `crypto_handler::send_mls_broadcast_topic`/`reconcile_subgroups_for_server`/`elect_subgroup_coordinator`/`request_subgroup_bootstrap`, `voice_handler.rs` (SFrame derivation + guard + auto-leave), `message_ops.rs` send sites, swarm.rs MLS handlers (KeyPackage/Welcome/Commit/decrypt resolve `channel_id`→group_key). Dart `visibleChannelsProvider`/`canPostInChannelProvider` + `voiceChannelProvider._channelUsesSubgroup` are defense-in-depth + UX. See `project_per_channel_mls_subgroups` memory.
+**Where:** `MlsManager` (opaque-string group keys), `crypto_handler::send_mls_broadcast_topic`/`reconcile_subgroups_for_server`/`elect_subgroup_coordinator`/`request_subgroup_bootstrap`, `voice_handler.rs` (SFrame derivation + guard + auto-leave), `message_ops.rs` send sites, swarm.rs MLS handlers (KeyPackage/Welcome/Commit/decrypt resolve `channel_id`→group_key). Dart `visibleChannelsProvider`/`canPostInChannelProvider` are defense-in-depth + UX; `voiceChannelProvider._keyRoom` is NOT: it picks the key that seals our voice, camera and shares, so it asks the node by server id and treats unknown as restricted (HOL-SEC-316). See `project_per_channel_mls_subgroups` memory.
 
 ### Channel visibility/posting UI reactivity must defeat the CrdtStore write race (desktop + mobile)
 
@@ -786,9 +822,20 @@ let _ = state.apply_op(&op);
 
 **How:** on every fvp bump, read its `cmake/deps.cmake` for the package name it asks for (Windows asks for `mdk-sdk-windows-x64.7z`, which GitHub releases name `mdk-sdk-windows-x64-vs2026.7z`; `mdk_pin.cmake` fetches the release asset under fvp's name and hands it over through a `file://` URL), take each digest from `gh api repos/wang-bin/mdk-sdk/releases/tags/vX.Y.Z`, and keep the version inside what fvp's podspec/Package.swift asks for on Apple.
 
+### Flutter 3.50.3 upgrade (M1, Dec 19 2026)
+
+**Rule:** Hollow builds with Flutter 3.50.3 / Dart 3.14.3 (CI archive SHA-256, `release-apple.yml` tag + commit `493b58a7`, BUILDING.md, `pubspec.yaml` `flutter: ">=3.50.3"`). The Android side moved to AGP 9.3.1 / Gradle 9.5.0 / KGP 2.4.20 with built-in Kotlin OFF (`rules_platforms` "Android build").
+
+**Why:** 3.50 raises the Android build-tool minimums (AGP 9.1.1, Gradle 9.3.1) and does not edit `android/` for you; 3.50.0/3.50.1 shipped Gradle configuration and asset packaging bugs (fixed in .1/.2), and 3.50.3 fixes the Slider accessibility freeze in dialogs (flutter#190357) and blank Android `toByteData` on Impeller/Vulkan (flutter#196980), both on paths we have (HollowSlider in settings pages, popups and editors; `toByteData` in the two crop dialogs, the showcase stats and the OS call avatar).
+
+**Traps:**
+- Release Android builds verify the Intent extras `route`, `dart_entrypoint`, `cached_engine_id` and a VIEW link's match with the manifest before the EMBEDDER uses them. We use none of them (`flutter_deeplinking_enabled` false; links reach Dart through app_links, which reads the intent itself), so hollow:// links and notification taps are unaffected; prove them on a RELEASE APK, never debug or profile (both skip the check).
+- Gradle 9 has no `Project.exec`, which every cargokit copy calls (the root Gradle file answers it), AGP 9 checks minor compileSdk levels while the third-party cargokit copies cannot parse `android-37.0` (the flag that silences it is re-checked by `build_release.ps1`), and AGP 9's R8 strict full mode drops constructors bodiless keep rules used to keep (pinned off): all in `rules_platforms` "Android build".
+- `flutter analyze` lists every `material.dart`/`cupertino.dart` import as deprecated until the material_ui/cupertino_ui migration (`dart fix --apply --code=migrate_design_widgets`, a separate step). `dart fix --apply` offers only that migration today, so do not run it unscoped.
+
 ### Flutter 3.47.9 upgrade leftovers (0.14, 1e550fdc)
 
-**Rule:** Hollow builds with Flutter 3.47.9 (CI, `release-apple.yml`, BUILDING.md name it). tray_manager 0.7 reads `NATIVEAPI_ENABLE_WINUI3`, `NATIVEAPI_WINAPPSDK_DIR`, `NATIVEAPI_CPPWINRT_EXE` and `NATIVEAPI_WEBVIEW2_DIR` from the build environment and would switch its menus to WinUI 3 and bundle the Windows App SDK bootstrap DLL, so `scripts/build_release.ps1` refuses to build while any is set. Linux builds need `libx11-dev` + `libxi-dev` (nativeapi) instead of AppIndicator; `flatpak/build-flatpak.sh` still carries the AppIndicator module until a flatpak built without it is shown to start and post notifications (ldd over the 0.14 bundle finds no user). A Windows `hollow://` launch whose running copy did not take the link within app_links' 5 s (hung or elevated) waits 1 s and tries once more (`IsLinkLaunch` in `windows/runner/main.cpp`); a link still refused is lost when the Dart PID lock ends the second process.
+**Rule:** tray_manager 0.7 reads `NATIVEAPI_ENABLE_WINUI3`, `NATIVEAPI_WINAPPSDK_DIR`, `NATIVEAPI_CPPWINRT_EXE` and `NATIVEAPI_WEBVIEW2_DIR` from the build environment and would switch its menus to WinUI 3 and bundle the Windows App SDK bootstrap DLL, so `scripts/build_release.ps1` refuses to build while any is set. Linux builds need `libx11-dev` + `libxi-dev` (nativeapi) instead of AppIndicator; `flatpak/build-flatpak.sh` still carries the AppIndicator module until a flatpak built without it is shown to start and post notifications (ldd over the 0.14 bundle finds no user). A Windows `hollow://` launch whose running copy did not take the link within app_links' 5 s (hung or elevated) waits 1 s and tries once more (`IsLinkLaunch` in `windows/runner/main.cpp`); a link still refused is lost when the Dart PID lock ends the second process.
 
 ### record package Linux backend requires parecord
 

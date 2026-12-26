@@ -1,0 +1,197 @@
+# The test repos' only workflow (hollow-testing, hollow-testing-private): build once, test on
+# many runners, plus the cheap jobs of ci.yml (analyze, clippy, forwarder). NOT here: the relay,
+# supply chain, voice chain and commit headers, so a green run is not a green CI. scripts/ci_remote.sh puts it into the snapshot it pushes; it never runs in HOLLOW.
+name: Suite
+
+on:
+  push:
+    branches: ['run/**']
+
+concurrency:
+  group: suite-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  # Same as .github/workflows/ci.yml.
+  HOLLOW_RUST_TOOLCHAIN: "1.99.1"
+
+jobs:
+  plan:
+    runs-on: ubuntu-slim
+    outputs:
+      rust: ${{ steps.p.outputs.rust }}
+      dart: ${{ steps.p.outputs.dart }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .ci_remote.json
+          sparse-checkout-cone-mode: false
+      - id: p
+        run: |
+          echo "rust=$(jq -c '[range(1; .rust + 1)]' .ci_remote.json)" >> "$GITHUB_OUTPUT"
+          echo "dart=$(jq -c '[range(0; .dart)]' .ci_remote.json)" >> "$GITHUB_OUTPUT"
+
+  rust-build:
+    needs: plan
+    if: needs.plan.outputs.rust != '[]'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install "$HOLLOW_RUST_TOOLCHAIN" --profile minimal --no-self-update
+          rustup default "$HOLLOW_RUST_TOOLCHAIN"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust/hollow_core -> target
+          shared-key: suite
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: cargo-nextest
+      - name: Build the test archive
+        working-directory: rust/hollow_core
+        run: cargo nextest archive --lib --archive-file "$RUNNER_TEMP/hollow-tests.tar.zst"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rust-test-archive
+          path: ${{ runner.temp }}/hollow-tests.tar.zst
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+  rust:
+    needs: [plan, rust-build]
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.rust) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Some tests ask cargo for the crate's metadata.
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install "$HOLLOW_RUST_TOOLCHAIN" --profile minimal --no-self-update
+          rustup default "$HOLLOW_RUST_TOOLCHAIN"
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: cargo-nextest
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rust-test-archive
+          path: ${{ runner.temp }}
+      - name: Tests
+        working-directory: rust/hollow_core
+        env:
+          SHARD: ${{ matrix.shard }}
+          SHARDS: ${{ strategy.job-total }}
+        run: cargo nextest run --profile ci --archive-file "$RUNNER_TEMP/hollow-tests.tar.zst" --partition "slice:$SHARD/$SHARDS"
+
+  dart:
+    needs: plan
+    if: needs.plan.outputs.dart != '[]'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.dart) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/flutter
+          key: flutter-${{ runner.os }}-${{ hashFiles('scripts/ci_install_flutter.sh') }}
+      - run: bash scripts/ci_install_flutter.sh
+      - run: flutter pub get --enforce-lockfile
+      - name: Tests
+        env:
+          SHARD: ${{ matrix.shard }}
+          SHARDS: ${{ strategy.job-total }}
+        # Whole files, dealt out in turn: --total-shards compiles every file on every runner, and
+        # the before|after picture tests need their file's earlier tests on the same machine.
+        run: |
+          find test -name '*_test.dart' | LC_ALL=C sort | awk -v n="$SHARDS" -v s="$SHARD" 'NR % n == s' > "$RUNNER_TEMP/files"
+          wc -l < "$RUNNER_TEMP/files"
+          xargs flutter test --no-pub < "$RUNNER_TEMP/files"
+
+  # The three below repeat ci.yml: change both.
+  analyze:
+    needs: plan
+    if: needs.plan.outputs.dart != '[]'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/flutter
+          key: flutter-${{ runner.os }}-${{ hashFiles('scripts/ci_install_flutter.sh') }}
+      - run: bash scripts/ci_install_flutter.sh
+      - run: flutter pub get --enforce-lockfile
+      - name: Analyze
+        shell: bash
+        run: |
+          flutter analyze --no-fatal-warnings --no-fatal-infos | tee "$RUNNER_TEMP/analyze.txt"
+          if grep ' • ' "$RUNNER_TEMP/analyze.txt" \
+              | grep -v -E "'package:flutter/(material|cupertino)\.dart' is deprecated and shouldn't be used\." ; then
+            echo "::error::flutter analyze reported findings (listed above)"
+            exit 1
+          fi
+
+  clippy:
+    needs: plan
+    if: needs.plan.outputs.rust != '[]'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install "$HOLLOW_RUST_TOOLCHAIN" --profile minimal --component clippy --no-self-update
+          rustup default "$HOLLOW_RUST_TOOLCHAIN"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust/hollow_core -> target
+          shared-key: clippy
+      - working-directory: rust/hollow_core
+        run: cargo clippy --lib
+
+  forwarder:
+    needs: plan
+    if: needs.plan.outputs.rust != '[]'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install build tools (aws-lc)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends cmake
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install "$HOLLOW_RUST_TOOLCHAIN" --profile minimal --component clippy --no-self-update
+          rustup default "$HOLLOW_RUST_TOOLCHAIN"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust/hollow_core -> target
+          shared-key: forwarder
+      - working-directory: rust/hollow_core
+        run: "cargo test --locked --lib --features forwarder -- forwarder:: node::embedded_forwarder::"
+      - working-directory: rust/hollow_core
+        run: cargo clippy --locked --lib --tests --features forwarder

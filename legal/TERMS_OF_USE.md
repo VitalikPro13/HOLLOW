@@ -1,6 +1,6 @@
 # Hollow: Terms of Use
 
-**Last updated: November 28, 2026**
+**Last updated: December 25, 2026**
 
 These Terms of Use ("Terms") govern your access to and use of the Hollow application and related services ("Services") provided by AnonListen ("we", "us", "our"). By using Hollow, you agree to these Terms. Hollow asks you to agree to them before you create, restore or link an identity.
 
@@ -92,7 +92,7 @@ We will make reasonable efforts to maintain service availability but do not guar
 
 ### Fair use limits
 
-To keep the shared relay infrastructure available to everyone, we apply technical fair-use measures per IP address. These currently include caps on simultaneous connections and on the rate of new connections, and fair sharing of the relay's network capacity whenever it is saturated, so that no single connection can crowd out others. There is no data volume quota, so you are never disconnected for the amount of data you transfer, and none of these measures affect your account, your keys, or your data. In practice, ordinary messaging uses a negligible amount of relay capacity, and voice and video calls and large file transfers are designed to travel peer-to-peer. The relay's TURN service carries traffic only between Hollow clients; it cannot be used to reach other hosts. We may adjust these measures over time to preserve service quality.
+To keep the shared relay infrastructure available to everyone, we apply technical fair-use measures per IP address. These currently include caps on simultaneous connections and on the rate of new connections, and fair sharing of the relay's network capacity whenever it is saturated, so that no single connection can crowd out others. There is no data volume quota, so you are never disconnected for the amount of data you transfer, and none of these measures affect your account, your keys, or your data. In practice, ordinary messaging uses a negligible amount of relay capacity, and voice and video calls and file transfers between friends are designed to go directly between their devices. The relay's TURN service carries traffic only between Hollow clients; it cannot be used to reach other hosts. We may adjust these measures over time to preserve service quality.
 
 ## 9. Disclaimers
 

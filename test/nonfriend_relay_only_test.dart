@@ -75,6 +75,7 @@ String _sdp() => [
   'a=ice-ufrag:self',
   'a=ice-pwd:0123456789abcdef01234567',
   'a=mid:0',
+  'a=inactive',
   'a=rtpmap:111 opus/48000/2',
   'a=$_host',
   'a=$_srflx',
@@ -84,6 +85,7 @@ String _sdp() => [
   'c=IN IP6 2001:db8::77',
   'a=rtcp:9 IN IP6 2001:db8::77',
   'a=mid:1',
+  'a=inactive',
   '',
 ].join('\r\n');
 

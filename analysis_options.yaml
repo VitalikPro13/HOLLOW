@@ -20,6 +20,10 @@ analyzer:
     # Windows build happened to fetch its deps. Out of scope for us, the same
     # way sonar-project.properties leaves it out.
     - rust_builder/**
+    # super_clipboard's native halves, vendored as released (their own lints,
+    # their own cargokit build_tool with no pub get, like rust_builder above).
+    - packages/super_native_extensions/**
+    - packages/irondash_engine_context/**
     - build/**
     - android/**
     - ios/**

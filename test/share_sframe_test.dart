@@ -30,8 +30,16 @@ void main() {
     for (final type in ['screen_offer', 'screen_answer']) {
       final at = src.indexOf("signalType: '$type',");
       expect(at, isNonNegative, reason: type);
-      final block = src.substring(at, at + 200);
-      expect(block, contains("'sdp': markShareSframe("), reason: type);
+      final block = src.substring(at, at + 420);
+      // An offer with the share's sound states its kinds too; the mark leads both.
+      expect(
+          block,
+          contains(type == 'screen_answer'
+              ? "'sdp': markShareSframe("
+              : "'sdp': service.carriesSound\n"
+                  "              ? markShareSeals(sdp, sealed)\n"
+                  "              : markShareSframe(sdp)"),
+          reason: type);
     }
   });
 

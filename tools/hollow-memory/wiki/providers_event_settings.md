@@ -196,6 +196,7 @@ The entire body is wrapped in `try-catch` to prevent unhandled exceptions from k
 - `serverListProvider.notifier.onServerUpdated(serverId)`
 - `serverAvatarProvider.notifier.loadAvatar(serverId)`
 - `ref.invalidate(serverMembersProvider(serverId))`
+- `_rereadChannels(serverId)`: refreshes `serverChannelsProvider` for any server. A catch-up can report many a second, so events that land during a read share ONE read after it; never a bare invalidate here. A remote rename over MLS arrives only as this event.
 - If selected server: reloads channels and layout.
 - If NOT selected server: recomputes unread counts from DB via `crdt_api.getServerChannels()` then `unreadProvider.notifier.recomputeServerUnread()`.
 
