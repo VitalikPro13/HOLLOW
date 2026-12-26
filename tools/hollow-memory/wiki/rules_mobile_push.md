@@ -69,6 +69,9 @@ device, device targeting, channel push fan-out, the NSE) stay in CLAUDE.md; wiki
   to `deviceLinkSyncProvider` itself. Prove such wiring under `UncontrolledProviderScope`
   with the lifecycle paused (`relay_triggers_test.dart` "behind the screen, with no
   frames"): a bare `ProviderContainer` flushes on a timer and hides the bug.
+- "Is the person looking" for anything that must stop behind the screen = `phoneAwayProvider` (a `Notifier`
+  that listens): away from `hidden` until `resumed`, so neither a system prompt nor the way back through
+  `inactive` moves it. Our camera follows it in calls, rooms, meetings and Settings (R-ME-30).
 - A relay switch never ends an iOS app (no sanctioned quit: `SystemNavigator.pop` does nothing
   there, `exit` reads as a crash): `switchRelay` saves the relay for the next launch
   (`relay_domain_next`, `pendingRelayProvider`), this process stays on its relay, calls stay

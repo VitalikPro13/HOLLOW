@@ -26,8 +26,10 @@ import 'package:hollow/src/core/providers/link_health_provider.dart';
 import 'package:hollow/src/core/providers/call_delay_provider.dart';
 import 'package:hollow/src/core/providers/media_route_provider.dart';
 import 'package:hollow/src/core/services/call_audio_hold.dart';
+import 'package:hollow/src/core/services/camera_blur.dart';
 import 'package:hollow/src/core/services/realtime_session_flag.dart';
 import 'package:hollow/src/core/services/voice_chain_native.dart';
+import 'package:hollow/src/core/providers/phone_away_provider.dart';
 import 'package:hollow/src/core/providers/recording_provider.dart';
 import 'package:hollow/src/core/providers/settings_provider.dart';
 import 'package:hollow/src/core/providers/speaking_provider.dart';
@@ -823,6 +825,25 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
 
   RTCVideoRenderer? _localCameraRenderer;
 
+  /// The person's last press on Camera in a room, answered or not; null before
+  /// the first.
+  bool? _cameraPressed;
+
+  /// Nobody looks at this phone, so our camera is closed (R-ME-30).
+  bool _phoneAway = false;
+
+  /// The room (its service) whose camera comes on by itself once the person
+  /// looks: never the next one, wherever somebody moved us meanwhile (#109).
+  VoiceChannelService? _cameraWaitsIn;
+  bool get _cameraWaits =>
+      _cameraWaitsIn != null && identical(_cameraWaitsIn, _service);
+
+  /// The rooms whose camera is being started, one entry per start.
+  final List<VoiceChannelService> _cameraStarts = [];
+
+  /// Our camera is off now and comes on without another press.
+  bool get cameraComing => _cameraWaits || _cameraStarts.contains(_service);
+
   final Map<String, RTCVideoRenderer> _remoteCameraRenderers = {};
 
   /// Device-provider listeners registered once (the join path re-runs).
@@ -841,6 +862,8 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     // Who we trust moved: a leg built direct to someone now relayed is rebuilt.
     ref.listen(legTrustRevisionProvider, (_, _) => _rejudgeLegs());
     ref.onDispose(() => _landingTimer?.cancel());
+    ref.listen(phoneAwayProvider, (_, away) => _followPhone(away));
+    _phoneAway = ref.read(phoneAwayProvider);
     return const VoiceChannelState();
   }
 
@@ -1461,6 +1484,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       ..iceConfigFor =
           (peerId) => ref.read(iceConfigProvider.notifier).forPeer(peerId);
     _service = svc;
+    unawaited(svc.setAway(_phoneAway));
     final ownMaster = ref.read(identityProvider).peerId ?? '';
     svc.channelMembers = () {
       final sid = state.currentServerId, cid = state.currentChannelId;
@@ -1487,7 +1511,10 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     svc
       ..cameraBlurFor = blur.saved
       ..onCameraBlur = blur.live
-      ..onCameraBlurProblem = blur.problem
+      // Its next start, when the person is back, tells what is still wrong.
+      ..onCameraBlurProblem = (problem) {
+        if (!_cameraWaits) blur.problem(problem);
+      }
       ..onCameraBlurWaived = blur.waived;
 
     final preset = await ref.read(audioQualityProvider.future);
@@ -1621,7 +1648,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     // A camera the service could not seal toward someone is off, not in clear.
     svc.onCameraUnsealed = () {
       if (state.isCameraOn && !_leaving) {
-        unawaited(setCamera(false).catchError((_) {}));
+        unawaited(_setCamera(false).catchError((_) {}));
       }
     };
     svc.onCameraLost = svc.onCameraUnsealed;
@@ -2308,66 +2335,149 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
   /// blur in this room.
   Future<void> setCamera(bool on, {bool withoutBlur = false}) async {
     if (_service == null || !state.isInVoiceChannel || _leaving) return;
+    _cameraPressed = on;
+    if (!on) _cameraWaitsIn = null;
+    await _setCamera(on, withoutBlur: withoutBlur);
+  }
+
+  void _followPhone(bool away) {
+    _phoneAway = away;
+    unawaited((away ? _pauseCamera() : _resumeCamera()).catchError(
+        (Object e) => _vcLog('[HOLLOW-VC] Camera with phone '
+            '${away ? 'away' : 'back'}: $e')));
+  }
+
+  /// The others hear of it before the camera is closed: that waits for whatever
+  /// holds the camera, and their picture of us would stand still. No press, so
+  /// [_cameraPressed] stays.
+  Future<void> _pauseCamera() async {
+    final svc = _service;
+    if (svc == null) return;
+    if (cameraComing || state.isCameraOn) {
+      _cameraWaitsIn = _cameraPressed == false ? null : svc;
+    }
+    final closing = svc.setAway(true);
+    if (_cameraWaits && state.isCameraOn) {
+      state = state.copyWith(isCameraOn: false);
+      _broadcastCameraState(false);
+      _reassertRouteSoon();
+      await _dropSelfView();
+    }
+    await closing;
+  }
+
+  /// Turns on the camera that waits for the person, and says so when it stays
+  /// off.
+  Future<void> _resumeCamera() async {
+    final svc = _service;
+    if (svc == null) return;
+    unawaited(svc.setAway(false));
+    if (!_cameraWaits) return;
+    _cameraWaitsIn = null;
+    final news = ref.read(cameraBlurNewsProvider.notifier);
+    final refused =
+        await news.refusedDuring(() => _setCamera(true, byItself: true));
+    if (!identical(_service, svc) ||
+        _leaving ||
+        state.isCameraOn ||
+        cameraComing ||
+        _cameraPressed == false) {
+      return;
+    }
+    refused
+        ? news.tell(CameraBlurProblem.notStarted)
+        : ref.read(cameraStayedOffProvider.notifier).tell();
+  }
+
+  Future<void> _dropSelfView() async {
+    // Taken first: a second "off", or the end of a camera that failed, runs
+    // here at the same time.
+    final renderer = _localCameraRenderer;
+    _localCameraRenderer = null;
+    if (renderer != null) {
+      renderer.srcObject = null;
+      await renderer.dispose();
+    }
+  }
+
+  /// [byItself] = the camera of a person who is back: neither a sound nor
+  /// another audio route.
+  Future<void> _setCamera(bool on,
+      {bool withoutBlur = false, bool byItself = false}) async {
+    if (_service == null || !state.isInVoiceChannel || _leaving) return;
     final svc = _service!;
 
     if (on) {
-      final stream = await svc.startCamera(withoutBlur: withoutBlur);
-      if (stream == null) return;
-
-      final renderer = RTCVideoRenderer();
-      await renderer.initialize();
-      // Left or turned off meanwhile: whoever did it knows no renderer. Or a
-      // second press for "on" was quicker.
-      if (_leaving ||
-          state.isCameraOn ||
-          _teardownInFlight != null ||
-          !identical(_service, svc) ||
-          !svc.isCameraOn) {
-        await renderer.dispose();
+      if (_phoneAway) {
+        _cameraWaitsIn = svc;
         return;
       }
-      // Not [stream]: a changed setting may have opened the camera again.
-      _localCameraRenderer = renderer..srcObject = svc.localVideoStream;
-
-      state = state.copyWith(
-        isCameraOn: true,
-        isFrontCamera: svc.useFrontCamera,
-      );
-      // After startCamera: a failed camera must not sound like it turned on.
-      SoundService.instance.play(HollowSound.toggle, duringCall: true);
-      _broadcastCameraState(true);
-
-      // Camera on implies hands-off use.
-      if (_isMobile && !state.isSpeakerOn) {
-        _setSpeakerRoute(true);
+      _cameraStarts.add(svc);
+      try {
+        await _startCamera(svc, withoutBlur: withoutBlur, byItself: byItself);
+      } finally {
+        _cameraStarts.remove(svc);
       }
     } else {
       await svc.stopCamera();
-
-      // Taken first: a second "off", or the end of a camera that failed, runs
-      // here at the same time.
-      final renderer = _localCameraRenderer;
-      _localCameraRenderer = null;
-      if (renderer != null) {
-        renderer.srcObject = null;
-        await renderer.dispose();
-      }
+      await _dropSelfView();
       if (!identical(_service, svc) || !state.isCameraOn) return;
 
       state = state.copyWith(isCameraOn: false);
       SoundService.instance.play(HollowSound.toggle, duringCall: true);
       _broadcastCameraState(false);
+      _reassertRouteSoon();
     }
+  }
 
-    // Either camera flip restarts the platform audio unit (iOS VPIO especially),
-    // which can drop the active route, so re-assert once it settles.
-    if (_isMobile) {
-      Future.delayed(const Duration(milliseconds: 1200), () {
-        if (!_leaving && state.isInVoiceChannel) {
-          _setSpeakerRoute(state.isSpeakerOn);
-        }
-      });
+  Future<void> _startCamera(VoiceChannelService svc,
+      {required bool withoutBlur, required bool byItself}) async {
+    final stream = await svc.startCamera(withoutBlur: withoutBlur);
+    if (stream == null) return;
+
+    final renderer = RTCVideoRenderer();
+    await renderer.initialize();
+    // Left or turned off meanwhile: whoever did it knows no renderer. Or a
+    // second press for "on" was quicker.
+    if (_leaving ||
+        state.isCameraOn ||
+        // [_pauseCamera] is behind this start and closes what it opened.
+        _phoneAway ||
+        _teardownInFlight != null ||
+        !identical(_service, svc) ||
+        !svc.isCameraOn) {
+      await renderer.dispose();
+      return;
     }
+    // Not [stream]: a changed setting may have opened the camera again.
+    _localCameraRenderer = renderer..srcObject = svc.localVideoStream;
+
+    state = state.copyWith(
+      isCameraOn: true,
+      isFrontCamera: svc.useFrontCamera,
+    );
+    // After startCamera: a failed camera must not sound like it turned on.
+    if (!byItself) {
+      SoundService.instance.play(HollowSound.toggle, duringCall: true);
+    }
+    _broadcastCameraState(true);
+
+    // Camera on implies hands-off use.
+    if (!byItself && _isMobile && !state.isSpeakerOn) {
+      _setSpeakerRoute(true);
+    }
+    _reassertRouteSoon();
+  }
+
+  /// Either camera flip restarts the platform audio unit (iOS VPIO especially),
+  /// which can drop the active route, so re-assert once it settles.
+  void _reassertRouteSoon() {
+    if (!_isMobile) return;
+    Future.delayed(const Duration(milliseconds: 1200), () {
+      if (!_leaving && state.isInVoiceChannel) {
+        _setSpeakerRoute(state.isSpeakerOn);
+      }
+    });
   }
 
   /// Switch between front and back camera (mobile).

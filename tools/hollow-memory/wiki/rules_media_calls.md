@@ -70,6 +70,12 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   pictures a second first (`CameraBlurPace.rates`, all numbers there): a rung cap on Windows, Linux
   and Android, a camera opened again on Apple (it filters BEFORE libwebrtc drops) and with no viewer.
   With blur on `CameraLane` remembers no size: the filter shrinks the picture by itself.
+- A phone's camera runs only while its person looks (R-ME-30): off from `hidden`, back at `resumed`, read from
+  `phoneAwayProvider`, never from a lifecycle listener of your own. A new way to turn a camera on by itself goes
+  through `_setVideo` / `_setCamera` (they wait while the phone is away), never the service, and never sets
+  `_cameraPressed`. Android does NOT close it in a DM call: the call's foreground service keeps it allowed
+  behind a locked screen (15 pictures a second, Dec 26, 2026); in a room it did. Wiki `services_voice_webrtc`
+  "Background blur", last points.
 - A camera is SEALED OR OFF, in a call and in a room (HOL-SEC-331, R-ME-13). It goes onto a sender
   only through `_sendCamera` (1:1) or `_sendCameraTo` (room), always under `_withCamera`: `addTrack`,
   cryptor, and only then anything else (codecs, rungs, offers). No key counts as no cryptor: a room

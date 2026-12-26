@@ -13,6 +13,7 @@ import 'package:hollow/src/core/models/call_record.dart';
 import 'package:hollow/src/core/mute_deafen.dart';
 import 'package:hollow/src/core/providers/camera_blur_provider.dart';
 import 'package:hollow/src/core/providers/camera_quality_provider.dart';
+import 'package:hollow/src/core/services/camera_blur.dart';
 import 'package:hollow/src/core/services/camera_lane.dart';
 import 'package:hollow/src/core/providers/call_records_provider.dart';
 import 'package:hollow/src/core/providers/blocked_users_provider.dart';
@@ -26,6 +27,7 @@ import 'package:hollow/src/core/providers/link_health_provider.dart';
 import 'package:hollow/src/core/providers/lost_call_provider.dart';
 import 'package:hollow/src/core/providers/call_delay_provider.dart';
 import 'package:hollow/src/core/providers/media_route_provider.dart';
+import 'package:hollow/src/core/providers/phone_away_provider.dart';
 import 'package:hollow/src/core/providers/profile_provider.dart';
 import 'package:hollow/src/core/providers/recording_provider.dart';
 import 'package:hollow/src/core/providers/relay_domain_provider.dart';
@@ -342,6 +344,26 @@ class CallNotifier extends Notifier<CallState> {
   /// The person's last press on Camera in this call, answered or not; null
   /// before the first. Nothing the app does by itself goes against an "off".
   bool? _cameraPressed;
+
+  /// Nobody looks at this phone, so our camera is closed (R-ME-30).
+  bool _phoneAway = false;
+
+  /// The call whose camera comes on by itself once the person looks and the
+  /// connection is up. By id, so nothing of it reaches the next call.
+  String? _cameraWaitsIn;
+  bool get _cameraWaits =>
+      _cameraWaitsIn != null && _cameraWaitsIn == state.callId;
+
+  /// The calls whose camera is being started, one entry per start.
+  final List<String?> _cameraStarts = [];
+
+  /// From a rebuild's first step until the fresh connection is up: a camera
+  /// started in between finds nothing to go on.
+  bool _mediaRebuilding = false;
+
+  /// Our camera is off now and comes on without another press.
+  bool get cameraComing =>
+      _cameraWaits || _cameraStarts.contains(state.callId);
 
   /// Last user-chosen remote volume — restored when un-deafening.
   double _lastRemoteVolume = 1.0;
@@ -743,7 +765,10 @@ class CallNotifier extends Notifier<CallState> {
     _voiceService!
       ..cameraBlurFor = blur.saved
       ..onCameraBlur = blur.live
-      ..onCameraBlurProblem = blur.problem
+      // Its next start, when the person is back, tells what is still wrong.
+      ..onCameraBlurProblem = (problem) {
+        if (!_cameraWaits) blur.problem(problem);
+      }
       ..onCameraBlurWaived = blur.waived;
     _voiceService!.onCameraLadder = (ladder, {required started}) => started
         ? _linkWatch?.cameraStarted(ladder)
@@ -929,6 +954,9 @@ class CallNotifier extends Notifier<CallState> {
         ref,
         (on, {required pressed}) =>
             _voiceService?.setCameraBlur(on, pressed: pressed));
+    ref.listen(phoneAwayProvider, (_, away) => _followPhone(away));
+    _phoneAway = ref.read(phoneAwayProvider);
+    unawaited(_voiceService!.setAway(_phoneAway));
     ref.listen(audioOutputDeviceProvider, (prev, next) {
       if (prev?.valueOrNull == next.valueOrNull) return;
       unawaited(
@@ -1171,6 +1199,7 @@ class CallNotifier extends Notifier<CallState> {
       _shareLegsFollowRebuild(ours: true);
 
       _claimVideoRestore();
+      _mediaRebuilding = true;
       state = state.copyWith(isVideoEnabled: false, remoteVideoEnabled: false);
       // Fresh transport, fresh budget, and no stale rung to re-apply.
       _linkWatch?.noteConnectionRebuilt();
@@ -1239,6 +1268,7 @@ class CallNotifier extends Notifier<CallState> {
     _callLog('[HOLLOW-CALL] Peer is rebuilding the media session — dropping '
         'our side so the next offer is treated as a fresh one');
     _claimVideoRestore();
+    _mediaRebuilding = true;
     state = state.copyWith(isVideoEnabled: false, remoteVideoEnabled: false);
     _linkWatch?.noteConnectionRebuilt();
     _dropRenegDue();
@@ -1251,12 +1281,13 @@ class CallNotifier extends Notifier<CallState> {
   /// Put back what a fresh peer connection does not carry over. Called once
   /// the rebuilt session is connected.
   void _restoreAfterMediaRestart() {
+    _mediaRebuilding = false;
     // Through the tx gate, not a bare setMuted: mute is one of three things that
     // silence the mic, and deafen and PTT have to come back with it. `force`
     // because the rebuild replaced the capture track behind the cached flag.
     _applyTxGate(force: true);
     _rebuildStaleShareLegs();
-    if (!_restoreVideoAfterRestart) return;
+    if (!_restoreVideoAfterRestart && !_cameraWaits) return;
     _restoreVideoAfterRestart = false;
     final peerId = state.peerId;
     if (peerId == null) return;
@@ -1267,6 +1298,10 @@ class CallNotifier extends Notifier<CallState> {
         'in ${delayMs}ms');
     unawaited(Future<void>.delayed(Duration(milliseconds: delayMs), () {
       if (state.status != CallStatus.active) return;
+      if (_cameraWaits) {
+        unawaited(_bringCameraBack());
+        return;
+      }
       if (state.isVideoEnabled || _cameraPressed == false) {
         _callLog('[HOLLOW-CALL] Camera already back on, or turned off by its '
             'person: restore not needed');
@@ -1801,18 +1836,95 @@ class CallNotifier extends Notifier<CallState> {
   Future<void> setVideo(bool on, {bool withoutBlur = false}) async {
     if (state.status != CallStatus.active) return;
     _cameraPressed = on;
+    if (!on) _cameraWaitsIn = null;
     await _setVideo(on, withoutBlur: withoutBlur);
+  }
+
+  void _followPhone(bool away) {
+    _phoneAway = away;
+    unawaited((away ? _pauseCamera() : _resumeCamera()).catchError(
+        (Object e) => _callLog('[HOLLOW-CALL] Camera with phone '
+            '${away ? 'away' : 'back'}: $e')));
+  }
+
+  /// The far side hears of it before the camera is closed: that waits for
+  /// whatever holds the camera, and their picture of us would stand still. No
+  /// press, so [_cameraPressed] stays.
+  Future<void> _pauseCamera() async {
+    if (cameraComing || state.isVideoEnabled) {
+      _cameraWaitsIn = _cameraPressed == false ? null : state.callId;
+    }
+    final closing = _service.setAway(true);
+    final peerId = state.peerId;
+    final callId = state.callId;
+    if (_cameraWaits && state.isVideoEnabled) {
+      state = state.copyWith(isVideoEnabled: false);
+      if (peerId != null && callId != null) {
+        _sendSignal(peerId, 'video_state',
+            jsonEncode({'call_id': callId, 'enabled': false}));
+      }
+    }
+    if (!await closing || state.callId != callId) return;
+    _reassertRouteSoon();
+    await _sendDeviceSwitchReneg('camera off');
+  }
+
+  Future<void> _resumeCamera() async {
+    unawaited(_service.setAway(false));
+    await _bringCameraBack();
+  }
+
+  /// Turns on the camera that waits for the person, and says so when it stays
+  /// off.
+  Future<void> _bringCameraBack() async {
+    if (!_cameraWaits || _phoneAway || _mediaRebuilding) return;
+    _cameraWaitsIn = null;
+    final callId = state.callId;
+    final news = ref.read(cameraBlurNewsProvider.notifier);
+    final refused =
+        await news.refusedDuring(() => _setVideo(true, byItself: true));
+    if (state.callId != callId ||
+        !_accepted ||
+        state.isVideoEnabled ||
+        cameraComing ||
+        _cameraPressed == false) {
+      return;
+    }
+    if (_mediaRebuilding) {
+      // The connection went from under it.
+      _cameraWaitsIn = callId;
+      return;
+    }
+    refused
+        ? news.tell(CameraBlurProblem.notStarted)
+        : ref.read(cameraStayedOffProvider.notifier).tell();
   }
 
   /// Sends a plaintext `video_state` so the remote UI updates its layout, AND
   /// renegotiates: `replaceTrack()` alone never fires `onTrack` on the remote
   /// side, so the renderer is never created and the layout stays audio-only.
-  Future<void> _setVideo(bool on, {bool withoutBlur = false}) async {
+  ///
+  /// [byItself] = the camera of a person who is back: neither a sound nor
+  /// another audio route.
+  Future<void> _setVideo(bool on,
+      {bool withoutBlur = false, bool byItself = false}) async {
     if (state.status != CallStatus.active) return;
+    if (on && _phoneAway) {
+      _cameraWaitsIn = state.callId;
+      return;
+    }
 
     final pressedIn = state.callId;
-    final enabled = await _service.setVideo(on, withoutBlur: withoutBlur);
+    final bool enabled;
+    if (on) _cameraStarts.add(pressedIn);
+    try {
+      enabled = await _service.setVideo(on, withoutBlur: withoutBlur);
+    } finally {
+      if (on) _cameraStarts.remove(pressedIn);
+    }
     if (state.callId != pressedIn) return;
+    // [_pauseCamera] is behind this start and closes what it opened.
+    if (on && _phoneAway) return;
     // Read after the wait: the camera may have ended by itself meanwhile, and
     // the far side was told so.
     final wasEnabled = state.isVideoEnabled;
@@ -1822,25 +1934,21 @@ class CallNotifier extends Notifier<CallState> {
     );
 
     // Only on a real flip: setVideo returns unchanged state with no camera.
-    if (enabled != wasEnabled) {
+    if (enabled != wasEnabled && !byItself) {
       SoundService.instance.play(HollowSound.toggle, duringCall: true);
     }
 
     // Camera on mid-call implies hands-off use; off keeps the active route.
-    if (enabled && !wasEnabled && _isMobile && !state.isSpeakerOn) {
+    if (enabled &&
+        !wasEnabled &&
+        !byItself &&
+        _isMobile &&
+        !state.isSpeakerOn) {
       _routeChosen = true;
       _setSpeakerRoute(true);
     }
 
-    // Any camera flip restarts the platform audio unit (iOS VPIO especially) and
-    // can drop the active route: re-assert once the renegotiation settles.
-    if (enabled != wasEnabled && _isMobile) {
-      Future.delayed(const Duration(milliseconds: 1200), () {
-        if (state.status == CallStatus.active) {
-          _setSpeakerRoute(state.isSpeakerOn);
-        }
-      });
-    }
+    if (enabled != wasEnabled) _reassertRouteSoon();
 
     final peerId = state.peerId;
     final callId = state.callId;
@@ -1883,6 +1991,17 @@ class CallNotifier extends Notifier<CallState> {
     } finally {
       _renegotiationInProgress = false;
     }
+  }
+
+  /// Any camera flip restarts the platform audio unit (iOS VPIO especially) and
+  /// can drop the active route: re-assert once the renegotiation settles.
+  void _reassertRouteSoon() {
+    if (!_isMobile) return;
+    Future.delayed(const Duration(milliseconds: 1200), () {
+      if (state.status == CallStatus.active) {
+        _setSpeakerRoute(state.isSpeakerOn);
+      }
+    });
   }
 
   /// Switch between front and back camera.
@@ -3814,6 +3933,7 @@ class CallNotifier extends Notifier<CallState> {
     _forcedRebuilds.clear();
     _restoreVideoAfterRestart = false;
     _cameraPressed = null;
+    _mediaRebuilding = false;
     RealtimeSessionFlag.release('dm-call');
     CallAudioHold.release('dm-call');
     ref.read(callLinkHealthProvider.notifier).clear();

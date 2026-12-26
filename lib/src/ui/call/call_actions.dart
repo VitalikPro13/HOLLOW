@@ -92,6 +92,10 @@ Future<void> toggleCallCamera(BuildContext context, {required bool dm}) async {
   bool on() => dm
       ? container.read(callProvider).isVideoEnabled
       : container.read(voiceChannelProvider).isCameraOn;
+  // A phone locked or left while its camera starts: it goes on by itself.
+  bool coming() => dm
+      ? container.read(callProvider.notifier).cameraComing
+      : container.read(voiceChannelProvider.notifier).cameraComing;
   Future<void> turn(bool on, {bool withoutBlur = false}) => dm
       ? container
           .read(callProvider.notifier)
@@ -132,11 +136,14 @@ Future<void> toggleCallCamera(BuildContext context, {required bool dm}) async {
     }
     return;
   }
-  if (!wasOn && !on() && context.mounted) {
-    HollowToast.show(context, 'No camera found, or another app is using it',
-        type: HollowToastType.error);
+  if (!wasOn && !on() && !coming() && context.mounted) {
+    showNoCameraToast(context);
   }
 }
+
+void showNoCameraToast(BuildContext context) => HollowToast.show(
+    context, 'No camera found, or another app is using it',
+    type: HollowToastType.error);
 
 /// THE way to start a DM call, from any surface (the header, a person's menu,
 /// the Friends Manager): the TURN check, the leave-the-voice-room confirm

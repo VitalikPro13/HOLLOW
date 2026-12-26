@@ -1,12 +1,11 @@
 import 'dart:async';
-import 'dart:io' show Platform;
 
-import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/providers/app_lock_provider.dart';
 import 'package:hollow/src/core/providers/call_provider.dart';
 import 'package:hollow/src/core/providers/camera_blur_provider.dart';
 import 'package:hollow/src/core/providers/camera_quality_provider.dart';
+import 'package:hollow/src/core/providers/phone_away_provider.dart';
 import 'package:hollow/src/core/providers/settings_provider.dart';
 import 'package:hollow/src/core/providers/voice_channel_provider.dart';
 import 'package:hollow/src/core/services/camera_preview.dart';
@@ -44,15 +43,12 @@ final cameraPreviewProvider =
   ref.listen(voiceChannelProvider.select((v) => v.isInVoiceChannel),
       (_, inRoom) => closeWhen(inRoom));
   ref.listen(appLockedProvider, (_, locked) => closeWhen(locked));
+  ref.listen(phoneAwayProvider, (_, away) => closeWhen(away));
   ref.listen(cameraModeProvider, (prev, next) {
     if (prev != next) reopen();
   });
   ref.listen(cameraDeviceProvider, (prev, next) {
     if (prev?.valueOrNull != next.valueOrNull) reopen();
   });
-  if (Platform.isAndroid || Platform.isIOS) {
-    final life = AppLifecycleListener(onHide: () => closeWhen(true));
-    ref.onDispose(life.dispose);
-  }
   return preview;
 });

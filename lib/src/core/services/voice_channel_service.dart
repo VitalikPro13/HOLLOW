@@ -268,6 +268,10 @@ class VoiceChannelService {
   /// Shared local camera stream (captured once, added to all PCs).
   MediaStream? _localVideoStream;
   bool _isCameraOn = false;
+
+  /// Nobody looks at this phone ([setAway]).
+  bool _away = false;
+
   /// Serializes startCamera/stopCamera so a rapid stop then start cannot open
   /// a new V4L2 capturer while the old one is still tearing down; libwebrtc's
   /// RaceChecker aborts on /dev/video0.
@@ -1946,6 +1950,16 @@ class VoiceChannelService {
     return _withCamera(() => _startCameraInner(gen));
   }
 
+  /// While [away] no camera opens, and one that runs or is being opened is
+  /// closed (R-ME-30). A return that comes first leaves the camera running.
+  Future<void> setAway(bool away) async {
+    _away = away;
+    if (!away) return;
+    await _withCamera(() async {
+      if (_away) await _stopCameraInner();
+    });
+  }
+
   /// Runs [body] once every earlier use of the camera is done.
   Future<T> _withCamera<T>(Future<T> Function() body) async {
     final prev = _cameraLock;
@@ -2046,7 +2060,7 @@ class VoiceChannelService {
       deviceId: deviceId,
       front: _useFrontCamera,
       maxFps: _camera.captureFps,
-      current: () => gen == _sessionGen,
+      current: () => gen == _sessionGen && !_away,
       log: (line) => _vcLog('[HOLLOW-VC] $line'),
     );
     if (noBlur && gen == _sessionGen) _blur.refused(refusal);

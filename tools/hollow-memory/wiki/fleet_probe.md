@@ -2048,7 +2048,11 @@ newest `reports/reference/gate_baselines/<version>.json`, a failing metric rerun
   filter's reading (`msAverage`, `level`, `sent`, `held`), "Check your camera" included. `grab` writes the newest RECEIVED
   picture to a PNG, unrotated. A desktop `shot` does show a remote video tile; a phone's shot does not, use
   `adb exec-out screencap -p`. Rooms are not covered (DM calls only).
-- Who holds a camera: `adb shell dumpsys media.camera`, the "dynamic info" lines ("is closed, no client instance").
+- Who holds a camera NOW: `adb shell dumpsys media.camera`, the list under "Active Camera Clients". The "is open" lines
+  further down also come from the last closed one.
+- Only `-Build` installs over an app that is there: `-Onboard` and `-Live` run whatever another session left on the
+  emulator. After placing an APK by hand, `adb install -r -t -g` it and compare `sha1sum` of `pm path` with yours
+  (Dec 26, 2026: a whole run looked at the wrong build).
 - `adb shell input tap` never reaches the app (the live test binding drops device pointers): two quick presses =
   `frame_shots` with `double_click` and `count: 2`.
 - `system_back` on a root page sends Android's app to the background, and the next step then waits 180 s.

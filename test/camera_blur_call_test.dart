@@ -39,6 +39,7 @@ abstract class _End {
   Future<void> device(String id);
   Future<void> choose(CameraMode mode);
   Future<void> flip();
+  Future<void> away(bool on);
   Future<void> close();
 
   Iterable<FakeJsepSender> get senders => leg.live
@@ -100,6 +101,8 @@ class _CallEnd extends _End {
   Future<void> choose(CameraMode m) => s.setCameraMode(mode = m);
   @override
   Future<void> flip() => s.switchCamera();
+  @override
+  Future<void> away(bool on) => s.setAway(on);
   @override
   Future<void> close() => s.endCall();
 }
@@ -164,6 +167,12 @@ class _RoomEnd extends _End {
 
   @override
   Future<void> flip() => a.switchCamera();
+  @override
+  Future<void> away(bool on) async {
+    await a.setAway(on);
+    await pump(wire, members);
+  }
+
   @override
   Future<void> close() async {
     await a.closeAll();
@@ -234,6 +243,51 @@ void main() {
         expect(cameraSteps().where((s) => s.startsWith('open')), hasLength(4));
         expect(fakeBlur.asked, everyElement(true));
         expect(fakeBlur.clear, isEmpty);
+      });
+
+      test('with the phone away it is closed, and none opens', () async {
+        expect(await end.on(), isTrue);
+        await end.away(true);
+        expect(end.isOn, isFalse);
+        expect(openCameras(), isEmpty);
+        expect(end.senders, isEmpty);
+        final steps = cameraSteps().length;
+        expect(await end.on(), isFalse);
+        await end.device('dev');
+        await end.choose(p1080);
+        expect(cameraSteps(), hasLength(steps));
+        await end.away(false);
+        expect(cameraSteps(), hasLength(steps),
+            reason: 'whoever knows what the person wants turns it on');
+        expect(await end.on(), isTrue);
+        expect(end.lost, 0);
+        expect(end.problems, isEmpty);
+      });
+
+      test('one that lands after the person left never gets a sender',
+          () async {
+        final gate = Completer<void>();
+        beforeCamera = (_) => gate.future;
+        final sent = <String>{};
+        final watch = Timer.periodic(const Duration(milliseconds: 1),
+            (_) => sent.addAll(end.senders.map((s) => s.track!.id!)));
+        final opening = end.on();
+        await until(() => cameraSteps().isNotEmpty);
+        final leaving = end.away(true);
+        gate.complete();
+        expect(await opening, isFalse);
+        await leaving;
+        watch.cancel();
+        expect(sent, isEmpty);
+        expect(openCameras(), isEmpty);
+      });
+
+      test('back before it was closed, it runs on', () async {
+        expect(await end.on(), isTrue);
+        await Future.wait([end.away(true), end.away(false)]);
+        expect(end.isOn, isTrue);
+        expect(cameraSteps(), hasLength(1));
+        expect(end.senders, hasLength(1));
       });
 
       test('no blur, no camera, and no second try', () async {

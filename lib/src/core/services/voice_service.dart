@@ -96,6 +96,9 @@ class VoiceService {
   /// opened by.
   bool _flipped = false;
 
+  /// Nobody looks at this phone ([setAway]).
+  bool _away = false;
+
   /// The saved camera choice, asked before every capture.
   Future<CameraMode> Function()? cameraModeFor;
 
@@ -1028,6 +1031,19 @@ class VoiceService {
   @visibleForTesting
   Future<bool> toggleVideo() => setVideo(!_isVideoEnabled);
 
+  /// While [away] no camera opens, and one that runs or is being opened is
+  /// closed (R-ME-30). True when a camera went off the connection: the caller
+  /// MUST renegotiate. A return that comes first leaves the camera running.
+  Future<bool> setAway(bool away) async {
+    _away = away;
+    if (!away) return false;
+    return _withCamera(() async {
+      if (!_away || !_isVideoEnabled) return false;
+      await _turnCameraOff();
+      return true;
+    });
+  }
+
   /// Runs [body] once every earlier use of the camera is done.
   Future<T> _withCamera<T>(Future<T> Function() body) async {
     final prev = _videoToggleLock;
@@ -1226,7 +1242,7 @@ class VoiceService {
       deviceId: deviceId,
       front: _useFrontCamera,
       maxFps: _camera.captureFps,
-      current: () => build == _build,
+      current: () => build == _build && !_away,
       log: (line) => _log('[HOLLOW-VOICE] $line'),
     );
     if (build != _build && opened != null) {

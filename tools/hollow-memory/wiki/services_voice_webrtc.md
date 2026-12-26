@@ -504,6 +504,21 @@ owner of its own. The model, the mixing and the holding back are native (`rust/h
   "The other way" read behind the camera lock turned an ended camera back on (a double press on "off" did it
   without blur as well). The call provider compares with the state AFTER the wait, tells the far side only a
   real change, and `_cameraPressed == false` keeps a rebuild or a video call's start from turning it on.
+- A PHONE that is locked or shows something else sends no camera (R-ME-30). `phoneAwayProvider` is the one
+  place that knows: true from `hidden`, false only at `resumed`, never moved by `inactive`; a computer's is
+  always false. Call, room and the check in Settings listen to it. Both notifiers have the same shape:
+  `_pauseCamera` tells the far side FIRST (the closing waits behind the camera lock, their picture would stand
+  still), then `setAway(true)` on the service closes the camera behind that lock, and the door's `current`
+  frees one that lands meanwhile. `_cameraWaitsIn` (a call id, a room's service) remembers that it was on or
+  being started; a start asked for while away only sets it. On return `setAway(false)` comes first, so a
+  pause still waiting for the lock leaves the camera running, then `_setVideo` / `_setCamera(byItself: true)`:
+  no sound, no change of audio route. In a call it waits for a rebuild's `onConnected` (`_mediaRebuilding`).
+- A pause is no press: `_cameraPressed` (both notifiers) stays, and `false` there means nothing comes back.
+  The app's own switches go through `_setVideo` / `_setCamera`, only the person's through `setVideo` / `setCamera`.
+- Problems while the camera waits are not told, its next start tells them: `CameraBlurProblem.notStarted`, or
+  `cameraStayedOffProvider` (the shell's "No camera found..." toast), one of the two, once. `cameraComing`
+  keeps the button's own toast away while a camera is on its way. `test/camera_mode_provider_test.dart`,
+  groups "the phone is locked or shows something else".
 - Speed: `CameraLane.noteBlur` steps 30, 20, 15 pictures a second for the rest of the call when the filter
   takes over a third of the time at level 2, or falls to level 3 (everything blurred). Native comes back
   from level 3 by itself after 30 calm seconds. The person is told (one toast per press, "All blurred"
