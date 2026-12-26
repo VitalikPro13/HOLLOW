@@ -145,6 +145,9 @@ size and rate Dart asked for was ignored, in every release up to 0.15.3
 answered at once, and a camera opened again right then froze an iPhone's app for 5 to 10 s
 (`aCameraIsClosedOnlyOnceItStopped`).
 
+`getUserVideo` no longer sets the frame rate itself, `RTCCameraVideoCapturer` does it after the format.
+Upstream's own setting came before it and ended the app when 60 was asked of a device still at 30.
+
 ## Upstream changes taken with a change
 
 - **#2145** (Windows: AddTransceiver/AddTrack on a worker thread, so a first

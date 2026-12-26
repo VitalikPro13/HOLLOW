@@ -144,8 +144,13 @@ EXPORT void hollow_blur_free(void* h) {
 @property(nonatomic) NSString* uniqueID;
 @property(nonatomic) AVCaptureDevicePosition position;
 @end
+// How often a rate was set on a device whose format is still the old one.
+static _Atomic int gRatesTooEarly;
 @implementation FakeCamera
-- (BOOL)lockForConfiguration:(NSError**)error { return NO; }
+- (BOOL)lockForConfiguration:(NSError**)error { return YES; }
+- (void)unlockForConfiguration {}
+- (void)setActiveVideoMaxFrameDuration:(CMTime)duration { gRatesTooEarly++; }
+- (void)setActiveVideoMinFrameDuration:(CMTime)duration { gRatesTooEarly++; }
 @end
 
 static FakeCamera *gFront, *gBack;
@@ -1000,6 +1005,7 @@ int main(int argc, char** argv) {
         nothingIsReallyNothing();
         aCameraIsClosedOnlyOnceItStopped();
         aClosedCameraSendsNothing();
+        check(gRatesTooEarly == 0, @"no rate is set before the camera has its format");
         check(gCreates == gFrees, @"every filter was freed once");
         check(gMisused == 0, @"no handle was misused");
       }
