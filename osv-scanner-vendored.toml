@@ -3,36 +3,15 @@
 # scanned by their own step in the "Supply Chain" job of .github/workflows/ci.yml
 # so these ids never mute our own locks (osv-scanner.toml).
 #
-# They are the released lock exactly as every build since super_clipboard came
-# in (Android, Linux and Windows run upstream's signed precompiled binary built
-# from it, or build it from this lock). The crate's input is the clipboard and
-# drags of apps on the same device, never a peer's bytes. Bumping means
-# building the crate from source on three platforms: tracked for the lead, not
-# muted for good. A NEW advisory here still fails the job.
-
-[[IgnoredVulns]]
-id = "RUSTSEC-2026-0190"
-reason = "anyhow 1.0.86 Error::downcast_mut unsoundness: as released upstream; local clipboard input only."
-
-[[IgnoredVulns]]
-id = "RUSTSEC-2021-0145"
-reason = "atty 0.2.14 unaligned read with a custom global allocator on Windows (none is set): simple_logger's terminal check."
-
-[[IgnoredVulns]]
-id = "RUSTSEC-2024-0375"
-reason = "atty unmaintained: simple_logger's terminal check, no input."
-
-[[IgnoredVulns]]
-id = "RUSTSEC-2026-0007"
-reason = "bytes 1.6.0 BytesMut::reserve overflow needs a reserve near usize::MAX; as released upstream; local clipboard input only."
+# super_native_extensions' lock is newer than upstream's release, so every build
+# must compile the crate from it: a build machine without rustup would look for
+# upstream's precompiled binary, which does not exist for this lock. The crate's
+# input is the clipboard and drags of apps on the same device, never a peer's
+# bytes. A NEW advisory here still fails the job.
 
 [[IgnoredVulns]]
 id = "RUSTSEC-2024-0429"
 reason = "glib 0.17 VariantStrIter unsoundness (Linux): the fix is glib 0.20, an API break for upstream's gtk 0.17 code; local clipboard input only."
-
-[[IgnoredVulns]]
-id = "RUSTSEC-2024-0421"
-reason = "idna 0.5 accepts ASCII-only Punycode labels, a host-name confusion: the crate compares no host names, it parses clipboard URIs of the same device."
 
 [[IgnoredVulns]]
 id = "RUSTSEC-2026-0441"
@@ -41,23 +20,3 @@ reason = "pin-utils unmaintained: a macro crate, no input."
 [[IgnoredVulns]]
 id = "RUSTSEC-2024-0370"
 reason = "proc-macro-error unmaintained: build time only."
-
-[[IgnoredVulns]]
-id = "RUSTSEC-2026-0097"
-reason = "rand 0.8.5 unsound only with a custom logger calling rand::rng(); simple_logger does not."
-
-[[IgnoredVulns]]
-id = "RUSTSEC-2026-0650"
-reason = "serde_json 1.0.117 deep nesting overflows the stack: listed in the crate's manifest, but none of its code parses JSON."
-
-[[IgnoredVulns]]
-id = "RUSTSEC-2026-0659"
-reason = "serde_json 1.0.117 non-UTF-8 error text for a bool map key: none of the crate's code parses JSON."
-
-[[IgnoredVulns]]
-id = "RUSTSEC-2026-0009"
-reason = "time 0.3.36 RFC 2822 parsing stack exhaustion: simple_logger formats time, it never parses one."
-
-[[IgnoredVulns]]
-id = "RUSTSEC-2026-0592"
-reason = "url 2.5.0 Url::origin() overflow on nested blob: URLs: the crate never calls origin(); it parses clipboard URIs of the same device."

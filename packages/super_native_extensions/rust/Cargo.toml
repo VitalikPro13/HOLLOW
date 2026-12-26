@@ -19,7 +19,8 @@ crate-type = ["cdylib", "staticlib"]
 
 [dependencies]
 log = "0.4"
-simple_logger = "2.1"
+# Upstream asks for 2.1, which pulls in atty (RUSTSEC-2021-0145).
+simple_logger = "5"
 async-trait = "0.1"
 rand = "0.8.5"
 url = "2.2.2"

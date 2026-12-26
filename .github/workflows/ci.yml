@@ -434,8 +434,8 @@ jobs:
           -L rust/hollow_manifest/Cargo.lock
           -L rust/hollow_core/fuzz/Cargo.lock
 
-      # The locks vendored with super_clipboard's native halves, as released
-      # (Android, Linux and Windows run or build that crate). Their own triage
+      # The locks vendored with super_clipboard's native halves
+      # (Android, Linux and Windows build that crate). Their own triage
       # file, so its ids never mute our locks; a new advisory fails here too.
       - name: osv-scanner (vendored clipboard crates)
         if: ${{ !cancelled() }}
