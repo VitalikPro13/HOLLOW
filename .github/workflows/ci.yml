@@ -551,6 +551,32 @@ jobs:
       - name: Widget tests
         run: flutter test test/
 
+  # Part of what a release APK build does and nothing above does: Gradle's
+  # release lint, which a debug build skips. No Rust, no secret, not the APK.
+  android:
+    name: Android release checks
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Cache Flutter
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/flutter
+          key: flutter-${{ runner.os }}-${{ hashFiles('scripts/ci_install_flutter.sh') }}
+
+      - name: Install Flutter
+        run: bash scripts/ci_install_flutter.sh
+
+      - name: Flutter pub get
+        run: flutter pub get --enforce-lockfile
+
+      - name: Release lint
+        run: bash scripts/android_release_checks.sh
+
   sonar:
     name: Analyze
     needs: [rust, clippy]

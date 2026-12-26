@@ -380,7 +380,9 @@ release pipeline is the `release` skill.
     `flutter build apk -P hollow.fdroid=true` carries it too. That file is Groovy because a Kotlin
     script applied to `:app` (beside `build.gradle.kts` or outside the folder) crashes
     `lintVitalAnalyzeRelease` ("findFirCompiledSymbol only works on compiled declarations", AGP
-    9.3.1), which runs in release builds only: debug APKs built, every release APK failed.
+    9.3.1), which runs in release builds only: debug APKs built, every release APK failed. The
+    CI job "Android release checks" runs that lint; by hand
+    `bash scripts/android_release_checks.sh` (a minute on the Mac, no Rust).
   - `pubspec.lock` loses the same packages plus what only they pulled in (`DROP_TRANSITIVE`), so
     `--enforce-lockfile` passes and every other package keeps its version and hash. A new
     transitive one fails `test/fdroid_variant_guard_test.dart` with the list to write.
