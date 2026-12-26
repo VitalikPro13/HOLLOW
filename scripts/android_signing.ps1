@@ -214,6 +214,44 @@ function Get-AndroidApkMinSdk([string]$Apk) {
     throw "no minSdkVersion in ${Apk}: $($r.Lines | Select-Object -First 3)"
 }
 
+# What the binary manifest and the lib/ folders say the APK is.
+function Get-AndroidApkIdentity([string]$Apk) {
+    $r = Invoke-AndroidTool $script:Aapt2 @('dump', 'badging', $Apk)
+    $id = @{ Package = ''; VersionCode = ''; VersionName = ''; Abis = @() }
+    foreach ($l in $r.Lines) {
+        if ($l -cmatch "^package: name='([^']*)' versionCode='([^']*)' versionName='([^']*)'") {
+            $id.Package = $Matches[1]; $id.VersionCode = $Matches[2]; $id.VersionName = $Matches[3]
+        } elseif ($l -cmatch '^(alt-)?native-code:') {
+            $id.Abis += @([regex]::Matches($l, "'([^']+)'") | ForEach-Object { $_.Groups[1].Value })
+        }
+    }
+    if ($r.Code -ne 0 -or -not $id.Package) { throw "aapt2 reads no package in ${Apk}: $($r.Lines | Select-Object -First 3)" }
+    return $id
+}
+
+# The last digit of an F-Droid version code; android/app/build.gradle.kts writes it.
+$script:FdroidAbiDigit = [ordered]@{ 'armeabi-v7a' = 1; 'arm64-v8a' = 2; 'x86_64' = 4 }
+
+# pubspec.yaml's version as committed at HEAD: @{ Name; Build }.
+function Read-CommittedVersion([string]$Repo) {
+    $show = Invoke-AndroidTool (Get-GitExe) @('-C', $Repo, 'show', 'HEAD:pubspec.yaml')
+    foreach ($l in $show.Lines) {
+        if ($show.Code -eq 0 -and $l -match '^version:\s*([0-9]+\.[0-9]+\.[0-9]+)\+([0-9]+)\s*$') { return @{ Name = $Matches[1]; Build = [int]$Matches[2] } }
+    }
+    throw "no version X.Y.Z+N in HEAD:pubspec.yaml of $Repo"
+}
+
+# Throws unless the APK is Hollow, of the version committed at HEAD, for this one ABI.
+# F-Droid's build machines make these APKs, so a wrong file looks as good as the right one.
+function Assert-FdroidApk([string]$Repo, [string]$Apk, [string]$Abi) {
+    $version = Read-CommittedVersion $Repo
+    $id = Get-AndroidApkIdentity $Apk
+    $got = "$($id.Package) $($id.VersionName) code $($id.VersionCode) $($id.Abis -join '+')"
+    $want = "com.anonlisten.hollow $($version.Name) code $(10 * $version.Build + $script:FdroidAbiDigit[$Abi]) $Abi"
+    if ($got -cne $want) { throw "$Apk is `"$got`", this commit's is `"$want`"" }
+    return $got
+}
+
 # Throws unless the APK is signed exactly as the pins say. Returns 'rotation' or 'legacy'.
 function Assert-AndroidApkSignature([string]$Apk, $Pins) {
     $all = Get-ApkSignatureReport $Apk

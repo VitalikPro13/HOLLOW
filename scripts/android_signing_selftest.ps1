@@ -1,6 +1,7 @@
 # Self-test for android_signing.ps1 and android_sign_release.ps1 with THROWAWAY keys made
 # here (never the real ones): a tiny APK is linked with aapt2, signed both ways, and every
-# wrong key, scheme, lineage, alignment, stale output or configuration is refused. Needs
+# wrong key, scheme, lineage, alignment, stale output or configuration is refused.
+# scripts/fdroid/fetch_release_selftest.ps1 covers what an F-Droid APK needs on top. Needs
 # the Android SDK (build-tools 35+, one platform), a JDK (JAVA_HOME or Android Studio's
 # jbr) and git.
 #   pwsh scripts/android_signing_selftest.ps1                 # macOS, Linux
@@ -352,7 +353,7 @@ try {
     $c = Run-Command $cmdIn $legacyRepo
     Check 'the signing command refuses while no new pin is committed' ($c.Code -ne 0 -and $c.Text -match "no 'new' pin") $c.Text
     $c = Run-Command $cmdIn $repo
-    Check 'the signing command refuses on this repo until the ceremony pins a key' ($c.Code -ne 0 -and $c.Text -match "no 'new' pin") $c.Text
+    Check "the signing command takes this repo's own pins as far as the terminal check" ($c.Code -ne 0 -and $c.Text -match 'own terminal') $c.Text
     [System.IO.File]::WriteAllText((Join-Path $cmdOut 'hollow-9.9.9-android.apk'), 'STALE')
     $c = Run-Command $cmdIn $rotRepo
     Check 'the signing command refuses without a terminal, before any prompt' ($c.Code -ne 0 -and $c.Text -match 'own terminal') $c.Text

@@ -8,6 +8,8 @@
 set -euxo pipefail
 REPO="$1" COMMIT="$2" ABI="$3"
 APPID=com.anonlisten.hollow
+# shellcheck source=scripts/fdroid/retry.sh
+. /hollow/scripts/fdroid/retry.sh
 # fdroidserver's master of Dec 16 2026.
 FDROIDSERVER=08c94c9e0062da004b841727164a55301127d07b
 
@@ -15,12 +17,12 @@ export ANDROID_HOME=/opt/android-sdk
 # shellcheck source=/dev/null
 . /etc/profile.d/bsenv.sh
 H=/home/vagrant S=/home/vagrant/fdroidserver
-apt-get update
-apt-get dist-upgrade -y
-sdkmanager platform-tools 'build-tools;31.0.0'
+retry apt-get update
+retry apt-get dist-upgrade -y
+retry sdkmanager platform-tools 'build-tools;31.0.0'
 rm -rf "$S"
 git init -q "$S"
-git -C "$S" fetch -q --depth 1 https://gitlab.com/fdroid/fdroidserver.git "$FDROIDSERVER"
+retry git -C "$S" fetch -q --depth 1 https://gitlab.com/fdroid/fdroidserver.git "$FDROIDSERVER"
 git -C "$S" checkout -q FETCH_HEAD
 
 cd "$H"
@@ -48,7 +50,7 @@ as_vagrant() {
   runuser -u vagrant -- env HOME="$H" PATH="$S:$PATH" PYTHONPATH="$S:$S/examples" PYTHONUNBUFFERED=true "$@"
 }
 # On the server the sources of the srclibs are there before the build starts.
-as_vagrant fdroid fetchsrclibs --verbose "$APPID:$CODE"
+retry as_vagrant fdroid fetchsrclibs --verbose "$APPID:$CODE"
 as_vagrant fdroid build --verbose --test --refresh-scanner --scan-binary --on-server --no-tarball "$APPID:$CODE" || STATUS=$?
 echo "fdroid build: exit $STATUS after $((SECONDS - START)) s, peak memory $(($(cat /sys/fs/cgroup/memory.peak || echo 0) / 1048576)) MiB with file cache" \
   | tee "/out/fdroidserver-$ABI.txt"

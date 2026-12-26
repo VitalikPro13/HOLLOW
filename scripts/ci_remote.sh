@@ -33,7 +33,7 @@ case $kind in
 esac
 branch=run/$name
 if [ "$fdroid" = 1 ]; then
-  [ "$kind" = public ] || die "--fdroid is public only: nine builds would cost several dollars in the private repo"
+  [ "$kind" = public ] || die "--fdroid is public only: twelve builds would cost several dollars in the private repo"
   branch=fdroid-run/$name
 fi
 here=$(cd "$(dirname "$0")" && pwd)

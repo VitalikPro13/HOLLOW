@@ -69,17 +69,47 @@ void main() {
     );
   });
 
-  test('only the F-Droid build has version codes per ABI', () {
+  test('the release scripts expect the same codes', () {
+    Map<String, String> digits(String path, RegExp list, RegExp entry) => {
+      for (final m in entry.allMatches(_one(list, _read(path), 'ABI digits')))
+        m.group(1)!: m.group(2)!,
+    };
+    expect(
+      digits(
+        'scripts/android_signing.ps1',
+        RegExp(r'FdroidAbiDigit = \[ordered\]@\{(.*)\}'),
+        RegExp(r"'([\w-]+)' = (\d)"),
+      ),
+      digits(
+        'android/app/build.gradle.kts',
+        RegExp(r'val abiDigit = mapOf\((.*)\)'),
+        RegExp(r'"([\w-]+)" to (\d)'),
+      ),
+    );
+  });
+
+  test('only the F-Droid build has codes per ABI and packed libraries', () {
     final gradle = _read('android/app/build.gradle.kts');
     expect(gradle, contains('        versionCode = flutter.versionCode\n'));
-    final start = gradle.indexOf(
-        'if (project.hasProperty("hollow.fdroid")) {\n'
-        '    extra["force-version-code-ignoring-abi"] = "true"\n');
+    final start =
+        gradle.indexOf('\nif (project.hasProperty("hollow.fdroid")) {\n');
     expect(start, isNonNegative);
     final end = gradle.indexOf('\n}\n', start);
-    final set = gradle.indexOf('versionCode.set(');
-    expect(set, allOf(greaterThan(start), lessThan(end)));
-    expect(gradle.lastIndexOf('versionCode.set('), set);
+    // The website's APK keeps its libraries stored and 16 KB aligned.
+    for (final (word, line) in [
+      ('versionCode.set(', 'output.versionCode.set('),
+      ('force-version-code-ignoring-abi',
+          '\n    extra["force-version-code-ignoring-abi"] = "true"\n'),
+      ('useLegacyPackaging',
+          '\n    android.packaging.jniLibs.useLegacyPackaging = true\n'),
+    ]) {
+      final at = gradle.indexOf(word);
+      expect(at, allOf(greaterThan(start), lessThan(end)), reason: word);
+      expect(gradle.lastIndexOf(word), at, reason: word);
+      expect(gradle, contains(line));
+    }
+    expect(_read('android/app/src/main/AndroidManifest.xml'),
+        isNot(contains('extractNativeLibs')));
   });
 
   test('the published APK must carry our release key and no other', () {
@@ -109,6 +139,52 @@ void main() {
     }
   });
 
+  test('every path the recipe deletes is in the tree', () {
+    // F-Droid's tool stops at one that is gone.
+    for (final block in blocks.values) {
+      final paths = RegExp(r'^      - (\S+)$', multiLine: true)
+          .allMatches(
+              _one(RegExp(r'\n    rm:\n((?:      - \S+\n)+)'), block, 'rm'))
+          .map((m) => m.group(1)!)
+          .toList();
+      expect(paths, isNotEmpty);
+      for (final path in paths) {
+        expect(FileSystemEntity.typeSync(path),
+            isNot(FileSystemEntityType.notFound),
+            reason: path);
+      }
+    }
+  });
+
+  test('F-Droid takes full releases and finds their version', () {
+    final tags = RegExp(_one(
+        RegExp(r'\nUpdateCheckMode: Tags (\S+)\n'), recipe, 'tag pattern'));
+    for (final tag in ['v0.15.3-beta', 'v0.16.0-beta', 'v1.0.0']) {
+      expect(tags.hasMatch(tag), isTrue, reason: tag);
+    }
+    // A quick patch keeps the version name, so `binary` names the older APK.
+    for (final tag in [
+      'v0.12.2+1-beta',
+      'v0.16.0+1',
+      'v0.9.4-alpha',
+      '0.16.0',
+      'xv0.16.0-beta',
+    ]) {
+      expect(tags.hasMatch(tag), isFalse, reason: tag);
+    }
+
+    final data = _one(RegExp(r'\nUpdateCheckData: (.+)\n'), recipe, 'data')
+        .split('|');
+    expect(data, hasLength(4));
+    expect(data[2], '.', reason: 'the name is in the same file');
+    final version =
+        RegExp(r'^version: (\d+\.\d+\.\d+)\+(\d+)$', multiLine: true)
+            .firstMatch(_read('pubspec.yaml'))!;
+    final file = _read(data[0]);
+    expect(_one(RegExp(data[1]), file, 'code'), version.group(2));
+    expect(_one(RegExp(data[3]), file, 'name'), version.group(1));
+  });
+
   test('built, signed and downloaded under one name', () {
     final built = _one(
       RegExp(r'^NAME="(\S+)"$', multiLine: true),
@@ -124,8 +200,11 @@ void main() {
       final unsigned = '${built.replaceAll(r'$VERSION', '%v').replaceAll(r'$ABI', abi)}.apk';
       final m = RegExp(accepted).firstMatch(unsigned);
       expect(m, isNotNull, reason: 'android_sign_release.ps1 refuses $unsigned');
-      expect(_one(RegExp(r'binary:\s+(\S+)'), block, 'binary'),
-          endsWith('/${m!.group(1)}.apk'));
+      expect(
+        _one(RegExp(r'binary:\s+(\S+)'), block, 'binary'),
+        'https://github.com/VitalikPro13/HOLLOW/releases/download/v%v-beta/'
+        '${m!.group(1)}.apk',
+      );
     });
   });
 
@@ -143,6 +222,58 @@ void main() {
     }
   });
 
+  test('the build takes only what the tree names', () {
+    expect(
+      _read('scripts/fdroid/build_apk.sh'),
+      matches(RegExp(r'\nIMAGE="registry\.gitlab\.com/fdroid/fdroidserver:'
+          r'buildserver-trixie@sha256:[0-9a-f]{64}"\n')),
+    );
+    final build = _read('scripts/fdroid/build.sh');
+    for (final line in [
+      r'[ "$(git -C "$2" rev-parse HEAD)" = "$FLUTTER_COMMIT" ] || die ',
+      "echo 'use_precompiled_binaries: false' > cargokit_options.yaml\n",
+      r'SOURCE_DATE_EPOCH="$(git log -n1 --pretty=%ct)"' '\n',
+      'export SOURCE_DATE_EPOCH\n',
+      r'export HOLLOW_RUST_TOOLCHAIN="$RUST_VERSION"' '\n',
+      r'[ "$got" = "${RUST_MANIFEST_SHA256:0:20}" ] || die ',
+      r'retry "$FLUTTER" pub get --enforce-lockfile' '\n',
+    ]) {
+      expect(build, contains('\n    $line'));
+    }
+  });
+
+  test("F-Droid's own tool is part of every comparison", () {
+    final flow = _read('.github/workflows/fdroid.yml');
+    expect(flow, contains('\n        side: [a, b, c]\n'));
+    expect(flow, contains('\n    needs: [build, fdroidserver]\n'));
+    expect(flow, contains(r'name: apk-${{ matrix.abi }}-fdroidserver' '\n'));
+    expect(_read('scripts/fdroid/compare_builds.sh'),
+        contains('\nfor pair in "a b" "a c" "a fdroidserver"; do\n'));
+    expect(flow, contains(r'"apk-$abi"-{a,b,c,fdroidserver}/*.apk'));
+    expect(_read('scripts/fdroid/fetch_release.ps1'),
+        contains("\n\$builds = @('a', 'b', 'c', 'fdroidserver')\n"));
+  });
+
+  test('only the attest job may write, on HOLLOW, without the tree', () {
+    final flow = _read('.github/workflows/fdroid.yml');
+    final at = flow.indexOf('\n  attest:\n');
+    expect(at, isNonNegative);
+    final others = flow.substring(0, at), job = flow.substring(at);
+    expect(RegExp(r'\n  [\w-]+:\n').allMatches(job), hasLength(1),
+        reason: 'attest is the last job, so `others` holds all the others');
+    expect(others, contains('\npermissions:\n  contents: read\n\njobs:\n'));
+    expect(RegExp(r'permissions:').allMatches(others), hasLength(1));
+    expect(job, contains(RegExp(r'\n    permissions:\n'
+        r'      contents: read\n'
+        r'      id-token: write #.*\n'
+        r'      attestations: write #.*\n'
+        r'    steps:\n')));
+    expect(job, contains('\n    needs: compare\n'
+        "    if: github.repository == 'VitalikPro13/HOLLOW'\n"));
+    expect(job, isNot(contains('actions/checkout@')));
+    expect(job, isNot(contains('scripts/')));
+  });
+
   test('the F-Droid workflow pins its actions and holds no secret', () {
     final flow = _read('.github/workflows/fdroid.yml');
     final uses = RegExp(r'uses: (\S+)').allMatches(flow).toList();
@@ -150,8 +281,14 @@ void main() {
     for (final m in uses) {
       expect(m.group(1), matches(RegExp(r'^[\w./-]+@[0-9a-f]{40}$')));
     }
-    expect(flow, isNot(contains('secrets.')));
-    expect(flow, contains("    branches: ['fdroid-run/**']\n"));
+    expect(
+        flow, isNot(contains(RegExp(r'secrets\b|github\.token|GITHUB_TOKEN'))));
+    expect(
+      flow,
+      contains("\non:\n  push:\n    branches: ['fdroid-run/**']\n"
+          '  workflow_dispatch:\n\nconcurrency:\n'),
+      reason: 'no trigger a stranger can pull',
+    );
     expect(_read('scripts/ci_remote.sh'), contains(r'branch=fdroid-run/$name'));
   });
 }

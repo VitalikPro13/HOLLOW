@@ -68,9 +68,13 @@ flutter {
 }
 
 // F-Droid takes one version code per ABI, the ABI in the last digit. Only there: a phone never
-// goes back to a lower code, so the website's APK keeps the plain one. Flutter's own scheme
+// goes back to a lower code, so the website's APK keeps the plain one (whether it should take
+// this scheme too is open, F_DROID_ELIGIBILITY.md section 7). Flutter's own scheme
 // (ABI * 1000 + code) is switched off, it would win over this one.
 if (project.hasProperty("hollow.fdroid")) {
+    // Halves F-Droid's download; Android unpacks the libraries at install. The website's APK
+    // keeps them stored, so that the phone maps them straight from the APK.
+    android.packaging.jniLibs.useLegacyPackaging = true
     extra["force-version-code-ignoring-abi"] = "true"
     val abiDigit = mapOf("armeabi-v7a" to 1, "arm64-v8a" to 2, "x86_64" to 4)
     androidComponents {

@@ -15,6 +15,8 @@ die() { echo "fdroid build: $*" >&2; exit 1; }
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 # shellcheck source=scripts/toolchain_pins.env
 . scripts/toolchain_pins.env
+# shellcheck source=scripts/fdroid/retry.sh
+. scripts/fdroid/retry.sh
 STEP="${1:-}" FLUTTER="${2:-}/bin/flutter"
 [ -x "$FLUTTER" ] || die "usage: build.sh fetch|apk <flutter checkout> [abi]"
 
@@ -42,8 +44,8 @@ case "$STEP" in
     sed -i 's/^org\.gradle\.jvmargs=.*/org.gradle.jvmargs=-Xmx3G -XX:MaxMetaspaceSize=1G/' android/gradle.properties
     grep -q '^org\.gradle\.jvmargs=-Xmx3G ' android/gradle.properties || die "gradle.properties sets no Gradle heap"
     echo 'kotlin.daemon.jvmargs=-Xmx2G' >> android/gradle.properties
-    sdkmanager "cmake;$CMAKE_VERSION"
-    "$FLUTTER" pub get --enforce-lockfile
+    retry sdkmanager "cmake;$CMAKE_VERSION"
+    retry "$FLUTTER" pub get --enforce-lockfile
     ;;
   apk)
     case "${3:-}" in
@@ -57,7 +59,11 @@ case "$STEP" in
     SOURCE_DATE_EPOCH="$(git log -n1 --pretty=%ct)"
     export SOURCE_DATE_EPOCH
     export HOLLOW_RUST_TOOLCHAIN="$RUST_VERSION"
-    rustup toolchain install "$RUST_VERSION" --profile minimal --target "$target"
+    retry rustup toolchain install "$RUST_VERSION" --profile minimal --target "$target"
+    # rustup holds every part to the hashes in the release's manifest, and the manifest to
+    # nothing we know. It keeps the first 20 digits of the manifest's own hash.
+    got="$(cat "${RUSTUP_HOME:-$HOME/.rustup}/update-hashes/$RUST_VERSION"-*)"
+    [ "$got" = "${RUST_MANIFEST_SHA256:0:20}" ] || die "the manifest of Rust $RUST_VERSION hashes to $got, not to RUST_MANIFEST_SHA256"
     rustup default "$RUST_VERSION"
     "$FLUTTER" build apk --release --split-per-abi --target-platform "$platform" \
       --dart-define=HOLLOW_FDROID=true

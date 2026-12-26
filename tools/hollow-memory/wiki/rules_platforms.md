@@ -396,12 +396,26 @@ release pipeline is the `release` skill.
     commit the release tag will name: its time is in the library, so an amended commit is another APK. Versions come from
     `scripts/toolchain_pins.env` (guard `toolchain_pins_guard_test`).
   - Proof: `scripts/ci_remote.sh public <worktree> <run> --fdroid` runs `.github/workflows/fdroid.yml`
-    on the test repo: two machines per ABI and F-Droid's own `fdroid build` with its scanners,
-    compared byte for byte, with a diffoscope report when they part. A run name ending in `-arm64`
+    on the test repo: three machines per ABI (one with fewer CPUs, one on another date) and
+    F-Droid's own `fdroid build` with its scanners, compared byte for byte, with a diffoscope
+    report when they part. A run name ending in `-arm64`
     builds that ABI alone.
   - Version code per ABI = 10 x code + 1, 2, 4 (armv7, arm64, x86_64), under `hollow.fdroid` only; it
     needs Flutter's `force-version-code-ignoring-abi`, or Flutter's own ABI x 1000 scheme wins. The
-    website APK's code never changes by this: a published code cannot go down again.
+    website APK's code never changes by this: a published code cannot go down again. OPEN (Vitalik,
+    before the first listing): whether the website takes the same scheme, since a phone on
+    F-Droid's 742 refuses the website's 74.
+  - Native libraries are compressed in this build only (`useLegacyPackaging` under `hollow.fdroid`,
+    which writes `extractNativeLibs="true"`); the website's stay stored and 16 KB aligned.
+  - F-Droid gets full releases only: `UpdateCheckMode` skips `+N` tags, whose version name points
+    `binary:` at the older APK. An urgent fix there = a small version (0.16.1).
+  - Release: `scripts/fdroid/fetch_release.ps1 <run> <empty folder>` ties the APKs to a green run of
+    HOLLOW's `fdroid.yml` on the checked-out commit, to four equal builds and to GitHub's
+    attestation, and prints the signing commands; `android_sign_release.ps1` refuses a `-fdroid-`
+    name without `-Sha256`. Never sign one fetched by hand. Steps: `F_DROID_ELIGIBILITY.md` 7.2.
+    Self-test `pwsh scripts/fdroid/fetch_release_selftest.ps1` (no key, no network, 20 s).
+  - A Flutter, Rust or Gradle bump brings its hash along: `FLUTTER_COMMIT`, `RUST_MANIFEST_SHA256`
+    (`toolchain_pins.env`), `distributionSha256Sum` (`gradle-wrapper.properties`).
   - The recipe's `scanignore` and MaintainerNotes name every weight file that ships; a new one needs
     its line in both, in all three blocks (guard `fdroid_recipe_guard_test`).
 - The OS call session (#154) needs `androidx.core:core-telecom` (1.1.0, minSdk 24),

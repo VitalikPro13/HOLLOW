@@ -65,8 +65,10 @@ for field, sep in (('sudo', '; '), ('prebuild', '; '), ('build', '; '), ('rm', '
     open(f'{out}/{field}', 'w').write(text + '\n')
 PY
 step() { cat "$STEPS/$1"; }
+# shellcheck source=scripts/fdroid/retry.sh
+. /hollow/scripts/fdroid/retry.sh
 
-DEBIAN_FRONTEND=noninteractive bash -euxo pipefail -c "$(step sudo)"
+DEBIAN_FRONTEND=noninteractive retry bash -euxo pipefail -c "$(step sudo)"
 
 mkdir -p "$HOME_V/build/srclib"
 git clone -q /hollow "$APP"
@@ -75,8 +77,10 @@ git clone -q /hollow "$APP"
 . "$APP/scripts/toolchain_pins.env"
 git init -q "$FLUTTER"
 git -C "$FLUTTER" remote add origin https://github.com/flutter/flutter.git
-git -C "$FLUTTER" fetch -q --depth 1 origin "refs/tags/$FLUTTER_VERSION:refs/tags/$FLUTTER_VERSION"
+retry git -C "$FLUTTER" fetch -q --depth 1 origin "refs/tags/$FLUTTER_VERSION:refs/tags/$FLUTTER_VERSION"
 git -C "$FLUTTER" checkout -q "$FLUTTER_VERSION"
+# F-Droid's tool stops at a path that is not there.
+while read -r path; do [ -e "$APP/$path" ] || die "the recipe's rm names $path, which is not in the tree"; done < "$STEPS/rm"
 (cd "$APP" && xargs -a "$STEPS/rm" rm -rf --)
 chown -R vagrant "$HOME_V/build"
 
@@ -89,7 +93,7 @@ as_vagrant() {
     PATH="$NDK:/usr/local/bin:/usr/bin:/bin:/usr/local/games:/usr/games:$ANDROID_HOME/tools:$ANDROID_HOME/platform-tools" \
     bash -euxo pipefail -c "$1"
 }
-as_vagrant "sdkmanager 'ndk;$(step ndk)'"
+retry as_vagrant "sdkmanager 'ndk;$(step ndk)'"
 [ -d "$NDK" ] || die "NDK $(step ndk) of the recipe is not NDK_VERSION $NDK_VERSION"
 as_vagrant "$(step prebuild)"
 PREPARED=$SECONDS
@@ -107,7 +111,7 @@ PREPARED=$SECONDS
 ) &
 SAMPLER=$!
 as_vagrant "$(step build)"
-kill "$SAMPLER"
+kill "$SAMPLER" 2>/dev/null || true # Only a measurement: it may have died before us.
 
 VERSION="$(sed -nE 's/^version: *([0-9.]+)\+.*/\1/p' "$APP/pubspec.yaml")"
 # android_sign_release.ps1 takes this name and drops "-unsigned"; the recipe's `binary:` is the rest.
@@ -120,7 +124,7 @@ cp "$APP/$(step output)" "/out/$NAME.apk"
   echo "sha256 $(sha256sum "/out/$NAME.apk" | cut -d' ' -f1)"
   echo "bytes $(stat -c %s "/out/$NAME.apk")"
   echo "seconds before the scan $((PREPARED - START)), build $((SECONDS - PREPARED)), $(nproc) CPUs"
-  echo "peak memory of the build $(cat /tmp/peak-memory)"
+  echo "peak memory of the build $(cat /tmp/peak-memory 2>/dev/null || echo 'not measured')"
   echo "java $(java -version 2>&1 | head -1)"
   echo "$(gcc --version | head -1); $(make --version | head -1); perl $(perl -e 'print $^V')"
   grep -h Pkg.Revision "$ANDROID_HOME"/{build-tools,platforms,ndk,cmake}/*/source.properties --with-filename

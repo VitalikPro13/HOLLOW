@@ -77,7 +77,7 @@ void main() {
 
   test('every place that names a build tool agrees with the pins file', () {
     final pins = {
-      for (final m in RegExp(r'^([A-Z_]+)=(\S+)$', multiLine: true)
+      for (final m in RegExp(r'^([A-Z0-9_]+)=(\S+)$', multiLine: true)
           .allMatches(read('scripts/toolchain_pins.env')))
         m.group(1)!: m.group(2)!,
     };
@@ -85,9 +85,17 @@ void main() {
       'FLUTTER_VERSION',
       'FLUTTER_COMMIT',
       'RUST_VERSION',
+      'RUST_MANIFEST_SHA256',
       'NDK_VERSION',
       'CMAKE_VERSION',
     ]);
+
+    expect(pins['RUST_MANIFEST_SHA256'], matches(RegExp(r'^[0-9a-f]{64}$')));
+    expect(
+      read('android/gradle/wrapper/gradle-wrapper.properties'),
+      contains(RegExp(r'\ndistributionSha256Sum=[0-9a-f]{64}\n')),
+      reason: 'gradle.org/release-checksums lists the hash of each version',
+    );
 
     final apple = read('.github/workflows/release-apple.yml');
     expect(

@@ -4,8 +4,9 @@
 # differing byte is red.
 #
 # Runs in the test repo (`scripts/ci_remote.sh public <worktree> <run> --fdroid`), or by hand
-# on a tag. A run name that ends in -arm64 builds that ABI alone. It holds no secret and signs
-# nothing.
+# on the release commit in HOLLOW, where the equal builds are attested as well. A run name that
+# ends in -arm64 builds that ABI alone. It holds no secret and signs no APK: Vitalii does, on
+# his own machine, what scripts/fdroid/fetch_release.ps1 took from a green run.
 name: F-Droid
 
 on:
@@ -131,3 +132,38 @@ jobs:
           name: report-${{ matrix.abi }}
           path: ${{ runner.temp }}/report
           retention-days: 14
+      - if: github.repository != 'VitalikPro13/HOLLOW'
+        run: echo "::notice::A test repository. These APKs get no provenance and are never signed for a release."
+
+  # GitHub's signed word on which workflow and commit made the files. fetch_release.ps1 takes no
+  # APK without it. HOLLOW only: a test run must not leave a record that looks like a release.
+  attest:
+    name: Provenance
+    needs: compare
+    if: github.repository == 'VitalikPro13/HOLLOW'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write # the OIDC token Sigstore certifies the attestation with
+      attestations: write # store the attestation on this repository
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: apk-*
+          path: ${{ runner.temp }}/apk
+      # No checkout: nothing of the tree runs in the job that can attest.
+      - name: Every ABI has four equal builds
+        working-directory: ${{ runner.temp }}/apk
+        run: |
+          set -euo pipefail
+          for a in apk-*-a; do
+            abi="${a#apk-}"; abi="${abi%-a}"
+            sums="$(sha256sum "apk-$abi"-{a,b,c,fdroidserver}/*.apk)"
+            echo "$sums"
+            [ "$(wc -l <<< "$sums")" -eq 4 ] && [ "$(cut -d' ' -f1 <<< "$sums" | sort -u | wc -l)" -eq 1 ] \
+              || { echo "::error::$abi is not four equal builds"; exit 1; }
+          done
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/apk/apk-*-a/*.apk

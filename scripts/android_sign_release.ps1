@@ -19,14 +19,26 @@
 .PARAMETER Apk
     The unsigned APK step 6 left: installer\Output\hollow-<tag>-android-unsigned.apk.
 
+    Or an F-Droid one, hollow-<X.Y.Z>-fdroid-<abi>-android-unsigned.apk, from
+    scripts/fdroid/fetch_release.ps1.
+
+.PARAMETER Sha256
+    The SHA-256 the unsigned APK must have. Required for an F-Droid APK: another machine
+    built it, and only fetch_release.ps1 has tied that hash to this commit and to the
+    builds that agreed on it. It prints the whole command.
+
 .PARAMETER Repo
     The checkout whose committed pins decide (default: this script's own checkout).
 
 .EXAMPLE
     .\scripts\android_sign_release.ps1 installer\Output\hollow-0.16.0-android-unsigned.apk
+
+.EXAMPLE
+    ./scripts/android_sign_release.ps1 installer/Output/fdroid/hollow-0.16.0-fdroid-arm64-v8a-android-unsigned.apk -Sha256 <hash>
 #>
 param(
     [Parameter(Mandatory, Position = 0)][string]$Apk,
+    [string]$Sha256,
     [string]$Repo
 )
 
@@ -49,6 +61,25 @@ foreach ($f in @($outApk, "$outApk.partial")) {
 $pins = Read-CommittedAndroidPins $Repo
 if (-not $pins.New) {
     throw "no 'new' pin is committed: build_release.ps1 signs with the old key itself, nothing to do here"
+}
+$fdroid = $leaf -match '-fdroid-'
+if ($fdroid -and -not $Sha256) {
+    throw 'an F-Droid APK needs -Sha256: run the command scripts/fdroid/fetch_release.ps1 prints'
+}
+if ($Sha256) {
+    if (-not (Test-Path -LiteralPath $Apk)) { throw "missing: $Apk" }
+    $hash = (Get-FileHash -LiteralPath $Apk -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($hash -cne $Sha256.Trim().ToLowerInvariant()) { throw "$Apk has the SHA-256 $hash, not $Sha256" }
+}
+if ($fdroid) {
+    if ($leaf -cnotmatch "^hollow-[0-9.]+-fdroid-($($script:FdroidAbiDigit.Keys -join '|'))-android-unsigned\.apk$") {
+        throw "expected hollow-<X.Y.Z>-fdroid-<abi>-android-unsigned.apk, got $leaf"
+    }
+    $abi = $Matches[1]
+    $null = Initialize-AndroidSigningTools $Repo
+    $id = Assert-FdroidApk $Repo $Apk $abi
+    if ($leaf -cne "hollow-$((Read-CommittedVersion $Repo).Name)-fdroid-$abi-android-unsigned.apk") { throw "$leaf does not name the version committed at HEAD" }
+    Write-Host "F-Droid APK  $id`nSHA-256      $hash" -ForegroundColor Cyan
 }
 if ([Console]::IsInputRedirected -or -not [Environment]::UserInteractive) {
     throw 'run this in your own terminal: it asks for the Android release keystore password'

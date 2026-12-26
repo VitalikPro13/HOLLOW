@@ -133,6 +133,8 @@ MaintainerNotes: |-
   Flutter, Rust and CMake versions are in scripts/toolchain_pins.env.
 
   Prebuilt code that is not built here:
+  libflutter.so is the engine of the Flutter release, built by Google and downloaded by the
+  Flutter SDK (BSD-3-Clause), as in every Flutter app.
   WebRTC is io.github.webrtc-sdk:android from Maven Central (BSD-3-Clause), as in FluffyChat,
   pinned by SHA-256 in android/gradle/verification-metadata.xml.
 
@@ -142,12 +144,16 @@ MaintainerNotes: |-
   works without it: its other filter is RNNoise (nnnoiseless from crates.io, BSD-3-Clause),
   which carries trained weights too.
 
-  Reproducible: the APKs on GitHub are built by scripts/fdroid/build_apk.sh in the buildserver
-  image with the paths of the production server. The library names absolute paths, so another
-  build path gives another APK.
+  Reproducible: scripts/fdroid/build_apk.sh builds the -fdroid- APKs on GitHub in the
+  buildserver image with the paths of the production server. The library names absolute paths,
+  so another build path gives another APK.
+
+  Quick patches carry a build number in their tag (v0.12.2+1-beta) and stay out of F-Droid, so
+  UpdateCheckMode does not match them: they keep the version name of the release they patch,
+  and "binary" would point at that older APK. An urgent fix gets a version of its own.
 
 AutoUpdateMode: Version
-UpdateCheckMode: Tags ^v\d+\.\d+\.\d+(\+\d+)?(-beta)?$
+UpdateCheckMode: Tags ^v\d+\.\d+\.\d+(-beta)?$
 VercodeOperation:
   - 10 * %c + 1
   - 10 * %c + 2

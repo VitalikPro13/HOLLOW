@@ -115,7 +115,7 @@ Also checked: every `Cargo.toml`, `pubspec.yaml` and `package.json` has a lock f
 
 ### 2.7 Build plumbing that has to exist (not policy, but the build fails without it)
 
-- **Pin Flutter in the repo.** Add `.flutter-version` (or `.fvmrc`) containing `3.50.3`. FluffyChat's recipe reads `.fvmrc` and checks out that tag in the `flutter` srclib. Today the version lives only in `release-apple.yml`.
+- **Pin Flutter in the repo.** Done Dec 26 2026, with Rust, NDK and CMake: `scripts/toolchain_pins.env`. Before: add `.flutter-version` (or `.fvmrc`) containing `3.50.3`. FluffyChat's recipe reads `.fvmrc` and checks out that tag in the `flutter` srclib. Today the version lives only in `release-apple.yml`.
 - **Pin Rust.** Our cargokit already honours `HOLLOW_RUST_TOOLCHAIN` (`builder.dart`). Put `1.99.1` in a repo file (for example `rust/rust-version`) that the recipe exports. The third-party cargokit copies in `super_native_extensions` and `irondash_engine_context` use `'stable'`. FluffyChat seds the same string in `flutter_vodozemac`, and we should do the same for these two.
 - **Stop cargokit from downloading prebuilt `.so` files.** `super_native_extensions` 0.9.1 and `irondash_engine_context` 0.5.5 ship `precompiled_binaries` (GitHub release URLs plus a signing key). Cargokit uses them whenever `rustup` is missing (`defaultUsePrecompiledBinaries() => Rustup.executablePath() == null`). Install rustup in the recipe and write `cargokit_options.yaml` with `use_precompiled_binaries: false` at the repo root, so a missing toolchain fails loudly instead of fetching binaries.
 - **Per-ABI version codes.** F-Droid wants one build block per ABI, each with its own versionCode, the ABI digit lowest, ordered armeabi-v7a < arm64-v8a < x86 < x86_64 (Quick Start Guide). Flutter's `--split-per-abi` default (ABI×1000 + code) does not fit that rule. Copy Obtainium's `versionCodeOverride = versionCode * 10 + abi` in `android/app/build.gradle.kts`, active only under `hollow.fdroid`.
@@ -190,9 +190,9 @@ The existing gates do not fit F-Droid as they are. `ShopAvailability.prime()` tr
 **The draft is a file now (Dec 26 2026): `scripts/fdroid/com.anonlisten.hollow.yml`.** One block per ABI; its two steps call `scripts/fdroid/build.sh` in our repo, because F-Droid copies the last block for every new tag, so a changed step has to travel with the tag. `fdroid lint` passes against their current fdroiddata. The version numbers and the commit in it are placeholders until a tag holds these scripts.
 
 Notes on the sketch:
-- **Tags.** Our tags (`v0.14.3-beta`, `v0.12.2+1-beta`) match the regex, and it keeps working once `-beta` is dropped. `UpdateCheckData` is copied from FluffyChat and Obtainium: it reads versionCode and versionName from `pubspec.yaml` (`0.14.3+64` gives name 0.14.3, code 64). Quick patches like 0.12.2+1 reuse the versionName with a higher code. That is allowed but confusing, so consider putting the patch number in versionName.
+- **Tags.** F-Droid gets full releases only (Vitalik, Dec 26 2026): `UpdateCheckMode` matches `v0.16.0-beta` and not a quick patch like `v0.12.2+1-beta`. A quick patch keeps the version name of the release it patches, so `binary:` would name the older APK. An urgent fix for F-Droid is a normal small version (0.16.1). `UpdateCheckData` reads code and name from `pubspec.yaml` (`0.14.3+64` gives name 0.14.3, code 64).
 - **The property.** `prepare.sh` writes `hollow.fdroid=true` into `android/gradle.properties`.
-- **`binary:`.** The recipe names one APK per ABI on our GitHub release, `v%v-beta/hollow-%v-fdroid-<abi>-android.apk`. A quick patch (`v0.12.2+1-beta`) does not fit that pattern: either its number goes into versionName or F-Droid gets only the three-part releases.
+- **`binary:`.** The recipe names one APK per ABI on our GitHub release, `v%v-beta/hollow-%v-fdroid-<abi>-android.apk`.
 - **Changelogs.** F-Droid reads `changelogs/<versionCode>.txt` "literally". Conversations names each file after its highest ABI code (for example `4218704.txt`). For us that is `10 * c + 4`, or `+ 2` if x86_64 is dropped.
 
 ### 5.2 What the F-Droid variant changes in our repo
@@ -207,12 +207,12 @@ Notes on the sketch:
 | `shop_availability.dart`, `age_gate.dart` | `kFdroidBuild` gives shop off and age gate `phoneLocal` |
 | `news_provider.dart` / `updater_provider.dart` | No manifest fetch when `kFdroidBuild` (and ideally on all of Android, since nothing there uses it) |
 | GIF picker, showcase IGDB search, FFZ import | Hidden when `kFdroidBuild` (if avoiding NonFreeNet) |
-| `android/app/build.gradle.kts` | Remove the google-services plugin and Firebase deps from this file. `if (!project.hasProperty("hollow.fdroid")) apply(from = "play-services.gradle")`. Under `hollow.fdroid`: ABI `versionCodeOverride = versionCode * 10 + abi`, no signing config, optional `useLegacyPackaging`. |
+| `android/app/build.gradle.kts` | Remove the google-services plugin and Firebase deps from this file. `if (!project.hasProperty("hollow.fdroid")) apply(from = "play-services.gradle")`. Under `hollow.fdroid`: ABI `versionCodeOverride = versionCode * 10 + abi`, no signing config, compressed native libraries (`useLegacyPackaging`). |
 | `android/app/play-services.gradle` (new) | `apply plugin: 'com.google.gms.google-services'` + `firebase-bom` + `firebase-messaging`. Groovy, since a Kotlin script here crashes lint in every release build (wiki `rules_platforms`). |
 | `android/settings.gradle.kts` | Keep `id("com.google.gms.google-services") version "4.4.2" apply false`. It matches no SUSS pattern, but `prepare.sh` can delete it for tidiness. |
 | `rust/hollow_core/Cargo.toml` | Android-only `bundled-sqlcipher-vendored-openssl` (2.4 A). Optionally strip debuginfo for Android. |
 | `rust/hollow_core/.cargo/android-openssl-headers/` | Deleted with the env plumbing in cargokit and BUILDING.md (Dec 26 2026) |
-| `.flutter-version`, `rust/rust-version` (new) | Pins the recipe reads; release-apple.yml should read the same files |
+| `scripts/toolchain_pins.env` (new) | Every tool version the F-Droid build uses, Flutter's commit and the hash of Rust's release manifest; `test/toolchain_pins_guard_test.dart` holds the other places that name a version to it |
 | CI (`ci.yml`) | A job that runs `prepare.sh` in a scratch checkout, then `flutter analyze`, `flutter build apk --debug --split-per-abi --target-platform android-arm64 --dart-define=HOLLOW_FDROID=true -Phollow.fdroid=true`, then `fdroid scanner` on the tree (fdroidserver image), and fails on any SUSS hit. This keeps main buildable as the F-Droid source every week. |
 
 A Gradle `productFlavors { play; fdroid }` setup (Obtainium style, with Flutter's `default-flavor` in pubspec) would also work. It forces a flavor on every `flutter run` and changes output paths, while the Gradle property is invisible to normal builds. Prefer the property.
@@ -263,7 +263,7 @@ Why v3 only: fdroidserver's `get_first_signer_certificate` (common.py) collects 
 | On a mismatch | n/a | "F-Droid will skip publishing this version" |
 | Switching source | Different signers: moving means uninstall + reinstall | Same key everywhere, so users move freely between GitHub, website, IzzyOnDroid and F-Droid |
 | Google developer verification (enforcement began Sep 30, 2026 in BR/ID/SG/TH; wider in 2027) | F-Droid's open letter names its own signing of apps as a key problem; how F-Droid-signed apps fare is unresolved (UNVERIFIED for late 2026) | Our registered key covers the F-Droid copy too |
-| versionCodes | Independent of ours | Our website APKs must adopt the same `10 * c + abi` per-ABI scheme, or users bounce between codes (a website 66 after an F-Droid 652 is a downgrade) |
+| versionCodes | Independent of ours | **OPEN, Vitalik's decision before the first listing** (once a 74x code is published it cannot go down again). One side: our website APKs must adopt the same `10 * c + abi` per-ABI scheme, or users bounce between codes (a website 66 after an F-Droid 652 is a downgrade). Other side, as built today: the website keeps its plain code, because a phone never goes back to a lower one |
 
 **What is left for the F-Droid listing.** The reproducible build is the long tail: Flutter + Rust + cargokit with a 60 MB Rust library, where one non-deterministic byte silently skips a release (painful at a weekly cadence, especially across protocol breaks). Open items: the per-ABI versionCode scheme on our side; F-Droid's signature copy carries our v3 block with its lineage intact (7.1). Signing no longer blocks IzzyOnDroid either; what it still needs is in step 15 of section 8 (the F-Droid variant, per-ABI APKs, size).
 
@@ -273,15 +273,15 @@ Why v3 only: fdroidserver's `get_first_signer_certificate` (common.py) collects 
 
 | ABI | Size | Build | Version code | 4 against 2 CPUs | Clock 40 h ahead | `fdroid build` |
 |---|---|---|---|---|---|---|
-| armeabi-v7a | 95.9 MB | 16 to 24 min | 741 | identical | identical | identical |
-| arm64-v8a | 117.2 MB | 19 to 23 min | 742 | identical | identical | identical |
-| x86_64 | 129.9 MB | 19 to 30 min | 744 | identical | identical | identical |
+| armeabi-v7a | 62.8 MB | 18 to 26 min | 741 | identical | identical | identical |
+| arm64-v8a | 67.0 MB | 19 to 34 min | 742 | identical | identical | identical |
+| x86_64 | 69.7 MB | 20 to 32 min | 744 | identical | identical | identical |
 
-Runs 51938661559 (CPUs), 51942856243 and 51946500127 (the rest) of `hollow-testing`. Signed with a throwaway key, our APK from the last one also passes fdroidserver's check against the APK its own tool built, for each ABI. F-Droid's limit is 120 min per ABI.
+Run 51974138501 of `hollow-testing`, compressed libraries, four equal builds of each ABI; the earlier runs with stored libraries were equal too. Signed with a throwaway key, our APK of run 51946500127 also passes fdroidserver's check against the APK its own tool built, for each ABI. F-Droid's limit is 120 min per ABI.
 
-**Memory.** F-Droid's production VM has 30 CPUs and 65536 MB (`guestVagrantVmCpus`, `guestVagrantVmMemory` in `https://f-droid.org/repo/status/build.json`, build cycle that ended Dec 26 2026; the unit is the Vagrantfile's), and it ran the same fdroidserver commit we compared with. A build fits a 16 GB GitHub runner and dies in 8 and in 10 GB. With the 8 GB Gradle heap from `gradle.properties` the peak was 9 to 12.5 GB (file cache not counted); `build.sh` gives Gradle 3 GB in the F-Droid tree, which makes 8.6: rustc 2.8 to 4.4, the Gradle daemon 2.7 to 3.3, other Java processes 1 to 2.2, cargo 0.3. Samples were 5 s apart, so short peaks above that are likely. If a smaller machine ever has to do it, build the Rust library before Gradle starts (not built, not measured).
+**Memory.** F-Droid's production VM has 30 CPUs and 65536 MB (`guestVagrantVmCpus`, `guestVagrantVmMemory` in `https://f-droid.org/repo/status/build.json`, build cycle that ended Dec 26 2026; the unit is the Vagrantfile's), and it ran the same fdroidserver commit we compared with. A build fits a 16 GB GitHub runner and dies in 8 and in 10 GB. With the 8 GB Gradle heap from `gradle.properties` the peak was 9 to 12.5 GB (file cache not counted); `build.sh` gives Gradle 3 GB in the F-Droid tree, which makes 8.6 to 10.6: rustc 2.8 to 4.4, the Gradle daemon 2.2 to 3.8, other Java processes 1 to 2.2, cargo 0.3. Samples were 5 s apart, so short peaks above that are likely. If a smaller machine ever has to do it, build the Rust library before Gradle starts (not built, not measured).
 
-**Still unproven:** a build by F-Droid's production server itself, above all with its 30 CPUs (we compared 2 and 4); the recipe against the HOLLOW repository and a real tag (the runs used the test repo and its commit); `fdroid checkupdates` on our tags; the APK's behaviour on a phone.
+**Still unproven:** a build by F-Droid's production server itself, above all with its 30 CPUs (we compared 2 and 4); the recipe against the HOLLOW repository and a real tag (the runs used the test repo and its commit); `fdroid checkupdates` on our tags; the attestation, which only HOLLOW makes (7.2); the APK on a real phone. On an arm64 emulator (API 37), signed with a throwaway key, it starts, makes an identity, shows Home and opens a meeting, with hollow_core and WebRTC loaded from the unpacked libraries.
 
 **The signature gets on.** fdroidserver's `verify_apks` (master of Dec 16) accepts our v3-only signature with a lineage: with throwaway keys on the arm64 APK above, signed from machine a and checked against machine b's build, and with the published 0.15.3 APK against its own unsigned build. It finds one signer, and the copied signature gives back our APK byte for byte (apksigner 31.0.2, 35.0.2, 36). One flipped byte is refused.
 
@@ -296,9 +296,12 @@ Runs 51938661559 (CPUs), 51942856243 and 51946500127 (the rest) of `hollow-testi
 | Ready-made libraries cargokit downloads when rustup is missing | rustup in the recipe, `use_precompiled_binaries: false` |
 | JDK, perl, make, host gcc | F-Droid's image, pinned by digest for our build |
 | CPU count, the day of the build, dex and zip order, zip dates, resources, library alignment | nothing to do: identical on 4 and 2 CPUs and on another date, zip dates are fixed at 1981, 16 KB alignment passes |
+| Compressed libraries | the deflate of the JDK in F-Droid's image, which packs the dex files and resources too |
 | Git revision | AGP writes only `NO_SUPPORTED_VCS_FOUND`, because `android/` is not the repository root |
 
-**Size, to decide.** Compressing the native libraries (`useLegacyPackaging`, F-Droid build only) would cut the download to about 60 / 64 / 66 MB (estimate by deflating the entries); Android then unpacks them at install, so the installed app grows. Stripping debug lines saves nothing: Gradle already strips them from the APK. The largest parts of the arm64 APK are `libhollow_core.so` 47.7 MB, Flutter's assets 18.9 MB, `libapp.so` 17.0 MB and WebRTC 12.3 MB.
+**Size (Vitalik, Dec 26 2026): the native libraries are compressed, in the F-Droid build only.** `useLegacyPackaging` under `hollow.fdroid` also writes `extractNativeLibs="true"`, so Android unpacks them at install: a phone keeps the APK and 72 / 93 / 106 MB of libraries beside it (armv7, arm64, x86_64). The downloads were 95.9 / 117.2 / 129.9 MB before. The website's APK keeps them stored and 16 KB aligned. `zipalign -P 16` passes both. Stripping debug lines saves nothing: Gradle already strips them from the APK. The largest parts of the arm64 APK, unpacked, are `libhollow_core.so` 47.7 MB, Flutter's assets 18.9 MB, `libapp.so` 17.0 MB and WebRTC 12.3 MB.
+
+**What equal builds do not prove.** All machines download from the same places, so a bad file there would be in every build alike. Held by a hash in our tree: Flutter (commit), Rust (the release manifest, which names the hash of every part), Gradle, WebRTC, F-Droid's image, pub and cargo packages (lock files). Not held by us: Flutter's engine and Dart SDK (named by the Flutter commit, no hash), the Maven packages besides WebRTC, the Android SDK, NDK and CMake, the Debian packages, and the Dart packages of cargokit's own build tool. A build machine of GitHub's that turned bad is only caught by a build elsewhere: `build_apk.sh` on an x86_64 Linux of our own, compared with the signed hash.
 
 **First measurement: the Rust library (Dec 26 2026, track fdroid/openssl).** arm64 `libhollow_core.so` in release mode, cargokit's flags, on the Mac, five clean builds of one source (stripped size 47.9 MB, 5 to 6 minutes each):
 
@@ -312,6 +315,23 @@ Runs 51938661559 (CPUs), 51942856243 and 51946500127 (the rest) of `hollow-testi
 - **OpenSSL adds two things of its own,** both in one object file (`crypto/cversion.o`; the other 996 are identical once paths are mapped): `built on: <date>`, which follows `SOURCE_DATE_EPOCH`, and `compiler: <full path of clang> <flags>`, which follows the NDK's location. SQLCipher reads the version string, so the object is linked in.
 - Also in the file: the Rust sysroot's path (`~/.rustup/toolchains/<name>-<host>/...`, so the host triple too) and `CARGO_HOME`.
 - **Proposal:** build the F-Droid-variant release APK in a Linux container that copies F-Droid's layout (same source path, `CARGO_HOME`, rustup toolchain, NDK path), with `SOURCE_DATE_EPOCH` set to the commit's time (fdroidserver should do the same, UNVERIFIED). Then no remap flags are needed. Not measured yet: a Linux host against this Mac, armv7 and x86_64, and the rest of the APK (`libapp.so`, the other native libraries, resources).
+
+### 7.2 Release day
+
+Nothing between GitHub's machines and the signature is taken on trust: `fetch_release.ps1` refuses a run that is not green, not of `fdroid.yml`, not of HOLLOW or not of the commit checked out here, builds that differ, an APK of another package, version, code or ABI, and one GitHub has not attested for this workflow and commit. `android_sign_release.ps1` takes an F-Droid APK only with the hash the first script printed. A quick patch (+N) skips all of this.
+
+1. The release commit is final and pushed to `main`. Its time is in the library, so an amended commit is another APK. A security release is public from this push on, before any APK is out: push when everything else is ready.
+2. `gh workflow run fdroid.yml -R VitalikPro13/HOLLOW --ref main`, then `gh run list -R VitalikPro13/HOLLOW -w fdroid.yml -L 1` for the run id. About 40 minutes.
+   - A job that died on a download: `gh run rerun <run> -R VitalikPro13/HOLLOW --failed`. The id stays the same.
+   - A red Compare job is a real difference, never bad luck: read its report, do not run it again.
+3. In the checkout of that commit: `pwsh scripts/fdroid/fetch_release.ps1 <run> installer/Output/fdroid`. The folder must be new or empty. It downloads about 1 GB, leaves the three unsigned APKs and prints three commands. The files on GitHub live 7 days.
+4. Vitalik runs the three commands in his own terminal. Each shows the hash, package, version, code and ABI before it asks for the password, and leaves `hollow-<version>-fdroid-<abi>-android.apk`.
+5. Draft GitHub release `v<version>-beta`: add the three signed APKs beside the other assets, names unchanged. F-Droid's recipe spells out this address. The day `-beta` leaves our tags, `binary:` has to lose it too, here and in fdroiddata.
+6. Push the signed tag on that same commit and publish the draft at once: F-Droid downloads our APK while it builds.
+7. If `scripts/fdroid/com.anonlisten.hollow.yml` changed since the last release (other than versions), fdroiddata needs the same change by merge request before their next build: they build from their copy.
+8. F-Droid finds the tag, builds, compares and publishes OUR APK. A difference means that version is skipped, without a message: look at their build monitor.
+
+Rehearse with a test run: `pwsh scripts/fdroid/fetch_release.ps1 <run> <folder> -TestRepo VitalikPro13/hollow-testing`. Its files carry names the signing script refuses. The attestation exists only in HOLLOW, so run the workflow there once before the first release that needs it.
 
 **Open item, investigate with the F-Droid work (Vitalik, Dec 11 2026): the old key keeps the PERMISSION capability in the lineage.** The key-rotation review asked for a lineage where the old debug key keeps only `installed-data` (permission, shared-uid, auth and rollback off). That broke every upgrade on API 28, 31 and 37 with `INSTALL_FAILED_DUPLICATE_PERMISSION ... redeclare permission com.anonlisten.hollow.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION`: AndroidX core declares that signature permission in our merged manifest (it protects receivers registered with `ContextCompat.registerReceiver(..., RECEIVER_NOT_EXPORTED)` below API 33), and Android 9+ lets the rotated APK redeclare it only if the old signer keeps the permission capability. So the shipped lineage keeps `installed-data` + `permission`; rollback, shared-uid and auth are off, and `Assert-AndroidLineage` (`scripts/android_signing.ps1`) refuses a lineage WITHOUT permission so the broken variant cannot ship.
 - Residual: on Android 9 to 12 an app signed by the old debug key can be granted that permission and send broadcasts to Hollow's "not exported" dynamic receivers (Android 13+ enforces `RECEIVER_NOT_EXPORTED` itself). It needs the old keystore file; after the ceremony that file lives only in the backups (mini `~/.signing-backup-pc`, Vitalik's external drive), never on the PC's default debug-key path (runbook the release skill 4.5).
@@ -327,8 +347,8 @@ Runs 51938661559 (CPUs), 51942856243 and 51946500127 (the rest) of `hollow-testi
 4. **Firebase isolation:** `FcmLink` + stub, Gradle split into `play-services.gradle`, UI and fallback gates. Prove the Play/website APK still gets FCM pushes on a phone and the stub build still gets UnifiedPush pushes (ntfy) on a phone, both ways (smoke both directions after a fresh join).
 5. **fvp removal** for the F-Droid build (stub), and decide whether the website APK drops MDK too.
 6. **`HOLLOW_FDROID` gates:** shop off, age gate `phoneLocal`, no manifest fetch, NonFreeNet features off (per step 1).
-7. **Build plumbing:** done Dec 26 2026: `scripts/toolchain_pins.env`, `scripts/fdroid/` (`prepare.sh`, `build.sh`, `build_apk.sh`), the version code per ABI under `hollow.fdroid`. Open: compressing the native libraries (7.1).
-8. **CI job:** `.github/workflows/fdroid.yml` builds, scans and compares; it runs on the test repo (`ci_remote.sh ... --fdroid`) or by hand on a tag, not on every push to main (about 30 min on ten runners).
+7. **Build plumbing:** done Dec 26 2026: `scripts/toolchain_pins.env`, `scripts/fdroid/` (`prepare.sh`, `build.sh`, `build_apk.sh`), the version code per ABI under `hollow.fdroid`. Native libraries are compressed in this build only (7.1).
+8. **CI job:** `.github/workflows/fdroid.yml` builds, scans and compares; it runs on the test repo (`ci_remote.sh ... --fdroid`) or by hand on the release commit, not on every push to main (about 40 min, up to 13 runners at once).
 9. **Fastlane metadata** (section 6), screenshots from throwaway fleet phones, all copy through `sepia`.
 10. **Tag a release** containing all of the above (for example v0.15.x-beta).
 11. **Local recipe run** in the fdroidserver buildserver container: `fdroid readmeta`, `fdroid rewritemeta com.anonlisten.hollow`, `fdroid checkupdates --allow-dirty com.anonlisten.hollow`, `fdroid lint com.anonlisten.hollow`, `fdroid build -v -l com.anonlisten.hollow`. Measure build time per ABI against the 7200 s default (raise with `timeout:` if needed) and watch Gradle heap.
