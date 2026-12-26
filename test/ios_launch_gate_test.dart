@@ -103,7 +103,7 @@ void main() {
       'initHollowDataDir(',
       'IosDataDirMigration.resolveAndMigrate(',
       'await RustLib.init()',
-      'Firebase.initializeApp()',
+      'fcmLink.init()',
       'runApp(',
     ]) {
       final at = src.indexOf(step);

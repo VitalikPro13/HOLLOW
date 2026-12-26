@@ -162,8 +162,35 @@ UnifiedPush distributor (ntfy etc.) in Settings > Notifications > Push Delivery.
   short-circuits to `runUnifiedPushBackground()` before any UI/lock/Rust init.
   Both call `handlePushWake(Map)`, the same handler the FCM background isolate
   uses. Undecrypted messages are dropped (the sidecar always encrypts).
+- **A build without Google (F-Droid, Dec 26)**: `UnifiedPushController.googlePush` is
+  `fcmLink.available`. False = no "Google" chip (an "Off" chip stands there) and no "Fall back
+  to Google" row; a broken pick ends in no push whatever `push_firebase_fallback` says (an
+  ordinary build it was installed over may have saved it on). "Off", and every start with
+  nothing picked, sends `unregisterPushToken`: no Google token comes to replace the old one, so
+  the relay would keep pushing to a dead endpoint, or to the Google token the ordinary build
+  left there. Tests in `test/widget/push_firebase_fallback_test.dart` set `googlePushForTest`.
 - ntfy.sh answers 507 to a Web Push POST for a topic with no active subscriber,
-  so it cannot be smoke-tested without a real phone subscription.
+  so it needs a phone subscribed through the ntfy app. An emulator does (Dec 26, API 37):
+  install ntfy's F-Droid APK, grant it notifications, `dumpsys deviceidle whitelist
+  +io.heckel.ntfy`, pick ntfy in Hollow, HOME, `am kill`; the wake starts the app through the
+  connector's `RaiseToForegroundService` and the banner came in 10 s. Use the real `lib/main.dart`
+  APK: the probe's `main()` knows no `--unifiedpush-bg`.
+
+## Firebase sits behind one file: `lib/src/core/push/`
+
+- `fcm_api.dart` = the interface `FcmLink` and `FcmPush` (id + data), the only shape a push has
+  outside; `fcm_link.dart` = the real one and the ONLY file that may import `firebase_*`;
+  `fcm_link_fdroid.dart` = the twin that does nothing. Both export just `const FcmLink fcmLink`,
+  so the analyzer holds them to one interface. `scripts/fdroid/prepare.sh` copies the twin over
+  the real one (wiki `rules_platforms` "F-Droid build").
+- **`_firebaseBackgroundHandler` stays in `push_notification_service.dart` under that name.**
+  Firebase stores the handler as a hash of function name + library URI on the phone, and after an
+  app update uses the stored one for every push until the app is opened. Moved or renamed, the
+  lookup finds nothing and those pushes show no banner. It takes an `Object`
+  (a `Future<void> Function(Object)` passes the plugin's cast to `Function(RemoteMessage)`), and
+  `fcmLink.backgroundMessage` starts Firebase in the isolate and reads the message.
+- Tests: `test/fcm_link_test.dart` runs the real link against the plugin's Dart side (the
+  background handle included), `test/fdroid_variant_guard_test.dart` the import rule.
 
 ## Rust fetch — node/fetch.rs
 
@@ -400,7 +427,8 @@ db_passphrase) -> Vec<FetchedDm>`.
 ## Android — Dart background handler
 
 `lib/src/core/services/push_notification_service.dart`,
-`_firebaseBackgroundHandler` (`@pragma('vm:entry-point')`). Runs even when the app
+`_firebaseBackgroundHandler` (`@pragma('vm:entry-point')`, never moved or renamed, see
+"Firebase sits behind one file"). Runs even when the app
 is force-killed (Android relaunches the isolate for a high-priority data message).
 
 Order (happy path): init Rust → `getPushProfile` (name+avatar, don't post yet) →
@@ -465,7 +493,8 @@ so the next push launched it again: two banners and a kill per push. Now:
   is a FlutterViewController) the gate boots ungated and logs
   `[HOLLOW-LAUNCH] gate channel missing, booting`.
 Guards: `test/ios_launch_gate_test.dart`, `test/ios_push_wake_banner_test.dart`,
-`test/ios_held_tap_test.dart`, sidecar `test/fcm_message.test.js`.
+`test/ios_held_tap_test.dart`, `test/fcm_link_test.dart` (the displaced tap, on the real
+plugin), sidecar `test/fcm_message.test.js`.
 
 ### Files
 - `ios/NotificationService/NotificationService.swift` — the NSE.
@@ -1012,8 +1041,8 @@ drain window); plus 1-3s FCM delivery upstream.
 ## Notification tap → chat navigation (2026-06)
 
 Tapping any Hollow notification opens the sender's DM chat. Three entry points, ALL required (push_notification_service.dart):
-1. `FirebaseMessaging.onMessageOpenedApp` — system/APNs banner tapped while backgrounded (covers iOS NSE banners; payload `data['sender']`).
-2. `FirebaseMessaging.instance.getInitialMessage()` — app COLD-STARTED by a push tap.
+1. `fcmLink.onMessageOpenedApp` (`FirebaseMessaging.onMessageOpenedApp`) — system/APNs banner tapped while backgrounded (covers iOS NSE banners; payload `data['sender']`).
+2. `fcmLink.getInitialMessage()` — app COLD-STARTED by a push tap.
 3. flutter_local_notifications (Android bg-fetch banners): `onDidReceiveNotificationResponse` (app alive) + `getNotificationAppLaunchDetails()` (cold start). Every per-peer `plugin.show()` must pass `payload: sender` or the tap carries no target (the group summary intentionally has none → just opens the app).
 
 Routing: `PushNotificationService.registerOpenChatHandler` (and `registerOpenChannelHandler` for channel pushes) is called from `_MobileShellState.initState`. Taps arriving BEFORE registration (cold start: push init runs in node start, shell mounts after identity unlock) are buffered (`_pendingOpenChatPeer`) and delivered on registration. The handler `_openChatFromPush` (mobile_shell.dart) mirrors the in-app banner: set `selectedPeerProvider`, null `selectedServerProvider`, `markDmSeen`, push `MobileChatRoute` via rootNavigator, clear selection in `.then()`.

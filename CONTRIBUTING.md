@@ -78,4 +78,4 @@ If you find a security issue, **do not open a public issue**. See [SECURITY.md](
 
 ## License
 
-By contributing, you agree that your contributions will be licensed under the [AGPL-3.0 License](LICENSE) (client and core) or [MIT License](relay-uws/LICENSE) (relay), matching the component you're contributing to.
+By contributing, you agree that your contributions will be licensed under the [AGPL-3.0 License](LICENSE) (`AGPL-3.0-only`, client and core) or [MIT License](relay-uws/LICENSE) (relay), matching the component you're contributing to. This covers sounds and artwork as well as code.

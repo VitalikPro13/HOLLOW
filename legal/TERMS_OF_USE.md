@@ -62,11 +62,11 @@ We cannot read your messages, so we act on accounts, never on content. Where rep
 
 ## 6. Software ownership and your rights
 
-Hollow is open-source software. The client application and core library are licensed under the **GNU Affero General Public License v3.0 (AGPL-3.0)**. The relay server is licensed under the **MIT License**. The full license texts are available in the source repository.
+Hollow is open-source software. The client application and core library are licensed under the **GNU Affero General Public License v3.0 (AGPL-3.0-only)**. The relay server is licensed under the **MIT License**. The full license texts are available in the source repository.
 
 For commercial use without AGPL obligations (proprietary modifications, embedding, or enterprise deployments), a separate commercial license is available. Contact **collab@anonlisten.com**.
 
-The Hollow name, trademarks, logos, and associated branding are the property of AnonListen (Vitalii Rovinskyi) and are not covered by the open-source licenses.
+The Hollow name and logo are trademarks of AnonListen (Vitalii Rovinskyi). The logo files are under the same open-source license as the app, but that license gives you no right to present another app or service as Hollow.
 
 **You own your copy of Hollow.** Once you download Hollow, it is yours. We cannot remotely disable, lock, or revoke your installed copy of the application. Your data, your keys, and your messages belong to you, not to us. Owning your copy does not change the rules in Section 4, which apply to everything you do with Hollow.
 

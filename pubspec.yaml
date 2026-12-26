@@ -162,6 +162,11 @@ dependency_overrides:
     path: packages/super_native_extensions
   irondash_engine_context:
     path: packages/irondash_engine_context
+  # fvp 0.40.0 with its Android plugin removed: Android plays video through
+  # video_player's own ExoPlayer, and fvp's MDK library is closed source, 10 MB
+  # per ABI that nothing there ran. test/mdk_pin_guard_test.dart.
+  fvp:
+    path: packages/fvp
 
 # Android launcher icons. Run scripts/make_app_icons.py first (it renders these
 # sources from assets/branding/hollow_mark.svg), then:

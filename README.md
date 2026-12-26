@@ -130,13 +130,13 @@ Hollow is Flutter (Dart) for the interface and Rust for networking, cryptography
 
 Copyright (C) 2025-2026 Vitalii Rovinskyi <vitaliy2007rova@gmail.com>
 
-The Hollow client and core library are licensed under the [GNU Affero General Public License v3.0](LICENSE). The relay server ([relay-uws/](relay-uws/)) is licensed under the [MIT License](relay-uws/LICENSE).
+The Hollow client and core library, including the sounds and logo files, are licensed under version 3 of the [GNU Affero General Public License](LICENSE) and no later version (`AGPL-3.0-only`). The relay server ([relay-uws/](relay-uws/)) is licensed under the [MIT License](relay-uws/LICENSE).
 
 The AGPL lets anyone, companies included, use, modify and run Hollow for free. If you share a modified version, or let people use one over a network, you publish its source.
 
 Organizations that want support, custom development, a hosted relay, or terms other than the AGPL can write to [collab@anonlisten.com](mailto:collab@anonlisten.com).
 
-The Hollow name, logo, and branding are trademarks of AnonListen and are not covered by the open-source license.
+The Hollow name and logo are trademarks of AnonListen. You may copy and change the logo files under the AGPL, but it gives you no right to present another app or service as Hollow. Unmodified builds of Hollow may carry both.
 
 ## Support the project
 

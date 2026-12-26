@@ -12,7 +12,9 @@
 # Not covered here: the bundled SQLCipher amalgamation. RustSec does not track
 # bundled C, so SQLite's own CVEs are tracked by hand in
 # reports/shipped/security/DEPENDENCY_SECURITY_AUDIT_2026-06.md and closed by
-# the rusqlite version in hollow_core/Cargo.toml.
+# the rusqlite version in hollow_core/Cargo.toml. The same goes for the OpenSSL that
+# openssl-src compiles for Android: RustSec and OSV list nothing for that crate after
+# 2023, so its fixes arrive through Dependabot's bump of the pin in hollow_core/Cargo.toml.
 
 [graph]
 # The forwarder (str0m, aws-lc) ships in every desktop build.
@@ -72,7 +74,8 @@ allow-wildcard-paths = true
 deny = [
   # TLS is rustls with webpki-roots everywhere; a system TLS stack would bring
   # the platform's trust store and a second TLS implementation back.
-  { crate = "openssl-sys", reason = "TLS is rustls + webpki-roots (SQLCipher links libcrypto through its own build, not this crate)" },
+  # The one way in: SQLCipher's libcrypto on Android, compiled by openssl-src.
+  { crate = "openssl-sys", wrappers = ["libsqlite3-sys"], reason = "TLS is rustls + webpki-roots; only SQLCipher may use OpenSSL, and only its libcrypto" },
   { crate = "openssl", reason = "TLS is rustls + webpki-roots" },
   { crate = "native-tls", reason = "TLS is rustls + webpki-roots" },
 ]

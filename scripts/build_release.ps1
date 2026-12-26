@@ -55,12 +55,13 @@
     Skip the portable ZIP (produce only the installer).
 
 .PARAMETER SkipAndroid
-    Skip the Android APK build.
+    Skip the Android APK build. Needed on a host without a full Unix perl and
+    make, which OpenSSL's build asks for: a plain Windows PC, with Git's perl or without.
 
 .EXAMPLE
+    .\scripts\build_release.ps1 -SkipAndroid          # Windows only (the Mac builds the APK)
     .\scripts\build_release.ps1 -SignAndroid          # Windows + signed APK (your own terminal)
     .\scripts\build_release.ps1                       # Windows + unsigned APK
-    .\scripts\build_release.ps1 -SkipAndroid          # Windows only
     .\scripts\build_release.ps1 -SkipWindows -SignAndroid  # the APK only
     .\scripts\build_release.ps1 -Version 0.5.1
 #>
@@ -92,6 +93,17 @@ if ($SignAndroid) {
     if ($SkipAndroid) { throw '-SignAndroid needs the Android step; drop -SkipAndroid.' }
     if ([Console]::IsInputRedirected -or -not [Environment]::UserInteractive) {
         throw '-SignAndroid asks for the Android release keystore password: run it in your own terminal.'
+    }
+}
+
+# The APK compiles OpenSSL (openssl-src), whose Configure refuses a perl with Windows paths.
+# Git's perl has Unix paths but cannot print into a string (it warns and carries on), so
+# OpenSSL's generated C comes out empty: that perl prints nothing here and is refused too.
+# Without this the run would stop in step 6, after the Windows half was built and signed.
+if (-not $SkipAndroid) {
+    $perlDir = if (Get-Command perl -ErrorAction SilentlyContinue) { "$(& perl -MFile::Spec::Functions=rel2abs -e 'my $s; { open(local *STDOUT, q(>), \$s); print 1; } print rel2abs(chr(46)) if $s')" } else { '' }
+    if ($perlDir -notmatch '/' -or -not (Get-Command make -ErrorAction SilentlyContinue)) {
+        throw 'The APK cannot be built here: OpenSSL needs a full Unix perl (the one Git brings is cut down) and make. Build it on the Mac (scripts/build_android_release.sh) and pass -SkipAndroid here.'
     }
 }
 
@@ -303,6 +315,7 @@ if (-not $SkipAndroid) {
         # with them back on, anything else they would catch stops the release.
         & pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'android_compile_sdk_check.ps1') -Repo $repo
         if ($LASTEXITCODE -ne 0) { throw 'the AAR compileSdk check failed (android_compile_sdk_check.ps1 output above)' }
+        & (Join-Path $PSScriptRoot 'android_openssl_check.ps1') -Repo $repo -Apk (Join-Path $repo 'build\app\outputs\flutter-apk\app-release.apk')
     } finally { Pop-Location }
     # Gradle leaves the release APK unsigned; the committed pins decide what happens to it.
     $android = Invoke-AndroidReleaseStep -Repo $repo -OutDir $outDir -Tag $Tag `

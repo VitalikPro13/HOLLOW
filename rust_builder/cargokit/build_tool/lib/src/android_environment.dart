@@ -114,11 +114,7 @@ class AndroidEnvironment {
     final ccKey = 'CC_${target.rust}';
     final ccValue = path.join(toolchainPath, 'clang$exe');
     final cfFlagsKey = 'CFLAGS_${target.rust}';
-    // Append OpenSSL headers for SQLCipher bundled build on Android.
-    final opensslHeaders = Platform.environment['HOLLOW_ANDROID_OPENSSL_INCLUDE'] ?? '';
-    final cFlagsValue = opensslHeaders.isNotEmpty
-        ? '$targetArg -I$opensslHeaders'
-        : targetArg;
+    final cFlagsValue = targetArg;
 
     final cxxKey = 'CXX_${target.rust}';
     final cxxValue = path.join(toolchainPath, 'clang++$exe');
@@ -133,22 +129,7 @@ class AndroidEnvironment {
 
     final ndkVersionParsed = Version.parse(ndkVersion);
     final rustFlagsKey = 'CARGO_ENCODED_RUSTFLAGS';
-    var rustFlagsValue = _libGccWorkaround(targetTempDir, ndkVersionParsed);
-
-    // Append stub libcrypto search path for SQLCipher linking on Android.
-    // Stubs are per-architecture: lib/aarch64/, lib/armv7/, lib/x86_64/, lib/i686/
-    final opensslLibBase = Platform.environment['HOLLOW_ANDROID_OPENSSL_LIB'];
-    if (opensslLibBase != null && opensslLibBase.isNotEmpty) {
-      final archMap = {
-        'aarch64-linux-android': 'aarch64',
-        'armv7-linux-androideabi': 'armv7',
-        'x86_64-linux-android': 'x86_64',
-        'i686-linux-android': 'i686',
-      };
-      final arch = archMap[target.rust] ?? target.rust;
-      final libDir = path.join(opensslLibBase, arch);
-      rustFlagsValue = '$rustFlagsValue\x1f-L\x1f$libDir';
-    }
+    final rustFlagsValue = _libGccWorkaround(targetTempDir, ndkVersionParsed);
 
     final runRustTool =
         Platform.isWindows ? 'run_build_tool.cmd' : 'run_build_tool.sh';
@@ -169,6 +150,8 @@ class AndroidEnvironment {
     final toolTempDir =
         Platform.environment['CARGOKIT_TOOL_TEMP_DIR'] ?? targetTempDir;
 
+    final openssl = '${target.rust.replaceAll('-', '_').toUpperCase()}_OPENSSL';
+
     return {
       arKey: arValue,
       ccKey: ccValue,
@@ -178,6 +161,13 @@ class AndroidEnvironment {
       ranlibKey: ranlibValue,
       rustFlagsKey: rustFlagsValue,
       linkerKey: selfPath,
+      // SQLCipher's OpenSSL is always the source openssl-src pins, whole and linked in.
+      // openssl-sys reads these before the unprefixed names, so a machine-wide
+      // OPENSSL_NO_VENDOR cannot link the host's library, and OPENSSL_LIBS=ssl cannot
+      // leave libcrypto out (that links, and the app then lacks the symbols).
+      '${openssl}_NO_VENDOR': '0',
+      '${openssl}_LIBS': 'ssl:crypto',
+      '${openssl}_STATIC': '1',
       // Recognized by main() so we know when we're acting as a wrapper
       '_CARGOKIT_NDK_LINK_TARGET': targetArg,
       '_CARGOKIT_NDK_LINK_CLANG': ccValue,

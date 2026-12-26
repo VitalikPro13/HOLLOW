@@ -202,11 +202,18 @@ release pipeline is the `release` skill.
   through and fails on any other finding until the material_ui migration lands. Wiki
   `couplings_gotchas` "Flutter 3.50.3 upgrade".
 - mdk (fvp's media engine) = the 0.40.1 release asset (fvp 0.40.0) pinned by SHA-256 on
-  Windows, Linux and Android (`FVP_DEPS_URL` + `FVP_DEPS_SHA256`; a wrong digest fails the
+  Windows and Linux (`FVP_DEPS_URL` + `FVP_DEPS_SHA256`; a wrong digest fails the
   build); Apple takes it through fvp's checksummed Swift package, never a CocoaPods pin (it
   embedded mdk twice; fvp's podspec still says 0.39, ignore it). Never let fvp fall back to
-  the SourceForge nightly. `test/mdk_pin_guard_test.dart` fails when the three pins and the
-  resolved fvp's `Package.swift` name different mdk versions.
+  the SourceForge nightly. `test/mdk_pin_guard_test.dart` fails when the desktop pins and
+  fvp's `Package.swift` name different mdk versions.
+- **Android ships no mdk (from 0.16):** it is closed source, 10 MB per ABI, and Android video always
+  ran on ExoPlayer. Flutter cannot leave one platform of a plugin out, so fvp is vendored in
+  `packages/fvp` (`dependency_overrides`): the 0.40.0 release as published, minus the `android`,
+  `elinux` and `ohos` folders and pubspec entries and the example. An fvp bump = the new pub.dev
+  archive (check its sha256) with the same cuts, then the mdk pins. Its CMake extracts mdk into
+  `packages/fvp/<windows|linux>/mdk-sdk` (gitignored), so each checkout holds its own copy where
+  the pub cache held one for all. Guard "Android ships no mdk" in `test/mdk_pin_guard_test.dart`.
 - Every native binary taken from outside the repo is pinned by SHA-256 and refused on a mismatch
   (tmp7 item 3, Nov 27): ffmpeg in `third_party/ffmpeg/ffmpeg_pins.txt` (win-x64 = our
   `build-ffmpeg.yml` release, the only ffmpeg we ship; the macOS/Linux lines are GPL builds
@@ -259,9 +266,26 @@ release pipeline is the `release` skill.
 
 ## Android build
 
-- SQLCipher links vendored static OpenSSL **3.5.8** per arch
-  (`.cargo/android-openssl-headers/`, README inside; built on the Linux VM); the env vars
-  must be SYSTEM env vars (Cargo `[env]` never reaches cargokit). Rust TLS uses
+- SQLCipher links OpenSSL 4.0.4, compiled from source for every ABI by the `openssl-src`
+  crate (0.16; F-Droid's scanner refuses the four `libcrypto.a` files that lay in the tree
+  before). `openssl-src = "=..."` in hollow_core's Android dependencies is the pin; the bump
+  steps are wiki `rust_storage_db` "OpenSSL on Android". Needs `perl` and `make` on the build
+  host, so the APK is built on the Mac (or Linux), never on Windows. Tried on the PC (Dec 26):
+  OpenSSL refuses Strawberry's perl (no Unix paths); with Git's perl and a `make`, the shell
+  eats the backslashes of cargokit's `CC` path; with that fixed, Git's cut-down perl cannot print
+  into a string (PerlIO's `scalar` layer; it warns and carries on) and generates broken C. A full
+  MSYS2 plus forward slashes in cargokit's compiler paths would be the next thing to try.
+  `build_release.ps1` refuses the Android step up front on such a host (`-SkipAndroid`), Git's
+  perl included, and `fleet.ps1` refuses to build an APK on Windows. No `OPENSSL_*` variable of
+  the build machine picks another library: cargokit sets `<TARGET>_OPENSSL_NO_VENDOR=0`,
+  `<TARGET>_OPENSSL_LIBS=ssl:crypto` and `<TARGET>_OPENSSL_STATIC=1`, which `openssl-sys` reads
+  before the unprefixed names (with only the first, a machine-wide `OPENSSL_LIBS=ssl` linked a
+  core without libcrypto and no error). A name with cargokit's own prefix is overwritten too, and
+  the old `HOLLOW_ANDROID_OPENSSL_*` and `<TARGET>_OPENSSL_LIB_DIR` do nothing now (branches from
+  before 0.16 still need them, and the files they name). Both release scripts then read the
+  finished APK (`scripts/android_openssl_check.ps1`): every ABI's `libhollow_core.so` must name
+  the OpenSSL that `Cargo.lock` pins and no other. That catches a stale `.so` only when it is
+  from another OpenSSL version. Never bring a `.a` back: `test/android_openssl_guard_test.dart`. Rust TLS uses
   `webpki-roots`, NEVER `native-roots`. `feedback_android_platform`.
 - **A failed cargokit Rust build must fail `flutter build apk`, or Gradle packages the STALE
   `.so`** (the 0.11 APK shipped 0.10.1's core). On Windows it did not: Gradle runs
@@ -304,7 +328,7 @@ release pipeline is the `release` skill.
   9.3.1 / 2.4.10; AGP 10 is refused). `gradle.properties` keeps `android.builtInKotlin=false` and
   `android.newDsl=false`, as 3.50's template writes them: with built-in Kotlin, every plugin that
   still applies `kotlin-android` (flutter_webrtc fork, firebase_messaging, file_picker, record,
-  fvp and others in Dec 2026) fails the build. The app module applies no Kotlin plugin itself
+  and others in Dec 2026) fails the build. The app module applies no Kotlin plugin itself
   (Flutter's Gradle plugin applies it while built-in Kotlin is off) and sets `jvmTarget` in a
   top-level `kotlin { compilerOptions }`. A move to built-in Kotlin waits for every plugin.
 - Gradle 9 removed `Project.exec`, which every cargokit copy calls to build its Rust (ours in
@@ -342,6 +366,28 @@ release pipeline is the `release` skill.
   `GeneratedPluginRegistrant.java: cannot find symbol DesktopDropPlugin` (11-15). The
   `hollowKotlinFullBuild` input in `android/build.gradle.kts` made every tree rebuild its Kotlin
   once; bump it to force that again. Never fix it by hand-editing the registrant (regenerated).
+- **F-Droid build (#56): this same tree after `scripts/fdroid/prepare.sh`**, run in a copy, then
+  `flutter pub get --enforce-lockfile` and `flutter build apk --dart-define=HOLLOW_FDROID=true`
+  (`kFdroidBuild`, `lib/src/core/build_variant.dart`).
+  - Their scanner refuses the LINES, whatever `if` stands around them, and any Firebase or GMS
+    class in the APK, used or not; and every plugin in `pubspec.yaml` with Android code lands in
+    the APK. So the script takes `firebase_core` and `firebase_messaging` out of `pubspec.yaml`,
+    copies `fcm_link_fdroid.dart` over `fcm_link.dart`, and removes
+    `android/app/play-services.gradle` and the google-services line in `settings.gradle.kts`.
+    fvp needs no step: no Android build has its native side.
+  - Google's Gradle lines live ONLY in `android/app/play-services.gradle`, applied while the
+    Gradle property `hollow.fdroid` is absent. The script writes it into `gradle.properties`;
+    `flutter build apk -P hollow.fdroid=true` carries it too. That file is Groovy because a Kotlin
+    script applied to `:app` (beside `build.gradle.kts` or outside the folder) crashes
+    `lintVitalAnalyzeRelease` ("findFirCompiledSymbol only works on compiled declarations", AGP
+    9.3.1), which runs in release builds only: debug APKs built, every release APK failed. The
+    CI job "Android release checks" runs that lint; by hand
+    `bash scripts/android_release_checks.sh` (a minute on the Mac, no Rust).
+  - `pubspec.lock` loses the same packages plus what only they pulled in (`DROP_TRANSITIVE`), so
+    `--enforce-lockfile` passes and every other package keeps its version and hash. A new
+    transitive one fails `test/fdroid_variant_guard_test.dart` with the list to write.
+  - The script stops on any line it expects and does not find, writes nothing in that case, and
+    looks for leftovers after every run. A new Google or closed-source package needs its own entry.
 - The OS call session (#154) needs `androidx.core:core-telecom` (1.1.0, minSdk 24),
   `MANAGE_OWN_CALLS`, `FOREGROUND_SERVICE_PHONE_CALL` + `_MICROPHONE` and `HollowCallService`
   typed `phoneCall|microphone` (not exported; Play needs the `phoneCall` FGS declaration with a

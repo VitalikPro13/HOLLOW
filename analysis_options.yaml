@@ -24,6 +24,8 @@ analyzer:
     # their own cargokit build_tool with no pub get, like rust_builder above).
     - packages/super_native_extensions/**
     - packages/irondash_engine_context/**
+    # fvp, vendored as released without its Android plugin (its own lints).
+    - packages/fvp/**
     - build/**
     - android/**
     - ios/**

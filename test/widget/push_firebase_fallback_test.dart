@@ -110,8 +110,12 @@ void main() {
   setUp(() {
     api.reset();
     UnifiedPushController.supportedForTest = true;
+    UnifiedPushController.googlePushForTest = true;
   });
-  tearDown(() => UnifiedPushController.supportedForTest = null);
+  tearDown(() {
+    UnifiedPushController.supportedForTest = null;
+    UnifiedPushController.googlePushForTest = null;
+  });
 
   /// A controller started with ntfy picked and working, Google's
   /// re-registration counted.
@@ -573,6 +577,61 @@ void main() {
     });
   });
 
+  group('a build without Google (F-Droid)', () {
+    setUp(() => UnifiedPushController.googlePushForTest = false);
+
+    for (final way in breaks.entries) {
+      test('${way.key} ends in no push, never in Google', () async {
+        // The saved choice of an ordinary build this one was installed over.
+        api.settings[kFirebaseFallbackSetting] = '1';
+        final fallbacks = <int>[];
+        final (c, conn) = await started(fallbacks);
+
+        await way.value(c, conn);
+
+        expect(c.status.value.phase, UnifiedPushPhase.failed);
+        expect(c.status.value.distributor, _ntfy);
+        expect(fallbacks, isEmpty);
+        expect(c.isActive, isTrue, reason: 'no Google token may follow');
+        expect(api.unregisters, 1);
+      });
+    }
+
+    test('it still heals by itself', () async {
+      final (c, _) = await started([]);
+      await c.registrationFailedForTest(FailedReason.network);
+      c.endpointForTest();
+      expect(c.status.value.phase, UnifiedPushPhase.active);
+      expect(api.tokens, ['unifiedpush']);
+    });
+
+    test('Off takes the endpoint back from the relay', () async {
+      final fallbacks = <int>[];
+      final (c, conn) = await started(fallbacks);
+      c.endpointForTest();
+
+      await c.useFirebase();
+
+      expect(c.status.value.phase, UnifiedPushPhase.off);
+      expect(conn.distributor, isNull);
+      expect(api.unregisters, 1);
+      expect(fallbacks, isEmpty);
+    });
+
+    test('a start with nothing picked takes back what the relay still holds',
+        () async {
+      await UnifiedPushController.forTest(connector: _Connector()).init();
+      expect(api.unregisters, 1);
+    });
+
+    test('an ordinary build with nothing picked keeps its Google token',
+        () async {
+      UnifiedPushController.googlePushForTest = true;
+      await UnifiedPushController.forTest(connector: _Connector()).init();
+      expect(api.unregisters, 0);
+    });
+  });
+
   group('Settings', () {
     final controller = UnifiedPushController.instance;
     setUp(() {
@@ -664,6 +723,39 @@ void main() {
           find.text("ntfy isn't working right now. "
               "Google wakes the phone until it's back."),
           findsOneWidget);
+    });
+
+    settingsTest('without Google there is Off and no word of Google',
+        (tester) async {
+      UnifiedPushController.googlePushForTest = false;
+      await pump(tester);
+      final off = tester.widget<HollowChip>(find.byWidgetPredicate(
+          (w) => w is HollowChip && w.label == 'Off'));
+      expect(off.selected, isTrue);
+      expect(
+          find.text(
+              'Nothing wakes this phone. Messages wait until you open Hollow.'),
+          findsOneWidget);
+      expect(
+          tester
+              .widget<SettingsRow>(find.byWidgetPredicate(
+                  (w) => w is SettingsRow && w.title == 'Wake-up service'))
+              .info,
+          startsWith('To get notifications while Hollow is closed, install'));
+      expect(toggle(), findsNothing);
+      expect(find.textContaining('Google'), findsNothing);
+
+      controller.firebaseFallback.value = true;
+      controller.status.value = const UnifiedPushStatus(
+          UnifiedPushPhase.failed,
+          distributor: _ntfy,
+          failure: FailedReason.network);
+      await tester.pump();
+      expect(
+          find.text("ntfy isn't working right now. "
+              "Notifications are off until it's back."),
+          findsOneWidget);
+      expect(find.textContaining('Google'), findsNothing);
     });
 
     settingsTest('never shows where UnifiedPush does not exist',

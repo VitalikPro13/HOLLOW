@@ -4,7 +4,7 @@
   <name>Hollow</name>
   <summary>Encrypted distributed messaging</summary>
   <metadata_license>CC0-1.0</metadata_license>
-  <project_license>AGPL-3.0-or-later</project_license>
+  <project_license>AGPL-3.0-only</project_license>
   <description>
     <p>
       Hollow is a fully distributed, end-to-end encrypted messaging platform.

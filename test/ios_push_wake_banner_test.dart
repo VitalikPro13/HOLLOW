@@ -178,10 +178,10 @@ void main() {
       'lib/src/core/services/push_notification_service.dart',
     ).readAsStringSync();
     final listen = src.indexOf(
-      'FirebaseMessaging.onMessageOpenedApp.listen(_deliverFromRemote)',
+      'fcmLink.onMessageOpenedApp.listen(_deliverFromRemote)',
     );
     final register = src.indexOf(
-      'FirebaseMessaging.onBackgroundMessage(_firebaseBackgroundHandler)',
+      'fcmLink.onBackgroundMessage(_firebaseBackgroundHandler)',
     );
     expect(listen, isNonNegative);
     expect(register, isNonNegative);

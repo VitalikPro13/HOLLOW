@@ -5,6 +5,7 @@ import 'dart:ui';
 
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:hollow/src/core/push/fcm_link.dart';
 import 'package:hollow/src/core/services/push_notification_service.dart';
 import 'package:hollow/src/core/services/relay_triggers.dart';
 import 'package:hollow/src/rust/api/network.dart' as network_api;
@@ -43,7 +44,8 @@ String distributorLabel(String packageName) =>
     _knownDistributors[packageName] ?? packageName;
 
 enum UnifiedPushPhase {
-  /// No distributor chosen; Firebase carries the wake-ups.
+  /// No distributor chosen; Firebase carries the wake-ups, or nothing does in
+  /// a build without it.
   off,
 
   /// A distributor is chosen and has not answered with an endpoint yet.
@@ -172,7 +174,8 @@ class UnifiedPushController with WidgetsBindingObserver {
 
   bool _initialized = false;
 
-  /// The distributor the person picked; null means Google.
+  /// The distributor the person picked; null means Google, or nothing in a
+  /// build without it.
   String? _chosen;
 
   /// This run sent the relay a UnifiedPush endpoint, which may stay there
@@ -196,7 +199,7 @@ class UnifiedPushController with WidgetsBindingObserver {
   /// service keeps it unless the person lets Google cover.
   bool get isActive => switch (status.value.phase) {
         UnifiedPushPhase.registering || UnifiedPushPhase.active => true,
-        UnifiedPushPhase.failed => firebaseFallback.value != true,
+        UnifiedPushPhase.failed => !_googleMayCover,
         UnifiedPushPhase.off => false,
       };
 
@@ -204,6 +207,15 @@ class UnifiedPushController with WidgetsBindingObserver {
   static bool? supportedForTest;
 
   static bool get supported => supportedForTest ?? Platform.isAndroid;
+
+  @visibleForTesting
+  static bool? googlePushForTest;
+
+  /// Whether this build can be woken by Google; the F-Droid build cannot.
+  static bool get googlePush => googlePushForTest ?? fcmLink.available;
+
+  /// Whether Google stands in for a broken pick.
+  bool get _googleMayCover => googlePush && firebaseFallback.value == true;
 
   /// Reads the saved "Fall back to Google" choice. An unreadable setting keeps
   /// what was known, and nothing known counts as no fallback.
@@ -261,7 +273,10 @@ class UnifiedPushController with WidgetsBindingObserver {
       await _saveChosen(saved);
     }
     _chosen = chosen;
-    if (chosen == null) return;
+    if (chosen == null) {
+      if (!googlePush) _dropRelayToken();
+      return;
+    }
     status.value =
         UnifiedPushStatus(UnifiedPushPhase.registering, distributor: chosen);
     await _connectOrBreak(chosen);
@@ -302,7 +317,8 @@ class UnifiedPushController with WidgetsBindingObserver {
     await connector.unregister();
   }
 
-  /// Goes back to Firebase: the person's own choice of Google.
+  /// Goes back to Firebase, the person's own choice of Google; in a build
+  /// without it, the choice of no wake-ups.
   Future<void> useFirebase() async {
     if (!supported) return;
     await init();
@@ -316,8 +332,18 @@ class UnifiedPushController with WidgetsBindingObserver {
   void _fallBack() {
     status.value = UnifiedPushStatus.off;
     _relayHoldsEndpoint = false;
-    onFallBackToFirebase?.call();
+    if (googlePush) {
+      onFallBackToFirebase?.call();
+    } else {
+      _dropRelayToken();
+    }
   }
+
+  /// With no Google token to replace it, the relay's push token has to be taken
+  /// back: an endpoint nobody uses any more, or the Google token an ordinary
+  /// build of Hollow left behind when this one was installed over it.
+  void _dropRelayToken() =>
+      network_api.unregisterPushToken().catchError((_) {});
 
   /// Tries the chosen service again if it is broken. Safe to call often.
   Future<void> retry() async {
@@ -490,15 +516,16 @@ class UnifiedPushController with WidgetsBindingObserver {
   /// While broken: Google covers if allowed, else the relay keeps no Google
   /// token (a UnifiedPush endpoint may stay, it costs nothing).
   Future<void> _coverOrWithdraw() async {
-    final allowed = firebaseFallback.value ?? await loadFirebaseFallback();
+    if (firebaseFallback.value == null) await loadFirebaseFallback();
     if (status.value.phase != UnifiedPushPhase.failed) return;
+    final allowed = _googleMayCover;
     debugPrint('[HOLLOW-PUSH] UnifiedPush ${status.value.distributor} broken: '
         '${allowed ? 'Google covers' : 'no Google, notifications off'}');
     if (allowed) {
       _relayHoldsEndpoint = false;
       onFallBackToFirebase?.call();
     } else if (!_relayHoldsEndpoint) {
-      network_api.unregisterPushToken().catchError((_) {});
+      _dropRelayToken();
     }
   }
 

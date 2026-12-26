@@ -1,8 +1,8 @@
-# The mdk SDK behind fvp (video_player on desktop and Android) decodes peer video.
+# The mdk SDK behind fvp (video_player on the desktops) decodes peer video.
 # Unpinned, fvp downloads whatever SourceForge's nightly holds that day, with no
 # checksum. This pins the tagged GitHub release, by sha256, at the version fvp's
-# Swift package pins on Apple. Android repeats the version and digest in
-# android/build.gradle.kts. Bump all three together with fvp.
+# Swift package pins on Apple. Bump both together with fvp. Android ships no mdk
+# (packages/fvp has no Android plugin).
 #
 # fvp asks for one fixed file name per platform, which the release does not always
 # carry (Windows ships mdk-sdk-windows-x64-vs2026.7z, the nightly's

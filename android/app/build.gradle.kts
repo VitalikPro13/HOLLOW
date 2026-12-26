@@ -1,6 +1,5 @@
 plugins {
     id("com.android.application")
-    id("com.google.gms.google-services")
     // The Flutter Gradle Plugin must be applied after the Android and Kotlin Gradle plugins.
     // It applies Kotlin itself while gradle.properties keeps android.builtInKotlin=false.
     id("dev.flutter.flutter-gradle-plugin")
@@ -53,8 +52,6 @@ configurations.all {
 
 dependencies {
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")
-    implementation(platform("com.google.firebase:firebase-bom:33.7.0"))
-    implementation("com.google.firebase:firebase-messaging")
     // The OS call session (#154): Telecom's VoIP calls, CallStyle via androidx.core.
     implementation("androidx.core:core-telecom:1.1.0")
     testImplementation("junit:junit:4.13.2")
@@ -68,4 +65,10 @@ kotlin {
 
 flutter {
     source = "../.."
+}
+
+// Google push lives in a file of its own, which the F-Droid build deletes: their scanner
+// refuses the lines themselves, whatever condition stands around them.
+if (!project.hasProperty("hollow.fdroid")) {
+    apply(from = "play-services.gradle")
 }

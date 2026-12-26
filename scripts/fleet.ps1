@@ -498,6 +498,7 @@ function Invoke-Build {
         if ($LASTEXITCODE -ne 0) { throw "flutter build failed with $LASTEXITCODE" }
     }
     if ($android) {
+        if ($env:OS -eq 'Windows_NT') { throw 'the Android peers need an APK, and Windows cannot build one: OpenSSL needs a full Unix perl and make. Build it on the Mac with this same command (pwsh scripts/fleet.ps1 -Build ...) and run the Android peers there.' }
         # Only the emulators' own ABI: every extra one is another Rust build.
         $platform = if ("$([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture)" -eq 'Arm64') { 'android-arm64' } else { 'android-x64' }
         Write-Step "building the probe target as an APK ($platform)"

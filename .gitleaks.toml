@@ -191,6 +191,7 @@ paths = [
   '''(?:^|/)assets/rust_licenses\.txt$''',
   '''(?:^|/)assets/extra_licenses\.txt$''',
   '''(?:^|/)(?:Cargo|pubspec|Podfile)\.lock$''',
+  # Gone from the tree since 0.16, still in the history this scan reads.
   '''^rust/hollow_core/\.cargo/android-openssl-headers/''',
 ]
 

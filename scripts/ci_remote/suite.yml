@@ -1,5 +1,5 @@
 # The test repos' only workflow (hollow-testing, hollow-testing-private): build once, test on
-# many runners, plus the cheap jobs of ci.yml (analyze, clippy, forwarder). NOT here: the relay,
+# many runners, plus the cheap jobs of ci.yml (analyze, Android release checks, clippy, forwarder). NOT here: the relay,
 # supply chain, voice chain and commit headers, so a green run is not a green CI. scripts/ci_remote.sh puts it into the snapshot it pushes; it never runs in HOLLOW.
 name: Suite
 
@@ -127,7 +127,7 @@ jobs:
           wc -l < "$RUNNER_TEMP/files"
           xargs flutter test --no-pub < "$RUNNER_TEMP/files"
 
-  # The three below repeat ci.yml: change both.
+  # The four below repeat ci.yml: change both.
   analyze:
     needs: plan
     if: needs.plan.outputs.dart != '[]'
@@ -151,6 +151,24 @@ jobs:
             echo "::error::flutter analyze reported findings (listed above)"
             exit 1
           fi
+
+  android:
+    name: Android release checks
+    needs: plan
+    if: needs.plan.outputs.dart != '[]'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/flutter
+          key: flutter-${{ runner.os }}-${{ hashFiles('scripts/ci_install_flutter.sh') }}
+      - run: bash scripts/ci_install_flutter.sh
+      - run: flutter pub get --enforce-lockfile
+      - name: Release lint
+        run: bash scripts/android_release_checks.sh
 
   clippy:
     needs: plan
