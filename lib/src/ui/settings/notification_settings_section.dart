@@ -250,8 +250,8 @@ class _SystemPermissionRowState extends ConsumerState<_SystemPermissionRow> {
   }
 }
 
-/// Android: which push service wakes the phone, Google's or a UnifiedPush
-/// distributor the user installed.
+/// Android: which push service wakes the phone, a UnifiedPush distributor the
+/// user installed or Google's; the F-Droid build has "Off" in Google's place.
 class _PushDeliverySection extends ConsumerStatefulWidget {
   const _PushDeliverySection();
 
@@ -261,7 +261,8 @@ class _PushDeliverySection extends ConsumerStatefulWidget {
 }
 
 class _PushDeliverySectionState extends ConsumerState<_PushDeliverySection> {
-  static const _google = '';
+  /// No distributor: Google wakes the phone, or nothing without it.
+  static const _none = '';
 
   List<String> _distributors = const [];
 
@@ -303,7 +304,7 @@ class _PushDeliverySectionState extends ConsumerState<_PushDeliverySection> {
     if (_busy != null) return;
     setState(() => _busy = choice);
     try {
-      if (choice == _google) {
+      if (choice == _none) {
         await _controller.useFirebase();
       } else {
         await _controller.use(choice);
@@ -337,14 +338,14 @@ class _PushDeliverySectionState extends ConsumerState<_PushDeliverySection> {
         // Unread counts as on: the default, and what the row shows until read.
         final fallback = _controller.firebaseFallback.value ?? true;
         final selected = status.phase == UnifiedPushPhase.off
-            ? _google
-            : status.distributor ?? _google;
+            ? _none
+            : status.distributor ?? _none;
         final failed = status.phase == UnifiedPushPhase.failed;
         final googleWakes = !_controller.isActive;
         // The pick stays listed while it is uninstalled or turned off.
         final listed = [
           ..._distributors,
-          if (selected != _google && !_distributors.contains(selected))
+          if (selected != _none && !_distributors.contains(selected))
             selected,
         ];
         return SettingsSection(
@@ -357,8 +358,11 @@ class _PushDeliverySectionState extends ConsumerState<_PushDeliverySection> {
               info: _busy == null &&
                       status.phase == UnifiedPushPhase.off &&
                       _distributors.isEmpty
-                  ? 'To use another service, install a UnifiedPush app such '
-                      'as ntfy, then pick it here.'
+                  ? UnifiedPushController.googlePush
+                      ? 'To use another service, install a UnifiedPush app '
+                          'such as ntfy, then pick it here.'
+                      : 'To get notifications while Hollow is closed, install '
+                          'a UnifiedPush app such as ntfy, then pick it here.'
                   : null,
               subtitleWidget: Text(
                 _busy != null
@@ -376,9 +380,9 @@ class _PushDeliverySectionState extends ConsumerState<_PushDeliverySection> {
                 runSpacing: HollowSpacing.sm,
                 children: [
                   HollowChip(
-                    label: 'Google',
-                    selected: selected == _google,
-                    onTap: () => _choose(_google),
+                    label: UnifiedPushController.googlePush ? 'Google' : 'Off',
+                    selected: selected == _none,
+                    onTap: () => _choose(_none),
                   ),
                   for (final d in listed)
                     HollowChip(
@@ -389,13 +393,14 @@ class _PushDeliverySectionState extends ConsumerState<_PushDeliverySection> {
                 ],
               ),
             ),
-            SettingsSwitchRow(
-              title: 'Fall back to Google',
-              subtitle: 'If your service stops working, Google wakes the '
-                  'phone and sees when messages arrive.',
-              value: fallback,
-              onChanged: _setFallback,
-            ),
+            if (UnifiedPushController.googlePush)
+              SettingsSwitchRow(
+                title: 'Fall back to Google',
+                subtitle: 'If your service stops working, Google wakes the '
+                    'phone and sees when messages arrive.',
+                value: fallback,
+                onChanged: _setFallback,
+              ),
           ],
         );
       },
@@ -406,6 +411,8 @@ class _PushDeliverySectionState extends ConsumerState<_PushDeliverySection> {
       {required bool googleWakes}) {
     final name = distributorLabel(status.distributor ?? '');
     return switch (status.phase) {
+      UnifiedPushPhase.off when !UnifiedPushController.googlePush =>
+        'Nothing wakes this phone. Messages wait until you open Hollow.',
       UnifiedPushPhase.off => noneInstalled
           ? 'Wake-ups come through Google, which sees when messages arrive.'
           : 'Wake-ups come through Google.',

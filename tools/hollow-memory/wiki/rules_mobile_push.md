@@ -171,6 +171,14 @@ device, device targeting, channel push fan-out, the NSE) stay in CLAUDE.md; wiki
   UnifiedPush endpoint REPLACES the FCM one and FCM re-registration no-ops while it is
   active; the sidecar = Web Push to PUBLIC https only; a killed app = `main()`
   `--unifiedpush-bg`. `project_unifiedpush_android`.
+- Firebase is asked for ONLY through `fcmLink` (`lib/src/core/push/fcm_link.dart`, the one file
+  that imports it; a new call goes into `FcmLink` and BOTH twins). The F-Droid build has no
+  Google: everything that offers or falls back to Google asks `UnifiedPushController.googlePush`
+  first, and copy about push must stay true with it false. Guard
+  `test/fdroid_variant_guard_test.dart`.
+- `_firebaseBackgroundHandler` never moves out of `push_notification_service.dart` and never
+  changes its name: Firebase keeps both on the phone and calls them after an app update until the
+  app is opened once; a miss there loses every push in between. Guard `test/push_wake_seal_test.dart`.
 - The pick STICKS (AR-33, 0.12.1): `push_unifiedpush_distributor` is changed only by `use()` /
   `useFirebase()`, never by a failure; "Fall back to Google" (`push_firebase_fallback`, default
   on) lets Google cover only WHILE the pick is broken, off = no Google token at the relay. The
@@ -268,7 +276,7 @@ device, device targeting, channel push fan-out, the NSE) stay in CLAUDE.md; wiki
   userInfo alone: a push writes any userInfo keys it likes, so a push's own `local`/`payload`
   keys are dropped natively and Dart routes by payload only a tap of exactly those two keys. The
   `onTap` closure holds the launch channel STRONGLY (a weak capture is nil once setup
-  returns). Guard `test/ios_held_tap_test.dart`.
+  returns). Guards `test/ios_held_tap_test.dart`, `test/fcm_link_test.dart`.
 - iOS runs on the UIScene lifecycle (Dec 11; an app built with the iOS 27 SDK and no
   scene manifest ends at launch, memory `project_ios_uiscene_migration`). AppDelegate
   OWNS the one `FlutterEngine` (`flutterEngine`, headless allowed): didFinishLaunching

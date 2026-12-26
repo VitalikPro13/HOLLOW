@@ -1,0 +1,10 @@
+// Google's push for every build but F-Droid's (applied from build.gradle.kts).
+// Groovy on purpose: lintVital, which every release build runs, crashes on a Kotlin script
+// applied to the module, wherever it lies ("findFirCompiledSymbol only works on compiled
+// declarations", AGP 9.3.1).
+apply plugin: 'com.google.gms.google-services'
+
+dependencies {
+    implementation platform('com.google.firebase:firebase-bom:33.7.0')
+    implementation 'com.google.firebase:firebase-messaging'
+}

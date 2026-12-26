@@ -97,9 +97,15 @@ void main() {
     final source = File('lib/src/core/services/push_notification_service.dart')
         .readAsStringSync()
         .replaceAll('\r\n', '\n');
-    expect(source, isNot(contains('message.data[')),
-        reason: 'raw FCM fields are never read');
-    expect(source, isNot(contains('handlePushWake(message.data')));
+    for (final path in [
+      'lib/src/core/services/push_notification_service.dart',
+      'lib/src/core/push/fcm_link.dart',
+    ]) {
+      final src = File(path).readAsStringSync();
+      expect(src, isNot(contains('.data[')),
+          reason: 'raw FCM fields are never read ($path)');
+      expect(src, isNot(contains('handlePushWake(message.data')));
+    }
     // A top-level function ends at '\n}\n', a class member at '\n  }\n'.
     String body(String entry, {bool member = false}) {
       final start = source.indexOf(entry);
@@ -109,7 +115,10 @@ void main() {
       return source.substring(start, end);
     }
 
-    expect(body('Future<void> _firebaseBackgroundHandler('),
+    // Firebase calls this name in this library after an update too, before the
+    // app was opened once: moved or renamed, every push until then is lost.
+    expect(body("@pragma('vm:entry-point')\n"
+            'Future<void> _firebaseBackgroundHandler('),
         contains('firebaseWake(message.data)'));
     // iOS acts on nothing; elsewhere the wake is opened before anything reads it.
     final wake = body('Future<void> firebaseWake(');

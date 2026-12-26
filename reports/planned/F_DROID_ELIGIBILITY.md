@@ -49,6 +49,8 @@ Items marked UNVERIFIED could not be confirmed from a primary source.
 
 ### 2.2 Firebase (FCM)
 
+**Built Dec 26, 2026** (`fdroid/push`): `lib/src/core/push/`, `android/app/play-services.gradle`, `scripts/fdroid/prepare.sh`; wiki `rules_platforms` "F-Droid build".
+
 Where it lives:
 - `pubspec.yaml`: `firebase_core: ^3.15.2`, `firebase_messaging: ^15.2.10`. Their Android plugin modules depend on `com.google.firebase:firebase-common` and `firebase-messaging`. SUSS matches both the Gradle form (`com(\.google)?\.firebase[.:]`) and the compiled code (`com/google/firebase`), so even unused classes in the APK fail.
 - `android/app/build.gradle.kts`: `id("com.google.gms.google-services")`, `implementation(platform("com.google.firebase:firebase-bom:33.7.0"))`, `implementation("com.google.firebase:firebase-messaging")`. `android/settings.gradle.kts` declares the plugin `version "4.4.2" apply false`.
@@ -59,10 +61,12 @@ A Gradle flavor alone cannot fix this. Flutter has no per-flavor dependencies, a
 Fix (one codebase):
 1. Move every Firebase call into one file, for example `lib/src/core/push/fcm_link.dart`, behind a small API (`init`, `token`, `deleteToken`, `onMessage`, `onOpened`, `initialMessage`, `registerBackgroundHandler`). Add a sibling `fcm_link_fdroid.dart` with the same API that does nothing. `openFirebaseWake` stays where it is, since it is pure Dart over a map. `main.dart` calls `FcmLink.init()` instead of `Firebase.initializeApp()`.
 2. `scripts/fdroid/prepare.sh` removes the `firebase_core`/`firebase_messaging` lines (and `fvp`, see 2.3) from `pubspec.yaml` and copies the `_fdroid` files over their real counterparts.
-3. Move the Play-only Gradle lines into `android/app/play-services.gradle.kts` (the plugin apply plus the two Firebase dependencies), applied only when the Gradle property `hollow.fdroid` is absent. The recipe also `rm`s that file, so a reviewer can see Firebase is gone. The scanner reads every `implementation(...)` line in any `.gradle.kts` regardless of `if`s, so the lines must physically leave the tree.
+3. Move the Play-only Gradle lines into `android/app/play-services.gradle` (the plugin apply plus the two Firebase dependencies), applied only when the Gradle property `hollow.fdroid` is absent. The recipe also `rm`s that file, so a reviewer can see Firebase is gone. The scanner reads every `implementation(...)` line in any `.gradle.kts` regardless of `if`s, so the lines must physically leave the tree.
 4. Under `HOLLOW_FDROID`, hide the "Use Google" / "Fall back to Google" settings and have the UnifiedPush failure path fall back to "no push" instead of Firebase. Without a distributor the app only receives while open, the same as a Play phone today with Firebase turned off.
 
 ### 2.3 fvp / MDK (proprietary native SDK fetched at build time)
+
+**Built Dec 26, 2026**, for every Android build and not by a stub: fvp is vendored in `packages/fvp` without its Android plugin, so `prepare.sh` has no fvp step and there is no `video_backend_fdroid.dart`.
 
 - `pubspec.yaml`: `fvp: ^0.40.0`. `android/build.gradle.kts` pins `-DFVP_DEPS_URL=https://github.com/wang-bin/mdk-sdk/releases/download/v0.40.1` with a sha256.
 - The 0.14.3 release APK, read from its zip central directory, contains `lib/*/libmdk.so`, `libffmpeg.so`, `libass.so` and `libfvp.so` for every ABI.
@@ -127,7 +131,7 @@ Also checked: every `Cargo.toml`, `pubspec.yaml` and `package.json` has a lock f
 | `io.github.webrtc-sdk:android:144.7559.01` | Prebuilt libwebrtc AAR, Maven Central, BSD-3 | Accepted in practice (FluffyChat, Conversations, Jitsi) | none (see 2.1) |
 | audioswitch (davidliu 89582c47) | Audio routing, vendored Kotlin source, Apache-2.0 | Built from source, no JitPack, no binary | none |
 | `firebase_core` 3.15.2, `firebase_messaging` 15.2.10 | FCM | **Non-free, scanner error** | Remove in F-Droid variant (2.2) |
-| `com.google.gms.google-services` 4.4.2, `firebase-bom` 33.7.0, `firebase-messaging` | Gradle plugin + deps in `android/app` | **Non-free** | Move to `play-services.gradle.kts`, `rm` in recipe |
+| `com.google.gms.google-services` 4.4.2, `firebase-bom` 33.7.0, `firebase-messaging` | Gradle plugin + deps in `android/app` | **Non-free** | Move to `play-services.gradle`, `rm` in recipe |
 | `android/app/google-services.json` | Firebase config | Gitignored, not in repo | none |
 | `fvp` 0.40.0 → mdk-sdk v0.40.1 (`libmdk`, `libffmpeg`, `libass`, `libdav1d`) | Desktop video backend; Android build downloads closed MDK | **Non-free + build-time download** | Remove in F-Droid variant (2.3) |
 | `video_player` / `video_player_android` | ExoPlayer (androidx.media3), Apache-2.0 | OK (media3-cast and -ima are SUSS-flagged; we use neither) | none |
@@ -230,7 +234,7 @@ Builds:
       - packages/flutter_webrtc/third_party/libwebrtc/lib
       - rust/hollow_core/fuzz
       - rust/hollow_core/src/crypto/fixtures
-      - android/app/play-services.gradle.kts
+      - android/app/play-services.gradle
     prebuild:
       - git -C $$flutter$$ checkout -f $(cat .flutter-version)
       - sdkmanager 'cmake;3.22.1'            # version: match what Gradle/hooks ask for
@@ -294,8 +298,8 @@ Notes on the sketch:
 | `shop_availability.dart`, `age_gate.dart` | `kFdroidBuild` gives shop off and age gate `phoneLocal` |
 | `news_provider.dart` / `updater_provider.dart` | No manifest fetch when `kFdroidBuild` (and ideally on all of Android, since nothing there uses it) |
 | GIF picker, showcase IGDB search, FFZ import | Hidden when `kFdroidBuild` (if avoiding NonFreeNet) |
-| `android/app/build.gradle.kts` | Remove the google-services plugin and Firebase deps from this file. `if (!project.hasProperty("hollow.fdroid")) apply(from = "play-services.gradle.kts")`. Under `hollow.fdroid`: ABI `versionCodeOverride = versionCode * 10 + abi`, no signing config, optional `useLegacyPackaging`. |
-| `android/app/play-services.gradle.kts` (new) | `apply(plugin = "com.google.gms.google-services")` + `firebase-bom` + `firebase-messaging` |
+| `android/app/build.gradle.kts` | Remove the google-services plugin and Firebase deps from this file. `if (!project.hasProperty("hollow.fdroid")) apply(from = "play-services.gradle")`. Under `hollow.fdroid`: ABI `versionCodeOverride = versionCode * 10 + abi`, no signing config, optional `useLegacyPackaging`. |
+| `android/app/play-services.gradle` (new) | `apply plugin: 'com.google.gms.google-services'` + `firebase-bom` + `firebase-messaging`. Groovy, since a Kotlin script here crashes lint in every release build (wiki `rules_platforms`). |
 | `android/settings.gradle.kts` | Keep `id("com.google.gms.google-services") version "4.4.2" apply false`. It matches no SUSS pattern, but `prepare.sh` can delete it for tidiness. |
 | `rust/hollow_core/Cargo.toml` | Android-only `bundled-sqlcipher-vendored-openssl` (2.4 A). Optionally strip debuginfo for Android. |
 | `rust/hollow_core/.cargo/android-openssl-headers/` | Delete `lib/` (and the env plumbing in cargokit and BUILDING.md) once A ships |
@@ -365,7 +369,7 @@ Why v3 only: fdroidserver's `get_first_signer_certificate` (common.py) collects 
 1. **Decide** the two open choices: (a) gate the shop, Klipy, IGDB and FFZ out of the F-Droid build (recommended) or accept NonFreeNet; (b) signing: DECIDED Dec 11 2026, developer-signed reproducible with the release key (section 7).
 2. **Licensing hygiene:** written CC0/CC-BY for the sounds from Rong-Yao plus `assets/sounds/LICENSE`; branding license wording; SPDX id for the app.
 3. **OpenSSL from source** (2.4 A) and deletion of the committed `libcrypto.a`. Prove it in a normal Android release first.
-4. **Firebase isolation:** `FcmLink` + stub, Gradle split into `play-services.gradle.kts`, UI and fallback gates. Prove the Play/website APK still gets FCM pushes on a phone and the stub build still gets UnifiedPush pushes (ntfy) on a phone, both ways (smoke both directions after a fresh join).
+4. **Firebase isolation:** `FcmLink` + stub, Gradle split into `play-services.gradle`, UI and fallback gates. Prove the Play/website APK still gets FCM pushes on a phone and the stub build still gets UnifiedPush pushes (ntfy) on a phone, both ways (smoke both directions after a fresh join).
 5. **fvp removal** for the F-Droid build (stub), and decide whether the website APK drops MDK too.
 6. **`HOLLOW_FDROID` gates:** shop off, age gate `phoneLocal`, no manifest fetch, NonFreeNet features off (per step 1).
 7. **Build plumbing:** `.flutter-version`, `rust/rust-version`, `scripts/fdroid/prepare.sh`, the ABI `versionCodeOverride`, unsigned output under `hollow.fdroid`, optional Rust strip and native-lib compression.

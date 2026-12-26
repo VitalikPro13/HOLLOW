@@ -30,13 +30,13 @@ import 'package:hollow/src/core/age_gate.dart';
 import 'package:hollow/src/ui/app.dart';
 import 'package:hollow/src/ui/components/hollow_toast.dart';
 import 'package:hollow/src/core/crash_log.dart';
+import 'package:hollow/src/core/push/fcm_link.dart';
 import 'package:hollow/src/core/hollow_data_dir.dart';
 import 'package:hollow/src/core/single_instance_lock.dart';
 import 'package:hollow/src/core/services/ios_data_dir_migration.dart';
 import 'package:hollow/src/core/services/ios_launch_gate.dart';
 import 'package:hollow/src/core/services/stored_picks.dart';
 import 'package:hollow/src/ui/shader_warmup.dart';
-import 'package:firebase_core/firebase_core.dart';
 import 'package:window_manager/window_manager.dart';
 
 /// Global provider container, used by the window and tray listeners.
@@ -205,9 +205,9 @@ Future<void> main(List<String> args) async {
   binding.startBurst(sink: PerfSentinel.emit);
 
   // Required before any FCM token generation.
-  if (Platform.isAndroid || Platform.isIOS) {
+  if ((Platform.isAndroid || Platform.isIOS) && fcmLink.available) {
     try {
-      await Firebase.initializeApp();
+      await fcmLink.init();
       debugPrint('████ [HOLLOW] Firebase initialized in main()');
     } catch (e) {
       debugPrint('████ [HOLLOW] Firebase init failed in main(): $e');

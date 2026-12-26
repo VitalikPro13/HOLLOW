@@ -5,9 +5,7 @@ import 'dart:math' show Random;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart' show AppLifecycleState, WidgetsBinding, WidgetsBindingObserver;
-import 'package:firebase_core/firebase_core.dart';
 import 'package:path_provider/path_provider.dart';
-import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:hollow/src/core/age_gate.dart';
 import 'package:hollow/src/core/hidden_notification.dart';
@@ -15,6 +13,8 @@ import 'package:hollow/src/core/hollow_data_dir.dart';
 import 'package:hollow/src/core/message_preview.dart';
 import 'package:hollow/src/core/models/file_attachment.dart';
 import 'package:hollow/src/core/peer_id_label.dart';
+import 'package:hollow/src/core/push/fcm_api.dart';
+import 'package:hollow/src/core/push/fcm_link.dart';
 import 'package:hollow/src/core/services/ios_launch_gate.dart';
 import 'package:hollow/src/core/services/relay_triggers.dart' show kPushNudge;
 import 'package:hollow/src/core/services/unified_push_service.dart';
@@ -95,7 +95,7 @@ List<Future<void> Function()> pushForgetSteps = [
 
 Future<void> _deleteFirebaseToken() async {
   if (!Platform.isAndroid && !Platform.isIOS) return;
-  final delete = FirebaseMessaging.instance.deleteToken();
+  final delete = fcmLink.deleteToken();
   _pendingTokenDelete = delete.catchError((_) {});
   await delete;
 }
@@ -416,11 +416,11 @@ Future<void> _pushLog(String msg) async {
   } catch (_) {}
 }
 
+/// Never rename or move it: Firebase keeps this name and library on the phone,
+/// and after an app update calls them for every push until the app is opened.
 @pragma('vm:entry-point')
-Future<void> _firebaseBackgroundHandler(RemoteMessage message) async {
-  try {
-    await Firebase.initializeApp();
-  } catch (_) {}
+Future<void> _firebaseBackgroundHandler(Object raw) async {
+  final message = await fcmLink.backgroundMessage(raw);
   if (kDebugMode) {
     // What Google delivered, as field names and sizes only.
     debugPrint('[HOLLOW-PUSH] FCM data fields: '
@@ -1815,9 +1815,6 @@ class PushNotificationService {
   factory PushNotificationService() => _instance;
   PushNotificationService._();
 
-  // A getter, not a field: with no Firebase app (a phone without Play
-  // services) it throws, and that must not stop UnifiedPush from starting.
-  FirebaseMessaging get _messaging => FirebaseMessaging.instance;
   final FlutterLocalNotificationsPlugin _localNotifications =
       FlutterLocalNotificationsPlugin();
 
@@ -1894,13 +1891,13 @@ class PushNotificationService {
 
   /// Routes an FCM tap (a banner tapped while backgrounded or at cold start)
   /// to the right chat, based on the push type.
-  static Future<void> _deliverFromRemote(RemoteMessage? message) async {
+  static Future<void> _deliverFromRemote(FcmPush? message) async {
     if (message == null) return;
-    await _deliverTap(message.messageId, message.data);
+    await _deliverTap(message.id, message.data);
   }
 
   @visibleForTesting
-  static Future<void> debugDeliverRemoteTap(RemoteMessage message) =>
+  static Future<void> debugDeliverRemoteTap(FcmPush message) =>
       _deliverFromRemote(message);
 
   /// iOS: the banner taps AppDelegate kept, routed through the same path.
@@ -2009,18 +2006,20 @@ class PushNotificationService {
     }
 
     try {
+      // The catch asks for the banner permission itself.
+      if (!fcmLink.available) throw StateError('not in this build');
       // A banner tapped while the app was away opens its chat. Listened first:
       // the next line delivers what iOS queued while the app waited behind the
       // screen (main.dart), a tap included, and a stream drops unheard events.
-      FirebaseMessaging.onMessageOpenedApp.listen(_deliverFromRemote);
+      fcmLink.onMessageOpenedApp.listen(_deliverFromRemote);
 
-      FirebaseMessaging.onBackgroundMessage(_firebaseBackgroundHandler);
+      fcmLink.onBackgroundMessage(_firebaseBackgroundHandler);
 
       await _requestPermissionAndToken();
 
-      FirebaseMessaging.onMessage.listen(_handleForegroundMessage);
+      fcmLink.onMessage.listen(_handleForegroundMessage);
 
-      _messaging.onTokenRefresh.listen((newToken) {
+      fcmLink.onTokenRefresh.listen((newToken) {
         _currentToken = newToken;
         _registerTokenWithRelay(newToken);
       });
@@ -2042,15 +2041,7 @@ class PushNotificationService {
   /// token and registers it with the relay.
   Future<void> _requestPermissionAndToken() async {
     try {
-      final settings = await _messaging.requestPermission(
-        alert: true,
-        badge: true,
-        sound: true,
-      );
-      debugPrint('████ [HOLLOW-PUSH] Permission status: ${settings.authorizationStatus}');
-
-      if (settings.authorizationStatus == AuthorizationStatus.authorized ||
-          settings.authorizationStatus == AuthorizationStatus.provisional) {
+      if (await fcmLink.requestPermission()) {
         // iOS only: the APNs device token arrives asynchronously from Apple
         // AFTER requestPermission returns, and getToken() returns null or
         // throws without one, so wait for it first. No-op on Android.
@@ -2060,7 +2051,7 @@ class PushNotificationService {
         // A delete still in flight would otherwise take the fresh token with it.
         await _pendingTokenDelete?.timeout(const Duration(seconds: 10),
             onTimeout: () {});
-        _currentToken = await _messaging.getToken();
+        _currentToken = await fcmLink.getToken();
         debugPrint('████ [HOLLOW-PUSH] FCM token: ${_currentToken != null ? "${_currentToken!.substring(0, 20)}..." : "NULL"}');
         if (_currentToken != null) {
           _registerTokenWithRelay(_currentToken!);
@@ -2079,7 +2070,7 @@ class PushNotificationService {
   Future<void> _deliverColdStartTaps() async {
     // Cold start: app launched by tapping a push notification.
     try {
-      final initial = await _messaging.getInitialMessage();
+      final initial = await fcmLink.getInitialMessage();
       await _deliverFromRemote(initial);
     } catch (_) {}
     // Cold start from a flutter_local_notifications banner, which the Android
@@ -2100,7 +2091,7 @@ class PushNotificationService {
   Future<void> _waitForApnsToken() async {
     for (var i = 0; i < 20; i++) {
       try {
-        final apnsToken = await _messaging.getAPNSToken();
+        final apnsToken = await fcmLink.getAPNSToken();
         if (apnsToken != null) {
           debugPrint('████ [HOLLOW-PUSH] APNs token acquired after ${i * 500}ms');
           return;
@@ -2160,7 +2151,7 @@ class PushNotificationService {
         .catchError((_) {});
   }
 
-  void _handleForegroundMessage(RemoteMessage message) {
+  void _handleForegroundMessage(FcmPush message) {
     // Empty wake-up push, and the app is already in the foreground, so the WS
     // is active.
   }

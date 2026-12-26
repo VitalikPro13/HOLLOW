@@ -3,19 +3,16 @@
 /// is held behind the screen or booting, so a foreground push that lands before
 /// push init displaces it; and it never reports a tap on the push that
 /// launched the process. The app keeps its own copy of every tap (AppDelegate,
-/// `hollow/launch` `takeTaps`) and routes each FCM message id once.
+/// `hollow/launch` `takeTaps`) and routes each FCM message id once. The loss in
+/// the plugin's buffer itself is played in `fcm_link_test.dart`.
 library;
 
 import 'dart:io';
-import 'dart:ui' as ui;
 
-import 'package:firebase_messaging/firebase_messaging.dart';
-// The plugin's own channel handler, set here as its first touch sets it.
-// ignore: depend_on_referenced_packages, implementation_imports
-import 'package:firebase_messaging_platform_interface/src/method_channel/method_channel_messaging.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:hollow/src/core/push/fcm_api.dart';
 import 'package:hollow/src/core/services/ios_launch_gate.dart';
 import 'package:hollow/src/core/services/push_notification_service.dart';
 import 'package:hollow/src/rust/frb_generated.dart';
@@ -42,19 +39,7 @@ class _Api implements RustLibApi {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
-const _firebase = 'plugins.flutter.io/firebase_messaging';
 const _launch = MethodChannel(IosLaunchGate.channelName);
-
-void _firebaseSends(String method, String id, String sealed) {
-  final data = const StandardMethodCodec().encodeMethodCall(
-    MethodCall(method, {
-      'messageId': id,
-      'data': {'sealed': sealed},
-    }),
-  );
-  // What the engine does with a platform message no Dart handler took yet.
-  ui.channelBuffers.push(_firebase, data, (_) {});
-}
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -86,34 +71,6 @@ void main() {
   });
 
   test(
-    'a tap a foreground push displaced from firebase still opens its chat',
-    () async {
-      // didReceiveNotificationResponse while Dart is held or booting, then
-      // willPresentNotification for a DM that lands before push init.
-      _firebaseSends('Messaging#onMessageOpenedApp', 'tap-1', 'blob-ann');
-      _firebaseSends('Messaging#onMessage', 'later-dm', 'blob-bob');
-      held = [
-        {'gcm.message_id': 'tap-1', 'sealed': 'blob-ann'},
-      ];
-
-      // Push init, in its order: the tap listener, then the first touch.
-      final firebaseTaps = <String?>[];
-      final sub = FirebaseMessaging.onMessageOpenedApp.listen(
-        (m) => firebaseTaps.add(m.messageId),
-      );
-      addTearDown(sub.cancel);
-      FirebaseMessaging.onBackgroundMessage((_) async {});
-      MethodChannelFirebaseMessaging.setMethodCallHandlers();
-      await Future<void>.delayed(const Duration(milliseconds: 50));
-      expect(firebaseTaps, isEmpty, reason: 'firebase lost it');
-
-      await PushNotificationService.deliverHeldIosTaps();
-      expect(opened, ['ann']);
-      expect(api.asked, [true], reason: 'a tap only routes');
-    },
-  );
-
-  test(
     'the launching push, whose tap firebase never reports, opens on resume',
     () async {
       held = [
@@ -126,7 +83,7 @@ void main() {
 
   test('a tap firebase also delivered opens its chat once', () async {
     await PushNotificationService.debugDeliverRemoteTap(
-      const RemoteMessage(messageId: 'both-1', data: {'sealed': 'blob-dan'}),
+      const FcmPush('both-1', {'sealed': 'blob-dan'}),
     );
     held = [
       {'gcm.message_id': 'both-1', 'sealed': 'blob-dan'},
@@ -139,7 +96,7 @@ void main() {
     ];
     await PushNotificationService.deliverHeldIosTaps();
     await PushNotificationService.debugDeliverRemoteTap(
-      const RemoteMessage(messageId: 'both-2', data: {'sealed': 'blob-eve'}),
+      const FcmPush('both-2', {'sealed': 'blob-eve'}),
     );
     expect(opened, ['dan', 'eve']);
   });
@@ -203,9 +160,9 @@ void main() {
     debugDefaultTargetPlatformOverride = TargetPlatform.android;
     channels.clear();
     await PushNotificationService.debugDeliverRemoteTap(
-      const RemoteMessage(
-        messageId: 'lead-5',
-        data: {'sealed': 'blob-post', 'banner_channel': 'random'},
+      const FcmPush(
+        'lead-5',
+        {'sealed': 'blob-post', 'banner_channel': 'random'},
       ),
     );
     expect(channels, ['srv-1/general']);

@@ -2,12 +2,12 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:ui' as ui;
 
-import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hollow/src/core/hollow_data_dir.dart';
+import 'package:hollow/src/core/push/fcm_link.dart';
 import 'package:hollow/src/core/reduce_motion.dart';
 import 'package:hollow/src/core/age_gate.dart';
 import 'package:hollow/src/core/shop_availability.dart';
@@ -98,7 +98,7 @@ void main() {
     // a running node as failed. Optional here: the Simulator has no APNs.
     if (Platform.isAndroid || Platform.isIOS) {
       try {
-        await Firebase.initializeApp();
+        await fcmLink.init();
       } catch (e) {
         debugPrint('[ui-probe] Firebase init failed (push stays off): $e');
       }

@@ -349,6 +349,26 @@ release pipeline is the `release` skill.
   `GeneratedPluginRegistrant.java: cannot find symbol DesktopDropPlugin` (11-15). The
   `hollowKotlinFullBuild` input in `android/build.gradle.kts` made every tree rebuild its Kotlin
   once; bump it to force that again. Never fix it by hand-editing the registrant (regenerated).
+- **F-Droid build (#56): this same tree after `scripts/fdroid/prepare.sh`**, run in a copy, then
+  `flutter pub get --enforce-lockfile` and `flutter build apk --dart-define=HOLLOW_FDROID=true`
+  (`kFdroidBuild`, `lib/src/core/build_variant.dart`).
+  - Their scanner refuses the LINES, whatever `if` stands around them, and any Firebase or GMS
+    class in the APK, used or not; and every plugin in `pubspec.yaml` with Android code lands in
+    the APK. So the script takes `firebase_core` and `firebase_messaging` out of `pubspec.yaml`,
+    copies `fcm_link_fdroid.dart` over `fcm_link.dart`, and removes
+    `android/app/play-services.gradle` and the google-services line in `settings.gradle.kts`.
+    fvp needs no step: no Android build has its native side.
+  - Google's Gradle lines live ONLY in `android/app/play-services.gradle`, applied while the
+    Gradle property `hollow.fdroid` is absent. The script writes it into `gradle.properties`;
+    `flutter build apk -P hollow.fdroid=true` carries it too. That file is Groovy because a Kotlin
+    script applied to `:app` (beside `build.gradle.kts` or outside the folder) crashes
+    `lintVitalAnalyzeRelease` ("findFirCompiledSymbol only works on compiled declarations", AGP
+    9.3.1), which runs in release builds only: debug APKs built, every release APK failed.
+  - `pubspec.lock` loses the same packages plus what only they pulled in (`DROP_TRANSITIVE`), so
+    `--enforce-lockfile` passes and every other package keeps its version and hash. A new
+    transitive one fails `test/fdroid_variant_guard_test.dart` with the list to write.
+  - The script stops on any line it expects and does not find, writes nothing in that case, and
+    looks for leftovers after every run. A new Google or closed-source package needs its own entry.
 - The OS call session (#154) needs `androidx.core:core-telecom` (1.1.0, minSdk 24),
   `MANAGE_OWN_CALLS`, `FOREGROUND_SERVICE_PHONE_CALL` + `_MICROPHONE` and `HollowCallService`
   typed `phoneCall|microphone` (not exported; Play needs the `phoneCall` FGS declaration with a
