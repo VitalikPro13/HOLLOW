@@ -155,6 +155,8 @@ static _Atomic BOOL gStartFails;
 // Closed = a capture start does not finish until the check says so.
 static dispatch_semaphore_t gStartGate;
 static NSString* gStartedOn;
+// The size and rate the format picker was asked for.
+static NSString* gAskedFormat;
 
 static void replace(Class owner, SEL name, id block) {
   Method method = class_getInstanceMethod(owner, name);
@@ -189,6 +191,7 @@ static void replaceTheCamera(void) {
   replace([FlutterWebRTCPlugin class],
           NSSelectorFromString(@"selectFormatForDevice:targetWidth:targetHeight:targetFps:"),
           ^(id self, id device, NSInteger w, NSInteger h, NSInteger fps) {
+            gAskedFormat = [NSString stringWithFormat:@"%ldx%ld@%ld", (long)w, (long)h, (long)fps];
             return [FakeFormat new];
           });
   Class capturer = [RTCCameraVideoCapturer class];
@@ -447,6 +450,32 @@ static void withoutTheKeyNothingChanges(void) {
         @"no key: the numbers say so");
   check(isOn([camera set:NO], NO) && [camera shot] == kClear, @"no key: off lets it go on");
   [camera close];
+}
+
+/** Dart sends {ideal: 1280} with a number; text and a bare number are the older ways. */
+static void theChosenSizeReachesTheCamera(void) {
+  NSArray* asked = @[
+    @[ @1280, @720, @60, @"1280x720@60" ],
+    @[ @1920, @1080, @29.97, @"1920x1080@29" ],
+    @[ @"640", @"480", @"30", @"640x480@30" ],
+    @[ [NSNull null], @"x", @[], @"0x0@0" ],
+  ];
+  for (NSArray* one in asked) {
+    for (id wrapped in @[ @YES, @NO ]) {
+      id (^as)(int) = ^id(int i) {
+        return [wrapped boolValue] ? @{@"ideal" : one[i]} : one[i];
+      };
+      gAskedFormat = nil;
+      id answer = ask(@"getUserMedia", @{@"constraints" : @{
+        @"audio" : @NO,
+        @"video" : @{@"facingMode" : @"user", @"width" : as(0), @"height" : as(1), @"frameRate" : as(2)}
+      }}, 10);
+      NSString* how = [wrapped boolValue] ? @"as ideal" : @"bare";
+      check([gAskedFormat isEqual:one[3]],
+            [NSString stringWithFormat:@"%@, %@: the camera is asked for %@", one[3], how, gAskedFormat]);
+      ask(@"streamDispose", @{@"streamId" : answer[@"streamId"]}, 5);
+    }
+  }
 }
 
 static void blurIsThereBeforeTheCamera(void) {
@@ -929,6 +958,7 @@ int main(int argc, char** argv) {
         refused();
       } else {
         withoutTheKeyNothingChanges();
+        theChosenSizeReachesTheCamera();
         blurIsThereBeforeTheCamera();
         onlyTheAnswerOneSends();
         nobodyWithoutAFilterGetsACamera();

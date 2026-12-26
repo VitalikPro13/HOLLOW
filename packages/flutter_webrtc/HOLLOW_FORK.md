@@ -135,6 +135,12 @@ volume 0 and answers once the engine holds it, an error when a mid is missing. `
 its set is still queued. It reaches a section that has not fired `onTrack`. Hollow silences a new section
 with it before the peer's sender id is named (`remote_audio_guard.dart` in the app).
 
+## Ours: numbers in `ideal` (Apple)
+
+`getConstrainInt` takes `{ideal: 1280}` as a number. Upstream read text only, so on iPhone and Mac every
+size and rate Dart asked for was ignored, in every release up to 0.15.3
+(`camera_filter_test.m`, `theChosenSizeReachesTheCamera`).
+
 ## Upstream changes taken with a change
 
 - **#2145** (Windows: AddTransceiver/AddTrack on a worker thread, so a first

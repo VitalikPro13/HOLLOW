@@ -336,7 +336,10 @@ typedef void (^NavigatorUserMediaSuccessCallback)(RTCMediaStream* mediaStream);
     }
   } else if ([constraint isKindOfClass:[NSDictionary class]]) {
     id idealConstraint = constraint[@"ideal"];
-    if ([idealConstraint isKindOfClass:[NSString class]]) {
+    // Hollow fork: Dart's {ideal: 1280} is a number, and upstream took text only, so every
+    // size and rate asked for was ignored here.
+    if ([idealConstraint isKindOfClass:[NSString class]] ||
+        [idealConstraint isKindOfClass:[NSNumber class]]) {
       int possibleValue = [idealConstraint intValue];
       if (possibleValue != 0) {
         return possibleValue;
