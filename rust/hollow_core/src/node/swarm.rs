@@ -3371,6 +3371,7 @@ async fn run_event_loop(
                             &mut webrtc_peers, &mut pending_webrtc_sends,
                             &mut pending_file_streams, &mut early_file_streams,
                             &ws_cmd_tx, &ws_room_peers, &event_tx, &mut vault_shard_asks.files,
+                            &server_states, &local_peer_str, &db_path, &db_passphrase,
                         ).await;
                     }
 
@@ -7650,7 +7651,11 @@ async fn run_event_loop(
                                     let sent = (manifest.content_id.clone(), migration.shard_index, migration.to_peer.clone());
                                     if shards_migrated.contains(&sent) { continue; }
                                     let Some(dev) = crate::node::crypto_handler::preferred_online_device(&ws_room_peers, &migration.to_peer) else { continue };
-                                    if let Some(reason) = vault_ops::shard_serve_refused(&server_states, &cs, &dev, server_id, &manifest.content_id) {
+                                    let refused = match crate::storage::MessageStore::lease(&db_path, &db_passphrase) {
+                                        Ok(store) => vault_ops::shard_serve_refused(&server_states, &cs, &store, &dev, &local_peer_str, server_id, &manifest.content_id),
+                                        Err(_) => Some("its posts cannot be read"),
+                                    };
+                                    if let Some(reason) = refused {
                                         hollow_log!("[HOLLOW-VAULT] Shard {} of {} not migrated to {dev}: {reason}", migration.shard_index, manifest.content_id);
                                         continue;
                                     }
@@ -13594,6 +13599,7 @@ async fn handle_incoming_request_inner(
                 if let Some((envelope, count)) = Box::pin(super::sync_handler::build_channel_sync_batch_off_loop(
                     db_path, db_passphrase, server_id.clone(), channel_id.clone(), since_timestamp, sender_timestamps, gap, partial_ok, until, shape,
                     hand_manifests,
+                    super::resolver::same_identity(peer_str, local_peer_str),
                 )).await {
                     hollow_log!("[HOLLOW-SYNC] Sending {count} sync messages for {channel_id}");
                     // Over Olm, never MLS: a peer that asked before its Welcome cannot
@@ -16246,7 +16252,11 @@ async fn handle_incoming_request_inner(
                                 super::olm_lane::NoSession::Queue,
                             );
                         };
-                        let unservable = if file_meta.expired_at.is_some() {
+                        // Judged after the gate, so an asker who may not read the channel learns
+                        // nothing of a deleted post.
+                        let unservable = if file_handler::withheld_from(&store, &file_meta, peer_str, local_peer_str) {
+                            Some("gone")
+                        } else if file_meta.expired_at.is_some() {
                             Some("expired")
                         } else {
                             match file_meta.disk_path.as_ref() {

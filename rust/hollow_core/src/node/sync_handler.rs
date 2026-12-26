@@ -1804,6 +1804,8 @@ pub(crate) async fn build_channel_sync_batch_off_loop(
     // The asker may read the channel and it has no subgroup: its cards go with the
     // vault manifests their creators sent us.
     hand_manifests: bool,
+    // The asker is another device of ours.
+    asker_is_ours: bool,
 ) -> Option<(MessageEnvelope, usize)> {
     let (path, pass) = (db_path.to_string(), db_passphrase.to_string());
     tokio::task::spawn_blocking(move || {
@@ -1812,7 +1814,7 @@ pub(crate) async fn build_channel_sync_batch_off_loop(
         // The manifests ride inside the page's wire budget, never past it.
         let room = SYNC_PAGE_WIRE_BYTES.saturating_sub(json_len(&envelope));
         if hand_manifests && let MessageEnvelope::ChannelSyncBatch { messages, .. } = &mut envelope {
-            super::vault_ops::attach_handed_manifests(&store, &path, &pass, &sid, &cid, messages, room);
+            super::vault_ops::attach_handed_manifests(&store, &path, &pass, &sid, &cid, messages, room, asker_is_ours);
         }
         Some((envelope, count))
     })

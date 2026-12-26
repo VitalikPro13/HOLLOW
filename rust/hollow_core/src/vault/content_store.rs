@@ -58,8 +58,9 @@ pub struct PlacementRecord {
 }
 
 /// A heard manifest `h` stands only while its card is held, unexpired, and its post not
-/// deleted (the card shares the message store's database).
-const HEARD_CARD_LIVE: &str = "EXISTS (SELECT 1 FROM files f WHERE f.file_id = h.file_id
+/// deleted (the card shares the message store's database). One without its manifest only
+/// names content (`strip_heard_card`).
+const HEARD_CARD_LIVE: &str = "h.manifest_json != '' AND EXISTS (SELECT 1 FROM files f WHERE f.file_id = h.file_id
      AND f.expired_at IS NULL AND f.hidden_at IS NULL
      AND NOT EXISTS (SELECT 1 FROM channel_messages p WHERE p.message_id = f.message_id AND p.hidden_at IS NOT NULL)
      AND NOT EXISTS (SELECT 1 FROM message_deletions d WHERE d.message_id = f.message_id))";
@@ -937,20 +938,46 @@ impl ContentStore {
             .map_err(|e| format!("Failed to drop a handed manifest: {e}"))
     }
 
+    /// Take the manifests, so the file's keys, out of card `fid`'s candidates and keep which
+    /// content they name: its post was deleted, and a shard we hold is judged by that. True
+    /// when there was one to take.
+    pub fn strip_heard_card(&self, fid: &str) -> Result<bool, String> {
+        self.conn
+            .execute("UPDATE vault_heard_manifests SET manifest_json = '' WHERE file_id = ?1 AND manifest_json != ''", params![fid])
+            .map(|n| n > 0)
+            .map_err(|e| format!("Failed to strip a handed manifest: {e}"))
+    }
+
+    /// The cards a candidate names content `cid` for, whatever became of their posts.
+    pub fn cards_heard_for(&self, cid: &str) -> Result<Vec<String>, String> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT DISTINCT file_id FROM vault_heard_manifests WHERE content_id = ?1")
+            .map_err(|e| format!("Failed to prepare a handed card query: {e}"))?;
+        let rows = stmt
+            .query_map(params![cid], |row| row.get(0))
+            .map_err(|e| format!("Failed to query handed cards: {e}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Failed to read a handed card: {e}"))
+    }
+
     /// Every card with a candidate as (card file id, server, the card's post time in
-    /// seconds when the card is live), for the retention sweep.
-    pub fn heard_cards(&self) -> Result<Vec<(String, String, Option<i64>)>, String> {
+    /// seconds when the card is live, whether the card is held and unexpired), for the
+    /// retention sweep.
+    #[allow(clippy::type_complexity)]
+    pub fn heard_cards(&self) -> Result<Vec<(String, String, Option<i64>, bool)>, String> {
         let mut stmt = self
             .conn
             .prepare(&format!(
                 "SELECT h.file_id, MIN(h.server_id),
                         MIN(CASE WHEN {HEARD_CARD_LIVE} THEN (SELECT CASE WHEN f.created_at > 100000000000
-                             THEN f.created_at / 1000 ELSE f.created_at END FROM files f WHERE f.file_id = h.file_id) END)
+                             THEN f.created_at / 1000 ELSE f.created_at END FROM files f WHERE f.file_id = h.file_id) END),
+                        EXISTS (SELECT 1 FROM files f WHERE f.file_id = h.file_id AND f.expired_at IS NULL)
                  FROM vault_heard_manifests h GROUP BY h.file_id"
             ))
             .map_err(|e| format!("Failed to prepare handed manifests query: {e}"))?;
         let rows = stmt
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))
             .map_err(|e| format!("Failed to query handed manifests: {e}"))?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("Failed to read a handed manifest: {e}"))

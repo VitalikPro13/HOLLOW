@@ -616,6 +616,18 @@ const ID_LESS_COLLAPSED_KEY: &str = "sec241_id_less_collapsed";
 const CHANNEL_SENDER_INDEX: &str = "CREATE INDEX IF NOT EXISTS idx_channel_msgs_sender_ts
      ON channel_messages (server_id, channel_id, sender_id, timestamp)";
 
+/// The cards of one vault content are looked up for every shard ask and migration, on the
+/// event loop. Partial: most cards are linked to none.
+const FILES_CONTENT_INDEX: &str = "CREATE INDEX IF NOT EXISTS idx_files_content
+     ON files (content_id) WHERE content_id IS NOT NULL";
+/// The poster cards by the content of their video. A stored value that is no JSON stays out:
+/// it would fail the index, and with it the open of the whole database.
+const FILES_VIDEO_INDEX: &str = "CREATE INDEX IF NOT EXISTS idx_files_video_content
+     ON files (json_extract(video_thumb_json, '$.cid')) WHERE json_valid(video_thumb_json)";
+/// Which cards a content id names, in the forms those indexes answer.
+const LINKED_TO_CONTENT: &str = "content_id = ?1";
+const POSTER_OF_CONTENT: &str = "json_valid(video_thumb_json) AND json_extract(video_thumb_json, '$.cid') = ?1";
+
 /// Keep `channel_messages_fts` (external content, keyed by row id) in step.
 const CHANNEL_FTS_TRIGGERS: &str = "
     CREATE TRIGGER IF NOT EXISTS channel_messages_fts_ai AFTER INSERT ON channel_messages BEGIN
@@ -2578,6 +2590,8 @@ impl MessageStore {
 
         // -- Migration: content_id column on files (vault ↔ file_id link) --
         migrate(conn, "ALTER TABLE files ADD COLUMN content_id TEXT;");
+        ddl(conn, "files content index", FILES_CONTENT_INDEX)?;
+        ddl(conn, "files video index", FILES_VIDEO_INDEX)?;
 
         // Asset rail: emote_blobs generalizes to every content-addressed kind. The kind
         // is LOCAL bookkeeping for caps and eviction and never rides the wire.
@@ -12152,8 +12166,7 @@ impl MessageStore {
         let mut stmt = self
             .conn
             .prepare(&format!(
-                "SELECT {FILE_COLS} FROM files WHERE video_thumb_json IS NOT NULL
-                 AND json_extract(video_thumb_json, '$.cid') = ?1"
+                "SELECT {FILE_COLS} FROM files WHERE {POSTER_OF_CONTENT}"
             ))
             .map_err(|e| format!("Failed to prepare poster query: {e}"))?;
         let rows = stmt
@@ -12167,7 +12180,7 @@ impl MessageStore {
     pub fn files_with_content_id(&self, content_id: &str) -> Result<Vec<StoredFile>, String> {
         let mut stmt = self
             .conn
-            .prepare(&format!("SELECT {FILE_COLS} FROM files WHERE content_id = ?1"))
+            .prepare(&format!("SELECT {FILE_COLS} FROM files WHERE {LINKED_TO_CONTENT}"))
             .map_err(|e| format!("Failed to prepare content file query: {e}"))?;
         let rows = stmt
             .query_map(params![content_id], stored_file_from_row)
@@ -16857,5 +16870,80 @@ mod rr2_probe {
         let (_tmp, _path, s) = store();
         let cache: i64 = s.conn.query_row("PRAGMA cache_size", [], |r| r.get(0)).unwrap();
         assert_eq!(cache, -8000);
+    }
+}
+
+#[cfg(test)]
+mod sr0_content_index {
+    use super::*;
+
+    const KEY: &str = "abababababababababababababababababababababababababababababababab";
+
+    fn plan(store: &MessageStore, rule: &str) -> String {
+        let mut stmt = store.conn.prepare(&format!("EXPLAIN QUERY PLAN SELECT {FILE_COLS} FROM files WHERE {rule}")).unwrap();
+        stmt.query_map(["c"], |r| r.get::<_, String>(3)).unwrap().map(|r| r.unwrap()).collect::<Vec<_>>().join(" | ")
+    }
+
+    /// A 0.15 database of 20,000 cards gains both indexes at its first open and keeps every
+    /// card, one with a damaged poster value included; from then on the cards of a content
+    /// are found without reading the table.
+    #[test]
+    fn sr0_an_old_database_gains_the_content_indexes_and_keeps_its_cards() {
+        const CARDS: i64 = 20_000;
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let path = tmp.path().join("m.db").to_string_lossy().into_owned();
+        {
+            let store = MessageStore::open(&path, KEY).unwrap();
+            store.conn.execute_batch("DROP INDEX idx_files_content; DROP INDEX idx_files_video_content; BEGIN").unwrap();
+            let mut add = store
+                .conn
+                .prepare(
+                    "INSERT INTO files (file_id, file_name, file_ext, mime_type, size_bytes, chunk_count, message_id, context_type, context_id, sender_id, is_mine, created_at, video_thumb_json, thumb_b64, content_id)
+                     VALUES (?1, 'a.pdf', 'pdf', 'application/pdf', 1, 0, ?1, 'channel', 'srv:srv-general', 'x', 0, 1, ?2, ?3, ?4)",
+                )
+                .unwrap();
+            for i in 0..CARDS {
+                let video = match i % 10 {
+                    0 => Some(serde_json::json!({"cid": format!("{i:064x}"), "ext": "mp4", "name": "v.mp4", "size": 1, "dur_ms": 1}).to_string()),
+                    1 if i == 1 => Some("{not json".to_string()),
+                    _ => None,
+                };
+                let linked = (i % 10 == 5).then(|| format!("{i:064x}"));
+                add.execute(params![format!("f{i}"), video, "A".repeat(400), linked]).unwrap();
+            }
+            drop(add);
+            store.conn.execute_batch("COMMIT; PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+            assert!(plan(&store, LINKED_TO_CONTENT).starts_with("SCAN"), "SETUP the old form reads the table");
+        }
+        // A new path, as a fresh process sees it: the schema runs once per path per process.
+        let old = tmp.path().join("old.db").to_string_lossy().into_owned();
+        std::fs::copy(&path, &old).unwrap();
+        let store = MessageStore::open(&old, KEY).unwrap();
+        let indexed = || {
+            for (rule, index) in [(LINKED_TO_CONTENT, "idx_files_content"), (POSTER_OF_CONTENT, "idx_files_video_content")] {
+                let plan = plan(&store, rule);
+                assert!(plan.starts_with("SEARCH") && plan.contains(index) && !plan.contains("SCAN"), "{rule} plans {plan}");
+            }
+        };
+        indexed();
+        // Again by themselves, for what they cost.
+        store.conn.execute_batch("DROP INDEX idx_files_content; DROP INDEX idx_files_video_content").unwrap();
+        let begun = std::time::Instant::now();
+        for sql in [FILES_CONTENT_INDEX, FILES_VIDEO_INDEX] {
+            ddl(&store.conn, "index", sql).unwrap();
+        }
+        let took = begun.elapsed();
+        println!("sr0: both indexes over {CARDS} cards took {took:?}");
+        assert!(took < std::time::Duration::from_secs(5), "the first start after the update waits {took:?}");
+
+        let held: i64 = store.conn.query_row("SELECT COUNT(*) FROM files", [], |r| r.get(0)).unwrap();
+        assert_eq!(held, CARDS);
+        indexed();
+        let ids = |cards: Vec<StoredFile>| cards.into_iter().map(|c| c.file_id).collect::<Vec<_>>();
+        assert_eq!(ids(store.files_with_content_id(&format!("{:064x}", 15)).unwrap()), ["f15"]);
+        assert_eq!(ids(store.posters_of_content(&format!("{:064x}", 20)).unwrap()), ["f20"]);
+        // A damaged value neither stops a write nor another card's lookup.
+        store.conn.execute("UPDATE files SET video_thumb_json = '[' WHERE file_id = 'f30'", []).unwrap();
+        assert!(store.posters_of_content(&format!("{:064x}", 30)).unwrap().is_empty());
     }
 }
