@@ -256,8 +256,7 @@ class _ExportBackupDialogState extends ConsumerState<_ExportBackupDialog> {
             title: 'Include files you keep for your servers',
             subtitle: kept == null
                 ? null
-                : 'The files you keep for your servers take '
-                    '${formatBytes(kept)}. A backup holds up to '
+                : 'They take ${formatBytes(kept)}. A backup holds up to '
                     '$kBackupVaultLimitMb MB of them, so this one leaves them '
                     'out.',
             value: _includeVault,

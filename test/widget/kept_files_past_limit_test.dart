@@ -149,8 +149,8 @@ void main() {
     expect(find.textContaining('so this one leaves them out'), findsNothing);
     await _tick(tester);
     expect(
-        find.text('The files you keep for your servers take 1.2 GB. A backup '
-            'holds up to 512 MB of them, so this one leaves them out.'),
+        find.text('They take 1.2 GB. A backup holds up to 512 MB of them, so '
+            'this one leaves them out.'),
         said ? findsOneWidget : findsNothing);
     final fields = find.byType(TextField);
     await tester.enterText(fields.at(0), 'a long enough passphrase');
