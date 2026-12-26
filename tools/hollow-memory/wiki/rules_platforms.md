@@ -148,7 +148,10 @@ release pipeline is the `release` skill.
   item once NSPasteboard has handed it over whole. Nothing on Apple may touch
   `SystemClipboard` (`usesAppleClipboard`). Paste rules: rules_ui_flutter "Composer paste".
   Their crates' locks are scanned by their own osv-scanner step (`osv-scanner-vendored.toml`,
-  as-released advisories listed so a NEW one fails CI).
+  accepted advisories listed so a NEW one fails CI). super_native_extensions' lock is newer than
+  upstream's release (Dec 26 2026, five advisories gone; glib's fix is an API break for its gtk 0.17 code), so it
+  must be COMPILED: a build machine without rustup would look for a precompiled binary that does
+  not exist for our lock.
 - Swift packages resolve ONLY from the committed `Runner.xcworkspace/xcshareddata/swiftpm/
   Package.resolved` (both apps): plugin manifests name ranges and branches (firebase-ios-sdk
   `from:`, file_picker's DK* packages at a branch). Release builds run

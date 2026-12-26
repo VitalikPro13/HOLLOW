@@ -31,6 +31,8 @@ class ShareAudioTrack {
   /// helper can be gone by then, so every track's ends are kept.
   static final Map<String, int> _endedRuns = {};
   static final Map<String, ShareAudioTrack> _open = {};
+  // One for the life of the process: a helper can end after its track is gone.
+  // ignore: cancel_subscriptions
   static StreamSubscription<Map<String, dynamic>>? _events;
 
   /// Receives what the helpers write about themselves, line by line.

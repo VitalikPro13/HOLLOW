@@ -120,8 +120,9 @@ in YOUR context costs far more than in a runner's.
 
 - **Test first.** Write the test, see it RED for the right reason, implement, see it GREEN. Record
   the RED line in your report. Distributed logic is proven in the multi-node harness first.
-- **Mutation pass** on your key rules, run by a runner as ONE background job: one mutation at a
-  time, targeted tests, expect FAIL, restore the file exactly (restore in a `finally`/`trap` and
+- **Mutation pass** on your key rules, run by a runner as ONE background job. Rust: ONE build with a
+  switch per rule in a copy (hollow-runner "Mutation passes"), never a rebuild per rule. Otherwise one
+  mutation at a time, targeted tests, expect FAIL, restore the file exactly (restore in a `finally`/`trap` and
   verify the hash). Report N/N killed; a survivor gets a test or an explanation. A rule enforced in
   two layers needs a test per layer. While a mutation run is live, NOTHING copies the worktree
   (no `pc_sync.sh`, no fleet build, no VPS stage): b14-bounds shipped a mutant to the PC that way and
@@ -157,7 +158,8 @@ in YOUR context costs far more than in a runner's.
   `pc-build` or `mac-build`; ask it before EACH Rust job and use what it prints. The rented cloud VM
   is retired (Vitalik, Dec 25): never bring one back. The lease dir `~/.hollow-leases` (`lease.sh status`) is the ONE shared
   state both sessions read: never bypass it. It skips the Mac under 40 GB free, and the PC under 25 GB on
-  D:. On the PC cargo and
+  D:. FULL suites of public work go to GitHub, of secret work to the PC (`hollow-runner` "Full suites run on
+  GitHub"), and only your lead starts them: hand back "ready for the full suite" instead of running one. On the PC cargo and
   nextest `-j 7`. One heavy job at a time per builder. A `pc-build` lease held by `Vitalik` = wait.
 - Fleet peers use THROWAWAY identities only, and only your own letters. The machine details and
   commands are in the `hollow-runner` skill and the memory files it names.
@@ -169,7 +171,7 @@ in YOUR context costs far more than in a runner's.
   sets its own data dir.
 - Where Rust runs: targeted tests, harness families, mutation passes and clippy go where
   `lease.sh pick rust` says (PC: `pc_sync.sh` + the `pc-build` lease, `hollow-runner` "Rust on the
-  PC"; Mac: the `mac-build` lease in your worktree). The FULL suite always runs on the PC: ONE
+  PC"; Mac: the `mac-build` lease in your worktree). A lead without GitHub at hand runs the FULL suite on the PC: ONE
   `cargo nextest run --lib -j 7` at the end (via a runner) if you changed Rust, because parallel
   full runs on the mini fail with "No buffer space available". Your runner ships the
   worktree there itself (`hollow-runner`, "Full Rust suite on the PC"); a Mac failure that passes

@@ -71,7 +71,7 @@ dependencies:
   # Pinned to 1.5.x: 1.6+ needs win32 ^6 which conflicts with file_picker.
   wakelock_plus: ^1.5.2
   # App lock: fingerprint / Face ID prompt (mobile).
-  local_auth: ^3.0.2
+  local_auth: ^3.0.4
   # App lock: holds the lock-type marker + the biometric-released secret
   # (Android Keystore / iOS Keychain).
   flutter_secure_storage: ^10.3.1
@@ -93,8 +93,8 @@ dependencies:
   fvp: ^0.40.0
   visibility_detector: ^0.4.0+2
   url_launcher: ^6.3.3
-  flutter_markdown_plus: ^1.0.12
-  path_provider: ^2.1.6
+  flutter_markdown_plus: ^1.1.0
+  path_provider: ^2.1.7
   # Pinned BELOW the iOS-SDK-v12 breaking change (firebase_core 4.0 /
   # firebase_messaging 16.0). iOS runs on UIScene, but the AppDelegate still
   # registers plugins in didFinishLaunching, where messaging 15 sets up APNs
@@ -129,11 +129,11 @@ dev_dependencies:
   integration_test:
     sdk: flutter
   # The fleet probe's `mem` op reads its own isolate's heap (leak soaks, #176).
-  vm_service: ^15.0.2
+  vm_service: ^15.4.0
   # Tests drive timers with fake time (voice_mic_test_controller_test).
   fake_async: ^1.3.3
   freezed: ^4.0.3
-  build_runner: ^2.17.1
+  build_runner: ^2.17.2
   flutter_launcher_icons: ^0.14.4
 
 dependency_overrides:
