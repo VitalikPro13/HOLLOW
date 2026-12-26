@@ -86,6 +86,9 @@ class _MobileVoiceChannelRouteState
       if (mounted) setState(() => _slow = true);
     });
     _armJoinDeadline(_joinTimeout);
+    if (widget.join == null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _catchUp());
+    }
     widget.join?.then((_) {
       // A join that returned without entering (no TURN, a call) toasts why.
       if (mounted && !_joined) _armJoinDeadline(_joinGrace);
@@ -139,6 +142,20 @@ class _MobileVoiceChannelRouteState
   /// Someone else, or the app itself, is taking us to another room (#109): this screen
   /// waits for it and gives way to that room's, where the notice stands.
   String? _following;
+
+  /// The screen a move opens on a locked phone is built only once the phone wakes: by then
+  /// another move may have taken us on, unheard here.
+  void _catchUp() {
+    if (!mounted || _joined || _following != null) return;
+    final seat = ref.read(voiceChannelProvider);
+    final to = seat.currentServerId == widget.serverId
+        ? seat.currentChannelId
+        : ref.read(voiceChannelProvider.notifier).movingTo;
+    if (to == null || to == widget.channelId) return;
+    _following = to;
+    _armJoinDeadline(_joinGrace);
+    _onSeat(null, seat);
+  }
 
   void _onSeat(VoiceChannelState? prev, VoiceChannelState next) {
     if (!mounted) return;

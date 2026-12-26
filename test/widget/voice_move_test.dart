@@ -281,6 +281,42 @@ void main() {
     expect(open(), isEmpty);
   }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
+  // A locked phone draws no frame: the screen the first move opens is built only once the
+  // phone wakes, when a second move has already gone by.
+  testWidgets('a phone moved twice while it sleeps wakes in the room it sits in',
+      (tester) async {
+    final c = await pump(
+        tester,
+        Builder(
+          builder: (context) => TextButton(
+            onPressed: () => openMobileVoiceRoom(Navigator.of(context),
+                serverId: kServerId1, channelId: kLobby, channelName: 'Lobby'),
+            child: const Text('open'),
+          ),
+        ));
+    await tester.tap(find.text('open'));
+    await settle(tester);
+    final room = c.read(voiceChannelProvider.notifier) as SceneRoom;
+    for (final to in [kRaid, kAway]) {
+      room
+        ..movingTo = to
+        ..put(const VoiceChannelState())
+        ..put(seated(room: to));
+      await tester.idle();
+    }
+    room.movingTo = null;
+    await settle(tester);
+    expect([
+      for (final r in tester.widgetList<MobileVoiceChannelRoute>(
+          find.byType(MobileVoiceChannelRoute)))
+        r.channelId,
+    ], [kAway]);
+    await tester.pump(const Duration(seconds: 25));
+    await settle(tester);
+    expect(find.text("Couldn't join the room"), findsNothing);
+    expect(find.byType(MobileVoiceChannelRoute), findsOneWidget);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
   group('the setting', () {
     Widget rows() => const SizedBox(
         width: 700, child: AfkRoomRows(serverId: kServerId1));
