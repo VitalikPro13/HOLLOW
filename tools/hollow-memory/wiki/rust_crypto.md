@@ -892,6 +892,8 @@ base58btc( [0x00, 0x24] || [0x08, 0x01, 0x12, 0x20] || pubkey[32] )
 
 So extracting the key is a decode — no network, no DB, no trust assumption. Returns `None` for anything malformed (truncated, non-Ed25519, SHA-256 multihash).
 
+It checks `crdt::peer_id_shape` (40 to 64 characters) before it decodes. Base58 decoding is quadratic and the id often comes from a peer (a post's device proof, a roster, an op): without the check one post with an id of 1 MB could hold a node for minutes (HOL-SEC-344). Decode peer ids nowhere else.
+
 ### Why MASTER peer_ids only
 
 Derived from the two **master** identities, never Olm keys or device ids:

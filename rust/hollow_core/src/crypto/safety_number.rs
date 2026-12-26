@@ -26,6 +26,11 @@ const DIGITS_PER_IDENTITY: usize = 30;
 /// trust assumption. Returns `None` for anything that is not a well-formed
 /// Ed25519 peer_id (truncated, another key type, or a hashed multihash).
 pub(crate) fn pubkey_from_peer_id(peer_id: &str) -> Option<[u8; 32]> {
+    // Ids come from peers and base58 decoding is quadratic: an overlong one would
+    // hold the event loop for minutes (HOL-SEC-344).
+    if !crate::crdt::peer_id_shape(peer_id) {
+        return None;
+    }
     let decoded = bs58::decode(peer_id)
         .with_alphabet(bs58::Alphabet::BITCOIN)
         .into_vec()
@@ -150,6 +155,22 @@ mod tests {
         let mut broken = a.clone();
         broken.push('x');
         assert!(pubkey_from_peer_id(&broken).is_none());
+    }
+
+    #[test]
+    fn an_overlong_peer_id_is_refused_without_decoding_it() {
+        let long = "z".repeat(400_000);
+        let started = std::time::Instant::now();
+        assert!(pubkey_from_peer_id(&long).is_none());
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "took {:?}", started.elapsed());
+    }
+
+    #[test]
+    fn every_minted_id_fits_the_shape_the_decoder_asks_for() {
+        for n in 0..=u8::MAX {
+            let kp = NativeKeypair::from_secret_bytes(&[n; 32]);
+            assert_eq!(pubkey_from_peer_id(&kp.peer_id()), Some(kp.public_key_bytes()));
+        }
     }
 
     /// KNOWN-ANSWER TEST pinning the derivation: a change here would silently
