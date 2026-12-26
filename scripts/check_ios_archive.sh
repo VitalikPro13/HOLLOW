@@ -12,7 +12,7 @@ while IFS= read -r bin; do
   file -b "$bin" | grep -q '^Mach-O' || continue
   count=$((count + 1))
   load="$(otool -l "$bin")"
-  # A library with an old minimum (mdk) names its platform the older way.
+  # A library with an old minimum names its platform the older way.
   platform="$(awk '/LC_VERSION_MIN_IPHONEOS/{print 2} /LC_BUILD_VERSION/{f=1} f && $1=="platform"{print $2; f=0}' <<<"$load" | sort -u | tr '\n' ' ')"
   if [ "$platform" != "2 " ] || ! grep -q LC_ENCRYPTION_INFO <<<"$load"; then
     echo "ERROR: ${bin#"$APPS/"} is not an iPhone binary (platform ${platform:-none})" >&2

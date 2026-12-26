@@ -1,0 +1,32 @@
+{
+  "_": [
+    "One phone plays a video inline, alone: it sends regress_clip.mp4 to Saved messages and",
+    "presses Play on its own copy. video_state reads the real controller twice, so a frozen",
+    "picture fails. For any change to the phones' video engine or to what fvp ships where",
+    "(phones carry no mdk). media_play_mixed.json is the two-device version.",
+    "",
+    "Fixture: python3 scripts/make_regress_fixtures.py (build/regress_fixtures).",
+    "run (on the Mac mini): pwsh scripts/fleet.ps1 -Scenario mobile_video_solo -Peers a"
+  ],
+  "peers": ["a"],
+  "steps": [
+    { "peer": "a", "op": "wait_for", "provider": "connection", "equals": "connected", "timeout_ms": 120000 },
+    { "peer": "a", "op": "wait", "ms": 1500 },
+    { "peer": "a", "op": "drag_at", "x": 200, "y": 650, "dx": 0, "dy": -900, "duration_ms": 300, "_": "the first-run checklist pushes the list below the fold" },
+    { "peer": "a", "op": "wait_for", "target": "text:Saved messages", "timeout_ms": 8000 },
+    { "peer": "a", "op": "tap", "target": "text:Saved messages", "index": 0 },
+    { "peer": "a", "op": "wait_for", "target": "hint:Note to self", "timeout_ms": 15000 },
+    { "peer": "a", "op": "arm_file_pick", "path": "${REPO}/build/regress_fixtures/regress_clip.mp4" },
+    { "peer": "a", "op": "tap", "target": "semantics:Attach a file", "index": 0 },
+    { "peer": "a", "op": "wait_for", "target": "text:File", "timeout_ms": 8000 },
+    { "peer": "a", "op": "tap", "target": "text:File", "index": 0 },
+    { "peer": "a", "op": "wait", "ms": 1500 },
+    { "peer": "a", "op": "tap", "target": "semantics:Send message", "index": 0 },
+    { "peer": "a", "op": "wait_for", "target": "semantics:Play regress_clip.mp4", "timeout_ms": 60000 },
+    { "peer": "a", "op": "tap", "target": "semantics:Play regress_clip.mp4", "index": 0 },
+    { "peer": "a", "op": "video_state", "timeout_ms": 30000 },
+    { "peer": "a", "op": "wait", "ms": 1500 },
+    { "peer": "a", "op": "video_state", "timeout_ms": 5000 },
+    { "peer": "a", "op": "shot", "name": "solo-01-video-playing" }
+  ]
+}

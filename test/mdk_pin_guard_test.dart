@@ -1,17 +1,18 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 /// CI guard: every platform that ships mdk decodes peer video with the same
-/// release, and Android ships none.
+/// release, and phones ship none.
 ///
-/// Windows and Linux pin mdk in `third_party/mdk/mdk_pin.cmake`, Apple through
+/// Windows and Linux pin mdk in `third_party/mdk/mdk_pin.cmake`, macOS through
 /// the checksummed Swift package of the vendored fvp (`packages/fvp`). An fvp
 /// bump that moves only one of them ships two different native parsers of
-/// untrusted bytes (0.14's first builds did). Android plays video through
-/// ExoPlayer; a released fvp put back in the vendored one's place would download
-/// a closed, unpinned library into every APK.
+/// untrusted bytes (0.14's first builds did). Phones play video through the
+/// platform's own player; a released fvp put back in the vendored one's place
+/// would bring the closed library into both apps again, unpinned on Android.
 void main() {
   String read(String path) {
     final f = File(path);
@@ -36,7 +37,36 @@ void main() {
     return Directory('.dart_tool').absolute.uri.resolve(rootUri);
   }
 
-  test('desktop and Apple pin one mdk release', () {
+  /// What `packages/fvp` holds: fvp 0.40.0 from pub.dev (rules_platforms names
+  /// the archive's sha256) without its phone plugins and example. A change to
+  /// this code, which parses and downloads for every desktop, is a decision:
+  /// check it against the archive, then write the digest this test reports.
+  const vendoredFvp =
+      'c885d916e9458ed6920f0d7a9b1b091ff82bcac6bb24e12aab99b47942385682';
+
+  test('the vendored fvp is the released one, minus the cuts', () {
+    // What builds write there (.gitignore, "What fvp's CMake writes").
+    final generated = RegExp(
+      r'^(?:\w+/(?:mdk-sdk|fvp-deps\.lock|\.fvp-mdk-)|lib/src/version\.h$|'
+      r'\.dart_tool/|pubspec\.lock$|(?:.*/)?\.DS_Store$|(?:.*/)?\.(?:build|swiftpm)/)',
+    );
+    const root = 'packages/fvp/';
+    final files = [
+      for (final f in Directory(root).listSync(recursive: true))
+        if (f is File)
+          f.path.replaceAll(r'\', '/').substring(root.length),
+    ]..removeWhere(generated.hasMatch);
+    files.sort();
+    final lines = [
+      // Line endings follow the checkout, never the code.
+      for (final f in files)
+        '$f ${sha256.convert(latin1.encode(latin1.decode(File('$root$f').readAsBytesSync()).replaceAll('\r\n', '\n')))}',
+    ];
+    expect(files, contains('cmake/deps.cmake'));
+    expect('${sha256.convert(utf8.encode(lines.join('\n')))}', vendoredFvp);
+  });
+
+  test('desktop and macOS pin one mdk release', () {
     final cmake = read('third_party/mdk/mdk_pin.cmake');
     final desktop = one(
       RegExp(r'set\(HOLLOW_MDK_VERSION "([0-9.]+)"\)'),
@@ -57,17 +87,17 @@ void main() {
 
     final root = fvpRoot();
     final swift = read(root.resolve('darwin/fvp/Package.swift').toFilePath());
-    final apple = one(
+    final macos = one(
       RegExp(r'mdk-sdk/releases/download/v([0-9.]+)/mdk-sdk-apple\.zip'),
       swift,
       "fvp's Apple mdk binaryTarget",
     );
 
-    expect(apple, desktop, reason: "fvp's Apple mdk differs from desktop");
+    expect(macos, desktop, reason: "fvp's macOS mdk differs from desktop");
   });
 
-  test('Android ships no mdk', () {
-    // The vendored fvp is the one that builds, and has no Android side.
+  test('phones ship no mdk', () {
+    // The vendored fvp is the one that builds, and has no phone side.
     final vendored = Directory('packages/fvp').absolute.uri;
     expect(fvpRoot().path, vendored.path);
     expect(
@@ -78,17 +108,22 @@ void main() {
       r'^      (\w+):$',
       multiLine: true,
     ).allMatches(read('packages/fvp/pubspec.yaml')).map((m) => m.group(1));
-    expect(platforms, ['ios', 'linux', 'macos', 'windows']);
+    expect(platforms, ['linux', 'macos', 'windows']);
     expect(Directory('packages/fvp/android').existsSync(), isFalse);
+    expect(Directory('packages/fvp/ios').existsSync(), isFalse);
 
     // Nor does another plugin or our own Gradle files bring it.
     final plugins =
         jsonDecode(read('.flutter-plugins-dependencies')) as Map;
-    final android = ((plugins['plugins'] as Map)['android'] as List)
-        .cast<Map>()
-        .map((p) => p['name']);
-    expect(android, contains('video_player_android'));
-    expect(android, isNot(contains('fvp')));
+    Iterable<Object?> names(String platform) =>
+        ((plugins['plugins'] as Map)[platform] as List)
+            .cast<Map>()
+            .map((p) => p['name']);
+    expect(names('android'), contains('video_player_android'));
+    expect(names('android'), isNot(contains('fvp')));
+    expect(names('ios'), contains('video_player_avfoundation'));
+    expect(names('ios'), isNot(contains('fvp')));
+    expect(names('macos'), contains('fvp'));
     for (final path in [
       'android/build.gradle.kts',
       'android/settings.gradle.kts',
