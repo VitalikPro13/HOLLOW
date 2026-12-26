@@ -51,7 +51,6 @@ LOCKFILES = ["rust/hollow_core/Cargo.lock", "pubspec.lock"]
 FFMPEG_PINS = "third_party/ffmpeg/ffmpeg_pins.txt"
 OPENSSL_PIN = "third_party/openssl/openssl_win64_pin.txt"
 MDK_PIN = "third_party/mdk/mdk_pin.cmake"
-ANDROID_GRADLE = "android/build.gradle.kts"
 GRADLE_VERIFICATION = "android/gradle/verification-metadata.xml"
 MDK_WIN_DLLS = "third_party/mdk/mdk_windows_x64_dlls.txt"
 DEFAULT_OPENSSL_BIN = r"C:\Program Files\OpenSSL-Win64\bin"
@@ -212,11 +211,6 @@ def native_dependencies(tag, artifact_dir, openssl_bin, mdk_bin):
     for asset, digest in pairs:
         deps.append({"name": "mdk-sdk %s %s" % (mdk_version, asset), "uri": base + asset,
                      "digest": {"sha256": digest}, "annotations": {"pinnedIn": MDK_PIN}})
-    gradle = repo_text(ANDROID_GRADLE)
-    android_url = re.search(r'-DFVP_DEPS_URL=(https://\S+?)"', gradle).group(1)
-    android_sha = re.search(r'-DFVP_DEPS_SHA256=([0-9a-f]{64})"', gradle).group(1)
-    deps.append({"name": "mdk-sdk (Android)", "uri": android_url, "digest": {"sha256": android_sha},
-                 "annotations": {"pinnedIn": ANDROID_GRADLE}})
 
     xml = repo_text(GRADLE_VERIFICATION)
     for group, name, ver, body in re.findall(

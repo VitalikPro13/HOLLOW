@@ -226,3 +226,9 @@ reports/planned/business/
 tmp*
 scripts/cloud*
 scripts/hol_sec*.sh
+
+# What fvp's CMake writes into its own folder: the pinned mdk SDK and a version header.
+packages/fvp/*/mdk-sdk*
+packages/fvp/*/fvp-deps.lock
+packages/fvp/*/.fvp-mdk-*
+packages/fvp/lib/src/version.h

@@ -202,11 +202,18 @@ release pipeline is the `release` skill.
   through and fails on any other finding until the material_ui migration lands. Wiki
   `couplings_gotchas` "Flutter 3.50.3 upgrade".
 - mdk (fvp's media engine) = the 0.40.1 release asset (fvp 0.40.0) pinned by SHA-256 on
-  Windows, Linux and Android (`FVP_DEPS_URL` + `FVP_DEPS_SHA256`; a wrong digest fails the
+  Windows and Linux (`FVP_DEPS_URL` + `FVP_DEPS_SHA256`; a wrong digest fails the
   build); Apple takes it through fvp's checksummed Swift package, never a CocoaPods pin (it
   embedded mdk twice; fvp's podspec still says 0.39, ignore it). Never let fvp fall back to
-  the SourceForge nightly. `test/mdk_pin_guard_test.dart` fails when the three pins and the
-  resolved fvp's `Package.swift` name different mdk versions.
+  the SourceForge nightly. `test/mdk_pin_guard_test.dart` fails when the desktop pins and
+  fvp's `Package.swift` name different mdk versions.
+- **Android ships no mdk (from 0.16):** it is closed source, 10 MB per ABI, and Android video always
+  ran on ExoPlayer. Flutter cannot leave one platform of a plugin out, so fvp is vendored in
+  `packages/fvp` (`dependency_overrides`): the 0.40.0 release as published, minus the `android`,
+  `elinux` and `ohos` folders and pubspec entries and the example. An fvp bump = the new pub.dev
+  archive (check its sha256) with the same cuts, then the mdk pins. Its CMake extracts mdk into
+  `packages/fvp/<windows|linux>/mdk-sdk` (gitignored), so each checkout holds its own copy where
+  the pub cache held one for all. Guard "Android ships no mdk" in `test/mdk_pin_guard_test.dart`.
 - Every native binary taken from outside the repo is pinned by SHA-256 and refused on a mismatch
   (tmp7 item 3, Nov 27): ffmpeg in `third_party/ffmpeg/ffmpeg_pins.txt` (win-x64 = our
   `build-ffmpeg.yml` release, the only ffmpeg we ship; the macOS/Linux lines are GPL builds
@@ -304,7 +311,7 @@ release pipeline is the `release` skill.
   9.3.1 / 2.4.10; AGP 10 is refused). `gradle.properties` keeps `android.builtInKotlin=false` and
   `android.newDsl=false`, as 3.50's template writes them: with built-in Kotlin, every plugin that
   still applies `kotlin-android` (flutter_webrtc fork, firebase_messaging, file_picker, record,
-  fvp and others in Dec 2026) fails the build. The app module applies no Kotlin plugin itself
+  and others in Dec 2026) fails the build. The app module applies no Kotlin plugin itself
   (Flutter's Gradle plugin applies it while built-in Kotlin is off) and sets `jvmTarget` in a
   top-level `kotlin { compilerOptions }`. A move to built-in Kotlin waits for every plugin.
 - Gradle 9 removed `Project.exec`, which every cargokit copy calls to build its Rust (ours in
