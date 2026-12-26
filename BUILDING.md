@@ -101,24 +101,9 @@ You need the Android SDK with NDK 28.2.13676358, the version Flutter 3.50 asks f
 
 ### OpenSSL for SQLCipher
 
-The NDK has no OpenSSL, and SQLCipher needs it. Static OpenSSL 3.5.8 libraries for every ABI are committed in `rust/hollow_core/.cargo/android-openssl-headers/`, and the README there explains how they were built. The build finds them through system environment variables, because cargokit never reads `rust/hollow_core/.cargo/config.toml`.
+The NDK has no OpenSSL, and SQLCipher needs it. The Rust build compiles OpenSSL 4.0.4 from source for each ABI, through the `openssl-src` crate pinned in `rust/hollow_core/Cargo.toml`. That takes `perl` and `make`, which macOS (with the Xcode command line tools) and most Linux distributions already have, and adds about a minute per ABI to the first build. There is nothing to install or configure. The build ignores `OPENSSL_DIR`, `OPENSSL_LIB_DIR`, `OPENSSL_NO_VENDOR`, `OPENSSL_LIBS` and `OPENSSL_STATIC` when it compiles for Android, so an OpenSSL set up for another project is never linked in. To see what an APK carries, run `pwsh scripts/android_openssl_check.ps1 -Apk <file>`.
 
-On Windows, from the repository root in an elevated PowerShell:
-
-```powershell
-$ssl = "$PWD\rust\hollow_core\.cargo\android-openssl-headers"
-setx /M HOLLOW_ANDROID_OPENSSL_INCLUDE "$ssl\include"
-setx /M HOLLOW_ANDROID_OPENSSL_LIB "$ssl\lib"
-$abis = @{ AARCH64_LINUX_ANDROID = 'aarch64'; ARMV7_LINUX_ANDROIDEABI = 'armv7';
-           X86_64_LINUX_ANDROID = 'x86_64'; I686_LINUX_ANDROID = 'i686' }
-foreach ($t in $abis.Keys) {
-    setx /M "${t}_OPENSSL_INCLUDE_DIR" "$ssl\include"
-    setx /M "${t}_OPENSSL_LIB_DIR" "$ssl\lib\$($abis[$t])"
-    setx /M "${t}_OPENSSL_STATIC" 1
-}
-```
-
-Open a new terminal afterwards. On Linux or macOS, export the same variables from your shell profile.
+Build the APK on macOS or Linux. OpenSSL's build scripts need a Unix perl, make and shell, so an Android build on Windows itself stops with an OpenSSL error; use a Linux environment there, such as WSL2, with its own Flutter and Android SDK.
 
 ### Firebase
 

@@ -63,6 +63,10 @@ updates:
       - dependency-name: "webp-animation"
       - dependency-name: "libwebp-sys2"
       - dependency-name: "zip"
+      # Carries OpenSSL 4.1.0, which lacks the Dec 1 2026 security fixes that our
+      # 4.0.4 has and 4.1.1 brought. A crate with 4.1.1 or newer is welcome.
+      - dependency-name: "openssl-src"
+        versions: ["400.1.0"]
     commit-message:
       prefix: "build(deps)"
 

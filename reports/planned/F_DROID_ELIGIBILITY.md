@@ -14,7 +14,7 @@ Items marked UNVERIFIED could not be confirmed from a primary source.
 - **What actually blocks today:**
   1. **Firebase** in `pubspec.yaml`, in the app Gradle file (google-services plugin, firebase-bom, firebase-messaging) and in Dart (`main.dart`, `push_notification_service.dart`). The scanner treats it as a hard error.
   2. **fvp / MDK**, newly found in this research. `fvp` 0.40.0 is a direct dependency. Its Android Gradle build downloads the prebuilt **mdk-sdk** (`libmdk.so`, `libffmpeg.so`, `libass.so`, `libdav1d.so`) from GitHub at build time. MDK is a closed-source SDK that is free of charge for open source, but it is not open source itself. These libraries are inside every Android APK we ship today (about 30 MB across ABIs in the 0.14.3 APK), even though `registerVideoBackend()` only uses fvp on desktop.
-  3. **Prebuilt OpenSSL.** The Android SQLCipher build links four committed static libraries, `rust/hollow_core/.cargo/android-openssl-headers/lib/*/libcrypto.a`. The scanner fails `.a` files, and a recipe that deletes them breaks our build.
+  3. **Prebuilt OpenSSL.** The Android SQLCipher build links four committed static libraries, `rust/hollow_core/.cargo/android-openssl-headers/lib/*/libcrypto.a`. The scanner fails `.a` files, and a recipe that deletes them breaks our build. **Done Dec 26 2026 (track fdroid/openssl), see 2.4.**
   4. **Other committed binaries** (desktop `libwebrtc.so` and `.dll`, relay fuzz corpus `.tar.gz`, test fixtures). These are trivial to handle with `rm:` in the recipe.
 - **Anti-features we would get without changes:** NonFreeNet (the shop, Klipy GIF search, IGDB, FFZ), possibly NonFreeAdd (the shop), possibly Tracking (Android fetches the update manifest at startup without asking), and possibly NonFreeAssets (sounds with no written license, and branding the README excludes from the open-source license). Each one can be avoided with a `HOLLOW_FDROID` compile-time gate, most of which mirror gates we already have for store builds.
 - **Recommended path:** an `fdroid` build variant driven by one script in our repo (`scripts/fdroid/prepare.sh`), a `--dart-define=HOLLOW_FDROID=true` gate and a Gradle property, built per ABI, **developer-signed** with our release key as a reproducible build (decided Dec 11 2026, section 7), so every source carries one signer. Submit as a merge request to fdroiddata, modelled on FluffyChat (Flutter + Rust through cargokit + flutter_webrtc + UnifiedPush) and Obtainium (Flutter `fdroid` flavor + per-ABI splits).
@@ -88,6 +88,8 @@ Worth considering for the Play/website APK too: dropping MDK from Android saves 
 
 Recommendation: **A**, landing well before submission so a full release cycle proves it.
 
+**Done as A (Dec 26 2026).** Every Android build compiles OpenSSL 4.0.4 with `openssl-src` 400.0.3, pinned exactly in `rust/hollow_core/Cargo.toml`; the four `.a` files, their headers and the cargokit variables are gone, and `test/android_openssl_guard_test.dart` keeps them out. The 3.5 LTS was not on offer (the crate's 3.5 line stops at 3.5.5). Why 4.0.4 and how to bump: wiki `rust_storage_db` "OpenSSL on Android". What it left for the reproducible build: section 7.
+
 ### 2.5 Committed binaries elsewhere in the tree
 
 A dry run of the scanner's rules over `git ls-files` flags only these:
@@ -95,7 +97,7 @@ A dry run of the scanner's rules over `git ls-files` flags only these:
 | Path | Why flagged | Handling |
 |---|---|---|
 | `packages/flutter_webrtc/third_party/libwebrtc/lib/libwebrtc.so` (+ `.dll`, `.dll.lib`) | shared library (desktop patched m144) | `rm:` (Android never uses it) |
-| `rust/hollow_core/.cargo/android-openssl-headers/lib/*/libcrypto.a` | static library | gone with 2.4 A, else `rm:` + option B |
+| `rust/hollow_core/.cargo/android-openssl-headers/lib/*/libcrypto.a` | static library | gone (2.4) |
 | `relay-uws/test/release_feed/corpus/*.tar.gz`, `relay-uws/fuzz/regressions/*` | gzip, binary | `rm: relay-uws` |
 | `rust/hollow_core/fuzz/regressions/*` | binary | `rm: rust/hollow_core/fuzz` |
 | `rust/hollow_core/src/crypto/fixtures/mls_persisted_0_8_1/storage.bin` | binary (read by a test at runtime, not `include_bytes!`) | `rm:` |
@@ -149,7 +151,7 @@ Also checked: every `Cargo.toml`, `pubspec.yaml` and `package.json` has a lock f
 | `androidx.core:core-telecom` 1.1.0, `desugar_jdk_libs` 2.1.4 | OS calls (#154), desugaring | OK | none |
 | Flutter engine artifacts (storage.googleapis.com) | Flutter SDK | Allowed by policy ("Android SDK, Flutter SDK") | `srclibs: flutter@<tag>` |
 | hollow_core via `rust_builder/cargokit` | Our Rust core, built from source by cargokit | OK; precedent: FluffyChat's `flutter_vodozemac` | Pin toolchain (2.7) |
-| `rusqlite` `bundled-sqlcipher` + committed `libcrypto.a` | SQLCipher crypto | **Prebuilt static lib, scanner error** | 2.4 option A |
+| `rusqlite` `bundled-sqlcipher-vendored-openssl` + `openssl-src` | SQLCipher crypto | OK (compiled from source since Dec 26 2026) | none |
 | `hollow_dpdf` (in repo) + DPDFNet-2 f16 weights | AI noise suppression | Source + weights in repo; weights Apache-2.0; policy silent (UNVERIFIED) | Disclose; fallback drop |
 | `libwebp-sys2`, `ring`, `unsafe-libopus`, `symphonia`, `openmls`, `vodozemac`, `reqwest`/`rustls`/`webpki-roots`, `jni`, `socket2` | Rust crates from crates.io | OK (compiled from source; `ring` ships pregenerated asm, accepted widely) | none |
 | `str0m`, `aws-lc-sys`, `toml` (forwarder) | Desktop only, target-scoped | Not built for Android | none |
@@ -302,7 +304,7 @@ Notes on the sketch:
 | `android/app/play-services.gradle` (new) | `apply plugin: 'com.google.gms.google-services'` + `firebase-bom` + `firebase-messaging`. Groovy, since a Kotlin script here crashes lint in every release build (wiki `rules_platforms`). |
 | `android/settings.gradle.kts` | Keep `id("com.google.gms.google-services") version "4.4.2" apply false`. It matches no SUSS pattern, but `prepare.sh` can delete it for tidiness. |
 | `rust/hollow_core/Cargo.toml` | Android-only `bundled-sqlcipher-vendored-openssl` (2.4 A). Optionally strip debuginfo for Android. |
-| `rust/hollow_core/.cargo/android-openssl-headers/` | Delete `lib/` (and the env plumbing in cargokit and BUILDING.md) once A ships |
+| `rust/hollow_core/.cargo/android-openssl-headers/` | Deleted with the env plumbing in cargokit and BUILDING.md (Dec 26 2026) |
 | `.flutter-version`, `rust/rust-version` (new) | Pins the recipe reads; release-apple.yml should read the same files |
 | CI (`ci.yml`) | A job that runs `prepare.sh` in a scratch checkout, then `flutter analyze`, `flutter build apk --debug --split-per-abi --target-platform android-arm64 --dart-define=HOLLOW_FDROID=true -Phollow.fdroid=true`, then `fdroid scanner` on the tree (fdroidserver image), and fails on any SUSS hit. This keeps main buildable as the F-Droid source every week. |
 
@@ -358,6 +360,19 @@ Why v3 only: fdroidserver's `get_first_signer_certificate` (common.py) collects 
 
 **What is left for the F-Droid listing.** The reproducible build is the long tail: Flutter + Rust + cargokit with a 60 MB Rust library, where one non-deterministic byte silently skips a release (painful at a weekly cadence, especially across protocol breaks). Open items: the per-ABI versionCode scheme on our side; whether F-Droid's signature copy (apksigcopier) carries a v3 block with a lineage intact is UNVERIFIED until the first recipe build, so test it then. Signing no longer blocks IzzyOnDroid either; what it still needs is in step 15 of section 8 (the F-Droid variant, per-ABI APKs, size).
 
+**First measurement: the Rust library (Dec 26 2026, track fdroid/openssl).** arm64 `libhollow_core.so` in release mode, cargokit's flags, on the Mac, five clean builds of one source (stripped size 47.9 MB, 5 to 6 minutes each):
+
+| Built | Compared with | Result |
+|---|---|---|
+| directory A, `SOURCE_DATE_EPOCH` + path-remap flags | the same directory A, the same flags, later | **byte for byte identical**, debug info included |
+| directory A, plain | directory B, plain | differ, `.text` included |
+| directory A, `SOURCE_DATE_EPOCH` + remap flags | directory B, same flags | still differ, `.text` included |
+
+- **The build is deterministic; the path is the input that moves it.** Sixteen codegen units are fine, and the linker writes no build id. But cargo hashes the absolute path of our path crates (`hollow_core`, `hollow_voice`, `hollow_dpdf`) into their symbol names, which reorders code; `--remap-path-prefix` cleans the strings and cannot undo that. So the release has to be built at the same absolute path F-Droid uses.
+- **OpenSSL adds two things of its own,** both in one object file (`crypto/cversion.o`; the other 996 are identical once paths are mapped): `built on: <date>`, which follows `SOURCE_DATE_EPOCH`, and `compiler: <full path of clang> <flags>`, which follows the NDK's location. SQLCipher reads the version string, so the object is linked in.
+- Also in the file: the Rust sysroot's path (`~/.rustup/toolchains/<name>-<host>/...`, so the host triple too) and `CARGO_HOME`.
+- **Proposal:** build the F-Droid-variant release APK in a Linux container that copies F-Droid's layout (same source path, `CARGO_HOME`, rustup toolchain, NDK path), with `SOURCE_DATE_EPOCH` set to the commit's time (fdroidserver should do the same, UNVERIFIED). Then no remap flags are needed. Not measured yet: a Linux host against this Mac, armv7 and x86_64, and the rest of the APK (`libapp.so`, the other native libraries, resources).
+
 **Open item, investigate with the F-Droid work (Vitalik, Dec 11 2026): the old key keeps the PERMISSION capability in the lineage.** The key-rotation review asked for a lineage where the old debug key keeps only `installed-data` (permission, shared-uid, auth and rollback off). That broke every upgrade on API 28, 31 and 37 with `INSTALL_FAILED_DUPLICATE_PERMISSION ... redeclare permission com.anonlisten.hollow.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION`: AndroidX core declares that signature permission in our merged manifest (it protects receivers registered with `ContextCompat.registerReceiver(..., RECEIVER_NOT_EXPORTED)` below API 33), and Android 9+ lets the rotated APK redeclare it only if the old signer keeps the permission capability. So the shipped lineage keeps `installed-data` + `permission`; rollback, shared-uid and auth are off, and `Assert-AndroidLineage` (`scripts/android_signing.ps1`) refuses a lineage WITHOUT permission so the broken variant cannot ship.
 - Residual: on Android 9 to 12 an app signed by the old debug key can be granted that permission and send broadcasts to Hollow's "not exported" dynamic receivers (Android 13+ enforces `RECEIVER_NOT_EXPORTED` itself). It needs the old keystore file; after the ceremony that file lives only in the backups (mini `~/.signing-backup-pc`, Vitalik's external drive), never on the PC's default debug-key path (runbook the release skill 4.5).
 - Accepted for 0.15.1 by Vitalik; to be investigated together with the F-Droid build. Questions: which of our receivers (and which plugins') rely on that permission below 33; whether the declaration can be dropped or renamed (`tools:node="remove"` plus the receivers registered another way) without leaving them exported; and whether a later lineage update can then turn the capability off for the old key. Prove any change with the API 28/31/37 upgrade run from runbook §8.
@@ -368,7 +383,7 @@ Why v3 only: fdroidserver's `get_first_signer_certificate` (common.py) collects 
 
 1. **Decide** the two open choices: (a) gate the shop, Klipy, IGDB and FFZ out of the F-Droid build (recommended) or accept NonFreeNet; (b) signing: DECIDED Dec 11 2026, developer-signed reproducible with the release key (section 7).
 2. **Licensing hygiene:** written CC0/CC-BY for the sounds from Rong-Yao plus `assets/sounds/LICENSE`; branding license wording; SPDX id for the app.
-3. **OpenSSL from source** (2.4 A) and deletion of the committed `libcrypto.a`. Prove it in a normal Android release first.
+3. **OpenSSL from source** (2.4 A) and deletion of the committed `libcrypto.a`. DONE Dec 26 2026; the next Android release proves it.
 4. **Firebase isolation:** `FcmLink` + stub, Gradle split into `play-services.gradle`, UI and fallback gates. Prove the Play/website APK still gets FCM pushes on a phone and the stub build still gets UnifiedPush pushes (ntfy) on a phone, both ways (smoke both directions after a fresh join).
 5. **fvp removal** for the F-Droid build (stub), and decide whether the website APK drops MDK too.
 6. **`HOLLOW_FDROID` gates:** shop off, age gate `phoneLocal`, no manifest fetch, NonFreeNet features off (per step 1).

@@ -3096,9 +3096,11 @@ Used by:
   find-msvc-tools 0.1.11
   jobserver 0.1.35
   js-sys 0.3.104
+  openssl-src 400.0.3+4.0.4
+  openssl-sys 0.9.119
   pkg-config 0.3.34
   rustc-demangle 0.1.28
-  socket2 0.6.5
+  socket2 0.6.7
   wasm-bindgen-futures 0.4.77
   wasm-bindgen-macro-support 0.2.127
   wasm-bindgen-macro 0.2.127
@@ -4208,7 +4210,7 @@ DEALINGS IN THE SOFTWARE.
 License: MIT License
 Used by:
   hyper-rustls 0.27.9
-  rustls 0.23.46
+  rustls 0.23.49
 ---TEXT---
 Copyright (c) 2016 Joseph Birr-Pixton <jpixton@gmail.com>
 
@@ -8323,7 +8325,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 License: MIT License
 Used by:
   tokio-util 0.7.19
-  tokio 1.54.1
+  tokio 1.54.2
 ---TEXT---
 MIT License
 

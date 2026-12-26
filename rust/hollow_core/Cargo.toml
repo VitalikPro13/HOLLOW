@@ -110,6 +110,12 @@ hollow_voice = { path = "../hollow_voice" }
 symphonia = { version = "0.5", default-features = false, features = ["mp3", "aac", "isomp4", "ogg", "vorbis", "wav", "pcm", "adpcm", "flac"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
+# The NDK has no libcrypto for SQLCipher, so openssl-src compiles OpenSSL from source.
+rusqlite = { version = "0.42.0", features = ["bundled-sqlcipher-vendored-openssl"] }
+# Named only to pin the OpenSSL release (400.0.3 = OpenSSL 4.0.4) and to have Dependabot
+# offer the next one: no advisory database has covered this crate since 2023. A bump follows
+# wiki `rust_storage_db` "OpenSSL on Android".
+openssl-src = "=400.0.3"
 # JNI exports for the fork's VoiceBridge.java (see voice_ffi.rs).
 jni = "0.21"
 

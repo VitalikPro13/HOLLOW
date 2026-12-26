@@ -266,9 +266,26 @@ release pipeline is the `release` skill.
 
 ## Android build
 
-- SQLCipher links vendored static OpenSSL **3.5.8** per arch
-  (`.cargo/android-openssl-headers/`, README inside; built on the Linux VM); the env vars
-  must be SYSTEM env vars (Cargo `[env]` never reaches cargokit). Rust TLS uses
+- SQLCipher links OpenSSL 4.0.4, compiled from source for every ABI by the `openssl-src`
+  crate (0.16; F-Droid's scanner refuses the four `libcrypto.a` files that lay in the tree
+  before). `openssl-src = "=..."` in hollow_core's Android dependencies is the pin; the bump
+  steps are wiki `rust_storage_db` "OpenSSL on Android". Needs `perl` and `make` on the build
+  host, so the APK is built on the Mac (or Linux), never on Windows. Tried on the PC (Dec 26):
+  OpenSSL refuses Strawberry's perl (no Unix paths); with Git's perl and a `make`, the shell
+  eats the backslashes of cargokit's `CC` path; with that fixed, Git's cut-down perl cannot print
+  into a string (PerlIO's `scalar` layer; it warns and carries on) and generates broken C. A full
+  MSYS2 plus forward slashes in cargokit's compiler paths would be the next thing to try.
+  `build_release.ps1` refuses the Android step up front on such a host (`-SkipAndroid`), Git's
+  perl included, and `fleet.ps1` refuses to build an APK on Windows. No `OPENSSL_*` variable of
+  the build machine picks another library: cargokit sets `<TARGET>_OPENSSL_NO_VENDOR=0`,
+  `<TARGET>_OPENSSL_LIBS=ssl:crypto` and `<TARGET>_OPENSSL_STATIC=1`, which `openssl-sys` reads
+  before the unprefixed names (with only the first, a machine-wide `OPENSSL_LIBS=ssl` linked a
+  core without libcrypto and no error). A name with cargokit's own prefix is overwritten too, and
+  the old `HOLLOW_ANDROID_OPENSSL_*` and `<TARGET>_OPENSSL_LIB_DIR` do nothing now (branches from
+  before 0.16 still need them, and the files they name). Both release scripts then read the
+  finished APK (`scripts/android_openssl_check.ps1`): every ABI's `libhollow_core.so` must name
+  the OpenSSL that `Cargo.lock` pins and no other. That catches a stale `.so` only when it is
+  from another OpenSSL version. Never bring a `.a` back: `test/android_openssl_guard_test.dart`. Rust TLS uses
   `webpki-roots`, NEVER `native-roots`. `feedback_android_platform`.
 - **A failed cargokit Rust build must fail `flutter build apk`, or Gradle packages the STALE
   `.so`** (the 0.11 APK shipped 0.10.1's core). On Windows it did not: Gradle runs

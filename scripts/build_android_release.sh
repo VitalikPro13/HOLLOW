@@ -54,6 +54,7 @@ if grep -E '^SEVERE:|error occurred in cc-rs|warning: build failed' "$LOG" | hea
 fi
 [ -f "$BUILT" ] || { echo "ERROR: no APK at $BUILT" >&2; exit 1; }
 pwsh -NoProfile -File scripts/android_compile_sdk_check.ps1 -Repo "$ROOT"
+pwsh -NoProfile -File scripts/android_openssl_check.ps1 -Repo "$ROOT" -Apk "$BUILT"
 
 cp "$BUILT" "$UNSIGNED"
 if [ "$SIGN" = 0 ]; then
