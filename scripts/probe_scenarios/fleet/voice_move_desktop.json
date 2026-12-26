@@ -1,7 +1,7 @@
 {
  "_": [
-  "#109: move by menu, the mute kept, Go back, a refused mover, a plain member offered nothing, the AFK room silent and left muted.",
-  "Never run yet (written Dec 25 2026): the drag and the real idle time are hand steps, see wiki security_write_gates 119."
+  "#109: move by menu and by drag, the mute kept, Go back, a refused mover, a plain member offered nothing, the AFK room silent and left muted.",
+  "The computer's real idle time stays a hand step (a person must be away for 5 minutes), see wiki security_write_gates 119."
  ],
  "peers": [
   "a",
@@ -447,7 +447,39 @@
   {
    "peer": "c",
    "op": "key",
-   "key": "escape"
+   "value": "escape"
+  },
+  {
+   "peer": "a",
+   "op": "log",
+   "message": "a drags c onto two, after a minute: a mover gets only so many moves in one"
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 60000
+  },
+  {
+   "peer": "a",
+   "op": "drag_shots",
+   "of": "type:_VoiceParticipantRow > text:probe-c",
+   "align": "center",
+   "move_dx": 0,
+   "move_dy": 8,
+   "steps": 4,
+   "shot": "mv109-drag"
+  },
+  {
+   "peer": "c",
+   "op": "wait_for",
+   "target": "text:probe-a moved you to two-${RUN}",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "c",
+   "op": "expect_count",
+   "target": "type:VoiceSeatDraggable",
+   "value": 0
   },
   {
    "peer": "a",
@@ -611,6 +643,87 @@
    "op": "wait_for",
    "gone": "semantics:Leave the room",
    "timeout_ms": 30000
+  }
+ ],
+ "cleanup": [
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "semantics:Leave the room",
+   "index": 0,
+   "soft": true,
+   "ifPresent": true
+  },
+  {
+   "peer": "c",
+   "op": "tap",
+   "target": "semantics:Leave the room",
+   "index": 0,
+   "soft": true,
+   "ifPresent": true
+  },
+  {
+   "peer": "a",
+   "op": "key",
+   "value": "escape",
+   "soft": true
+  },
+  {
+   "peer": "a",
+   "op": "key",
+   "value": "escape",
+   "soft": true
+  },
+  {
+   "peer": "a",
+   "op": "right_click",
+   "target": "server:mv109-${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "menu > text:Server settings"
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 400
+  },
+  {
+   "peer": "a",
+   "op": "reveal",
+   "target": "text:Delete server",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:Delete server",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "dialog > text:Delete server",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "gone": "server:mv109-${RUN}",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "gone": "server:mv109-${RUN}",
+   "timeout_ms": 90000
+  },
+  {
+   "peer": "c",
+   "op": "wait_for",
+   "gone": "server:mv109-${RUN}",
+   "timeout_ms": 90000
   }
  ]
 }

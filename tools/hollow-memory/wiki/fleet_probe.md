@@ -2036,3 +2036,27 @@ newest `reports/reference/gate_baselines/<version>.json`, a failing metric rerun
   be absent is `expect_count` with `value: 0`.
 - The phone's Settings list is lazy and Network sits below the fold: `reveal` finds nothing there. Drag to the top, then
   a slow `drag_at` (1500 ms, no fling).
+
+## Camera and blur on the emulator, no real camera (Dec 26, 0.16 batch)
+
+- Boot the emulator by hand with a FILM as its camera, before fleet.ps1 finds it running:
+  `emulator -avd hollow-a -port 5554 -gpu host -no-snapshot-save -no-snapshot-load -camera-front "videofile:<a.mp4>"
+  -camera-back emulated`. A person who moves a little (ffmpeg crop with a sine over a photo) makes the blur filter work;
+  the back pattern has nobody in it, so everything blurs. Never `webcamN`: that is the desk camera. The AVD's own
+  `hw.camera.front=none` is overridden by the flag.
+- **`call_video`** (`ms`, `grab`): the DM call's pictures over `ms`, per direction size and pictures a second, plus the blur
+  filter's reading (`msAverage`, `level`, `sent`, `held`), "Check your camera" included. `grab` writes the newest RECEIVED
+  picture to a PNG, unrotated. A desktop `shot` does show a remote video tile; a phone's shot does not, use
+  `adb exec-out screencap -p`. Rooms are not covered (DM calls only).
+- Who holds a camera: `adb shell dumpsys media.camera`, the "dynamic info" lines ("is closed, no client instance").
+- `adb shell input tap` never reaches the app (the live test binding drops device pointers): two quick presses =
+  `frame_shots` with `double_click` and `count: 2`.
+- `system_back` on a root page sends Android's app to the background, and the next step then waits 180 s.
+- `quit` ends the probe loop, not the app: the peer stays connected. For "its owner is offline" the peer kills its own
+  process (`spawn` a PowerShell that stops its parent), as `profile_background.json` does.
+- Fixture paths: `${REPO}` is the DRIVER's tree, so a Windows peer driven from the Mac needs a copy of the scenario with
+  the PC's path, and the fixtures copied there.
+- Voice without the desk microphone: `audio_device` input `CABLE Output`, output `MOTIV Mix Virtual Input`, and
+  `D:/dev/gate/voice/gate_audio_*.exe play "CABLE Input" <clip>` through `spawn`; `mem` before and after shows who is
+  heard (`inAudioEnergy` per leg).
+
