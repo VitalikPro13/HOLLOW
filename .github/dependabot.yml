@@ -87,5 +87,8 @@ updates:
       - dependency-name: "wakelock_plus"
         versions: [">=1.6.0"]
       - dependency-name: "unifiedpush"
+      # Our tray is built on the 0.7 API; 0.8+ is another native backend and needs
+      # its own check on Windows, macOS and Linux.
+      - dependency-name: "tray_manager"
     commit-message:
       prefix: "build(deps)"
