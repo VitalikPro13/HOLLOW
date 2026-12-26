@@ -670,6 +670,68 @@ void main() {
       });
     }
 
+    /// A controller after a start: what Home may offer.
+    Future<UnifiedPushController> launch([_Connector? connector]) async {
+      final c = UnifiedPushController.forTest(connector: connector ?? _Connector());
+      await c.loadWorked();
+      expect(c.offerPick.value, isFalse, reason: 'the pick is not read yet');
+      await c.init();
+      return c;
+    }
+
+    // Installed over an ordinary build, where Google woke the phone.
+    test('nothing picked is offered on Home, until a service is', () async {
+      final c = await launch();
+      expect(c.offerPick.value, isTrue);
+      await c.use(_ntfy);
+      expect(c.offerPick.value, isFalse, reason: 'before it even answers');
+      expect((await launch(_Connector(distributor: _ntfy))).offerPick.value,
+          isFalse);
+    });
+
+    test('a service picked in the ordinary build counts', () async {
+      api.settings[kChosenDistributorSetting] = _ntfy;
+      expect((await launch()).offerPick.value, isFalse);
+    });
+
+    test('Google picked over a service there leaves nothing to wake the phone',
+        () async {
+      api.settings[kChosenDistributorSetting] = '';
+      expect((await launch()).offerPick.value, isTrue);
+    });
+
+    for (final (what, say) in [
+      ('No thanks', (UnifiedPushController c) => c.declinePick()),
+      ('Off in Settings', (UnifiedPushController c) => c.useFirebase()),
+    ]) {
+      test('"$what" is remembered', () async {
+        final c = await launch();
+        await say(c);
+        expect(c.offerPick.value, isFalse);
+        expect((await launch()).offerPick.value, isFalse);
+      });
+    }
+
+    test('a wiped install offers nothing', () async {
+      final c = await launch();
+      await c.forget();
+      expect(c.offerPick.value, isFalse);
+    });
+
+    test('an answer that cannot be read asks nothing', () async {
+      api.unreadable = true;
+      expect((await launch()).offerPick.value, isFalse);
+    });
+
+    test('an ordinary build offers nothing and keeps no answer', () async {
+      UnifiedPushController.googlePushForTest = true;
+      final c = await launch();
+      expect(c.offerPick.value, isFalse);
+      await c.declinePick();
+      await c.useFirebase();
+      expect(api.settings.containsKey(kPickDeclinedSetting), isFalse);
+    });
+
     test('an ordinary build keeps no such mark', () async {
       UnifiedPushController.googlePushForTest = true;
       final (c, _) = await started([]);

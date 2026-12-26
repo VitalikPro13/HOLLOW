@@ -15,6 +15,7 @@ import 'package:hollow/src/core/providers/owned_art_provider.dart';
 import 'package:hollow/src/core/providers/profile_anim_provider.dart';
 import 'package:hollow/src/core/providers/profile_draft_provider.dart';
 import 'package:hollow/src/core/providers/profile_provider.dart';
+import 'package:hollow/src/core/providers/twitch_provider.dart';
 import 'package:hollow/src/core/providers/settings_provider.dart';
 import 'package:hollow/src/theme/hollow_spacing.dart';
 import 'package:hollow/src/theme/hollow_theme.dart';
@@ -108,10 +109,11 @@ class ProfileSettingsPage extends ConsumerWidget {
             ),
           ],
         ),
-        SettingsSection(
-          title: 'Connections',
-          children: [TwitchConnectionRow(hollow: hollow)],
-        ),
+        if (ref.watch(twitchRowShownProvider))
+          SettingsSection(
+            title: 'Connections',
+            children: [TwitchConnectionRow(hollow: hollow)],
+          ),
         if (ref.watch(shopAvailableProvider)) ...[
           const OwnedArtPanel(),
           const SupportMarksSection(),

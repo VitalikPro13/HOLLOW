@@ -59,7 +59,41 @@ void showTwitchJoinDialog(
   });
 }
 
-//// The "you cannot join this server" dialog, with the specific reason: a vague
+/// The server a `twitch_required:{channel id}:{channel}:{server}:{days}:{sub}` or
+/// `twitch_failed:{channel}:{server}:{why}` reason names; empty when it names none.
+/// A server's own name may hold colons.
+String twitchReasonServerName(String reason) {
+  final parts = reason.split(':');
+  if (parts.first == 'twitch_required') {
+    return parts.length > 5 ? parts.sublist(3, parts.length - 2).join(':') : '';
+  }
+  return parts.length > 3 ? parts[2] : '';
+}
+
+/// In a build without Twitch ([twitchAvailableProvider]), a server that checks new
+/// members there: says who can join it, and that it then opens here as well.
+void showTwitchElsewhereDialog(
+  BuildContext context, {
+  required String serverId,
+  required String serverName,
+}) {
+  // The ask ends before the dialog, not after: while one is open, this device
+  // skips the word from the computer that the server is joined.
+  Future.sync(() => discardPendingJoin(serverId)).catchError((_) {});
+  final name = serverName.trim();
+  showJoinRejectedDialog(
+    context,
+    title: "Couldn't join ${name.isEmpty ? 'this server' : name}",
+    message: kTwitchElsewhereText,
+  );
+}
+
+const kTwitchElsewhereText =
+    'This server checks new members on Twitch, and this version of Hollow '
+    "can't do that. Join it in Hollow on a computer linked to you, and it shows "
+    'up here too. You can link a computer in Settings, Devices.';
+
+/// The "you cannot join this server" dialog, with the specific reason: a vague
 /// failure here reads as a network problem. Information only, so it closes
 /// from its title bar.
 void showJoinRejectedDialog(

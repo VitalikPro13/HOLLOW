@@ -7,14 +7,18 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hollow/src/core/build_variant.dart';
+import 'package:hollow/src/core/models/server_info.dart';
 import 'package:hollow/src/core/providers/emote_provider.dart';
 import 'package:hollow/src/core/providers/gif_library_provider.dart';
 import 'package:hollow/src/core/providers/gif_provider.dart';
 import 'package:hollow/src/core/providers/home_setup_provider.dart';
 import 'package:hollow/src/core/providers/notices_choice_provider.dart';
 import 'package:hollow/src/core/providers/own_gif_provider.dart';
+import 'package:hollow/src/core/providers/server_provider.dart';
+import 'package:hollow/src/core/providers/server_settings_provider.dart';
 import 'package:hollow/src/core/providers/settings_place_provider.dart';
 import 'package:hollow/src/core/providers/sticker_provider.dart';
+import 'package:hollow/src/core/providers/twitch_provider.dart';
 import 'package:hollow/src/core/services/unified_push_service.dart';
 import 'package:hollow/src/rust/api/gifs.dart' as gifs_api;
 import 'package:hollow/src/rust/api/own_gifs.dart' as own_gifs_api;
@@ -22,14 +26,19 @@ import 'package:hollow/src/theme/hollow_theme_data.dart';
 import 'package:hollow/src/ui/chat/emoji_picker.dart';
 import 'package:hollow/src/ui/chat/gif_picker.dart';
 import 'package:hollow/src/ui/chat/sticker_picker.dart';
+import 'package:hollow/src/ui/components/hollow_button.dart';
 import 'package:hollow/src/ui/dialogs/showcase_editor_phone.dart';
+import 'package:hollow/src/ui/dialogs/twitch_join_dialog.dart';
 import 'package:hollow/src/ui/mobile/tabs/mobile_chats_tab.dart';
 import 'package:hollow/src/ui/mobile/tabs/mobile_settings_tab.dart';
 import 'package:hollow/src/ui/settings/pages/expressions_page.dart';
+import 'package:hollow/src/ui/server_settings/pages/access_page.dart';
 import 'package:hollow/src/ui/settings/pages/network_page.dart';
+import 'package:hollow/src/ui/settings/pages/profile_page.dart';
 import 'package:hollow/src/ui/settings/settings_kit.dart';
 
 import '../helpers/test_app.dart';
+import '../helpers/test_data.dart';
 import 'expression_fixture_art.dart';
 
 /// Every surface the F-Droid build changes (#56): the ordinary build on the
@@ -49,6 +58,60 @@ class _Choice extends NoticesChoiceNotifier {
   @override
   NoticesChoice build() => fdroid ? answer : NoticesChoice.on;
 }
+
+/// What an ordinary build may have left: a saved connection, or nothing.
+class _Twitch extends TwitchFfi {
+  const _Twitch(this.connected);
+  final bool connected;
+  @override
+  Future<bool> isConnected() async => connected;
+  @override
+  Future<String?> username() async => connected ? 'somestreamer' : null;
+  @override
+  Future<String?> userId() async => connected ? '1234567' : null;
+}
+
+class _Servers extends ServerListNotifier {
+  @override
+  Map<String, ServerInfo> build() => testServers;
+}
+
+/// The dialog a gated server's refusal opens, over an empty screen.
+class _JoinHost extends ConsumerWidget {
+  const _JoinHost();
+  @override
+  Widget build(BuildContext context, WidgetRef ref) => Center(
+        child: HollowButton.ghost(
+          onPressed: () => ref.read(twitchAvailableProvider)
+              ? showTwitchJoinDialog(context,
+                  serverId: 's',
+                  channelId: '1234567',
+                  channelName: 'somestreamer',
+                  serverName: 'Midnight Stream Team',
+                  minFollowDays: 30,
+                  requireSub: false)
+              : showTwitchElsewhereDialog(context,
+                  serverId: 's', serverName: 'Midnight Stream Team'),
+          child: const Text('open'),
+        ),
+      );
+}
+
+const _gate = {
+  'twitch_verification_enabled': 'true',
+  'twitch_channel_name': 'somestreamer',
+  'twitch_channel_id': '1234567',
+  'twitch_min_follow_days': '30',
+};
+
+List<Override> _access(Map<String, String> values) => [
+      myRoleProvider.overrideWith((ref, _) async => 'owner'),
+      myPermissionsProvider.overrideWith((ref, _) async => Permission.all),
+      serverSettingProvider
+          .overrideWith((ref, arg) async => values[arg.key] ?? ''),
+      serverCapacityProvider.overrideWith((ref, _) => null),
+      serverMembersProvider.overrideWith((ref, _) async => const []),
+    ];
 
 class _Catalog extends GifCatalog {
   @override
@@ -77,6 +140,7 @@ typedef _Scene = ({
   Future<void> Function(WidgetTester t, Finder side)? act,
   NoticesChoice answer,
   double height,
+  List<Override> extra,
 });
 
 _Scene _scene(
@@ -86,6 +150,7 @@ _Scene _scene(
   Future<void> Function(WidgetTester t, Finder side)? act,
   NoticesChoice answer = NoticesChoice.unanswered,
   double height = 760,
+  List<Override> extra = const [],
 }) =>
     (
       name: name,
@@ -94,6 +159,7 @@ _Scene _scene(
       act: act,
       answer: answer,
       height: height,
+      extra: extra,
     );
 
 void main() {
@@ -109,7 +175,7 @@ void main() {
     await (FontLoader('packages/lucide_icons_flutter/Lucide')
           ..addFont(Future.value(lucide)))
         .load();
-    for (final family in ['Onest', 'GeistMono']) {
+    for (final family in ['Onest', 'GeistMono', 'SimpleIcons']) {
       final loader = FontLoader(family);
       for (final face in Directory('assets/fonts').listSync()) {
         final name = face.uri.pathSegments.last;
@@ -160,6 +226,24 @@ void main() {
         seed: (c, _) => c.read(expressionsTabProvider.notifier).state =
             ExpressionsTab.emotes),
     _scene('settings_tab', () => const MobileSettingsTab(), height: 1300),
+    _scene('home_wake_offer', () => const MobileChatsTab(), extra: [
+      wakeServiceOfferProvider
+          .overrideWith((ref) => !ref.watch(twitchAvailableProvider)),
+      serverListProvider.overrideWith(_Servers.new),
+    ]),
+    _scene('twitch_join', () => const _JoinHost(), height: 640,
+        act: (t, side) => tapIn(t, side, 'open')),
+    _scene('twitch_profile', () => settings(const ProfileSettingsPage()),
+        height: 1500,
+        extra: [twitchFfiProvider.overrideWithValue(const _Twitch(false))]),
+    _scene('twitch_profile_left', () => settings(const ProfileSettingsPage()),
+        height: 1500,
+        extra: [twitchFfiProvider.overrideWithValue(const _Twitch(true))]),
+    _scene('twitch_access', () => settings(const AccessPage(serverId: kServerId1)),
+        height: 1500, extra: _access(_gate)),
+    _scene('twitch_access_off',
+        () => settings(const AccessPage(serverId: kServerId1)),
+        height: 1100, extra: _access(const {})),
     // Tall: at twice the text the ordinary build's sheet outgrows a phone.
     _scene('showcase_add', () => const ShowcaseEditorPhonePage(),
         height: 1400,
@@ -199,6 +283,7 @@ void main() {
           final c = ProviderContainer(
             overrides: hollowTestOverrides(extra: [
               onlineCatalogsProvider.overrideWithValue(!fdroid),
+              twitchAvailableProvider.overrideWithValue(!fdroid),
               noticesAskFirstProvider.overrideWithValue(fdroid),
               noticesChoiceProvider
                   .overrideWith(() => _Choice(fdroid, s.answer)),
@@ -214,6 +299,7 @@ void main() {
               personalStickersProvider.overrideWith((ref) async => const []),
               emoteBytesProvider.overrideWith((ref, hash) async =>
                   art[(int.tryParse(hash) ?? 0) % art.length]),
+              ...s.extra,
             ]),
           );
           addTearDown(c.dispose);

@@ -173,7 +173,13 @@ UnifiedPush distributor (ntfy etc.) in Settings > Notifications > Push Delivery.
   permission itself (Firebase does elsewhere). Home's setup list has "Pick a wake-up service" there
   (`wakeServiceStepProvider`, null in a Google build), done once the pick answered with an endpoint
   (`worked`, saved as `push_unifiedpush_worked` so it shows done before push starts); Off or another
-  pick starts it over, an outage does not (that is Home's own item). Tests in `test/widget/push_firebase_fallback_test.dart` set `googlePushForTest`.
+  pick starts it over, an outage does not (that is Home's own item). That list is gone once there
+  is a friend and a server, so someone who installs this build over an ordinary one would lose
+  Google's wake-ups without a word: Needs Attention then offers the same step
+  (`wakeServiceOfferProvider`, `UnifiedPushController.offerPick`: no pick after `init()`, never
+  turned down), before the news question and never beside the list. "No thanks", "Off" in Settings
+  and hiding the list while it SHOWED the open step all answer it for good
+  (`push_unifiedpush_declined`). Tests in `test/widget/push_firebase_fallback_test.dart` set `googlePushForTest`.
 - ntfy.sh answers 507 to a Web Push POST for a topic with no active subscriber,
   so it needs a phone subscribed through the ntfy app. An emulator does (Dec 26, API 37):
   install ntfy's F-Droid APK, grant it notifications, `dumpsys deviceidle whitelist

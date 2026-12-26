@@ -34,6 +34,10 @@ const kChosenDistributorSetting = 'push_unifiedpush_distributor';
 /// setup list knows it before push starts; kept only in a build without Google.
 const kDistributorWorkedSetting = 'push_unifiedpush_worked';
 
+/// `1` once the person turned down a wake-up service in a build without
+/// Google: Home does not ask again.
+const kPickDeclinedSetting = 'push_unifiedpush_declined';
+
 /// Friendly names for the distributors people actually install. Anything else
 /// shows its package name.
 const _knownDistributors = {
@@ -180,11 +184,23 @@ class UnifiedPushController with WidgetsBindingObserver {
   /// step is done. An outage later on is a Home item of its own.
   final ValueNotifier<bool> worked = ValueNotifier(false);
 
+  /// Nothing wakes this phone and the person never said that is fine: in a
+  /// build without Google, once [init] has found no picked service. Someone who
+  /// installed it over an ordinary build lost Google's wake-ups without a word.
+  final ValueNotifier<bool> offerPick = ValueNotifier(false);
+
   bool _initialized = false;
 
   /// The distributor the person picked; null means Google, or nothing in a
   /// build without it.
   String? _chosen;
+
+  /// [_chosen] is read, so null means nothing was picked.
+  bool _chosenRead = false;
+
+  /// Null until read, and always where Google wakes the phone; then nothing is
+  /// asked.
+  bool? _declined;
 
   /// This run sent the relay a UnifiedPush endpoint, which may stay there
   /// while the service is broken; anything else is Google's or unknown.
@@ -247,14 +263,30 @@ class UnifiedPushController with WidgetsBindingObserver {
   /// Whether waking this phone is up to a service the person installs.
   static bool get needsPick => supported && !googlePush;
 
-  /// Reads [worked] from the last run. Called once the store is open.
+  /// Reads [worked] and an earlier no from the last run. Called once the store
+  /// is open.
   Future<void> loadWorked() async {
     if (!needsPick) return;
     try {
       final saved =
           await storage_api.loadSetting(key: kDistributorWorkedSetting);
       if (saved == '1') worked.value = true;
+      final declined = await storage_api.loadSetting(key: kPickDeclinedSetting);
+      _declined = declined == '1' || _declined == true;
     } catch (_) {}
+    _refreshOffer();
+  }
+
+  void _refreshOffer() => offerPick.value =
+      _chosenRead && _chosen == null && _declined == false;
+
+  /// The person wants no wake-up service: holds at once, even when it cannot
+  /// be saved, and then throws.
+  Future<void> declinePick() async {
+    if (!needsPick) return;
+    _declined = true;
+    _refreshOffer();
+    await storage_api.saveSetting(key: kPickDeclinedSetting, value: '1');
   }
 
   void _setWorked(bool value) {
@@ -302,6 +334,8 @@ class UnifiedPushController with WidgetsBindingObserver {
       await _saveChosen(saved);
     }
     _chosen = chosen;
+    _chosenRead = true;
+    _refreshOffer();
     // Awaited, so the endpoint the pick answers with lands behind it, and a
     // pick that never answers leaves no Google token at the relay.
     if (!googlePush) await _dropRelayToken();
@@ -327,6 +361,7 @@ class UnifiedPushController with WidgetsBindingObserver {
     }
     if (_chosen != distributor) _setWorked(false);
     _chosen = distributor;
+    _refreshOffer();
     await _saveChosen(distributor);
     _calm();
     status.value = UnifiedPushStatus(UnifiedPushPhase.registering,
@@ -341,6 +376,8 @@ class UnifiedPushController with WidgetsBindingObserver {
     if (!supported) return;
     onFallBackToFirebase = null;
     _chosen = null;
+    _chosenRead = false;
+    _refreshOffer();
     worked.value = false;
     _calm();
     status.value = UnifiedPushStatus.off;
@@ -355,6 +392,7 @@ class UnifiedPushController with WidgetsBindingObserver {
     await init();
     _setWorked(false);
     _chosen = null;
+    await declinePick().catchError((_) {});
     await _saveChosen(null);
     _calm();
     await connector.unregister();
@@ -604,6 +642,15 @@ final wakeServiceStepProvider = Provider<bool?>((ref) {
   worked.addListener(changed);
   ref.onDispose(() => worked.removeListener(changed));
   return worked.value;
+});
+
+/// Whether Home offers a wake-up service on its own, outside the setup list.
+final wakeServiceOfferProvider = Provider<bool>((ref) {
+  final offer = UnifiedPushController.instance.offerPick;
+  void changed() => ref.invalidateSelf();
+  offer.addListener(changed);
+  ref.onDispose(() => offer.removeListener(changed));
+  return offer.value;
 });
 
 /// The phone's Home item for a broken chosen service, past the grace.

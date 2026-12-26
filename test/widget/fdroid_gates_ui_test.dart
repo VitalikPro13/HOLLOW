@@ -9,14 +9,17 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hollow/src/core/build_variant.dart';
+import 'package:hollow/src/core/models/server_info.dart';
 import 'package:hollow/src/core/models/showcase_board.dart';
 import 'package:hollow/src/core/providers/emote_provider.dart';
+import 'package:hollow/src/core/providers/friends_provider.dart';
 import 'package:hollow/src/core/providers/gif_library_provider.dart';
 import 'package:hollow/src/core/providers/gif_provider.dart';
 import 'package:hollow/src/core/providers/home_setup_provider.dart';
 import 'package:hollow/src/core/providers/notices_choice_provider.dart';
 import 'package:hollow/src/core/providers/own_gif_provider.dart';
 import 'package:hollow/src/core/providers/profile_provider.dart';
+import 'package:hollow/src/core/providers/server_provider.dart';
 import 'package:hollow/src/core/providers/settings_place_provider.dart';
 import 'package:hollow/src/core/providers/sticker_provider.dart';
 import 'package:hollow/src/core/services/unified_push_service.dart';
@@ -36,6 +39,7 @@ import 'package:hollow/src/ui/mobile/tabs/mobile_settings_tab.dart';
 import 'package:hollow/src/ui/settings/pages/expressions_page.dart';
 import 'package:hollow/src/ui/settings/pages/network_page.dart';
 import 'package:hollow/src/ui/settings/settings_kit.dart';
+import 'package:hollow/src/ui/shell/home_dashboard.dart' show homeShowsSetup;
 import 'package:hollow/src/ui/shell/home_inbox.dart';
 import 'package:hollow/src/ui/shell/system_status_banner.dart';
 
@@ -75,6 +79,23 @@ class _Api implements RustLibApi {
 class _Setup extends HomeSetupNotifier {
   @override
   HomeSetupState build() => const HomeSetupState(loaded: true, phraseSaved: true);
+}
+
+/// Setup done but for what [hidden] says, or not read yet.
+class _SetupAt extends HomeSetupNotifier {
+  _SetupAt({this.loaded = true, this.hidden = false});
+  final bool loaded;
+  final bool hidden;
+  @override
+  HomeSetupState build() =>
+      HomeSetupState(loaded: loaded, phraseSaved: true, hidden: hidden);
+}
+
+class _Servers extends ServerListNotifier {
+  _Servers(this.some);
+  final bool some;
+  @override
+  Map<String, ServerInfo> build() => some ? testServers : const {};
 }
 
 class _Choice extends NoticesChoiceNotifier {
@@ -135,6 +156,7 @@ void main() {
     api.writable = true;
     UnifiedPushController.supportedForTest = true;
     UnifiedPushController.instance.worked.value = false;
+    UnifiedPushController.instance.offerPick.value = false;
   });
   tearDown(() {
     UnifiedPushController.supportedForTest = null;
@@ -503,6 +525,147 @@ void main() {
     });
   });
 
+  group('Home, with nothing to wake the phone', () {
+    final push = UnifiedPushController.instance;
+    Finder offer() => find.text('Pick a wake-up service');
+
+    /// Home's two strips as a phone lays them out: a friend, and a server or none.
+    Future<ProviderContainer> home(
+      WidgetTester tester, {
+      bool fdroid = true,
+      bool server = true,
+      bool loaded = true,
+      bool hidden = false,
+      bool conversations = false,
+      NoticesChoice notices = NoticesChoice.off,
+      List<String>? opened,
+      List<Override> extra = const [],
+    }) =>
+        pump(
+          tester,
+          Consumer(
+            builder: (context, ref, _) => Column(children: [
+              HomeAttention(actions: _Actions(opened ?? [])),
+              if (homeShowsSetup(ref))
+                HomeSetupChecklist(
+                    actions: _Actions(opened ?? []), compact: conversations),
+            ]),
+          ),
+          fdroid: fdroid,
+          extra: [
+            homeSetupProvider
+                .overrideWith(() => _SetupAt(loaded: loaded, hidden: hidden)),
+            serverListProvider.overrideWith(() => _Servers(server)),
+            noticesChoiceProvider.overrideWith(() => _Choice(notices)),
+            ...extra,
+          ],
+        );
+
+    testWidgets('offers a service once the setup list is gone', (tester) async {
+      push.offerPick.value = true;
+      final opened = <String>[];
+      await home(tester, opened: opened);
+      expect(find.text('Get Set Up'), findsNothing);
+      expect(offer(), findsOneWidget);
+      await tester.tap(find.text('Pick a service'));
+      expect(opened, ['notifications']);
+
+      push.offerPick.value = false;
+      await tester.pump();
+      await tester.pump();
+      expect(offer(), findsNothing, reason: 'a service was picked');
+    });
+
+    testWidgets('leaves it to the setup list while that is there',
+        (tester) async {
+      push.offerPick.value = true;
+      await home(tester, server: false);
+      expect(find.text('Get Set Up'), findsOneWidget);
+      expect(find.byKey(const ValueKey('wake-offer')), findsNothing);
+      expect(offer(), findsOneWidget, reason: 'the step');
+    });
+
+    testWidgets('offers it to someone who hid the list in an ordinary build',
+        (tester) async {
+      push.offerPick.value = true;
+      await home(tester, server: false, hidden: true);
+      expect(offer(), findsOneWidget);
+    });
+
+    testWidgets('says nothing before Home knows what is on it', (tester) async {
+      push.offerPick.value = true;
+      await home(tester, loaded: false);
+      expect(offer(), findsNothing);
+      await tester.pumpWidget(const SizedBox());
+      await home(tester, extra: [
+        friendsLoadStateProvider
+            .overrideWith((_) => (loaded: false, error: null)),
+      ]);
+      expect(offer(), findsNothing);
+    });
+
+    testWidgets('"No thanks" is for good', (tester) async {
+      push.offerPick.value = true;
+      await home(tester);
+      await tester.tap(find.text('No thanks'));
+      await tester.pump();
+      await tester.pump();
+      expect(offer(), findsNothing);
+      expect(api.settings[kPickDeclinedSetting], '1');
+      expect(push.offerPick.value, isFalse);
+    });
+
+    for (final (what, seen, conversations) in [
+      ('hiding the list over the open step answers it', true, false),
+      ('a short list whose next step it is counts too', true, true),
+    ]) {
+      testWidgets(what, (tester) async {
+        push.offerPick.value = true;
+        await home(tester, server: false, conversations: conversations);
+        expect(offer(), findsOneWidget);
+        await tester.tap(find.text('Hide'));
+        await tester.pump();
+        await tester.pump();
+        expect(find.text('Get Set Up'), findsNothing);
+        expect(offer(), findsNothing);
+        expect(api.settings[kPickDeclinedSetting], seen ? '1' : null);
+      });
+    }
+
+    testWidgets('hiding a short list that never showed the step answers nothing',
+        (tester) async {
+      push.offerPick.value = true;
+      final c = await home(tester, server: false, conversations: true, extra: [
+        homeSetupProvider.overrideWith(_PhraseOpen.new),
+      ]);
+      expect(find.text('Back up your recovery phrase'), findsOneWidget);
+      expect(offer(), findsNothing);
+      await tester.tap(find.text('Hide'));
+      await tester.pump();
+      await tester.pump();
+      expect(c.read(homeSetupProvider).hidden, isTrue);
+      expect(api.settings.containsKey(kPickDeclinedSetting), isFalse);
+      expect(offer(), findsOneWidget, reason: 'seen here for the first time');
+    });
+
+    testWidgets('hiding the list once a service works answers nothing',
+        (tester) async {
+      push.worked.value = true;
+      await home(tester, server: false);
+      await tester.tap(find.text('Hide'));
+      await tester.pump();
+      expect(api.settings.containsKey(kPickDeclinedSetting), isFalse);
+    });
+
+    testWidgets('comes before the question about news', (tester) async {
+      push.offerPick.value = true;
+      await home(tester, notices: NoticesChoice.unanswered);
+      final news = find.text('Show news and outage notices?');
+      expect(news, findsOneWidget);
+      expect(tester.getTopLeft(offer()).dy, lessThan(tester.getTopLeft(news).dy));
+    });
+  });
+
   testWidgets("the phone's Settings claims no system status with notices off",
       (tester) async {
     for (final (choice, shown) in [
@@ -522,9 +685,16 @@ void main() {
   });
 }
 
+class _PhraseOpen extends HomeSetupNotifier {
+  @override
+  HomeSetupState build() => const HomeSetupState(loaded: true);
+}
+
 class _Actions extends DesktopHomeActions {
   const _Actions(this.opened);
   final List<String> opened;
+  @override
+  bool get touch => true;
   @override
   void openNotificationSettings(BuildContext context) =>
       opened.add('notifications');

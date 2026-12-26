@@ -2,6 +2,7 @@ import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:hollow/src/core/build_variant.dart';
 import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/brand_icons.dart';
 import 'package:hollow/src/core/providers/banner_provider.dart';
@@ -195,7 +196,8 @@ class _PreviewBanner extends ConsumerWidget {
   }
 }
 
-/// Connect, verify and disconnect a Twitch account.
+/// Connect, verify and disconnect a Twitch account; in a build without Twitch
+/// ([twitchAvailableProvider]) only disconnect.
 ///
 /// Public because the widget test drives it: every state it can be in is one
 /// this row paints, and the rest of Settings > Profile needs a running node.
@@ -318,6 +320,11 @@ class _TwitchConnectionRowState extends ConsumerState<TwitchConnectionRow> {
         });
         HollowToast.show(context, 'Twitch disconnected',
             type: HollowToastType.info);
+        // Nothing is left to remove, so the row itself goes.
+        if (!ref.read(twitchAvailableProvider)) {
+          ref.invalidate(twitchConnectedProvider);
+          ref.read(profileProvider.notifier).loadAll().catchError((_) {});
+        }
       }
     } catch (e) {
       if (mounted) {
@@ -334,7 +341,9 @@ class _TwitchConnectionRowState extends ConsumerState<TwitchConnectionRow> {
     if (_verifiedLogin != null) return 'Verified as $_verifiedLogin';
     if (_connected && (_username != null || _userId != null)) {
       if (_username != null) {
-        return 'Connected as $_username, not verified yet';
+        return ref.read(twitchAvailableProvider)
+            ? 'Connected as $_username, not verified yet'
+            : 'Connected as $_username';
       }
       final id = _userId!;
       return 'Connected (ID: ${id.length > 12 ? '${id.substring(0, 12)}...' : id})';
@@ -345,16 +354,17 @@ class _TwitchConnectionRowState extends ConsumerState<TwitchConnectionRow> {
   @override
   Widget build(BuildContext context) {
     final busy = _busy != _TwitchBusy.none;
+    final available = ref.watch(twitchAvailableProvider);
     final Widget? trailing;
     if (_loading) {
       trailing = null;
-    } else if (_connected) {
+    } else if (_connected || !available) {
       trailing = Row(
         mainAxisSize: MainAxisSize.min,
         children: [
           // Connected but not verified: the mark is one press away, so offer it
           // rather than making them disconnect and start again.
-          if (_verifiedLogin == null) ...[
+          if (_verifiedLogin == null && available) ...[
             HollowButton.outline(
               onPressed: busy ? null : _verifyAccount,
               loading: _busy == _TwitchBusy.verify,
@@ -382,6 +392,8 @@ class _TwitchConnectionRowState extends ConsumerState<TwitchConnectionRow> {
     return SettingsRow(
       title: 'Twitch',
       subtitle: _subtitle,
+      stackWhenNarrow: !available,
+      stackLeadShare: 0.6,
       leading: const SizedBox.square(
         dimension: HollowSpacing.xl + HollowSpacing.sm,
         child: Center(

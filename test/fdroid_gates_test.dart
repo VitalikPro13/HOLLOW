@@ -22,6 +22,9 @@ import 'package:hollow/src/core/shop_availability.dart';
 import 'package:hollow/src/core/version_compare.dart';
 import 'package:hollow/src/rust/api/gifs.dart' as gifs_api;
 import 'package:hollow/src/rust/frb_generated.dart';
+import 'package:hollow/src/ui/settings/settings_catalog.dart';
+import 'package:hollow/src/ui/settings/settings_place.dart'
+    show settingsSearchHits;
 
 const _page =
     gifs_api.GifPage(items: [], page: 1, hasNext: false, backoffUntil: 0);
@@ -391,6 +394,7 @@ void main() {
       final c = ProviderContainer();
       addTearDown(c.dispose);
       expect(c.read(onlineCatalogsProvider), !kFdroidBuild);
+      expect(c.read(twitchAvailableProvider), !kFdroidBuild);
       expect(c.read(noticesAskFirstProvider), kFdroidBuild);
       for (final (path, line) in [
         ('lib/src/core/shop_availability.dart', 'fdroidBuild: kFdroidBuild,'),
@@ -432,6 +436,65 @@ void main() {
       });
     }
 
+    // Twitch, and the shop that vouches for what it says. Each entry is a call or
+    // a widget that leads to one, and what stands before it in its one place.
+    const access = 'lib/src/ui/server_settings/pages/access_page.dart';
+    const join = 'lib/src/ui/dialogs/twitch_join_dialog.dart';
+    const code = 'lib/src/ui/dialogs/twitch_device_code_dialog.dart';
+    const row = 'lib/src/ui/settings/profile_section.dart';
+    const events = 'lib/src/core/providers/event_provider.dart';
+    const shell = 'lib/src/ui/shell/hollow_shell.dart';
+    const twitch = 'lib/src/core/providers/twitch_provider.dart';
+
+    test('Twitch is called from known places only', () {
+      for (final (call, files) in [
+        ('twitchStartDeviceFlow', {join, code}),
+        ('twitchPollForToken', {join, code}),
+        ('twitchEnsureToken', {join}),
+        ('twitchVerifyFollow', {join}),
+        ('twitchGenerateProof', <String>{}),
+        ('twitchVerifyOwner', {twitch}),
+        ('twitchMaintainOwnerCredential', {shell}),
+        ('twitchLookupChannel', {access}),
+        // Saved on this device, no request.
+        ('twitchGetUserId', {twitch, access}),
+        ('twitchGetUsername', {twitch, access}),
+        ('twitchIsConnected', {twitch, join}),
+        ('twitchDisconnect', {twitch}),
+      ]) {
+        expect(callers([call]), files, reason: call);
+      }
+      // A call taken from the bridge's own object, or a new one with no line here.
+      final bridge = read('lib/src/rust/api/twitch.dart');
+      expect(RegExp(r'^Future<.*?> (twitch\w+)\(', multiLine: true)
+          .allMatches(bridge), hasLength(12));
+      expect(callers(['crateApiTwitch\\w+']), isEmpty);
+    });
+
+    test('what leads to Twitch opens only behind twitchAvailableProvider', () {
+      expect(callers(['showTwitchJoinDialog']), {events, join});
+      expect(callers(['showTwitchDeviceCodeDialog']), {row, code});
+      expect(callers(['TwitchDeviceCodeDialog']), {code});
+      expect(callers(['TwitchChannelDialog']), {access});
+      expect(callers(['TwitchConnectionRow']),
+          {row, 'lib/src/ui/settings/pages/profile_page.dart'});
+      expect(callers(['verifyOwner']), {row, twitch});
+      expect(
+          read(shell),
+          contains('if (ref.read(twitchAvailableProvider)) {\n'
+              '      twitch_api.twitchMaintainOwnerCredential()'));
+      expect(
+          read(access),
+          contains('if (ref.watch(twitchAvailableProvider))\n'
+              '          SettingsSection(\n'
+              "            title: 'Twitch verification',"));
+      final heard = read(events);
+      expect(heard.indexOf('showTwitchElsewhereDialog(\n'),
+          lessThan(heard.indexOf('showTwitchJoinDialog(\n')));
+      expect(heard, contains('if (!ref.read(twitchAvailableProvider) &&'));
+      expect(read(row), contains('_connected || !available'));
+    });
+
     test('games are fetched only for a pick from that search', () {
       expect(callers(['bakeGame']), {
         'lib/src/ui/dialogs/showcase_editor_draft.dart',
@@ -472,6 +535,24 @@ void main() {
       expect(worked, isNonNegative);
       expect(shell.indexOf('.read(homeSetupProvider.notifier)', worked),
           greaterThan(worked));
+    });
+
+    test('settings search finds only rows this build has', () {
+      List<String> hits(String q, Set<OnlineRow> online) => [
+            for (final e in settingsSearchHits(q, AgeGateMode.phoneLocal,
+                online: online))
+              e.label,
+          ];
+      for (final (label, row) in [
+        ('Twitch', OnlineRow.twitch),
+        ('GIF rating', OnlineRow.gifSearch),
+        ('Play GIFs automatically', OnlineRow.gifSearch),
+        ('Your own KLIPY key', OnlineRow.gifSearch),
+      ]) {
+        expect(hits(label, {row}), [label]);
+        expect(hits(label, {...OnlineRow.values}..remove(row)), isEmpty,
+            reason: label);
+      }
     });
   });
 }

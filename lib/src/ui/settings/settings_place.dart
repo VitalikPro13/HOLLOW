@@ -1,12 +1,14 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/age_gate.dart';
+import 'package:hollow/src/core/build_variant.dart';
 import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/providers/audio_route_provider.dart';
 import 'package:hollow/src/core/providers/custom_themes_provider.dart';
 import 'package:hollow/src/core/providers/profile_draft_provider.dart';
 import 'package:hollow/src/core/providers/settings_place_provider.dart';
 import 'package:hollow/src/core/providers/shell_tab.dart';
+import 'package:hollow/src/core/providers/twitch_provider.dart';
 import 'package:hollow/src/theme/hollow_spacing.dart';
 import 'package:hollow/src/theme/hollow_theme.dart';
 import 'package:hollow/src/theme/hollow_typography.dart';
@@ -161,10 +163,12 @@ class _Rail extends StatelessWidget {
 /// [earpiece] = this device has one, so phone-only rows exist (#154).
 /// [nsfwNamed] = `AgeGateState.namesMarked`: a closed phone finds nothing.
 /// [fixedTheme] = Dark or Light is in use, so their accent row exists (#156).
+/// [online] = the rows on screen here that an F-Droid build may lack (#56).
 List<SettingsSearchEntry> settingsSearchHits(String query, AgeGateMode mode,
         {bool earpiece = false,
         bool nsfwNamed = true,
-        bool fixedTheme = true}) =>
+        bool fixedTheme = true,
+        Set<OnlineRow> online = const {...OnlineRow.values}}) =>
     [
       for (final c in SettingsCategory.values)
         if (c.label.toLowerCase().contains(query.toLowerCase()))
@@ -179,7 +183,8 @@ List<SettingsSearchEntry> settingsSearchHits(String query, AgeGateMode mode,
               NsfwRow.thisPhone => mode == AgeGateMode.phoneLocal,
             } &&
             (!e.phoneOnly || earpiece) &&
-            (!e.fixedThemeOnly || fixedTheme))
+            (!e.fixedThemeOnly || fixedTheme) &&
+            (e.onlineRow == null || online.contains(e.onlineRow)))
           e,
     ];
 
@@ -196,7 +201,11 @@ class _SearchResults extends ConsumerWidget {
         earpiece: ref.watch(hasEarpieceProvider).valueOrNull ?? false,
         nsfwNamed: ref.watch(ageGateProvider.select((g) => g.namesMarked)),
         fixedTheme:
-            ref.watch(themeInUseProvider.select((theme) => theme.isFixed)));
+            ref.watch(themeInUseProvider.select((theme) => theme.isFixed)),
+        online: {
+          if (ref.watch(onlineCatalogsProvider)) OnlineRow.gifSearch,
+          if (ref.watch(twitchRowShownProvider)) OnlineRow.twitch,
+        });
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [

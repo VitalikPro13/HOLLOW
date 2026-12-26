@@ -264,6 +264,7 @@ After Welcome pops `'link_device'` the node starts (the "Connecting" placeholder
 **Entry points:** `showTwitchJoinDialog(context, {serverId, channelId, channelName, serverName, minFollowDays, requireSub, failureReason})` -- void. Same file: `showJoinRejectedDialog(context, {title, message})` (info only, `showClose`, the specific reason: a vague failure reads as a network problem) and `showNsfwConfirmDialog(context, {serverName, onProceed})` (a `showHollowConfirm` "Sensitive content warning", filled "I am 18 or older, join" because joining destroys nothing; `onProceed` sends the retry INSIDE the dialog).
 
 ### Global callback mechanism
+- `showTwitchElsewhereDialog(context, {serverId, serverName})`: the F-Droid build's whole answer to a Twitch check. "Couldn't join <server>" + `kTwitchElsewhereText` (join on a linked computer), closes only. Discards the pending join as it opens.
 - `_activeTwitchJoinCallback` + `handleTwitchJoinResult({success, error})`: event_provider routes a `TwitchJoinRejected` / result to the open dialog (returns true when handled, so no second dialog opens).
 
 ### Calls behind a seam

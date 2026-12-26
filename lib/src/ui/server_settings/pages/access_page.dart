@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/brand_icons.dart';
+import 'package:hollow/src/core/build_variant.dart';
 import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/providers/owner_notice_provider.dart';
 import 'package:hollow/src/core/providers/relay_status_provider.dart';
@@ -402,77 +403,77 @@ class _AccessPageState extends ConsumerState<AccessPage>
             ],
           ],
         ),
-        SettingsSection(
-          title: 'Twitch verification',
-          children: [
-            SettingsRow(
-              title: 'Check join requests against Twitch',
-              subtitle: 'Only followers or subscribers of the channel can join',
-              enabled: _loaded,
-              leading: const SizedBox.square(
-                dimension: HollowSpacing.xl + HollowSpacing.sm,
-                child: Center(
-                  child: Icon(BrandIcons.twitch,
-                      size: 20, color: BrandIconColors.twitch),
+        if (ref.watch(twitchAvailableProvider))
+          SettingsSection(
+            title: 'Twitch verification',
+            children: [
+              SettingsRow(
+                title: 'Check join requests against Twitch',
+                subtitle: 'Only followers or subscribers of the channel can join',
+                enabled: _loaded,
+                leading: const _TwitchMark(),
+                trailing: HollowToggle(
+                  value: twitchOn,
+                  semanticLabel: 'Check join requests against Twitch',
+                  onChanged: _loaded ? _setTwitch : null,
                 ),
               ),
-              trailing: HollowToggle(
-                value: twitchOn,
-                semanticLabel: 'Check join requests against Twitch',
-                onChanged: _loaded ? _setTwitch : null,
-              ),
-            ),
-            if (twitchOn) ...[
-              SettingsRow(
-                title: 'Channel',
-                subtitleWidget: Text.rich(TextSpan(children: [
-                  TextSpan(text: channelName.isEmpty ? 'No name' : channelName),
-                  const TextSpan(text: ' · '),
-                  TextSpan(
-                    text: channelId,
-                    style: HollowTypography.monoSmall
-                        .copyWith(color: hollow.textSecondary),
+              if (twitchOn) ...[
+                SettingsRow(
+                  title: 'Channel',
+                  subtitleWidget: Text.rich(TextSpan(children: [
+                    TextSpan(text: channelName.isEmpty ? 'No name' : channelName),
+                    const TextSpan(text: ' · '),
+                    TextSpan(
+                      text: channelId,
+                      style: HollowTypography.monoSmall
+                          .copyWith(color: hollow.textSecondary),
+                    ),
+                  ])),
+                  trailing: HollowButton.ghost(
+                    compact: true,
+                    semanticLabel: 'Change the Twitch channel',
+                    onPressed: _changeTwitchChannel,
+                    child: const Text('Change'),
                   ),
-                ])),
-                trailing: HollowButton.ghost(
-                  compact: true,
-                  semanticLabel: 'Change the Twitch channel',
-                  onPressed: _changeTwitchChannel,
-                  child: const Text('Change'),
                 ),
-              ),
-              SettingsRow(
-                title: 'Followed for at least',
-                subtitle: 'Any means following is enough',
-                trailing: SettingsMenuPicker<int>(
-                  value: minDays,
-                  semanticLabel: 'Followed for at least',
-                  options: [
-                    for (final d in kFollowDaySteps)
-                      (d, d == 0 ? 'Any' : (d == 1 ? '1 day' : '$d days')),
-                  ],
-                  onChanged: (d) =>
-                      _write({'twitch_min_follow_days': '$d'}),
+                SettingsRow(
+                  title: 'Followed for at least',
+                  subtitle: 'Any means following is enough',
+                  trailing: SettingsMenuPicker<int>(
+                    value: minDays,
+                    semanticLabel: 'Followed for at least',
+                    options: [
+                      for (final d in kFollowDaySteps)
+                        (d, d == 0 ? 'Any' : (d == 1 ? '1 day' : '$d days')),
+                    ],
+                    onChanged: (d) =>
+                        _write({'twitch_min_follow_days': '$d'}),
+                  ),
                 ),
-              ),
-              SettingsSwitchRow(
-                title: 'Subscribers only',
-                subtitle: "Following isn't enough, they must subscribe",
-                value: _flag('twitch_require_sub'),
-                onChanged: (v) =>
-                    _write({'twitch_require_sub': v ? 'true' : 'false'}),
-              ),
-              SettingsSwitchRow(
-                title: 'Only I accept requests',
-                subtitle: "A modified client can't get around it, but "
-                    "requests wait until you're online",
-                value: _flag('twitch_owner_verify'),
-                onChanged: (v) =>
-                    _write({'twitch_owner_verify': v ? 'true' : 'false'}),
-              ),
+                SettingsSwitchRow(
+                  title: 'Subscribers only',
+                  subtitle: "Following isn't enough, they must subscribe",
+                  value: _flag('twitch_require_sub'),
+                  onChanged: (v) =>
+                      _write({'twitch_require_sub': v ? 'true' : 'false'}),
+                ),
+                SettingsSwitchRow(
+                  title: 'Only I accept requests',
+                  subtitle: "A modified client can't get around it, but "
+                      "requests wait until you're online",
+                  value: _flag('twitch_owner_verify'),
+                  onChanged: (v) =>
+                      _write({'twitch_owner_verify': v ? 'true' : 'false'}),
+                ),
+              ],
             ],
-          ],
-        ),
+          ),
+        if (!ref.watch(twitchAvailableProvider) && twitchOn)
+          _TwitchReadOnly(
+            channel: channelName.isEmpty ? channelId : channelName,
+            subscribersOnly: _flag('twitch_require_sub'),
+          ),
         SettingsSection(
           title: 'While members are away',
           children: [
@@ -505,7 +506,44 @@ class _AccessPageState extends ConsumerState<AccessPage>
   }
 }
 
-//// The Twitch channel a join request is checked against: its name for the
+/// Twitch verification in a build without Twitch: what is on, and where to
+/// change it. Nothing here writes.
+class _TwitchReadOnly extends StatelessWidget {
+  final String channel;
+  final bool subscribersOnly;
+
+  const _TwitchReadOnly({required this.channel, required this.subscribersOnly});
+
+  @override
+  Widget build(BuildContext context) {
+    return SettingsSection(
+      title: 'Twitch verification',
+      children: [
+        SettingsRow(
+          title: 'Join requests are checked against Twitch',
+          subtitle: 'Only ${subscribersOnly ? 'subscribers' : 'followers'} of '
+              '$channel can join. You can change this in Hollow on a computer.',
+          leading: const _TwitchMark(),
+        ),
+      ],
+    );
+  }
+}
+
+class _TwitchMark extends StatelessWidget {
+  const _TwitchMark();
+
+  @override
+  Widget build(BuildContext context) => const SizedBox.square(
+        dimension: HollowSpacing.xl + HollowSpacing.sm,
+        child: Center(
+          child:
+              Icon(BrandIcons.twitch, size: 20, color: BrandIconColors.twitch),
+        ),
+      );
+}
+
+/// The Twitch channel a join request is checked against: its name for the
 /// joiner's messages and its numeric id for the check itself. Typing a name
 /// looks the id up; the id field only shows when that cannot run.
 @visibleForTesting

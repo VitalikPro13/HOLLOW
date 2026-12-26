@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/providers/hidden_channels_provider.dart';
 import 'package:hollow/src/core/age_gate.dart';
+import 'package:hollow/src/core/build_variant.dart';
 import 'package:hollow/src/core/services/engine_gone_hang_up.dart';
 import 'package:hollow/src/core/services/android_version.dart';
 import 'package:hollow/src/core/hollow_data_dir.dart';
@@ -1671,11 +1672,13 @@ class _HollowShellState extends ConsumerState<HollowShell>
     // a whole window in which to renew it silently from the persisted refresh
     // token. Fire-and-forget needs the explicit catchError
     // (`feedback_ffi_fire_and_forget_catcherror`).
-    twitch_api.twitchMaintainOwnerCredential().then((minted) {
-      if (minted) ref.read(profileProvider.notifier).loadAll();
-    }).catchError((e) {
-      debugPrint('[HOLLOW] Twitch re-verify skipped: $e');
-    });
+    if (ref.read(twitchAvailableProvider)) {
+      twitch_api.twitchMaintainOwnerCredential().then((minted) {
+        if (minted) ref.read(profileProvider.notifier).loadAll();
+      }).catchError((e) {
+        debugPrint('[HOLLOW] Twitch re-verify skipped: $e');
+      });
+    }
 
     // One-shot: move animated avatars authored before the asset-rail split off
     // the pushed profile blob. An un-awaited FFI rejection reaches the zone

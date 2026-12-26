@@ -407,6 +407,17 @@ release pipeline is the `release` skill.
     it still loads them from the GIF proxy. A NEW request to a web host needs the same decision:
     F-Droid calls one nobody agreed to Tracking and one to a closed service NonFreeNet. Guards
     `test/fdroid_gates_test.dart` (who may call what), `test/widget/fdroid_gates_ui_test.dart`.
+    Settings search drops the rows this build lacks (`SettingsSearchEntry.online`).
+  - **No Twitch there either** (`twitchAvailableProvider`): no request to id.twitch.tv,
+    api.twitch.tv or the shop's `/api/twitch`, not even over a connection an ordinary build left
+    (no re-verify at start). What needs no request stays: other people's credentials are judged
+    offline and their marks show. Settings > Profile has the row only while a saved connection or
+    our own mark is left, with Disconnect alone (`twitchRowShownProvider`). Access shows a server's
+    Twitch check read only, or nothing while it is off. A join a server answers with
+    `twitch_required`/`twitch_failed` opens `showTwitchElsewhereDialog`: join on a linked computer,
+    and the server comes here through the sibling announce, no credential asked (harness
+    `twitch_gate_*`). It gives the pending ask up as it OPENS: a device with one open skips that
+    announce. Tests `test/widget/fdroid_twitch_test.dart`.
   - No Android build checks for updates (`checkForUpdates` returns at once): nothing there installs
     one, so the request only told the website the app was opened.
   - The script stops on any line it expects and does not find, writes nothing in that case, and

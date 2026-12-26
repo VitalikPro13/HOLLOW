@@ -16,7 +16,7 @@ Items marked UNVERIFIED could not be confirmed from a primary source.
   2. **fvp / MDK**, newly found in this research. `fvp` 0.40.0 is a direct dependency. Its Android Gradle build downloads the prebuilt **mdk-sdk** (`libmdk.so`, `libffmpeg.so`, `libass.so`, `libdav1d.so`) from GitHub at build time. MDK is a closed-source SDK that is free of charge for open source, but it is not open source itself. These libraries are inside every Android APK we ship today (about 30 MB across ABIs in the 0.14.3 APK), even though `registerVideoBackend()` only uses fvp on desktop.
   3. **Prebuilt OpenSSL.** The Android SQLCipher build links four committed static libraries, `rust/hollow_core/.cargo/android-openssl-headers/lib/*/libcrypto.a`. The scanner fails `.a` files, and a recipe that deletes them breaks our build. **Done Dec 26 2026 (track fdroid/openssl), see 2.4.**
   4. **Other committed binaries** (desktop `libwebrtc.so` and `.dll`, relay fuzz corpus `.tar.gz`, test fixtures). These are trivial to handle with `rm:` in the recipe.
-- **Anti-features we would get without changes:** NonFreeNet (the shop, Klipy GIF search, IGDB, FFZ), possibly NonFreeAdd (the shop), possibly Tracking (Android fetches the update manifest at startup without asking), and possibly NonFreeAssets (sounds with no written license, and branding the README excludes from the open-source license). Each one can be avoided with a `HOLLOW_FDROID` compile-time gate, most of which mirror gates we already have for store builds.
+- **Anti-features we would get without changes:** NonFreeNet (the shop, Klipy GIF search, IGDB, FFZ, Twitch), possibly NonFreeAdd (the shop), possibly Tracking (Android fetches the update manifest at startup without asking), and possibly NonFreeAssets (sounds with no written license, and branding the README excludes from the open-source license). Each one can be avoided with a `HOLLOW_FDROID` compile-time gate, most of which mirror gates we already have for store builds.
 - **Recommended path:** an `fdroid` build variant driven by one script in our repo (`scripts/fdroid/prepare.sh`), a `--dart-define=HOLLOW_FDROID=true` gate and a Gradle property, built per ABI, **developer-signed** with our release key as a reproducible build (decided Dec 11 2026, section 7), so every source carries one signer. Submit as a merge request to fdroiddata, modelled on FluffyChat (Flutter + Rust through cargokit + flutter_webrtc + UnifiedPush) and Obtainium (Flutter `fdroid` flavor + per-ABI splits).
 
 ---
@@ -166,13 +166,15 @@ Also checked: every `Cargo.toml`, `pubspec.yaml` and `package.json` has a lock f
 
 **Built Dec 26, 2026:** the gates of this section, all on `kFdroidBuild` (wiki `rules_platforms` "F-Droid build"). The update check left every Android build, and the F-Droid build asks before it fetches news and outage notices.
 
+**The goal is no label at all (Vitalik, Dec 26, 2026), so Twitch is out too.** The F-Droid build never asks id.twitch.tv, api.twitch.tv or the shop's `/api/twitch`. A server that checks new members on Twitch is joined from Hollow on a computer linked to the same identity and then appears on the phone, like NSFW servers on iPhone; a connection an ordinary build left can only be disconnected; Access shows a server's Twitch check without its controls. Members still judge other people's credentials, which are signed and need no request.
+
 The current fdroiddata `config/antiFeatures.yml` defines exactly ten: Ads, DisabledAlgorithm, KnownVuln, NoSourceSince, NonFreeAdd, NonFreeAssets, NonFreeDep, NonFreeNet, Tracking, TetheredNet. UpstreamNonFree and NSFW are not in it.
 
 | Anti-feature | Applies? | Why | How to avoid |
 |---|---|---|---|
 | Ads | No | None in the app | none |
 | Tracking | **Possibly** | `newsProvider` calls `checkForUpdates()` at startup on every platform, so Android fetches `anonlisten.com/hollow/releases/manifest.json` even though only desktop can install updates. F-Droid's own example of Tracking is "checking for updates without your knowledge or permission". The signed `news.json`/`status.json` fetches carry no identifiers and are a lower risk. | Under `HOLLOW_FDROID`, skip the manifest check entirely. Mention the news/status feeds in the description. Optionally put them behind the existing Network settings. |
-| NonFreeNet | **Yes, unless gated** | `shop.anonlisten.com` (the shop site lives in a private repo); Klipy GIF search through `hollow.anonlisten.com/gifs/` (Klipy's API is proprietary); IGDB game search and covers (`/igdb`, Twitch-owned and proprietary); FFZ emote search (`/ffz`, server code UNVERIFIED as open). Element got NonFreeNet for just a button linking a proprietary integration manager. | Under `HOLLOW_FDROID`, hide shop surfaces, the GIF search tab, IGDB search in the showcase editor and FFZ import. Content received from other people still renders, because it arrives as peer WebP through the asset rail. Or keep the features and accept NonFreeNet with reasons. |
+| NonFreeNet | **Yes, unless gated** | `shop.anonlisten.com` (the shop site lives in a private repo); Klipy GIF search through `hollow.anonlisten.com/gifs/` (Klipy's API is proprietary); IGDB game search and covers (`/igdb`, Twitch-owned and proprietary); FFZ emote search (`/ffz`, server code UNVERIFIED as open); Twitch sign-in and the shop's Twitch check. Element got NonFreeNet for just a button linking a proprietary integration manager. | Under `HOLLOW_FDROID`, hide shop surfaces, the GIF search tab, IGDB search in the showcase editor, FFZ import and the Twitch connection. Content received from other people still renders, because it arrives as peer WebP through the asset rail. |
 | NonFreeAdd | **Possibly** | The shop sells artist art packs (`.hollowpack`) through a closed site | Same shop gate |
 | NonFreeDep | No (after Firebase removal) | ntfy and other distributors are FOSS | none |
 | NonFreeAssets | **Possibly** | Sounds without a license; branding wording | 2.6 |
@@ -208,7 +210,7 @@ Notes on the sketch:
 | `lib/src/core/build_variant.dart` (new) | `const bool kFdroidBuild = bool.fromEnvironment('HOLLOW_FDROID');` |
 | `shop_availability.dart`, `age_gate.dart` | `kFdroidBuild` gives shop off and age gate `phoneLocal` |
 | `news_provider.dart` / `updater_provider.dart` | No manifest fetch when `kFdroidBuild` (and ideally on all of Android, since nothing there uses it) |
-| GIF picker, showcase IGDB search, FFZ import | Hidden when `kFdroidBuild` (if avoiding NonFreeNet) |
+| GIF picker, showcase IGDB search, FFZ import, Twitch | Hidden when `kFdroidBuild` |
 | `android/app/build.gradle.kts` | Remove the google-services plugin and Firebase deps from this file. `if (!project.hasProperty("hollow.fdroid")) apply(from = "play-services.gradle")`. Under `hollow.fdroid`: ABI `versionCodeOverride = versionCode * 10 + abi`, no signing config, compressed native libraries (`useLegacyPackaging`). |
 | `android/app/play-services.gradle` (new) | `apply plugin: 'com.google.gms.google-services'` + `firebase-bom` + `firebase-messaging`. Groovy, since a Kotlin script here crashes lint in every release build (wiki `rules_platforms`). |
 | `android/settings.gradle.kts` | Keep `id("com.google.gms.google-services") version "4.4.2" apply false`. It matches no SUSS pattern, but `prepare.sh` can delete it for tidiness. |
@@ -343,7 +345,7 @@ Rehearse with a test run: `pwsh scripts/fdroid/fetch_release.ps1 <run> <folder> 
 
 ## 8. Step-by-step plan, now to listed
 
-1. **Decide** the two open choices: (a) gate the shop, Klipy, IGDB and FFZ out of the F-Droid build (recommended) or accept NonFreeNet; (b) signing: DECIDED Dec 11 2026, developer-signed reproducible with the release key (section 7).
+1. **Decide** the two open choices: (a) DECIDED Dec 26 2026: the shop, Klipy, IGDB, FFZ and Twitch are gated out of the F-Droid build, which aims for no label; (b) signing: DECIDED Dec 11 2026, developer-signed reproducible with the release key (section 7).
 2. **Licensing hygiene:** written CC0/CC-BY for the sounds from Rong-Yao plus `assets/sounds/LICENSE`; branding license wording; SPDX id for the app.
 3. **OpenSSL from source** (2.4 A) and deletion of the committed `libcrypto.a`. DONE Dec 26 2026; the next Android release proves it.
 4. **Firebase isolation:** `FcmLink` + stub, Gradle split into `play-services.gradle`, UI and fallback gates. Prove the Play/website APK still gets FCM pushes on a phone and the stub build still gets UnifiedPush pushes (ntfy) on a phone, both ways (smoke both directions after a fresh join).

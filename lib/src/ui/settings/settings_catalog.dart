@@ -81,6 +81,9 @@ enum NsfwRow {
   thisPhone,
 }
 
+/// What a row the F-Droid build may lack belongs to (`build_variant.dart`).
+enum OnlineRow { gifSearch, twitch }
+
 /// One findable setting: what the row is called, words people might type for
 /// it, and the page it lives on.
 class SettingsSearchEntry {
@@ -97,25 +100,38 @@ class SettingsSearchEntry {
   /// A row only Dark and Light show: every other theme brings its own (#156).
   final bool fixedThemeOnly;
 
+  /// A row the F-Droid build may lack (#56).
+  final OnlineRow? onlineRow;
+
   const SettingsSearchEntry(this.label, this.category, [this.keywords = ''])
       : nsfwRow = null,
         phoneOnly = false,
+        onlineRow = null,
         fixedThemeOnly = false;
 
   const SettingsSearchEntry.nsfw(NsfwRow row, this.label, this.category, [this.keywords = ''])
       : nsfwRow = row,
         phoneOnly = false,
+        onlineRow = null,
         fixedThemeOnly = false;
 
   const SettingsSearchEntry.phone(this.label, this.category, [this.keywords = ''])
       : nsfwRow = null,
         phoneOnly = true,
+        onlineRow = null,
         fixedThemeOnly = false;
 
   const SettingsSearchEntry.fixedTheme(this.label, this.category, [this.keywords = ''])
       : nsfwRow = null,
         phoneOnly = false,
+        onlineRow = null,
         fixedThemeOnly = true;
+
+  const SettingsSearchEntry.online(OnlineRow row, this.label, this.category, [this.keywords = ''])
+      : nsfwRow = null,
+        phoneOnly = false,
+        onlineRow = row,
+        fixedThemeOnly = false;
 
   bool matches(String query) {
     final q = query.toLowerCase();
@@ -134,7 +150,7 @@ const List<SettingsSearchEntry> kSettingsSearchIndex = [
   SettingsSearchEntry('Frame', SettingsCategory.profile, 'avatar frame border'),
   SettingsSearchEntry('Name colour', SettingsCategory.profile, 'color gradient username'),
   SettingsSearchEntry('Appear invisible', SettingsCategory.profile, 'offline hidden presence'),
-  SettingsSearchEntry('Twitch', SettingsCategory.profile, 'connection stream verified'),
+  SettingsSearchEntry.online(OnlineRow.twitch, 'Twitch', SettingsCategory.profile, 'connection stream verified'),
   SettingsSearchEntry('Your art', SettingsCategory.profile, 'shop pack wear hollowpack'),
   SettingsSearchEntry('Supporter badges', SettingsCategory.profile, 'badge mark redeem code receipt'),
   SettingsSearchEntry('Password', SettingsCategory.security, 'app lock password encrypt files disk'),
@@ -208,14 +224,14 @@ const List<SettingsSearchEntry> kSettingsSearchIndex = [
   SettingsSearchEntry('Relay', SettingsCategory.network, 'server domain self-host switch'),
   SettingsSearchEntry('Relay health', SettingsCategory.network, 'load bandwidth ram status'),
   SettingsSearchEntry('Hold my messages', SettingsCategory.network, 'offline delivery inbox files sender relay encrypted'),
-  SettingsSearchEntry('GIF rating', SettingsCategory.network, 'nsfw klipy content'),
+  SettingsSearchEntry.online(OnlineRow.gifSearch, 'GIF rating', SettingsCategory.network, 'nsfw klipy content'),
   SettingsSearchEntry.nsfw(NsfwRow.channels, 'Show NSFW channels', SettingsCategory.network, 'nsfw adult 18 hidden age-restricted'),
   SettingsSearchEntry.nsfw(NsfwRow.phones, 'Allow NSFW on my phones', SettingsCategory.network, 'nsfw adult 18 phone server age-restricted'),
   SettingsSearchEntry.nsfw(NsfwRow.thisPhone, 'Allow NSFW on this phone', SettingsCategory.network, 'nsfw adult 18 server age-restricted'),
-  SettingsSearchEntry('Play GIFs automatically', SettingsCategory.network, 'animate data'),
+  SettingsSearchEntry.online(OnlineRow.gifSearch, 'Play GIFs automatically', SettingsCategory.network, 'animate data'),
   SettingsSearchEntry('Show link previews', SettingsCategory.network, 'link preview embed card hide invite'),
   SettingsSearchEntry('Previews for links I send', SettingsCategory.network, 'link preview embed card ip address paste'),
-  SettingsSearchEntry('Your own KLIPY key', SettingsCategory.network, 'gif api key proxy rate limit ip address search'),
+  SettingsSearchEntry.online(OnlineRow.gifSearch, 'Your own KLIPY key', SettingsCategory.network, 'gif api key proxy rate limit ip address search'),
   SettingsSearchEntry('Social preview proxy', SettingsCategory.network, 'x twitter tiktok embed proxy ip address'),
   SettingsSearchEntry('Storage used', SettingsCategory.storage, 'space disk clean clear'),
   SettingsSearchEntry('Download automatically', SettingsCategory.storage, 'auto download files off'),

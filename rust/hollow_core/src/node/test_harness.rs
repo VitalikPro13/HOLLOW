@@ -95719,3 +95719,152 @@ async fn cards_a_photo_cut_for_good_says_so() {
         assert_eq!(cards_cut_half_way(true, session_lost, seed + 4).await, (false, true), "on screen, session lost {session_lost}: told, came");
     }
 }
+
+// d-build-twitch
+
+/// What the phone was doing when its computer got into the Twitch-gated server.
+#[derive(Clone, Copy, PartialEq)]
+enum PhoneMeets {
+    /// Online, its own question closed before.
+    Online,
+    /// Off, and back once the computer was a member.
+    Away,
+    /// Online with its question still open, closed only after.
+    QuestionOpen,
+    /// Stopped with its question still open, started again after.
+    Restarted,
+}
+
+/// The F-Droid build has no Twitch: a phone that cannot check says to join from a
+/// computer of the same identity. M's phone asks O's gated server with no credential and
+/// is told `twitch_required`, M's computer joins with one, and the phone then holds the
+/// server with none, reads what O writes and is read by O.
+async fn twitch_gate_opened_by_the_computer(phone: PhoneMeets, owner_verify: bool) {
+    let relay = MockRelay::new();
+    let mut o = spawn_node_with_friends(&relay, 220, 220, &[]).await;
+    let sid = create_server_and_wait(&mut o, "Stream Team").await;
+    for (key, value) in [
+        ("twitch_verification_enabled", "true"),
+        ("twitch_channel_id", "1234567"),
+        ("twitch_channel_name", "somestreamer"),
+        ("twitch_owner_verify", if owner_verify { "true" } else { "false" }),
+    ] {
+        o.cmd_tx.send(NodeCommand::UpdateServerSetting { server_id: sid.clone(), key: key.into(), value: value.into() }).await.unwrap();
+    }
+    assert!(
+        wait_until(10, async || o.server_setting(&sid, "twitch_owner_verify").is_some()).await,
+        "precondition: the gate is live before anyone knocks",
+    );
+    let (mut p, mut c) = sibling_pair(&relay, 221, 222, 223).await;
+    let m = p.master_id.clone();
+
+    p.cmd_tx.send(join_cmd(&sid)).await.unwrap();
+    let asked = wait_event(&mut p, std::time::Duration::from_secs(15), |ev| {
+        matches!(ev, NetworkEvent::TwitchJoinRejected { reason, .. } if reason.starts_with("twitch_required:1234567:somestreamer:Stream Team:"))
+    })
+    .await;
+    assert!(asked, "the phone is told the server checks Twitch");
+    assert!(!p.servers().contains(&sid), "the phone got in without a credential");
+    if matches!(phone, PhoneMeets::Online | PhoneMeets::Away) {
+        p.cmd_tx.send(NodeCommand::DiscardPendingJoin { server_id: sid.clone() }).await.unwrap();
+        assert!(wait_until(10, async || p.pending_joins().is_empty()).await, "precondition: the phone's question is closed");
+    }
+    if matches!(phone, PhoneMeets::Away | PhoneMeets::Restarted) {
+        go_offline(&relay, &p, &format!("inbox:{m}")).await;
+    }
+
+    let now = super::support_creds::now_period();
+    let proof = serde_json::to_string(&super::support_creds::testing::mint_follow_for(&m, "1234567", 30, "0", now)).expect("entry json");
+    c.cmd_tx
+        .send(NodeCommand::JoinServer {
+            server_id: sid.clone(),
+            twitch_proof_json: Some(proof),
+            nsfw_confirmed: false,
+            owner_pin: None,
+            join_key: invite_key(&sid),
+        })
+        .await
+        .unwrap();
+    assert!(expect_joined(&mut c, &sid, 20).await, "the computer gets in with its credential");
+
+    let counted = async |n: &TestNode| n.live_server_state(&sid).await.is_some_and(|s| s.is_member(&m));
+    match phone {
+        PhoneMeets::Online => {}
+        PhoneMeets::Away => relay.set_online(&p.device_id, true),
+        PhoneMeets::Restarted => p = restart_node(&relay, p, 221, 222).await,
+        PhoneMeets::QuestionOpen => {
+            p.cmd_tx.send(NodeCommand::DiscardPendingJoin { server_id: sid.clone() }).await.unwrap();
+            assert!(wait_until(10, async || p.pending_joins().is_empty()).await, "precondition: the phone's question is closed");
+            // The withdrawal reached O by the time O answers anything P sends after it.
+            expect_relay_drained(&relay, &p, "twitch-withdrawn").await;
+            flush_frames(&relay, &mut o).await;
+            assert!(counted(&o).await && counted(&c).await, "the phone's withdrawal took away the membership its computer's newer ask opened");
+            // An open ask makes a device skip its sibling's announce, which comes again
+            // with the next connection only: so the F-Droid dialog ends the ask at once.
+            relay.set_online(&p.device_id, false);
+            assert!(wait_until(10, async || !relay.room_devices(&format!("inbox:{m}")).contains(&p.device_id)).await, "precondition: P is off");
+            relay.set_online(&p.device_id, true);
+        }
+    }
+    assert!(wait_until(30, async || counted(&p).await).await, "the phone never held the server its computer joined");
+    p.crdt_committed().await;
+    assert!(p.servers().contains(&sid), "the phone lists the server, got {:?}", p.servers());
+    assert!(quiet_agreed_group(&[&o, &c, &p], &sid, 45).await.is_some(), "one group for the owner and both devices");
+    expect_channel_post_arrives(&o, &mut p, &sid, "written by the owner").await;
+    expect_channel_post_arrives(&p, &mut o, &sid, "written on the phone").await;
+    assert!(counted(&o).await && counted(&c).await, "M is still a member at the end");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn twitch_gate_a_phone_online_gets_the_server_its_computer_joined() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    twitch_gate_opened_by_the_computer(PhoneMeets::Online, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn twitch_gate_a_phone_back_later_gets_the_server_its_computer_joined() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    twitch_gate_opened_by_the_computer(PhoneMeets::Away, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn twitch_gate_a_phones_open_question_never_undoes_its_computers_join() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    twitch_gate_opened_by_the_computer(PhoneMeets::QuestionOpen, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn twitch_gate_a_phone_stopped_with_its_question_open_gets_the_server() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    twitch_gate_opened_by_the_computer(PhoneMeets::Restarted, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn twitch_gate_owner_verify_a_phone_online_gets_the_server_its_computer_joined() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    twitch_gate_opened_by_the_computer(PhoneMeets::Online, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn twitch_gate_owner_verify_a_phone_back_later_gets_the_server_its_computer_joined() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    twitch_gate_opened_by_the_computer(PhoneMeets::Away, true).await;
+}

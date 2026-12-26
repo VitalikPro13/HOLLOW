@@ -8,3 +8,9 @@ const bool kFdroidBuild = bool.fromEnvironment('HOLLOW_FDROID');
 /// stickers, FrankerFaceZ's emotes, IGDB's games. F-Droid's does not; what
 /// others send or wear from them still shows.
 final onlineCatalogsProvider = Provider<bool>((_) => !kFdroidBuild);
+
+/// Whether this build talks to Twitch, and to the shop that vouches for what
+/// Twitch says. F-Droid's never does, not even over a connection an ordinary
+/// build left behind; it still checks and shows other people's credentials,
+/// which needs no request.
+final twitchAvailableProvider = Provider<bool>((_) => !kFdroidBuild);

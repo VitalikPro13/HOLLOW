@@ -197,6 +197,7 @@ class _HomeAttentionState extends ConsumerState<HomeAttention> {
       ..._securityItems(),
       ..._requestItems(),
       ..._phraseItems(),
+      ..._wakeOfferItems(),
       ..._noticesItems(),
       ..._updateItems(),
       ..._pushItems(),
@@ -424,6 +425,31 @@ class _HomeAttentionState extends ConsumerState<HomeAttention> {
     ];
   }
 
+  /// Nothing wakes this phone. The setup list has the same step, so this waits
+  /// until that list is off the screen.
+  List<_AttentionItem> _wakeOfferItems() {
+    if (!ref.watch(wakeServiceOfferProvider) ||
+        !ref.watch(homeSetupProvider.select((s) => s.loaded)) ||
+        !homeListsLoaded(ref) ||
+        homeShowsSetup(ref)) {
+      return const [];
+    }
+    return [
+      _AttentionItem(
+        id: 'wake-offer',
+        leading: _GlyphTile(LucideIcons.bellOff, size: _leadingSize),
+        title: _kWakeTitle,
+        body: _kWakeBody,
+        wholeBody: true,
+        secondaryLabel: 'No thanks',
+        onSecondary: UnifiedPushController.instance.declinePick,
+        primaryLabel: _kWakeAction,
+        onPrimary: () async => widget.actions.openNotificationSettings(context),
+        failure: "Couldn't save your answer. Try again.",
+      ),
+    ];
+  }
+
   /// Asked once, in a build that fetches nothing before the person says yes.
   List<_AttentionItem> _noticesItems() {
     if (ref.watch(noticesChoiceProvider) != NoticesChoice.unanswered) {
@@ -561,6 +587,11 @@ class _HomeAttentionState extends ConsumerState<HomeAttention> {
     return 'Sent on $label';
   }
 }
+
+const _kWakeTitle = 'Pick a wake-up service';
+const _kWakeBody = 'An app such as ntfy wakes Hollow when a message arrives. '
+    'Without one, messages wait until you open Hollow.';
+const _kWakeAction = 'Pick a service';
 
 const double _kLeadingSize = 32;
 const double _kTouchLeadingSize = 40;
@@ -770,11 +801,10 @@ class _HomeSetupChecklistState extends ConsumerState<HomeSetupChecklist> {
       ),
       if (wakeStep != null)
         _SetupStep(
-          title: 'Pick a wake-up service',
-          body: 'An app such as ntfy wakes Hollow when a message arrives. '
-              'Without one, messages wait until you open Hollow.',
+          title: _kWakeTitle,
+          body: _kWakeBody,
           done: wakeStep,
-          action: 'Pick a service',
+          action: _kWakeAction,
           onAction: () => actions.openNotificationSettings(context),
         ),
       _SetupStep(
@@ -813,6 +843,10 @@ class _HomeSetupChecklistState extends ConsumerState<HomeSetupChecklist> {
     final next = steps.indexWhere((s) => !s.done);
     final doneCount = steps.where((s) => s.done).length;
     final collapsed = widget.compact && !_showAll;
+    // Hiding the list over an open wake-up step answers it: Home would only ask
+    // the same thing again.
+    final hidesWakeStep = wakeStep == false &&
+        (!collapsed || steps[next].title == _kWakeTitle);
 
     return Padding(
       padding: const EdgeInsets.only(top: HollowSpacing.xl),
@@ -824,10 +858,14 @@ class _HomeSetupChecklistState extends ConsumerState<HomeSetupChecklist> {
             count: '$doneCount / ${steps.length}',
             action: HollowButton.ghost(
               compact: true,
-              onPressed: () => ref
-                  .read(homeSetupProvider.notifier)
-                  .hide()
-                  .catchError((_) {}),
+              onPressed: () {
+                ref.read(homeSetupProvider.notifier).hide().catchError((_) {});
+                if (hidesWakeStep) {
+                  UnifiedPushController.instance
+                      .declinePick()
+                      .catchError((_) {});
+                }
+              },
               child: const Text('Hide'),
             ),
           ),

@@ -79,7 +79,7 @@ One row for every page, desktop and phone:
 - **Profile** (`pages/profile_page.dart`): Avatar / Banner / Frame rows (48 slot, banner
   2.5:1), Display name (hint "Enter a display name"), Status, About me, and a 220 live
   preview card (`ProfilePreviewCard`, above the rows on touch); Presence (Appear invisible);
-  Connections (Twitch); Your art (`OwnedArtPanel`: Wear / Worn, More > Remove from Your art
+  Connections (Twitch; in the F-Droid build only what an ordinary one left, to disconnect); Your art (`OwnedArtPanel`: Wear / Worn, More > Remove from Your art
   with a confirm, Rust `remove_owned_art` local only); Support marks
   (`SupportMarksSection`: two toggles, marks, codes waiting; the verified Twitch account is
   NOT listed there, Connections' Disconnect is its one control). The last two are absent on

@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/age_gate.dart';
+import 'package:hollow/src/core/build_variant.dart';
 import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/providers/sibling_call_provider.dart';
 import 'package:hollow/src/core/providers/clock_skew_provider.dart';
@@ -97,7 +98,7 @@ import 'package:hollow/src/ui/dialogs/friends_manager_dialog.dart'
     show handleNicknameLookupFailed, handleNicknameResolved;
 import 'package:hollow/src/ui/dialogs/age_gate_dialogs.dart'
     show offerAgeGateForPhones, showAgeRestrictedJoinDialog;
-import 'package:hollow/src/ui/dialogs/twitch_join_dialog.dart' show showTwitchJoinDialog, handleTwitchJoinResult, showJoinRejectedDialog, showNsfwConfirmDialog;
+import 'package:hollow/src/ui/dialogs/twitch_join_dialog.dart' show showTwitchElsewhereDialog, showTwitchJoinDialog, twitchReasonServerName, handleTwitchJoinResult, showJoinRejectedDialog, showNsfwConfirmDialog;
 
 /// A voice channel or meeting of a server the relay now refuses cannot go on
 /// through it: leave it and say why. A meeting is left through its own path at
@@ -1927,7 +1928,15 @@ class EventStreamNotifier extends Notifier<bool> {
         final ctx = hollowNavigatorKey.currentContext;
         if (ctx == null) break;
 
-        if (reason.startsWith('twitch_required:')) {
+        if (!ref.read(twitchAvailableProvider) &&
+            (reason.startsWith('twitch_required:') ||
+                reason.startsWith('twitch_failed:'))) {
+          showTwitchElsewhereDialog(
+            ctx,
+            serverId: serverId,
+            serverName: twitchReasonServerName(reason),
+          );
+        } else if (reason.startsWith('twitch_required:')) {
           // Format: "twitch_required:{channel_id}:{channel_name}:{server_name}:{min_follow_days}:{require_sub}"
           final parts = reason.split(':');
           final channelId = parts.length > 1 ? parts[1] : '';
