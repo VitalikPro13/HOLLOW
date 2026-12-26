@@ -6,6 +6,7 @@ import 'package:hollow/src/core/friendly_error.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/providers/identity_provider.dart';
+import 'package:hollow/src/core/providers/notices_choice_provider.dart';
 import 'package:hollow/src/core/providers/profile_draft_provider.dart';
 import 'package:hollow/src/core/providers/profile_provider.dart';
 import 'package:hollow/src/core/providers/settings_place_provider.dart';
@@ -129,8 +130,11 @@ class MobileSettingsTab extends ConsumerWidget {
             children: [
               // Mobile's pull surface for status; the mobile banner only
               // pushes problems.
-              const HomeStatusCard(),
-              const SizedBox(height: HollowSpacing.lg),
+              // With notices off Hollow knows nothing, "all well" included.
+              if (ref.watch(noticesChoiceProvider) == NoticesChoice.on) ...const [
+                HomeStatusCard(),
+                SizedBox(height: HollowSpacing.lg),
+              ],
               const HomeNewsCard(),
               // Every mobile tab stays mounted, so the load bars (and their
               // poll) run only while this one shows.

@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
+import 'package:hollow/src/core/build_variant.dart';
 import '../../core/friendly_error.dart';
 import '../../core/providers/gif_provider.dart';
 import '../../core/providers/member_panel_provider.dart';
@@ -330,6 +331,7 @@ class _StickerPickerBodyState extends ConsumerState<StickerPickerBody> {
   String _search = '';
   int _querySeq = 0;
 
+  late final bool _online = ref.read(onlineCatalogsProvider);
   late StickerPickerTab _tab = _restoreTab();
 
   /// Reopens on the tab the user left (issue #36).
@@ -346,7 +348,9 @@ class _StickerPickerBodyState extends ConsumerState<StickerPickerBody> {
     final tab = StickerPickerTab.values
         .where((t) => t.name == saved)
         .firstOrNull;
-    if (tab == null) return fallback;
+    if (tab == null || (tab == StickerPickerTab.klipy && !_online)) {
+      return fallback;
+    }
     if (tab == StickerPickerTab.server && widget.serverId == null) {
       return StickerPickerTab.mine;
     }
@@ -583,7 +587,7 @@ class _StickerPickerBodyState extends ConsumerState<StickerPickerBody> {
               if (widget.serverId != null)
                 _tabItem(StickerPickerTab.server, 'Server'),
               _tabItem(StickerPickerTab.mine, 'Mine'),
-              _tabItem(StickerPickerTab.klipy, 'KLIPY'),
+              if (_online) _tabItem(StickerPickerTab.klipy, 'KLIPY'),
               _tabItem(StickerPickerTab.recent, 'Recent'),
             ],
           ),
@@ -755,10 +759,11 @@ class _StickerPickerBodyState extends ConsumerState<StickerPickerBody> {
           child: notLoaded ??
               (cells.isEmpty
                   ? all.isEmpty && filter == null
-                      ? const HollowEmptyState(
+                      ? HollowEmptyState(
                           title: 'Your stickers work in every chat',
-                          description:
-                              'Upload artwork, or save some from the KLIPY tab.',
+                          description: _online
+                              ? 'Upload artwork, or save some from the KLIPY tab.'
+                              : 'Upload artwork to start.',
                         )
                       : filter != null && _search.isEmpty
                           ? const HollowEmptyState(

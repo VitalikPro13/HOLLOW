@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
+import 'package:hollow/src/core/build_variant.dart';
 import '../../../core/friendly_error.dart';
 import '../../../core/providers/emote_provider.dart';
 import '../../../core/providers/identity_provider.dart';
@@ -110,11 +111,13 @@ class _PersonalEmotesTabState extends ConsumerState<PersonalEmotesTab> {
       ),
       children: [
         if (emotes.isEmpty)
-          const HollowEmptyState(
+          HollowEmptyState(
             dense: true,
             title: 'No emotes of your own yet',
-            description: 'Upload one, or add some from the FFZ tab in the '
-                'emoji picker.',
+            description: ref.watch(onlineCatalogsProvider)
+                ? 'Upload one, or add some from the FFZ tab in the '
+                    'emoji picker.'
+                : 'Upload one and it shows up in the emoji picker.',
           ),
         for (final e in emotes)
           HollowListRow(

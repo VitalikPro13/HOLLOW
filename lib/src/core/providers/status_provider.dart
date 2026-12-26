@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:hollow/src/core/providers/notices_choice_provider.dart';
 import 'package:hollow/src/core/providers/relay_domain_provider.dart';
 import 'package:hollow/src/core/providers/updater_provider.dart';
 import 'package:hollow/src/core/version_compare.dart';
@@ -386,12 +387,28 @@ class StatusNotifier extends Notifier<StatusState> {
     Future.microtask(_fetch);
 
     _timer?.cancel();
-    _timer = Timer.periodic(_pollInterval, (_) => _doFetch());
+    if (_wanted) _startPolling();
     ref.onDispose(() => _timer?.cancel());
     ref.listen(relayDomainProvider, (_, _) => _apply());
+    ref.listen(noticesChoiceProvider, (_, choice) {
+      _timer?.cancel();
+      if (choice == NoticesChoice.on) {
+        _startPolling();
+        _doFetch();
+      } else {
+        _feed = null;
+        _feedJson = null;
+        state = StatusState(dismissedIds: state.dismissedIds);
+      }
+    });
 
     return const StatusState();
   }
+
+  bool get _wanted => ref.read(noticesChoiceProvider) == NoticesChoice.on;
+
+  void _startPolling() =>
+      _timer = Timer.periodic(_pollInterval, (_) => _doFetch());
 
   /// Load the dismissed ids and the stamp high-water mark from the local DB.
   /// Called from the shell `_bootstrap` alongside the other `.load()` providers.
@@ -441,12 +458,15 @@ class StatusNotifier extends Notifier<StatusState> {
       ref.read(relayDomainProvider) != kDefaultRelayDomain;
 
   Future<bool> _doFetch() async {
+    if (!_wanted) return false;
     final StatusFeed? feed;
     String? json;
     try {
       final bustCache = DateTime.now().millisecondsSinceEpoch;
       json = await ref
           .read(signedFeedFetchProvider)('$kStatusUrl?t=$bustCache', 'status');
+      // Turned off while the request was out.
+      if (!_wanted) return false;
       feed = json == _feedJson ? _feed : StatusFeed.parse(json);
     } catch (_) {
       // Offline, missing, unsigned or a bad signature: silent, never a banner.

@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/android_platform.dart';
+import 'package:hollow/src/core/build_variant.dart';
 
 /// Store builds show NO shop UI at all (Apple 3.1.1 / Play policy): no gallery,
 /// no prices, no import, no redeem. The safest sentence is no sentence.
@@ -12,8 +13,8 @@ import 'package:hollow/src/core/android_platform.dart';
 const bool kStoreBuild = bool.fromEnvironment('HOLLOW_STORE_BUILD');
 
 /// Android package names of the app stores whose policy this gate exists for.
-/// An APK installed by anything else (adb, a browser download, F-Droid, a file
-/// manager) is a sideload and gets the full shop.
+/// An APK installed by anything else (adb, a browser download, a file manager)
+/// is a sideload and gets the full shop.
 const Set<String> _kAndroidStoreInstallers = {
   'com.android.vending', // Google Play
   'com.amazon.venezia', // Amazon Appstore
@@ -38,26 +39,30 @@ class ShopAvailability {
 
   /// Resolve the verdict. Call once before `runApp`. Desktop yes; iOS and web no
   /// (the App Store is the only channel); Android no when a store installed us,
-  /// yes for a sideload.
+  /// yes for a sideload. F-Droid's own build never: the shop is a closed site.
   static Future<void> prime() async {
     if (_primed) return;
     _primed = true;
-    if (kStoreBuild || kIsWeb) {
-      _available = false;
-      return;
-    }
-    if (Platform.isIOS) {
-      _available = false;
-      return;
-    }
-    if (Platform.isAndroid) {
-      final installer = await androidInstallerPackage();
-      _available = installer == null
-          ? true // unknown installer: a store always reports its own package
-          : !_kAndroidStoreInstallers.contains(installer);
-      return;
-    }
-    _available = true;
+    _available = await verdict(
+      storeBuild: kStoreBuild || kIsWeb,
+      fdroidBuild: kFdroidBuild,
+      platform: kIsWeb ? '' : Platform.operatingSystem,
+      androidInstaller: androidInstallerPackage,
+    );
+  }
+
+  @visibleForTesting
+  static Future<bool> verdict({
+    required bool storeBuild,
+    required bool fdroidBuild,
+    required String platform,
+    required Future<String?> Function() androidInstaller,
+  }) async {
+    if (storeBuild || fdroidBuild || platform == 'ios') return false;
+    if (platform != 'android') return true;
+    // Unknown installer: a store always reports its own package.
+    final installer = await androidInstaller();
+    return installer == null || !_kAndroidStoreInstallers.contains(installer);
   }
 
   /// Test seam: forces the verdict without a platform channel.

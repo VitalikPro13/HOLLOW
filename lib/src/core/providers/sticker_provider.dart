@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../rust/api/gifs.dart' as gifs_api;
 import '../../rust/api/stickers.dart' as stickers_api;
 import '../../rust/api/storage.dart' as storage_api;
+import '../build_variant.dart';
 import 'gif_provider.dart';
 
 /// Sticker state: the personal vault, a server's replicated set, and the KLIPY
@@ -71,6 +72,8 @@ class StickerLimits {
 /// Subclassing [GifCatalog] rather than copying is deliberate: its class body
 /// holds the wrapper whose `whenComplete` BLOCK body is load-bearing.
 class StickerCatalog extends GifCatalog {
+  StickerCatalog({super.online});
+
   @override
   Future<gifs_api.GifPage> fetchPage(String query, int page, String rating) =>
       query.isEmpty
@@ -82,8 +85,8 @@ class StickerCatalog extends GifCatalog {
   Future<List<String>> fetchCategories() => stickers_api.stickerCategories();
 }
 
-final stickerCatalogProvider =
-    Provider<StickerCatalog>((ref) => StickerCatalog());
+final stickerCatalogProvider = Provider<StickerCatalog>(
+    (ref) => StickerCatalog(online: ref.watch(onlineCatalogsProvider)));
 
 const _kRecentsSettingKey = 'sticker_recents';
 const _kMaxStickerRecents = 48;

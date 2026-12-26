@@ -203,17 +203,24 @@ release pipeline is the `release` skill.
   `couplings_gotchas` "Flutter 3.50.3 upgrade".
 - mdk (fvp's media engine) = the 0.40.1 release asset (fvp 0.40.0) pinned by SHA-256 on
   Windows and Linux (`FVP_DEPS_URL` + `FVP_DEPS_SHA256`; a wrong digest fails the
-  build); Apple takes it through fvp's checksummed Swift package, never a CocoaPods pin (it
+  build); macOS takes it through fvp's checksummed Swift package, never a CocoaPods pin (it
   embedded mdk twice; fvp's podspec still says 0.39, ignore it). Never let fvp fall back to
   the SourceForge nightly. `test/mdk_pin_guard_test.dart` fails when the desktop pins and
   fvp's `Package.swift` name different mdk versions.
-- **Android ships no mdk (from 0.16):** it is closed source, 10 MB per ABI, and Android video always
-  ran on ExoPlayer. Flutter cannot leave one platform of a plugin out, so fvp is vendored in
-  `packages/fvp` (`dependency_overrides`): the 0.40.0 release as published, minus the `android`,
-  `elinux` and `ohos` folders and pubspec entries and the example. An fvp bump = the new pub.dev
-  archive (check its sha256) with the same cuts, then the mdk pins. Its CMake extracts mdk into
-  `packages/fvp/<windows|linux>/mdk-sdk` (gitignored), so each checkout holds its own copy where
-  the pub cache held one for all. Guard "Android ships no mdk" in `test/mdk_pin_guard_test.dart`.
+- **Phones ship no mdk (from 0.16):** it is closed source, 10 MB per ABI, and phone video always ran
+  on `video_player`'s own ExoPlayer and AVPlayer (`registerVideoBackend` registers fvp on desktops
+  only). Flutter cannot leave one platform of a plugin out, so fvp is vendored in `packages/fvp`
+  (`dependency_overrides`): the 0.40.0 release as published (pub.dev archive sha256
+  `1ee9df424ace41988c2e10ed01f35b170d9ef00c62330acd1b97f007ca56ec99`), minus the `android`, `ios`,
+  `elinux` and `ohos` folders and pubspec entries and the example. iOS and macOS share fvp's one
+  `darwin/` folder, and Flutter puts a plugin's Swift package into an app only when the plugin's
+  pubspec names that platform, so the missing `ios:` entry alone keeps it (and the mdk download) out
+  of the iPhone app; `Package.swift` stays as published, its `.iOS` line unused. mdk is a
+  `binaryTarget`, so no `Package.resolved` ever named it. An fvp bump = the new pub.dev archive
+  (check its sha256) with the same cuts, the folder digest in `test/mdk_pin_guard_test.dart`, then
+  the mdk pins. fvp's CMake extracts mdk into `packages/fvp/<windows|linux>/mdk-sdk` (gitignored),
+  so each checkout holds its own copy where the pub cache held one for all. Guard "phones ship no
+  mdk" there; the built app: no `mdk.framework` or `fvp.framework` under `Runner.app/Frameworks`.
 - Every native binary taken from outside the repo is pinned by SHA-256 and refused on a mismatch
   (tmp7 item 3, Nov 27): ffmpeg in `third_party/ffmpeg/ffmpeg_pins.txt` (win-x64 = our
   `build-ffmpeg.yml` release, the only ffmpeg we ship; the macOS/Linux lines are GPL builds
@@ -374,7 +381,10 @@ release pipeline is the `release` skill.
     the APK. So the script takes `firebase_core` and `firebase_messaging` out of `pubspec.yaml`,
     copies `fcm_link_fdroid.dart` over `fcm_link.dart`, and removes
     `android/app/play-services.gradle` and the google-services line in `settings.gradle.kts`.
-    fvp needs no step: no Android build has its native side.
+    fvp needs no step: no Android build has its native side. The script's `GOOGLE` pattern is what
+    counts as Google's (groups and artifact names, mlkit and billing too); its last look reads
+    `android/`, `packages/*/android` and `rust_builder/android`, and passes over a line only when it
+    is a comment from its first character, as fdroidserver does.
   - Google's Gradle lines live ONLY in `android/app/play-services.gradle`, applied while the
     Gradle property `hollow.fdroid` is absent. The script writes it into `gradle.properties`;
     `flutter build apk -P hollow.fdroid=true` carries it too. That file is Groovy because a Kotlin
@@ -386,6 +396,19 @@ release pipeline is the `release` skill.
   - `pubspec.lock` loses the same packages plus what only they pulled in (`DROP_TRANSITIVE`), so
     `--enforce-lockfile` passes and every other package keeps its version and hash. A new
     transitive one fails `test/fdroid_variant_guard_test.dart` with the list to write.
+  - What that build leaves out hangs on `kFdroidBuild`, read in few places: the shop
+    (`ShopAvailability.verdict`; 18+ servers stay `phoneLocal`, never a store install), KLIPY's
+    GIFs and stickers, FFZ and IGDB search (`onlineCatalogsProvider`; received ones render, own ones
+    upload, a game block already on the showcase keeps its line, its shelf and its place) and the
+    news and status feeds until the person says yes (`noticesAskFirstProvider`, Home's one question,
+    Settings > Network; no timer and no request while off, and the phone's Settings then shows no
+    "All systems operational"). A text that names one of these has a second wording. Favourites are
+    KLIPY GIFs an ordinary build left behind: their tab shows only while there are any, and opening
+    it still loads them from the GIF proxy. A NEW request to a web host needs the same decision:
+    F-Droid calls one nobody agreed to Tracking and one to a closed service NonFreeNet. Guards
+    `test/fdroid_gates_test.dart` (who may call what), `test/widget/fdroid_gates_ui_test.dart`.
+  - No Android build checks for updates (`checkForUpdates` returns at once): nothing there installs
+    one, so the request only told the website the app was opened.
   - The script stops on any line it expects and does not find, writes nothing in that case, and
     looks for leftovers after every run. A new Google or closed-source package needs its own entry.
   - **It must come out byte for byte as F-Droid builds it**, else they skip the release without a

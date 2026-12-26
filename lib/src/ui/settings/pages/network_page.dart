@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/age_gate.dart';
 import 'package:hollow/src/core/providers/identity_provider.dart';
+import 'package:hollow/src/core/providers/notices_choice_provider.dart';
 import 'package:hollow/src/ui/components/hollow_button.dart';
 import 'package:hollow/src/ui/components/hollow_toast.dart';
 import 'package:hollow/src/ui/settings/network_section.dart';
@@ -30,6 +31,7 @@ class NetworkSettingsPage extends ConsumerWidget {
             ref.watch(ageGateModeProvider), ref.watch(ageGateProvider)))
           const NsfwSection(),
         const GifsAndPreviewsSection(),
+        if (ref.watch(noticesAskFirstProvider)) const NoticesSection(),
         const NetworkAdvancedSettings(),
       ],
     );

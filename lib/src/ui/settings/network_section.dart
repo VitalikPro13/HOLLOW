@@ -1,11 +1,13 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/age_gate.dart';
+import 'package:hollow/src/core/build_variant.dart';
 import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/app_relaunch.dart';
 import 'package:hollow/src/core/providers/connection_status_provider.dart';
 import 'package:hollow/src/core/providers/gif_provider.dart';
 import 'package:hollow/src/core/providers/link_preview_settings_provider.dart';
+import 'package:hollow/src/core/providers/notices_choice_provider.dart';
 import 'package:hollow/src/core/providers/relay_denial_provider.dart';
 import 'package:hollow/src/core/providers/relay_domain_provider.dart';
 import 'package:hollow/src/core/providers/relay_stats_provider.dart';
@@ -710,18 +712,44 @@ class NsfwSection extends ConsumerWidget {
   }
 }
 
-class GifsAndPreviewsSection extends StatelessWidget {
+class GifsAndPreviewsSection extends ConsumerWidget {
   const GifsAndPreviewsSection({super.key});
 
   @override
-  Widget build(BuildContext context) {
-    return const SettingsSection(
-      title: 'GIFs and link previews',
+  Widget build(BuildContext context, WidgetRef ref) {
+    // Both GIF rows are about the online search.
+    final online = ref.watch(onlineCatalogsProvider);
+    return SettingsSection(
+      title: online ? 'GIFs and link previews' : 'Link previews',
       children: [
-        GifRatingRow(),
-        GifAutoplayRow(),
-        ShowLinkPreviewsRow(),
-        LinkPreviewsRow(),
+        if (online) ...const [GifRatingRow(), GifAutoplayRow()],
+        const ShowLinkPreviewsRow(),
+        const LinkPreviewsRow(),
+      ],
+    );
+  }
+}
+
+/// News and outage notices, in a build that asks before it fetches them.
+class NoticesSection extends ConsumerWidget {
+  const NoticesSection({super.key});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    return SettingsSection(
+      title: 'News and notices',
+      children: [
+        SettingsSwitchRow(
+          title: 'News and outage notices',
+          subtitle: 'They come from anonlisten.com, so that site sees your IP '
+              'address.',
+          info: 'Hollow checks for outage notices every minute while it is '
+              'open, and for news when it starts. It sends nothing about you '
+              'or your chats. Turned off, it asks for neither.',
+          value: ref.watch(noticesChoiceProvider) == NoticesChoice.on,
+          onChanged: (v) => _saveSetting(
+              context, ref.read(noticesChoiceProvider.notifier).choose(v)),
+        ),
       ],
     );
   }
@@ -787,8 +815,9 @@ class _FieldRow extends StatelessWidget {
 /// True when anything the Advanced fold holds differs from its default, so
 /// the fold opens on what someone set.
 bool networkAdvancedChanged(WidgetRef ref) =>
-    ref.watch(gifApiKeyProvider).isNotEmpty ||
-    ref.watch(gifProxyUrlProvider) != kDefaultGifProxyUrl ||
+    ref.watch(onlineCatalogsProvider) &&
+        (ref.watch(gifApiKeyProvider).isNotEmpty ||
+            ref.watch(gifProxyUrlProvider) != kDefaultGifProxyUrl) ||
     ref.watch(embedProxyUrlProvider).isNotEmpty;
 
 class NetworkAdvancedSettings extends ConsumerWidget {
@@ -798,7 +827,13 @@ class NetworkAdvancedSettings extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     return SettingsAdvanced(
       initiallyOpen: networkAdvancedChanged(ref),
-      children: const [KlipyKeyRows(), GifProxyRow(), SocialPreviewProxyRow()],
+      children: [
+        if (ref.watch(onlineCatalogsProvider)) ...const [
+          KlipyKeyRows(),
+          GifProxyRow(),
+        ],
+        const SocialPreviewProxyRow(),
+      ],
     );
   }
 }

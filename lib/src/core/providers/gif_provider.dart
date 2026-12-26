@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../rust/api/gifs.dart' as gifs_api;
 import '../age_gate.dart';
+import '../build_variant.dart';
 import '../../rust/api/storage.dart' as storage_api;
 import '../services/gif_thumb_cache.dart';
 
@@ -222,6 +223,9 @@ void _onGifSourceChanged(Ref ref) {
   ref.invalidate(gifBlockedHostsProvider);
 }
 
+const _kNoPage =
+    gifs_api.GifPage(items: [], page: 1, hasNext: false, backoffUntil: 0);
+
 class _CachedPage {
   final gifs_api.GifPage page;
   final DateTime at;
@@ -231,6 +235,11 @@ class _CachedPage {
 /// Session RAM cache over the GIF proxy FFI; the website proxy does the real
 /// caching. Methods are overridable so tests can fake [gifCatalogProvider].
 class GifCatalog {
+  /// [online] false: no page is ever asked for ([onlineCatalogsProvider]).
+  GifCatalog({this.online = true});
+
+  final bool online;
+
   final Map<String, _CachedPage> _pages = {};
   final Map<String, Future<gifs_api.GifPage>> _inflight = {};
   List<String>? _categories;
@@ -261,6 +270,7 @@ class GifCatalog {
 
   /// One page of trending (`query == ''`) or search results.
   Future<gifs_api.GifPage> page(String query, int page, String rating) {
+    if (!online) return Future.value(_kNoPage);
     final q = query.trim().toLowerCase();
     final key = _key(q, page, rating);
     final cached = _pages[key];
@@ -293,6 +303,7 @@ class GifCatalog {
 
   /// Category names for the browse chips (session-cached; server holds 7d).
   Future<List<String>> categories() {
+    if (!online) return Future.value(const []);
     final cached = _categories;
     if (cached != null) return Future.value(cached);
     final inflight = _categoriesInflight;
@@ -322,6 +333,7 @@ class GifCatalog {
   /// Fire-and-forget warm-up so the picker opens straight onto results: the page
   /// JSON plus the first screenful of thumbnails (concurrency bounded inside).
   void prefetchTrending(String rating) {
+    if (!online) return;
     // try/catch AND catchError: an uninitialized bridge throws synchronously.
     try {
       page('', 1, rating).then((p) {
@@ -329,10 +341,10 @@ class GifCatalog {
           GifThumbCache.instance.load(item.stillUrl).catchError((_) => null);
         }
         return p;
-      }).catchError((_) => const gifs_api.GifPage(
-          items: [], page: 1, hasNext: false, backoffUntil: 0));
+      }).catchError((_) => _kNoPage);
     } catch (_) {}
   }
 }
 
-final gifCatalogProvider = Provider<GifCatalog>((ref) => GifCatalog());
+final gifCatalogProvider = Provider<GifCatalog>(
+    (ref) => GifCatalog(online: ref.watch(onlineCatalogsProvider)));

@@ -13,6 +13,7 @@ import 'package:hollow/src/ui/components/hollow_text_field.dart';
 import 'package:hollow/src/ui/components/showcase_blocks.dart';
 import 'package:hollow/src/ui/components/ime_keys.dart';
 import 'package:hollow/src/ui/dialogs/showcase_editor_draft.dart';
+import 'package:hollow/src/ui/dialogs/showcase_editor_search.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
 /// Finds a game from wherever [anchor] sits: a popover on desktop, a sheet on
@@ -107,7 +108,9 @@ class _EscapeCancels extends StatelessWidget {
 class EditableShowcaseBlock extends StatefulWidget {
   final Widget view;
   final String editLabel;
-  final VoidCallback onEdit;
+
+  /// Null where the block has nothing to edit.
+  final VoidCallback? onEdit;
   final VoidCallback onRemove;
 
   /// The drag handle, already wrapped for the list it moves in; null where a
@@ -188,11 +191,12 @@ class _EditableShowcaseBlockState extends State<EditableShowcaseBlock> {
                           const SizedBox(width: HollowSpacing.xs),
                         ],
                         if (widget.handle != null) widget.handle!,
-                        HollowIconButton(
-                          icon: LucideIcons.pencil,
-                          label: widget.editLabel,
-                          onPressed: widget.onEdit,
-                        ),
+                        if (widget.onEdit != null)
+                          HollowIconButton(
+                            icon: LucideIcons.pencil,
+                            label: widget.editLabel,
+                            onPressed: widget.onEdit,
+                          ),
                         HollowIconButton(
                           icon: LucideIcons.trash2,
                           label: 'Remove block',
@@ -625,14 +629,15 @@ class _ShowcaseBlurbEditorState extends State<ShowcaseBlurbEditor> {
                     ),
                   ),
                 ),
-                Builder(
-                  builder: (anchor) => HollowButton.ghost(
-                    compact: !widget.touch,
-                    touch: widget.touch,
-                    onPressed: () => _changeGame(anchor),
-                    child: const Text('Change game'),
+                if (canFindGames(context))
+                  Builder(
+                    builder: (anchor) => HollowButton.ghost(
+                      compact: !widget.touch,
+                      touch: widget.touch,
+                      onPressed: () => _changeGame(anchor),
+                      child: const Text('Change game'),
+                    ),
                   ),
-                ),
               ],
             ),
           ],
@@ -767,7 +772,7 @@ class _ShowcaseShelfEditorState extends State<ShowcaseShelfEditor> {
                   color: hollow.textTertiary,
                 ),
               )
-            else
+            else if (canFindGames(context))
               ShowcaseOnTextEdge(
                 compact: !touch,
                 child: Builder(

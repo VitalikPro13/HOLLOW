@@ -85,7 +85,7 @@ class _ShowcaseEditorPhonePageState
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             const _SheetTitle('Add block'),
-            for (final type in kShowcaseAddable)
+            for (final type in showcaseAddableHere(context, kShowcaseAddable))
               _SheetRow(
                 icon: showcaseBlockIcon(type),
                 label: showcaseBlockLabel(type),
@@ -138,8 +138,9 @@ class _ShowcaseEditorPhonePageState
                         ? showcaseBlockLabel(block.type)
                         : ShowcaseBlockView.headerOf(block)),
             ),
-            if (block.type == ShowcaseBlockType.nowPlaying ||
-                block.type == ShowcaseBlockType.favoriteGame)
+            if (canFindGames(context) &&
+                (block.type == ShowcaseBlockType.nowPlaying ||
+                    block.type == ShowcaseBlockType.favoriteGame))
               _SheetRow(
                 label: 'Change game',
                 onTap: () => act(sheet, () => _changeGame(block)),

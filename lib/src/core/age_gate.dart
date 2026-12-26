@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart' show AppLifecycleState;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:hollow/src/core/build_variant.dart';
 import 'package:hollow/src/core/models/channel_info.dart';
 import 'package:hollow/src/core/providers/app_lifecycle_provider.dart';
 import 'package:hollow/src/core/providers/connection_status_provider.dart';
@@ -23,7 +24,8 @@ enum AgeGateMode {
   /// ours allowed them. No setting on the phone.
   phoneRemote,
 
-  /// Android sideload: hidden by default, with this phone's own toggle.
+  /// Android sideload or F-Droid: hidden by default, with this phone's own
+  /// toggle.
   phoneLocal,
 }
 
@@ -41,15 +43,28 @@ class AgeGate {
     if (_primed) return;
     _primed = true;
     if (kIsWeb) return;
-    if (Platform.isIOS) {
-      _mode = AgeGateMode.phoneRemote;
-    } else if (Platform.isAndroid) {
-      // The shop's verdict is the installer check: no shop = a store install.
-      _mode = ShopAvailability.available
-          ? AgeGateMode.phoneLocal
-          : AgeGateMode.phoneRemote;
-    }
+    _mode = modeFor(
+      platform: Platform.operatingSystem,
+      shop: ShopAvailability.available,
+      fdroidBuild: kFdroidBuild,
+    );
   }
+
+  /// On Android the shop's verdict is the installer check: no shop = a store
+  /// install. F-Droid has no shop either and no store rule about 18+.
+  @visibleForTesting
+  static AgeGateMode modeFor({
+    required String platform,
+    required bool shop,
+    required bool fdroidBuild,
+  }) =>
+      switch (platform) {
+        'ios' => AgeGateMode.phoneRemote,
+        'android' => shop || fdroidBuild
+            ? AgeGateMode.phoneLocal
+            : AgeGateMode.phoneRemote,
+        _ => AgeGateMode.desktop,
+      };
 
   @visibleForTesting
   static void debugSet(AgeGateMode mode) {

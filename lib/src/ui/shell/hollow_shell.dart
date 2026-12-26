@@ -50,6 +50,7 @@ import 'package:hollow/src/core/providers/hotkey_provider.dart';
 import 'package:hollow/src/core/providers/member_panel_provider.dart';
 import 'package:hollow/src/core/providers/device_link_sync_provider.dart';
 import 'package:hollow/src/core/providers/node_provider.dart';
+import 'package:hollow/src/core/services/unified_push_service.dart';
 import 'package:hollow/src/core/providers/pending_join_provider.dart';
 import 'package:hollow/src/core/providers/peers_provider.dart';
 import 'package:hollow/src/core/providers/favourite_friends_provider.dart';
@@ -85,6 +86,7 @@ import 'package:hollow/src/core/services/phrase_restore.dart';
 import 'package:hollow/src/core/providers/server_provider.dart';
 import 'package:hollow/src/core/providers/sticker_provider.dart';
 import 'package:hollow/src/core/providers/server_strip_layout_provider.dart';
+import 'package:hollow/src/core/providers/notices_choice_provider.dart';
 import 'package:hollow/src/core/providers/notification_provider.dart';
 import 'package:hollow/src/core/providers/system_notification_provider.dart';
 import 'package:hollow/src/core/providers/unread_provider.dart';
@@ -1519,10 +1521,12 @@ class _HollowShellState extends ConsumerState<HollowShell>
     // store open, and Classic never survives a restart.
     await ref.read(layoutModeProvider.notifier).load();
     await ref.read(messageDisplayProvider.notifier).load();
+    await UnifiedPushController.instance.loadWorked();
     // Home's first-run checklist flags, same reason.
     await ref
         .read(homeSetupProvider.notifier)
         .load(ref.read(updaterProvider).currentDisplay);
+    await ref.read(noticesChoiceProvider.notifier).load();
     // After the DB is open, and before the network phase: no status notice
     // shows until the stored stamp is read.
     await ref.read(statusProvider.notifier).loadDismissed();

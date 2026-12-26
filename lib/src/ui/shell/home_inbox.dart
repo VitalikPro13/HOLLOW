@@ -30,6 +30,7 @@ import 'package:hollow/src/ui/dialogs/recovery_phrase_dialogs.dart';
 import 'package:hollow/src/core/providers/identity_provider.dart';
 import 'package:hollow/src/core/providers/local_nickname_provider.dart';
 import 'package:hollow/src/core/providers/mention_preview_provider.dart';
+import 'package:hollow/src/core/providers/notices_choice_provider.dart';
 import 'package:hollow/src/core/providers/notification_provider.dart';
 import 'package:hollow/src/core/providers/profile_provider.dart';
 import 'package:hollow/src/core/providers/saved_messages_provider.dart';
@@ -196,6 +197,7 @@ class _HomeAttentionState extends ConsumerState<HomeAttention> {
       ..._securityItems(),
       ..._requestItems(),
       ..._phraseItems(),
+      ..._noticesItems(),
       ..._updateItems(),
       ..._pushItems(),
       ..._restorePickItems(),
@@ -418,6 +420,29 @@ class _HomeAttentionState extends ConsumerState<HomeAttention> {
         primaryLabel: 'Back up now',
         onPrimary: () async => showRecoveryPhrase(context, ref),
         failure: "Couldn't read your recovery phrase",
+      ),
+    ];
+  }
+
+  /// Asked once, in a build that fetches nothing before the person says yes.
+  List<_AttentionItem> _noticesItems() {
+    if (ref.watch(noticesChoiceProvider) != NoticesChoice.unanswered) {
+      return const [];
+    }
+    final choice = ref.read(noticesChoiceProvider.notifier);
+    return [
+      _AttentionItem(
+        id: 'notices',
+        leading: _GlyphTile(LucideIcons.megaphone, size: _leadingSize),
+        title: 'Show news and outage notices?',
+        body: 'They come from anonlisten.com, which would see your IP address. '
+            'You can change this later in Settings, Network.',
+        wholeBody: true,
+        secondaryLabel: 'No thanks',
+        onSecondary: () => choice.choose(false),
+        primaryLabel: 'Show them',
+        onPrimary: () => choice.choose(true),
+        failure: "Couldn't save your answer. Try again.",
       ),
     ];
   }
@@ -726,6 +751,8 @@ class _HomeSetupChecklistState extends ConsumerState<HomeSetupChecklist> {
         (ref.watch(avatarProvider.select((c) => c[localId]))?.isNotEmpty ??
             false);
 
+    final wakeStep = ref.watch(wakeServiceStepProvider);
+
     final steps = [
       _SetupStep(
         title: 'Create your identity',
@@ -741,6 +768,15 @@ class _HomeSetupChecklistState extends ConsumerState<HomeSetupChecklist> {
         action: 'Back up now',
         onAction: () => showRecoveryPhrase(context, ref),
       ),
+      if (wakeStep != null)
+        _SetupStep(
+          title: 'Pick a wake-up service',
+          body: 'An app such as ntfy wakes Hollow when a message arrives. '
+              'Without one, messages wait until you open Hollow.',
+          done: wakeStep,
+          action: 'Pick a service',
+          onAction: () => actions.openNotificationSettings(context),
+        ),
       _SetupStep(
         title: 'Add a friend',
         body: 'Send a request to someone you know, or accept theirs.',

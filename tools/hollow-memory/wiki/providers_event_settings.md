@@ -882,7 +882,7 @@ Fields: `status`, `manifest`, `selectedVersion`, `downloadProgress` (0.0-1.0), `
 
 **`build()`** -- Returns idle state with `currentVersion` from `updater_api.getCurrentVersion()`.
 
-**`checkForUpdates()`** -- Guards against re-checking during active operations. Fetches manifest JSON with cache-bust query param. Parses into `VersionManifest`.
+**`checkForUpdates()`** -- Does nothing on Android, where no build installs updates (`currentDisplay` never depended on it). Guards against re-checking during active operations. Fetches manifest JSON with cache-bust query param. Parses into `VersionManifest`.
 
 **`downloadVersion(VersionInfo version)`** -- Downloads zip to `~/.hollow/updates/{version}.zip` (or `HOLLOW_DATA_DIR`). Streams progress via `updater_api.downloadUpdate()`. After download, transitions to `extracting` and calls `updater_api.applyUpdate(zipPath, appDir, version)` which returns a `.bat` path for the swap script.
 
@@ -907,6 +907,7 @@ Provider: `newsProvider` -- `NotifierProvider<NewsNotifier, NewsState>`
 - `posts: List<NewsPost>`, `hasFetched: bool`.
 
 ### NewsNotifier Methods
+- Fetches only while `noticesChoiceProvider` is `on` (always, except in the F-Droid build, which asks first: `rules_platforms` "F-Droid build"); turned off, the posts go. `StatusNotifier` follows the same choice: `on` fetches at once and starts the 60 s poll, anything else cancels the timer, drops an answer still under way and clears the notices.
 - `build()` -- Triggers `_fetch()` and `updaterProvider.notifier.checkForUpdates()` on first build via `Future.microtask()`.
 - `_fetch()` -- Fetches news.json with cache-bust. Parses JSON array into `NewsPost` list. Sets `hasFetched = true` on completion (even on error).
 - `refresh()` -- Public method to force re-fetch.

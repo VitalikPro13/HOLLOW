@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io' show Platform;
 
 import 'package:flutter/material.dart';
+import 'package:hollow/src/core/build_variant.dart';
 import 'package:hollow/src/ui/components/emoji_glyph.dart';
 import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/ui/components/hollow_divider.dart';
@@ -303,6 +304,7 @@ class EmojiPickerBody extends ConsumerStatefulWidget {
 
 class _EmojiPickerBodyState extends ConsumerState<EmojiPickerBody> {
   _PickerTab _tab = _PickerTab.emoji;
+  late final bool _online = ref.read(onlineCatalogsProvider);
   final _searchController = TextEditingController();
   String _search = '';
   List<String> _recents = const [];
@@ -410,8 +412,10 @@ class _EmojiPickerBodyState extends ConsumerState<EmojiPickerBody> {
                 const SizedBox(width: HollowSpacing.sm),
               ],
               _tabItem(_PickerTab.mine, 'Mine'),
-              const SizedBox(width: HollowSpacing.sm),
-              _tabItem(_PickerTab.ffz, 'FFZ'),
+              if (_online) ...[
+                const SizedBox(width: HollowSpacing.sm),
+                _tabItem(_PickerTab.ffz, 'FFZ'),
+              ],
             ],
           ),
         ),
@@ -510,9 +514,11 @@ class _EmojiPickerBodyState extends ConsumerState<EmojiPickerBody> {
         Expanded(
           child: notLoaded ?? (filtered.isEmpty
               ? emotes.isEmpty
-                  ? const HollowEmptyState(
+                  ? HollowEmptyState(
                       title: 'Your personal emotes work in every chat',
-                      description: 'Upload one, or grab some from the FFZ tab.',
+                      description: _online
+                          ? 'Upload one, or grab some from the FFZ tab.'
+                          : 'Upload one to start.',
                     )
                   : const HollowEmptyState(title: 'No matches')
               : _emoteGrid(

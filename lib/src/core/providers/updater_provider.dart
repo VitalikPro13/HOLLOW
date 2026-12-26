@@ -333,7 +333,11 @@ class UpdateNotifier extends Notifier<UpdateState> {
 
   /// A [background] check shows no progress and no failure: an hour offline
   /// should not paint Settings red.
+  ///
+  /// Never on Android: nothing there installs an update, so the request would
+  /// only tell the website that the app was opened.
   Future<void> checkForUpdates({bool background = false}) async {
+    if (updaterPlatform == 'android') return;
     _armRecheck();
     if (state.status == UpdateStatus.downloading ||
         state.status == UpdateStatus.extracting ||

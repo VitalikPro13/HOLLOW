@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
+import 'package:hollow/src/core/build_variant.dart';
 import '../../core/friendly_error.dart';
 import '../../core/providers/gif_library_provider.dart';
 import '../../core/providers/own_gif_provider.dart';
@@ -41,7 +42,8 @@ import 'package:hollow/src/ui/components/overlay_hosts.dart';
 import 'package:hollow/src/ui/components/hollow_spinner.dart';
 
 /// The GIF picker (issue #26): Popular, Favourites and Recent plus search
-/// through the Hollow website's no-log Klipy proxy.
+/// through the Hollow website's no-log Klipy proxy. Where the online catalogues
+/// are out ([onlineCatalogsProvider]) only what is on the device is left.
 ///
 /// A pick re-encodes the source into a content-addressed WebP blob and hands
 /// the caller an opaque `[a:g:hash:w:h]` wire token. [serverId] feeds the
@@ -206,7 +208,8 @@ class _GifPickerBodyState extends ConsumerState<GifPickerBody> {
   String _search = '';
   int _querySeq = 0;
 
-  GifPickerTab _tab = GifPickerTab.popular;
+  late final bool _online = ref.read(onlineCatalogsProvider);
+  late GifPickerTab _tab = _online ? GifPickerTab.popular : GifPickerTab.mine;
 
   /// Selected favourites list; null = All.
   String? _collectionId;
@@ -228,8 +231,10 @@ class _GifPickerBodyState extends ConsumerState<GifPickerBody> {
   static const _maxPages = 5; // bounds the non-lazy masonry
 
   /// True when the grid shows proxy results rather than the local library. A
-  /// search wins over every tab but Mine, where it filters your own GIFs.
+  /// search wins over every tab but Mine, where it filters your own GIFs; with
+  /// no catalogue to search it filters every tab.
   bool get _networkView =>
+      _online &&
       _tab != GifPickerTab.mine &&
       (_search.isNotEmpty || _tab == GifPickerTab.popular);
 
@@ -473,7 +478,7 @@ class _GifPickerBodyState extends ConsumerState<GifPickerBody> {
             controller: _searchController,
             // KLIPY's attribution terms ask for this exact placeholder
             // wherever the search reaches KLIPY.
-            hintText: mine ? 'Search your GIFs' : 'Search KLIPY',
+            hintText: mine || !_online ? 'Search your GIFs' : 'Search KLIPY',
             isDense: true,
             prefixIcon: const Icon(LucideIcons.search, size: 14),
             // On mobile the autofocus summons the keyboard over the sheet.
@@ -497,7 +502,8 @@ class _GifPickerBodyState extends ConsumerState<GifPickerBody> {
                     () => widget.onManage!(ExpressionManageTarget.gifs)),
             ],
           )
-        else
+        // Without the catalogue only the favourites still come from KLIPY.
+        else if (_online || _tab == GifPickerTab.favorites)
           Padding(
             padding: const EdgeInsets.symmetric(vertical: HollowSpacing.xs),
             child: Text(
@@ -511,18 +517,27 @@ class _GifPickerBodyState extends ConsumerState<GifPickerBody> {
   }
 
   Widget _tabRow(HollowTheme hollow) {
+    // Only a KLIPY GIF can be starred, so without the catalogue the tab is for
+    // favourites an ordinary build of Hollow left on this device.
+    final favourites = _online ||
+        _tab == GifPickerTab.favorites ||
+        ref.watch(gifLibraryProvider.select((l) => l.favorites.isNotEmpty));
     // Scrollable so a larger-text setting cannot overflow the 360px panel.
     return EdgeScrollRow(
       semanticLabel: 'tabs',
       padding: const EdgeInsets.symmetric(
           horizontal: HollowSpacing.sm, vertical: HollowSpacing.xs),
       children: [
-        _tabItem(GifPickerTab.popular, 'Popular'),
-        const SizedBox(width: HollowSpacing.sm),
+        if (_online) ...[
+          _tabItem(GifPickerTab.popular, 'Popular'),
+          const SizedBox(width: HollowSpacing.sm),
+        ],
         _tabItem(GifPickerTab.mine, 'Mine'),
         const SizedBox(width: HollowSpacing.sm),
-        _tabItem(GifPickerTab.favorites, 'Favourites'),
-        const SizedBox(width: HollowSpacing.sm),
+        if (favourites) ...[
+          _tabItem(GifPickerTab.favorites, 'Favourites'),
+          const SizedBox(width: HollowSpacing.sm),
+        ],
         _tabItem(GifPickerTab.recent, 'Recent'),
       ],
     );
@@ -532,9 +547,9 @@ class _GifPickerBodyState extends ConsumerState<GifPickerBody> {
     return HollowChip(
       label: label,
       // A KLIPY search is its own view, so nothing is selected while the field
-      // has text and tapping a tab is the way back out. Mine's search filters
-      // Mine, which stays selected.
-      selected: _tab == tab && (_search.isEmpty || tab == GifPickerTab.mine),
+      // has text and tapping a tab is the way back out. A search that filters
+      // the tab leaves it selected.
+      selected: _tab == tab && (_search.isEmpty || !_networkView),
       semanticLabel: '$label GIFs tab',
       onTap: () => _selectTab(tab),
     );
@@ -600,16 +615,21 @@ class _GifPickerBodyState extends ConsumerState<GifPickerBody> {
   Widget _favoritesView(HollowTheme hollow) {
     final library = ref.watch(gifLibraryProvider);
     final base = ref.watch(gifProxyUrlProvider);
-    final saved = library.favoritesIn(_collectionId);
+    final all = library.favoritesIn(_collectionId);
+    final saved = all.where(_titleMatches).toList();
     return Column(
       children: [
         _listRow(hollow, library),
         Expanded(
           child: saved.isEmpty
-              ? _collectionId == null
-                  ? const HollowEmptyState(
+              ? all.isNotEmpty
+                  ? const HollowEmptyState(title: 'No matches')
+                  : _collectionId == null
+                  ? HollowEmptyState(
                       title: 'No favourites yet',
-                      description: 'Tap the star on any GIF to keep it here.',
+                      description: _online
+                          ? 'Tap the star on any GIF to keep it here.'
+                          : null,
                     )
                   : const HollowEmptyState(
                       title: 'This list is empty',
@@ -717,9 +737,17 @@ class _GifPickerBodyState extends ConsumerState<GifPickerBody> {
     );
   }
 
+  /// The search over what is on the device; while there is a catalogue to
+  /// search, these views only show with the field empty.
+  bool _titleMatches(SavedGif g) => g.title.toLowerCase().contains(_search);
+
   Widget _recentView(HollowTheme hollow) {
-    final recents = ref.watch(gifLibraryProvider).visibleRecents;
+    final all = ref.watch(gifLibraryProvider).visibleRecents;
+    final recents = all.where(_titleMatches).toList();
     final base = ref.watch(gifProxyUrlProvider);
+    if (recents.isEmpty && all.isNotEmpty) {
+      return const HollowEmptyState(title: 'No matches');
+    }
     if (recents.isEmpty) {
       return const HollowEmptyState(
         title: 'No recent GIFs',

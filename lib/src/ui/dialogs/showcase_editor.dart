@@ -583,7 +583,10 @@ class _BoardColumn extends StatelessWidget {
           ownerPeerId: draft.peerId,
         ),
         editLabel: showcaseEditLabel(block),
-        onEdit: () => editShowcaseBlock(blockContext, draft, block, find),
+        onEdit: block.type == ShowcaseBlockType.nowPlaying &&
+                !canFindGames(blockContext)
+            ? null
+            : () => editShowcaseBlock(blockContext, draft, block, find),
         onRemove: () => draft.remove(block),
         handle: ReorderableDragStartListener(
           index: index,
@@ -643,7 +646,7 @@ class _BoardColumn extends StatelessWidget {
         localOffset: Offset(0, (box?.size.height ?? 0) + HollowSpacing.xs),
       ),
       builder: (_, _) => [
-        for (final type in kShowcaseAddable)
+        for (final type in showcaseAddableHere(context, kShowcaseAddable))
           HollowMenuItem(
             icon: showcaseBlockIcon(type),
             label: showcaseBlockLabel(type),

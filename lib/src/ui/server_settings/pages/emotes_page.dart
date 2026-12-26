@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:hollow/src/core/build_variant.dart';
 import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/providers/emote_provider.dart';
 import 'package:hollow/src/core/providers/server_provider.dart';
@@ -200,10 +201,12 @@ class EmotesPage extends ConsumerWidget {
               HollowEmptyState(
                 dense: true,
                 title: 'No emotes yet',
-                description: canManage
-                    ? 'Add one, or bring some in from the FFZ tab of the '
-                        'emoji picker in any chat.'
-                    : null,
+                description: !canManage
+                    ? null
+                    : ref.watch(onlineCatalogsProvider)
+                        ? 'Add one, or bring some in from the FFZ tab of the '
+                            'emoji picker in any chat.'
+                        : 'Add one for everyone here to use.',
               )
             else
               Wrap(
@@ -266,10 +269,12 @@ class EmotesPage extends ConsumerWidget {
               HollowEmptyState(
                 dense: true,
                 title: 'No stickers yet',
-                description: canManage
-                    ? 'Add artwork, or save some from the KLIPY tab of the '
-                        'sticker panel in any chat.'
-                    : null,
+                description: !canManage
+                    ? null
+                    : ref.watch(onlineCatalogsProvider)
+                        ? 'Add artwork, or save some from the KLIPY tab of the '
+                            'sticker panel in any chat.'
+                        : 'Add artwork for everyone here to use.',
               )
             else
               Wrap(

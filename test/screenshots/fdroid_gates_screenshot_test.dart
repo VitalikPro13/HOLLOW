@@ -1,0 +1,280 @@
+import 'dart:io';
+import 'dart:ui' as ui;
+
+import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:hollow/src/core/build_variant.dart';
+import 'package:hollow/src/core/providers/emote_provider.dart';
+import 'package:hollow/src/core/providers/gif_library_provider.dart';
+import 'package:hollow/src/core/providers/gif_provider.dart';
+import 'package:hollow/src/core/providers/home_setup_provider.dart';
+import 'package:hollow/src/core/providers/notices_choice_provider.dart';
+import 'package:hollow/src/core/providers/own_gif_provider.dart';
+import 'package:hollow/src/core/providers/settings_place_provider.dart';
+import 'package:hollow/src/core/providers/sticker_provider.dart';
+import 'package:hollow/src/core/services/unified_push_service.dart';
+import 'package:hollow/src/rust/api/gifs.dart' as gifs_api;
+import 'package:hollow/src/rust/api/own_gifs.dart' as own_gifs_api;
+import 'package:hollow/src/theme/hollow_theme_data.dart';
+import 'package:hollow/src/ui/chat/emoji_picker.dart';
+import 'package:hollow/src/ui/chat/gif_picker.dart';
+import 'package:hollow/src/ui/chat/sticker_picker.dart';
+import 'package:hollow/src/ui/dialogs/showcase_editor_phone.dart';
+import 'package:hollow/src/ui/mobile/tabs/mobile_chats_tab.dart';
+import 'package:hollow/src/ui/mobile/tabs/mobile_settings_tab.dart';
+import 'package:hollow/src/ui/settings/pages/expressions_page.dart';
+import 'package:hollow/src/ui/settings/pages/network_page.dart';
+import 'package:hollow/src/ui/settings/settings_kit.dart';
+
+import '../helpers/test_app.dart';
+import 'expression_fixture_art.dart';
+
+/// Every surface the F-Droid build changes (#56): the ordinary build on the
+/// left, F-Droid's on the right, at phone width, plain and with text at twice
+/// the size, dark and light.
+///
+/// Output: $HOLLOW_SHOT_DIR/fdroid, else build/ui_screenshots/fdroid.
+class _Setup extends HomeSetupNotifier {
+  @override
+  HomeSetupState build() => const HomeSetupState(loaded: true, phraseSaved: true);
+}
+
+class _Choice extends NoticesChoiceNotifier {
+  _Choice(this.fdroid, this.answer);
+  final bool fdroid;
+  final NoticesChoice answer;
+  @override
+  NoticesChoice build() => fdroid ? answer : NoticesChoice.on;
+}
+
+class _Catalog extends GifCatalog {
+  @override
+  Future<gifs_api.GifPage> page(String query, int page, String rating) async =>
+      gifs_api.GifPage(
+          items: [for (var i = 0; i < 8; i++) _klipy(i)],
+          page: 1,
+          hasNext: false,
+          backoffUntil: 0);
+}
+
+gifs_api.GifItem _klipy(int i) => gifs_api.GifItem(
+      id: 'g$i',
+      w: 200,
+      h: i.isEven ? 150 : 200,
+      title: 'Wave $i',
+      stillUrl: '${kDefaultGifProxyUrl}m/g$i.still.webp',
+      smUrl: '${kDefaultGifProxyUrl}m/g$i.sm.webp',
+      fullUrl: '${kDefaultGifProxyUrl}f/g$i',
+    );
+
+typedef _Scene = ({
+  String name,
+  Widget Function() child,
+  void Function(ProviderContainer c, bool fdroid)? seed,
+  Future<void> Function(WidgetTester t, Finder side)? act,
+  NoticesChoice answer,
+  double height,
+});
+
+_Scene _scene(
+  String name,
+  Widget Function() child, {
+  void Function(ProviderContainer c, bool fdroid)? seed,
+  Future<void> Function(WidgetTester t, Finder side)? act,
+  NoticesChoice answer = NoticesChoice.unanswered,
+  double height = 760,
+}) =>
+    (
+      name: name,
+      child: child,
+      seed: seed,
+      act: act,
+      answer: answer,
+      height: height,
+    );
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  const shotKey = Key('screenshot-boundary');
+  final outDir =
+      '${Platform.environment['HOLLOW_SHOT_DIR'] ?? '${Directory.current.path}/build/ui_screenshots'}/fdroid';
+  final art = <Uint8List>[];
+
+  setUpAll(() async {
+    final lucide = await rootBundle
+        .load('packages/lucide_icons_flutter/assets/lucide.ttf');
+    await (FontLoader('packages/lucide_icons_flutter/Lucide')
+          ..addFont(Future.value(lucide)))
+        .load();
+    for (final family in ['Onest', 'GeistMono']) {
+      final loader = FontLoader(family);
+      for (final face in Directory('assets/fonts').listSync()) {
+        final name = face.uri.pathSegments.last;
+        if (!name.startsWith(family) || !name.endsWith('.ttf')) continue;
+        loader.addFont(Future.value(
+            ByteData.view(File(face.path).readAsBytesSync().buffer)));
+      }
+      await loader.load();
+    }
+  });
+
+  Widget settings(Widget page) => SettingsDensity(
+      touch: true,
+      child: SingleChildScrollView(
+          padding: const EdgeInsets.all(16), child: page));
+
+  Future<void> tapIn(WidgetTester t, Finder side, String text) async {
+    final target = find.descendant(of: side, matching: find.text(text));
+    if (target.evaluate().isEmpty) return;
+    await t.ensureVisible(target.first);
+    await t.pump();
+    await t.tap(target.first);
+    await t.pump(const Duration(milliseconds: 400));
+  }
+
+  final scenes = [
+    _scene('home', () => const MobileChatsTab(), height: 900,
+        act: (t, side) => tapIn(t, side, 'Show all steps')),
+    _scene('home_collapsed', () => const MobileChatsTab()),
+    _scene('gif_picker', () => GifPickerBody(onSelect: (_) {}), height: 480),
+    _scene('gif_favourites', () => GifPickerBody(onSelect: (_) {}),
+        height: 480,
+        seed: (c, _) => c
+            .read(gifLibraryProvider.notifier)
+            .toggleFavorite(_klipy(0)),
+        act: (t, side) => tapIn(t, side, 'Favourites')),
+    _scene('emoji_mine', () => EmojiPickerBody(serverId: null, onSelect: (_) {}),
+        height: 480, act: (t, side) => tapIn(t, side, 'Mine')),
+    _scene('stickers', () => StickerPickerBody(onSelect: (_) {}), height: 480),
+    _scene('network', () => settings(const NetworkSettingsPage()),
+        height: 1700, act: (t, side) => tapIn(t, side, 'Advanced')),
+    _scene('expressions_gifs', () => settings(const ExpressionsSettingsPage()),
+        height: 640,
+        seed: (c, _) => c.read(expressionsTabProvider.notifier).state =
+            ExpressionsTab.gifs),
+    _scene('expressions_emotes', () => settings(const ExpressionsSettingsPage()),
+        height: 420,
+        seed: (c, _) => c.read(expressionsTabProvider.notifier).state =
+            ExpressionsTab.emotes),
+    _scene('settings_tab', () => const MobileSettingsTab(), height: 1300),
+    // Tall: at twice the text the ordinary build's sheet outgrows a phone.
+    _scene('showcase_add', () => const ShowcaseEditorPhonePage(),
+        height: 1400,
+        act: (t, side) => tapIn(t, side, 'Add block')),
+  ];
+
+  for (final (mode, scale, light) in [
+    ('dark', 1.0, false),
+    ('dark_x2', 2.0, false),
+    ('light', 1.0, true),
+  ]) {
+    for (final s in scenes) {
+      testWidgets('${s.name} $mode', (tester) async {
+        if (art.isEmpty) {
+          await tester.runAsync(() async {
+            for (var i = 0; i < 4; i++) {
+              final image = await stickerArt(i);
+              final png =
+                  await image.toByteData(format: ui.ImageByteFormat.png);
+              art.add(png!.buffer.asUint8List());
+            }
+          });
+        }
+        const width = 375.0;
+        final height = s.height * (scale > 1 ? 1.5 : 1);
+        tester.view.physicalSize = Size(width * 2 + 24, height);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.reset);
+        UnifiedPushController.supportedForTest = true;
+        addTearDown(() {
+          UnifiedPushController.supportedForTest = null;
+          UnifiedPushController.googlePushForTest = null;
+        });
+
+        final sides = <Widget>[];
+        for (final fdroid in [false, true]) {
+          final c = ProviderContainer(
+            overrides: hollowTestOverrides(extra: [
+              onlineCatalogsProvider.overrideWithValue(!fdroid),
+              noticesAskFirstProvider.overrideWithValue(fdroid),
+              noticesChoiceProvider
+                  .overrideWith(() => _Choice(fdroid, s.answer)),
+              wakeServiceStepProvider.overrideWithValue(fdroid ? false : null),
+              homeSetupProvider.overrideWith(_Setup.new),
+              if (!fdroid) gifCatalogProvider.overrideWithValue(_Catalog()),
+              personalGifsProvider.overrideWith((ref) async => [
+                    for (var i = 0; i < 4; i++)
+                      own_gifs_api.PersonalGif(
+                          hash: '$i', name: 'Own $i', w: 4, h: 4, source: ''),
+                  ]),
+              personalEmotesProvider.overrideWith((ref) async => const []),
+              personalStickersProvider.overrideWith((ref) async => const []),
+              emoteBytesProvider.overrideWith((ref, hash) async =>
+                  art[(int.tryParse(hash) ?? 0) % art.length]),
+            ]),
+          );
+          addTearDown(c.dispose);
+          s.seed?.call(c, fdroid);
+          sides.add(SizedBox(
+            key: ValueKey('side-$fdroid'),
+            width: width,
+            height: height,
+            child: UncontrolledProviderScope(
+              container: c,
+              child: MaterialApp(
+                debugShowCheckedModeBanner: false,
+                theme: light ? HollowThemeData.light() : HollowThemeData.dark(),
+                builder: (context, child) => MediaQuery(
+                  data: MediaQuery.of(context).copyWith(
+                    size: Size(width, height),
+                    textScaler: TextScaler.linear(scale),
+                  ),
+                  child: child!,
+                ),
+                home: Scaffold(body: s.child()),
+              ),
+            ),
+          ));
+        }
+        await tester.pumpWidget(RepaintBoundary(
+          key: shotKey,
+          child: ColoredBox(
+            color: const Color(0xFFFF00FF),
+            child: Row(
+              textDirection: TextDirection.ltr,
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: sides,
+            ),
+          ),
+        ));
+        for (var i = 0; i < 4; i++) {
+          await tester.pump(const Duration(milliseconds: 200));
+        }
+        for (final fdroid in [false, true]) {
+          await s.act?.call(tester, find.byKey(ValueKey('side-$fdroid')));
+        }
+        await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 100)));
+        for (var i = 0; i < 4; i++) {
+          await tester.pump(const Duration(milliseconds: 200));
+        }
+
+        final boundary =
+            tester.renderObject<RenderRepaintBoundary>(find.byKey(shotKey));
+        await tester.runAsync(() async {
+          final image = await boundary.toImage();
+          final data = await image.toByteData(format: ui.ImageByteFormat.png);
+          image.dispose();
+          File('$outDir/${s.name}_$mode.png')
+            ..parent.createSync(recursive: true)
+            ..writeAsBytesSync(data!.buffer.asUint8List());
+        });
+        await tester.pumpWidget(const SizedBox());
+        await tester.pump(const Duration(seconds: 30));
+      }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+    }
+  }
+}

@@ -1,6 +1,9 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:hollow/src/core/build_variant.dart';
+import 'package:hollow/src/core/models/showcase_board.dart';
 import 'package:hollow/src/rust/api/showcase.dart' as showcase_api;
 import 'package:hollow/src/theme/hollow_spacing.dart';
 import 'package:hollow/src/theme/hollow_theme.dart';
@@ -19,6 +22,26 @@ import 'package:lucide_icons_flutter/lucide_icons.dart';
 /// Width of the search popover on desktop.
 const double kGameSearchWidth = 400;
 
+/// Whether a game can be looked up here. Without it a game block already on the
+/// board keeps what needs no search: its line, its shelf name, its place.
+bool canFindGames(BuildContext context) =>
+    ProviderScope.containerOf(context, listen: false)
+        .read(onlineCatalogsProvider);
+
+/// Which of [all] can be added here: a new game block starts with a search.
+Iterable<ShowcaseBlockType> showcaseAddableHere(
+  BuildContext context,
+  List<ShowcaseBlockType> all,
+) =>
+    canFindGames(context)
+        ? all
+        : all.where((t) => switch (t) {
+              ShowcaseBlockType.nowPlaying ||
+              ShowcaseBlockType.favoriteGame ||
+              ShowcaseBlockType.gameShelf => false,
+              _ => true,
+            });
+
 /// Opens game search as a popover hanging off [anchor] (overlay space, from
 /// `overlayAnchorOf`): the one layer the editor ever puts on top of itself.
 /// [alignEnd] makes [anchor] the panel's top-right corner.
@@ -27,6 +50,7 @@ Future<PickedGame?> showGameSearchPopover(
   required Offset anchor,
   bool alignEnd = false,
 }) async {
+  if (!canFindGames(context)) return null;
   PickedGame? picked;
   await showHollowMenu(
     context: context,
@@ -52,7 +76,8 @@ Future<PickedGame?> showGameSearchPopover(
 }
 
 /// Game search on a phone: a sheet holding the same panel.
-Future<PickedGame?> showGameSearchSheet(BuildContext context) {
+Future<PickedGame?> showGameSearchSheet(BuildContext context) async {
+  if (!canFindGames(context)) return null;
   return showHollowSheet<PickedGame>(
     context: context,
     scrollControlled: true,

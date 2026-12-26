@@ -165,10 +165,15 @@ UnifiedPush distributor (ntfy etc.) in Settings > Notifications > Push Delivery.
 - **A build without Google (F-Droid, Dec 26)**: `UnifiedPushController.googlePush` is
   `fcmLink.available`. False = no "Google" chip (an "Off" chip stands there) and no "Fall back
   to Google" row; a broken pick ends in no push whatever `push_firebase_fallback` says (an
-  ordinary build it was installed over may have saved it on). "Off", and every start with
-  nothing picked, sends `unregisterPushToken`: no Google token comes to replace the old one, so
-  the relay would keep pushing to a dead endpoint, or to the Google token the ordinary build
-  left there. Tests in `test/widget/push_firebase_fallback_test.dart` set `googlePushForTest`.
+  ordinary build it was installed over may have saved it on). "Off", and EVERY start, sends
+  `unregisterPushToken`: no Google token comes to replace the old one, so the relay would keep
+  pushing to a dead endpoint, or to the Google token the ordinary build left there. A start with a
+  pick awaits it before it connects, so the endpoint lands behind it and a distributor that never
+  answers leaves nothing of Google's. `startGoogleOrAsk`: that build asks for the notification
+  permission itself (Firebase does elsewhere). Home's setup list has "Pick a wake-up service" there
+  (`wakeServiceStepProvider`, null in a Google build), done once the pick answered with an endpoint
+  (`worked`, saved as `push_unifiedpush_worked` so it shows done before push starts); Off or another
+  pick starts it over, an outage does not (that is Home's own item). Tests in `test/widget/push_firebase_fallback_test.dart` set `googlePushForTest`.
 - ntfy.sh answers 507 to a Web Push POST for a topic with no active subscriber,
   so it needs a phone subscribed through the ntfy app. An emulator does (Dec 26, API 37):
   install ntfy's F-Droid APK, grant it notifications, `dumpsys deviceidle whitelist

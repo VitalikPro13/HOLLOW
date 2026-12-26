@@ -164,6 +164,8 @@ Also checked: every `Cargo.toml`, `pubspec.yaml` and `package.json` has a lock f
 
 ## 4. Anti-features
 
+**Built Dec 26, 2026:** the gates of this section, all on `kFdroidBuild` (wiki `rules_platforms` "F-Droid build"). The update check left every Android build, and the F-Droid build asks before it fetches news and outage notices.
+
 The current fdroiddata `config/antiFeatures.yml` defines exactly ten: Ads, DisabledAlgorithm, KnownVuln, NoSourceSince, NonFreeAdd, NonFreeAssets, NonFreeDep, NonFreeNet, Tracking, TetheredNet. UpstreamNonFree and NSFW are not in it.
 
 | Anti-feature | Applies? | Why | How to avoid |
