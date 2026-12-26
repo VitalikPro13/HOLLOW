@@ -1028,6 +1028,28 @@ mod tests {
         assert_eq!((lost.topics, lost.unnamed), (vec![named], false));
     }
 
+    /// A node that stood still while frames waited finds the bucket full again and those
+    /// frames still here: the ask waits until they left, as they may be what it asks for.
+    #[test]
+    fn a_repair_waits_for_the_frames_still_here_after_a_standstill() {
+        let t0 = Instant::now();
+        let mut l = Limiter::default();
+        for n in 0..1_200u32 {
+            l.take(post("p", n, 1), t0);
+        }
+        assert!(l.dropped_total["p"] > 0, "SETUP nothing overflowed");
+        let woke = 60_000;
+        assert!(l.due_repairs(at(t0, woke)).is_empty(), "asked for while its frames still wait");
+        let mut last = woke;
+        for ms in (woke..200_000).step_by(100) {
+            while l.next_waiting(at(t0, ms)).is_ok() {
+                last = ms;
+            }
+        }
+        assert!(!l.hold.has("p"), "SETUP the frames never left");
+        assert_eq!(l.due_repairs(at(t0, last + 10_000)).len(), 1, "the overflow was never owed");
+    }
+
     /// Whoever floods, what the relay brings goes on between two waiting frames.
     #[tokio::test]
     async fn waiting_frames_never_hold_up_the_relays_events() {

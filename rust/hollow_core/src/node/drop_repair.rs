@@ -1055,6 +1055,23 @@ mod tests {
         assert_eq!(r.next(&v, at(t0, 200)).map(|t| t.cid).as_deref(), Some("c1"), "the later drop was taken as answered");
     }
 
+    /// The later drop's ask takes the place of the one still out: that one falling silent
+    /// asks for nothing the new answer brought.
+    #[test]
+    fn a_second_drops_answer_ends_both() {
+        let (t0, mut r) = (Instant::now(), DropRepairs::default());
+        owe(&mut r, "s", "a/1", &["c1"], false, t0);
+        let v = view(&here, &hundred);
+        let first = r.next(&v, t0).unwrap();
+        r.sent(first, "a/1", Some(1));
+        owe(&mut r, "s", "a/1", &["c1"], false, at(t0, 100));
+        let second = r.next(&v, at(t0, 200)).expect("SETUP the later drop was never asked for");
+        r.sent(second, "a/1", Some(2));
+        r.heard("s", "c1", "a/1", Some(2), None);
+        r.settle(&v, &|_, _| false, at(t0, 1_000));
+        assert!(r.is_empty(), "the ask before the second drop is still waited on");
+    }
+
     #[test]
     fn a_turn_held_up_is_tried_again_and_holds_up_no_other_channel() {
         let (t0, mut r) = (Instant::now(), DropRepairs::default());
@@ -1356,6 +1373,67 @@ mod tests {
         for d in [&dev, &gone, &second] {
             resolver::forget(d);
         }
+    }
+
+    /// A device one identity removed and another's roster still counts: the link stands, the
+    /// removal holds.
+    #[test]
+    fn a_device_any_roster_removed_is_asked_for_nothing() {
+        use crate::identity::native_identity::NativeKeypair;
+        crate::crdt::set_identity_resolver(resolver::resolve);
+        let id = |n: u8| NativeKeypair::from_secret_bytes(&[n; 32]).peer_id();
+        let (me, m, dev, remover) = (id(51), id(52), id(53), id(54));
+        let states = HashMap::from([("srv-rm".to_string(), super::super::message_ops::test_members_state("srv-rm", &["c1"], &[&me, &m]))]);
+        let online = HashMap::from([("srv-rm".to_string(), HashSet::from([dev.clone()]))]);
+        resolver::update_many(&m, [dev.as_str()]);
+        let before = sender_of("srv-rm", &dev, &states, &online, &me);
+        resolver::mark_revoked_by(&remover, std::slice::from_ref(&dev));
+        resolver::update_many(&m, [dev.as_str()]);
+        let (linked, after) = (resolver::resolve(&dev) == m, sender_of("srv-rm", &dev, &states, &online, &me));
+        resolver::unmark_revoked(std::slice::from_ref(&dev));
+        resolver::forget(&dev);
+        assert_eq!((before, linked), (Sender::Here, true), "SETUP");
+        assert_eq!(after, Sender::Refused, "a removed device is asked");
+    }
+
+    /// The sender still reads the channel its frames named and we no longer do.
+    #[test]
+    fn a_channel_hidden_from_us_is_never_asked_for() {
+        use crate::crdt::operations::{CrdtPayload, MemberRole};
+        use crate::identity::native_identity::NativeKeypair;
+        crate::crdt::set_identity_resolver(resolver::resolve);
+        let id = |n: u8| NativeKeypair::from_secret_bytes(&[n; 32]).peer_id();
+        let (me, my_dev, m, dev) = (id(61), id(62), id(63), id(64));
+        resolver::update_many(&m, [dev.as_str()]);
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let (path, pass) = (tmp.path().join("m.db").to_string_lossy().to_string(), "ab".repeat(32));
+        crate::storage::MessageStore::open(&path, &pass)
+            .unwrap()
+            .insert_channel_message("srv-hd", "staff", &m, "x", false, 1_000, None, None, Some("mid-staff"), None, None, Some(1_000_000), None, crate::storage::messages::RowV4::NONE)
+            .unwrap();
+        let mut states = HashMap::from([("srv-hd".to_string(), super::super::message_ops::test_members_state("srv-hd", &["staff"], &[&me, &m]))]);
+        let online = HashMap::from([("srv-hd".to_string(), HashSet::from([dev.clone(), my_dev.clone()]))]);
+        let (ws_tx, _ws_rx) = tokio::sync::mpsc::unbounded_channel();
+        let asked = |states: &HashMap<String, ServerState>| {
+            let (mut budget, mut asks, now) = (super::super::frame_budget::FrameBudget::default(), ChannelAsks::with_seed(3), Instant::now());
+            budget.repairs.owe("srv-hd", &dev, &m, names(&["staff"]), false, Duration::ZERO, now);
+            ask_owed(&mut budget, &mut asks, states, &online, &ws_tx, &me, &my_dev, &path, &pass, now);
+            asks.aside_nonce("srv-hd", "staff", &dev).is_some()
+        };
+        let open = asked(&states);
+        let state = states.get_mut("srv-hd").unwrap();
+        for payload in [
+            CrdtPayload::RoleChanged { peer_id: m.clone(), role: MemberRole::Admin, priority: 2 },
+            CrdtPayload::ChannelVisibilityChanged { channel_id: "staff".into(), visibility: "admin".into() },
+        ] {
+            let op = state.create_op(payload);
+            state.apply_op(&op).unwrap();
+        }
+        let sees = (state.can_see_channel(&m, "staff"), state.can_see_channel(&me, "staff"));
+        let hidden = asked(&states);
+        resolver::forget(&dev);
+        assert_eq!((open, sees), (true, (true, false)), "SETUP");
+        assert!(!hidden, "a channel hidden from us was asked for");
     }
 
     /// The real ask, down to the job that builds it: only channels we may read, the one on

@@ -21,7 +21,7 @@ use super::swarm::BoxedStep;
 use super::types::{MessageEnvelope, NetworkEvent};
 use crate::crdt::server_state::ServerState;
 use crate::identity::native_identity::NativeKeypair;
-use crate::storage::messages::StampLimit;
+use crate::storage::messages::{StampLimit, is_row_message_id};
 
 /// Changes one person may have waiting, and bytes over everybody.
 const MAX_A_PERSON: usize = 256;
@@ -175,7 +175,8 @@ pub(crate) fn keep(
     if budget.limiter.hold().front().is_none() {
         return false;
     }
-    let Some((sid, cid, mid)) = target(envelope) else { return false };
+    // No row ever has an id of another shape, which may be of any size.
+    let Some((sid, cid, mid)) = target(envelope).filter(|(_, _, mid)| is_row_message_id(Some(mid))) else { return false };
     let Some(state) = server_states.get(sid) else { return false };
     let topic = super::ring_auth::topic(state, cid);
     let Some(behind) = budget.limiter.hold().newest_of(sid, &topic) else { return false };
@@ -497,6 +498,20 @@ mod tests {
         w.posts_gone();
         assert_eq!(w.landed().await, 1, "a change that waited was thrown away");
         assert!(w.budget.early.is_empty());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // the resolver guard is process-global
+    async fn a_change_to_a_malformed_id_never_waits() {
+        let _g = resolver::test_lock();
+        let now = super::super::types::now_ms();
+        let mut w = World::new();
+        w.post_waits();
+        let to = |id: String| MessageEnvelope::DeleteMessage { mid: id, ts: now, sig: None, pk: None, sid: Some(SID.into()), cid: Some(CID.into()), dev: None };
+        for bad in [String::new(), "p 1".into(), "p1\n".into(), "a".repeat(65)] {
+            assert!(!w.keeps(&to(bad.clone()), now), "a change to {bad:?} waits");
+        }
+        assert!(w.budget.early.is_empty() && w.keeps(&to("a".repeat(64)), now));
     }
 
     /// Refused when it came = refused for good, whatever is allowed by its turn.
