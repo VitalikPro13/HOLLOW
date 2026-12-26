@@ -88,9 +88,40 @@ void main() {
     );
   });
 
+  test('one formula makes every version code, the website digit is 0', () {
+    // 0.15.3 went out with the plain build number, 74. A scheme that gives a
+    // lower code than one published before leaves every phone on the old app.
+    final gradle = _read('android/app/build.gradle.kts');
+    expect(
+      gradle,
+      contains('\nfun versionCodeOf(abi: String? = null) = '
+          '10 * flutter.versionCode + if (abi == null) 0 else abiDigit.getValue(abi)\n'),
+    );
+    expect(
+      RegExp(r'^ +(\S*versionCode(?: = |\.set\().*)$', multiLine: true)
+          .allMatches(gradle)
+          .map((m) => m.group(1)),
+      [
+        'versionCode = versionCodeOf()',
+        'output.versionCode.set(versionCodeOf(abi))',
+      ],
+      reason: 'the website, then F-Droid',
+    );
+    expect(RegExp(r'flutter\.versionCode').allMatches(gradle), hasLength(1));
+    // The signing script takes the website's APK only with this code.
+    expect(
+      _read('scripts/android_signing.ps1'),
+      contains(
+        r'    $digit = if ($Abi) { $script:FdroidAbiDigit[$Abi] } else { 0 }'
+        '\n'
+        r'    return 10 * (Read-CommittedVersion $Repo).Build + $digit'
+        '\n',
+      ),
+    );
+  });
+
   test('only the F-Droid build has codes per ABI and packed libraries', () {
     final gradle = _read('android/app/build.gradle.kts');
-    expect(gradle, contains('        versionCode = flutter.versionCode\n'));
     final start =
         gradle.indexOf('\nif (project.hasProperty("hollow.fdroid")) {\n');
     expect(start, isNonNegative);

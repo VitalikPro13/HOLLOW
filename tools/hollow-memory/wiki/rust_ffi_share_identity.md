@@ -190,7 +190,7 @@ Sync function (`#[frb(sync)]`). Returns `APP_VERSION` (always three numeric part
 
 ### `get_current_build() -> u32`
 
-Sync. Returns `APP_BUILD`, the quick-patch number on top of `APP_VERSION` (0 = the release, 1 = the first same-version patch, shown as `0.12.2+1`). Unrelated to pubspec's `+N` (Android versionCode / iOS build). Dart reads both through `runningReleaseProvider` (`updater_provider.dart`).
+Sync. Returns `APP_BUILD`, the quick-patch number on top of `APP_VERSION` (0 = the release, 1 = the first same-version patch, shown as `0.12.2+1`). Unrelated to pubspec's `+N` (the iOS build; Android's versionCode is ten times it). Dart reads both through `runningReleaseProvider` (`updater_provider.dart`).
 
 ### `fetch_version_manifest(manifest_url: String) -> Result<String, String>`
 

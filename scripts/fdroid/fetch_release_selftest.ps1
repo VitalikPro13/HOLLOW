@@ -200,7 +200,11 @@ esac
     Check 'a file name with an unknown ABI is refused' ($r.Code -ne 0 -and $r.Text -match 'fdroid-<abi>') $r.Text
     $r = Sign-As 'hollow-9.8.7-FDROID-x86_64-android-unsigned.apk' $good['x86_64'] $false
     Check 'capitals in the name are no way around the hash' ($r.Code -ne 0 -and $r.Text -match 'needs -Sha256') $r.Text
-    $r = Sign-As 'hollow-9.8.7-android-unsigned.apk' $good['x86_64'] $false
+    foreach ($code in 65, 654, 640) {
+        $r = Sign-As 'hollow-9.8.7-android-unsigned.apk' (New-Apk 'x86_64' @{ Code = $code; Abis = @($digits.Keys) }) $false
+        Check "the website's APK with the version code $code instead of 650 is refused" ($r.Code -ne 0 -and $r.Text -match 'makes it 650') $r.Text
+    }
+    $r = Sign-As 'hollow-9.8.7-android-unsigned.apk' (New-Apk 'x86_64' @{ Code = 650; Abis = @($digits.Keys) }) $false
     Check "the website's APK needs no hash" ($r.Text -match $signed) $r.Text
     $web = T 'sign/hollow-9.8.7-android-unsigned.apk'
     $r = Run-Script 'android_sign_release.ps1' @($web, '-Sha256', ('0' * 64))

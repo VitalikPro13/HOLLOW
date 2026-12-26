@@ -241,13 +241,19 @@ function Read-CommittedVersion([string]$Repo) {
     throw "no version X.Y.Z+N in HEAD:pubspec.yaml of $Repo"
 }
 
+# The version code this commit's APK carries: the website's without an ABI, else F-Droid's.
+function Get-CommittedVersionCode([string]$Repo, [string]$Abi) {
+    $digit = if ($Abi) { $script:FdroidAbiDigit[$Abi] } else { 0 }
+    return 10 * (Read-CommittedVersion $Repo).Build + $digit
+}
+
 # Throws unless the APK is Hollow, of the version committed at HEAD, for this one ABI.
 # F-Droid's build machines make these APKs, so a wrong file looks as good as the right one.
 function Assert-FdroidApk([string]$Repo, [string]$Apk, [string]$Abi) {
     $version = Read-CommittedVersion $Repo
     $id = Get-AndroidApkIdentity $Apk
     $got = "$($id.Package) $($id.VersionName) code $($id.VersionCode) $($id.Abis -join '+')"
-    $want = "com.anonlisten.hollow $($version.Name) code $(10 * $version.Build + $script:FdroidAbiDigit[$Abi]) $Abi"
+    $want = "com.anonlisten.hollow $($version.Name) code $(Get-CommittedVersionCode $Repo $Abi) $Abi"
     if ($got -cne $want) { throw "$Apk is `"$got`", this commit's is `"$want`"" }
     return $got
 }

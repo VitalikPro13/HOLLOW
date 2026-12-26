@@ -444,11 +444,14 @@ release pipeline is the `release` skill.
     F-Droid's own `fdroid build` with its scanners, compared byte for byte, with a diffoscope
     report when they part. A run name ending in `-arm64`
     builds that ABI alone.
-  - Version code per ABI = 10 x code + 1, 2, 4 (armv7, arm64, x86_64), under `hollow.fdroid` only; it
-    needs Flutter's `force-version-code-ignoring-abi`, or Flutter's own ABI x 1000 scheme wins. The
-    website APK's code never changes by this: a published code cannot go down again. OPEN (Vitalik,
-    before the first listing): whether the website takes the same scheme, since a phone on
-    F-Droid's 742 refuses the website's 74.
+  - Version code = 10 x pubspec's build number, plus 0 for the website's APK (from 0.16; 0.15.3 is 74)
+    and 1, 2, 4 for F-Droid's (armv7, arm64, x86_64), all from `versionCodeOf` in
+    `android/app/build.gradle.kts`, debug builds too. A phone goes from the website to F-Droid any
+    time, back from the next website release on. A published code cannot come down again:
+    `android_sign_release.ps1` refuses any other than HEAD's pubspec makes. F-Droid's split needs
+    Flutter's `force-version-code-ignoring-abi`, or Flutter's own ABI x 1000 scheme wins. A debug
+    build of an older branch (74) goes over a newer one (740) only with `adb install -r -d`:
+    `flutter run` uninstalls instead, which wipes that phone's identity.
   - Native libraries are compressed in this build only (`useLegacyPackaging` under `hollow.fdroid`,
     which writes `extractNativeLibs="true"`); the website's stay stored and 16 KB aligned.
   - F-Droid gets full releases only: `UpdateCheckMode` skips `+N` tags, whose version name points

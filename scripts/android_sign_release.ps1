@@ -80,6 +80,14 @@ if ($fdroid) {
     $id = Assert-FdroidApk $Repo $Apk $abi
     if ($leaf -cne "hollow-$((Read-CommittedVersion $Repo).Name)-fdroid-$abi-android-unsigned.apk") { throw "$leaf does not name the version committed at HEAD" }
     Write-Host "F-Droid APK  $id`nSHA-256      $hash" -ForegroundColor Cyan
+} else {
+    # A published code cannot be taken back: a lower one no phone installs, and after a higher
+    # one no later release would.
+    if (-not (Test-Path -LiteralPath $Apk)) { throw "missing: $Apk" }
+    $null = Initialize-AndroidSigningTools $Repo
+    $code = (Get-AndroidApkIdentity $Apk).VersionCode
+    $want = Get-CommittedVersionCode $Repo
+    if ($code -cne "$want") { throw "$Apk has the version code $code, the version committed at HEAD makes it $want" }
 }
 if ([Console]::IsInputRedirected -or -not [Environment]::UserInteractive) {
     throw 'run this in your own terminal: it asks for the Android release keystore password'

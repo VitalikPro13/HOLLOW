@@ -102,12 +102,12 @@ try {
 
     # A minimal APK (minSdk 24 like every APK to 0.15, or 28 like the app now): plain,
     # debuggable, or with a stored native library page-aligned to 4 KB or 16 KB.
-    function New-Apk([string]$name, [bool]$debuggable, [string]$libPages = '', [int]$minSdk = 24) {
+    function New-Apk([string]$name, [bool]$debuggable, [string]$libPages = '', [int]$minSdk = 24, [int]$code = 1) {
         $dir = T "src-$name"
         New-Item -ItemType Directory -Force $dir | Out-Null
         $dbg = if ($debuggable) { ' android:debuggable="true"' } else { '' }
         $manifest = '<?xml version="1.0" encoding="utf-8"?>' +
-        '<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.anonlisten.signingselftest" android:versionCode="1" android:versionName="1">' +
+        '<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.anonlisten.signingselftest" android:versionCode="' + $code + '" android:versionName="1">' +
         "<uses-sdk android:minSdkVersion=`"$minSdk`" android:targetSdkVersion=`"36`"/>" +
         "<application android:hasCode=`"false`"$dbg/></manifest>"
         [System.IO.File]::WriteAllText((Join-Path $dir 'AndroidManifest.xml'), $manifest)
@@ -277,7 +277,8 @@ try {
         New-Item -ItemType Directory -Force (Join-Path $d 'android') | Out-Null
         Invoke-TestGit $d @('init', '-q')
         [System.IO.File]::WriteAllLines((Join-Path $d 'android/signing_pins.txt'), $lines)
-        Invoke-TestGit $d @('add', 'android/signing_pins.txt')
+        [System.IO.File]::WriteAllText((Join-Path $d 'pubspec.yaml'), "version: 9.9.9+7`n")
+        Invoke-TestGit $d @('add', 'android/signing_pins.txt', 'pubspec.yaml')
         Invoke-TestGit $d @('commit', '-q', '-m', 'pins')
         return $d
     }
@@ -347,13 +348,13 @@ try {
     $cmdOut = T 'cmd-out'
     New-Item -ItemType Directory -Force $cmdOut | Out-Null
     $cmdIn = Join-Path $cmdOut 'hollow-9.9.9-android-unsigned.apk'
-    Copy-Item -LiteralPath $unsigned -Destination $cmdIn
+    Copy-Item -LiteralPath (New-Apk 'code70.apk' $false '' 28 70) -Destination $cmdIn
     $c = Run-Command (Join-Path $cmdOut 'hollow-9.9.9.apk') $rotRepo
     Check 'the signing command refuses an APK not named hollow-<tag>-android-unsigned.apk' ($c.Code -ne 0 -and $c.Text -match 'android-unsigned') $c.Text
     $c = Run-Command $cmdIn $legacyRepo
     Check 'the signing command refuses while no new pin is committed' ($c.Code -ne 0 -and $c.Text -match "no 'new' pin") $c.Text
     $c = Run-Command $cmdIn $repo
-    Check "the signing command takes this repo's own pins as far as the terminal check" ($c.Code -ne 0 -and $c.Text -match 'own terminal') $c.Text
+    Check "the signing command refuses a version code that is not this commit's" ($c.Code -ne 0 -and $c.Text -match 'has the version code 70') $c.Text
     [System.IO.File]::WriteAllText((Join-Path $cmdOut 'hollow-9.9.9-android.apk'), 'STALE')
     $c = Run-Command $cmdIn $rotRepo
     Check 'the signing command refuses without a terminal, before any prompt' ($c.Code -ne 0 -and $c.Text -match 'own terminal') $c.Text

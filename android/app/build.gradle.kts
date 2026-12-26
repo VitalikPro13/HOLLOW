@@ -7,6 +7,13 @@ plugins {
     id("dev.flutter.flutter-gradle-plugin")
 }
 
+// Android's version code is pubspec's build number with one digit more: 0 for the website's APK,
+// which holds every ABI, and the ABI's own for F-Droid's, which has one APK per ABI. So a phone
+// may go from the website's to F-Droid's at any time, and back with the next release. A code that
+// was published never comes down again: phones refuse it, and an uninstall wipes the identity.
+val abiDigit = mapOf("armeabi-v7a" to 1, "arm64-v8a" to 2, "x86_64" to 4)
+fun versionCodeOf(abi: String? = null) = 10 * flutter.versionCode + if (abi == null) 0 else abiDigit.getValue(abi)
+
 android {
     namespace = "com.anonlisten.hollow"
     compileSdk = flutter.compileSdkVersion
@@ -27,7 +34,7 @@ android {
         // every channel, the release skill), which Android 7 to 8.1 cannot read.
         minSdk = 28
         targetSdk = flutter.targetSdkVersion
-        versionCode = flutter.versionCode
+        versionCode = versionCodeOf()
         versionName = flutter.versionName
     }
 
@@ -69,23 +76,20 @@ flutter {
     source = "../.."
 }
 
-// F-Droid takes one version code per ABI, the ABI in the last digit. Only there: a phone never
-// goes back to a lower code, so the website's APK keeps the plain one (whether it should take
-// this scheme too is open, F_DROID_ELIGIBILITY.md section 7). Flutter's own scheme
-// (ABI * 1000 + code) is switched off, it would win over this one.
+// Flutter's own version codes for split APKs (ABI * 1000 + code) are switched off, they would win
+// over ours.
 if (project.hasProperty("hollow.fdroid")) {
     // Halves F-Droid's download; Android unpacks the libraries at install. The website's APK
     // keeps them stored, so that the phone maps them straight from the APK.
     android.packaging.jniLibs.useLegacyPackaging = true
     extra["force-version-code-ignoring-abi"] = "true"
-    val abiDigit = mapOf("armeabi-v7a" to 1, "arm64-v8a" to 2, "x86_64" to 4)
     androidComponents {
         onVariants { variant ->
             for (output in variant.outputs) {
                 val abi = output.filters.find {
                     it.filterType == com.android.build.api.variant.FilterConfiguration.FilterType.ABI
                 }?.identifier ?: continue // A build without --split-per-abi.
-                output.versionCode.set(10 * flutter.versionCode + abiDigit.getValue(abi))
+                output.versionCode.set(versionCodeOf(abi))
             }
         }
     }
