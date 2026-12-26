@@ -7,6 +7,7 @@ import 'package:hollow/src/core/services/overlay_mic.dart';
 import 'package:hollow/src/core/services/voice_channel_service.dart';
 import 'package:hollow/src/rust/frb_generated.dart';
 
+import 'fake_blur.dart';
 import 'fake_frame_cryptor.dart';
 import 'fake_jsep.dart';
 import 'fake_mic.dart';
@@ -81,6 +82,9 @@ Future<void> Function()? beforeRenderer;
 /// Runs before the codec list is answered (a test looks around there).
 Future<void> Function()? beforeCodecs;
 
+/// The cameras a device list names; null = no answer.
+List<Map<String, String>>? cameraSources;
+
 /// Cameras native still runs.
 Set<String> openCameras() {
   final open = <String>{};
@@ -116,7 +120,9 @@ void mockNativeMic({String? cameraTrackId}) {
   beforeCapture = null;
   stoppedTracks.clear();
   cameraLog.clear();
+  fakeBlur = FakeBlur();
   beforeCamera = null;
+  cameraSources = null;
   beforeRenderer = null;
   beforeCodecs = null;
   debugOverlayMic = overlayMicOn(FakeMic([]));
@@ -130,10 +136,18 @@ void mockNativeMic({String? cameraTrackId}) {
       case 'trackDispose':
         final id = '${(call.arguments as Map)['trackId']}';
         stoppedTracks.add(id);
-        if (id.startsWith('cam-')) cameraLog.add('stop $id');
+        if (id.startsWith('cam-')) {
+          cameraLog.add('stop $id');
+          fakeBlur.closed(id);
+        }
         return null;
+      case 'getSources' when cameraSources != null:
+        return {'sources': cameraSources};
+      case 'cameraBlurSet' || 'cameraBlurStats':
+        return fakeBlur.answer(call);
       case 'mediaStreamTrackSwitchCamera':
         cameraLog.add('flip');
+        await fakeBlur.duringFlip?.call();
         return false;
       case 'getUserMedia':
         final constraints = (call.arguments as Map?)?['constraints'] as Map?;
@@ -142,6 +156,7 @@ void mockNativeMic({String? cameraTrackId}) {
           final asked = _askedCamera(video as Object);
           cameraLog.add(asked);
           await beforeCamera?.call(asked);
+          fakeBlur.refuseOrPass(video);
           final n = cameras++;
           cameraLog.add('got ${cameraTrackId ?? 'cam-$n'}');
           return {
@@ -153,6 +168,8 @@ void mockNativeMic({String? cameraTrackId}) {
                 'label': 'cam',
                 'kind': 'video',
                 'enabled': true,
+                'settings':
+                    fakeBlur.opened(cameraTrackId ?? 'cam-$n', video),
               },
             ],
           };

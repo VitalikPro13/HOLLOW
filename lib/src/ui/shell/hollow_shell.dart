@@ -70,6 +70,8 @@ import 'package:hollow/src/core/providers/name_color_provider.dart';
 import 'package:hollow/src/core/providers/recent_files_sweep.dart';
 import 'package:hollow/src/core/providers/channel_on_screen_provider.dart';
 import 'package:hollow/src/core/providers/recording_provider.dart';
+import 'package:hollow/src/core/providers/camera_blur_provider.dart';
+import 'package:hollow/src/ui/call/camera_blur_control.dart';
 import 'package:hollow/src/core/providers/selected_peer_provider.dart';
 import 'package:hollow/src/core/providers/accent_color_provider.dart';
 import 'package:hollow/src/core/providers/custom_themes_provider.dart';
@@ -368,6 +370,9 @@ class _HollowShellState extends ConsumerState<HollowShell>
     listenForRelayLoginDenial(ref, () => context);
     _listenForNicknameChanges();
     _listenForRecordingEvents();
+    ref.listenManual(cameraBlurNewsProvider, (_, news) {
+      if (news != null && mounted) showCameraBlurNews(context, news);
+    });
   }
 
   void _listenForNicknameChanges() {

@@ -49,7 +49,7 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   `reneg_answer` lands only on a connection that re-offered (`_renegOut`). `test/vc_camera_sframe_test.dart`;
   the fake models receivers and onTrack only with `FakeJsepPc.modelReceivers`, names senders by
   libwebrtc's rule, and `FakeFrameCryptorFactory.seals`/`opens` check the object a cryptor sits on.
-- A camera is opened ONLY through `_openCamera` (both services, source-guarded), in the mode `CameraLane`
+- A camera is opened ONLY through `_openCamera` (both services, over `openCameraCapture`, source-guarded), in the mode `CameraLane`
   names, and its rungs come from `cameraLadder`, never a constant. Opening the same camera in a bigger
   mode is not a device switch: take the track off every sender AND the self-view, stop, THEN open
   (`_reopenCamera`); Linux never does it mid-call. A
@@ -57,6 +57,19 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   again after the answer (`_holdCameraRung`). `media-source` has no width or height on Windows and
   Linux, and its `framesPerSecond` is paced by the slowest leg's cap. Wiki `services_voice_webrtc`
   "Camera modes and their ladders", `test/camera_mode_room_test.dart`, `camera_mode_call_test`.
+- BACKGROUND BLUR (#31, R-ME-27, write gate §120): with blur on no clear picture leaves, whatever
+  fails. Every camera is opened through `openCameraCapture` (`camera_open.dart`: call, room and the check
+  in Settings; guard `camera_open_guard_test`), which ALWAYS sends `backgroundBlur` (a camera opened
+  without the key can never blur later) and checks the answer before a sender exists. Owners tell their
+  `CameraBlur` when a camera runs, is let go (`released`, BEFORE its track stops) and flips
+  (`flipping`, the pictures held back meanwhile are no failure). A refused switch leaves native
+  HOLDING, so the next "off" must always be sent (`inForce` null = unknown). A camera press carries its
+  wish (`setVideo(on)` / `setCamera(on)`), never "the other way" read behind the camera lock. Native: find the filter by
+  its CAMERA, never through the track object; a processor's nil/null is a drop; renaming `BlurBridge`
+  unbinds blur in silence; x86 is slow on subnormal numbers and the M4 hides it. A slow filter costs
+  pictures a second first (`CameraBlurPace.rates`, all numbers there): a rung cap on Windows, Linux
+  and Android, a camera opened again on Apple (it filters BEFORE libwebrtc drops) and with no viewer.
+  With blur on `CameraLane` remembers no size: the filter shrinks the picture by itself.
 - A camera is SEALED OR OFF, in a call and in a room (HOL-SEC-331, R-ME-13). It goes onto a sender
   only through `_sendCamera` (1:1) or `_sendCameraTo` (room), always under `_withCamera`: `addTrack`,
   cryptor, and only then anything else (codecs, rungs, offers). No key counts as no cryptor: a room

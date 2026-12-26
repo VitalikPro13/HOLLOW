@@ -79,11 +79,15 @@ const int kCameraStartBps = 700000;
 const int kCameraRoomUploadBps = 4500000;
 
 /// The `video` part of a getUserMedia call for [mode]. A new map each time:
-/// the caller adds the device or the facing.
-Map<String, dynamic> cameraCaptureConstraints(CameraMode mode) => {
+/// the caller adds the device or the facing. [maxFps] holds the rate lower than
+/// the mode's.
+Map<String, dynamic> cameraCaptureConstraints(CameraMode mode, {int? maxFps}) =>
+    {
       'width': {'ideal': mode.resolution.width},
       'height': {'ideal': mode.resolution.height},
-      'frameRate': {'ideal': mode.frameRate.fps},
+      'frameRate': {
+        'ideal': math.min(mode.frameRate.fps, maxFps ?? mode.frameRate.fps)
+      },
     };
 
 /// The lines of a captured frame: its short side, so a phone held upright

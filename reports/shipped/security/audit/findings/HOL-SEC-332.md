@@ -17,7 +17,7 @@ Boundary:    TB-2 (peer <-> peer)
 Traces to:   R-ME-28
 Attacker:    none known: a local failure, not something a peer or the relay triggers
 Found:       2026-12-25 (review of the fix for HOL-SEC-331, by reading the code)
-Affected:    1:1 calls 0.3.1 to 0.15.2, voice rooms and meetings 0.9.0 to 0.15.2, every
+Affected:    1:1 calls 0.3.1 to 0.15.3, voice rooms and meetings 0.9.0 to 0.15.3, every
              platform
 Fix commit:  not merged yet
 Disclosure:  published with the release that carries the fix
@@ -78,8 +78,8 @@ right on each platform is on our list of device checks.
 
 ## Residuals
 
-- Someone on 0.15.2 or older keeps the old behaviour for the voice they send.
-- In a room without a key, someone on 0.15.2 or older no longer hears a newer version. Until
+- Someone on 0.15.3 or older keeps the old behaviour for the voice they send.
+- In a room without a key, someone on 0.15.3 or older no longer hears a newer version. Until
   now they heard it without SFrame. Newer versions already refused to play such a voice
   (HOL-SEC-313).
 

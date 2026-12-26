@@ -1,7 +1,9 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
+import 'package:hollow/src/core/providers/camera_blur_provider.dart';
 import 'package:hollow/src/core/providers/link_health_provider.dart';
+import 'package:hollow/src/core/services/camera_blur.dart';
 import 'package:hollow/src/core/services/link_resilience.dart';
 import 'package:hollow/src/theme/hollow_colors.dart';
 import 'package:hollow/src/theme/hollow_spacing.dart';
@@ -21,6 +23,9 @@ import 'package:lucide_icons_flutter/lucide_icons.dart';
 
 /// Below this a tile's weak-link mark drops its words.
 const double _kWordedMarkHeight = 150;
+
+/// On your own picture while blur takes you along with the room.
+const String _kAllBlurred = 'All blurred';
 
 /// How big a person tile is drawn.
 enum CallTileSize {
@@ -47,6 +52,9 @@ class CallPersonTile extends ConsumerWidget {
   /// from the tile's width (the phone's room grid draws a fixed 56).
   final double? avatarSize;
 
+  /// A short word over the name of a camera picture; "All blurred" goes first.
+  final String? note;
+
   const CallPersonTile({
     super.key,
     required this.person,
@@ -54,6 +62,7 @@ class CallPersonTile extends ConsumerWidget {
     this.onTap,
     this.onDoubleTap,
     this.avatarSize,
+    this.note,
   });
 
   @override
@@ -64,13 +73,19 @@ class CallPersonTile extends ConsumerWidget {
     final linkSource = person.link;
     final link = linkSource == null ? null : ref.watch(linkSource);
     final weak = link != null && link.health != LinkHealth.healthy;
+    final allBlurred = person.isSelf &&
+        person.cameraOn &&
+        ref.watch(cameraBlurLiveProvider.select((b) =>
+            b != null && b.trouble != CameraBlurTrouble.none));
+    final note = allBlurred ? _kAllBlurred : this.note;
 
     final radius = size == CallTileSize.compact
         ? hollow.avatarRadius(CallMetrics.compactAvatar)
         : hollow.radiusLg;
     final face = switch (size) {
       CallTileSize.compact => _compact(hollow),
-      _ => _framed(context, hollow, weak ? link : null, radius, nameField),
+      _ => _framed(context, hollow, weak ? link : null, radius, nameField,
+          note: note),
     };
 
     Widget tile = SpeakingRing(
@@ -85,6 +100,7 @@ class CallPersonTile extends ConsumerWidget {
       if (person.muted) 'muted',
       if (person.deafened) 'deafened',
       if (weak) link.label!,
+      ?note,
     ];
     tile = Semantics(
       label: [person.name, ...marks].join(', '),
@@ -155,7 +171,8 @@ class CallPersonTile extends ConsumerWidget {
   }
 
   Widget _framed(BuildContext context, HollowTheme hollow,
-      LinkHealthSnapshot? weakLink, double radius, String nameField) {
+      LinkHealthSnapshot? weakLink, double radius, String nameField,
+      {required String? note}) {
     final camera = person.cameraOn ? person.camera : null;
     final large = size == CallTileSize.large;
     return ClipRRect(
@@ -181,7 +198,26 @@ class CallPersonTile extends ConsumerWidget {
               right: HollowSpacing.sm,
               child: Align(
                 alignment: Alignment.bottomLeft,
-                child: _mediaName(hollow, large, nameField),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    if (note != null) ...[
+                      CallMediaLabel(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: HollowSpacing.xs,
+                          vertical: HollowSpacing.xxs,
+                        ),
+                        child: FittedBox(
+                          fit: BoxFit.scaleDown,
+                          child: Text(note, maxLines: 1),
+                        ),
+                      ),
+                      const SizedBox(height: HollowSpacing.xs),
+                    ],
+                    _mediaName(hollow, large, nameField),
+                  ],
+                ),
               ),
             ));
           } else if (large) {

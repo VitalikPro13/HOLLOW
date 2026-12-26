@@ -669,7 +669,7 @@ void main() {
         .readAsStringSync()
         .replaceAll('\r\n', '\n');
     expect(
-        RegExp(r'svc\.onCameraUnsealed = \(\) \{\s*if \(state\.isCameraOn && !_leaving\) \{\s*unawaited\(toggleCamera\(\)')
+        RegExp(r'svc\.onCameraUnsealed = \(\) \{\s*if \(state\.isCameraOn && !_leaving\) \{\s*unawaited\(setCamera\(false\)')
             .hasMatch(src),
         isTrue,
         reason: 'the camera reads on while no leg may carry it');

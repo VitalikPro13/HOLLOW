@@ -121,7 +121,7 @@ NEVER use `replaceTrack` on Windows. The service exclusively uses `pc.addTrack(t
 
 `stopCamera()` -> `_stopCameraInner()`:
 1. For each PC: gets senders, removes video senders via `pc.removeTrack(sender)`, sends renegotiation if stable
-2. **LINUX:** does NOT stop/dispose `_localVideoStream` — only pauses it via `track.enabled = false`, keeping the V4L2 device OPEN for the whole channel session. libwebrtc's V4L2 `StopCapture()` does not join its CaptureThread, so closing + reopening `/dev/video*` races the RaceChecker and aborts the process (`video_capture_v4l2.cc:417`). The device is released exactly once in `closeAll()`, where nothing reopens after. Windows/macOS stop+dispose the stream normally (no V4L2, no race).
+2. **LINUX:** does NOT stop/dispose `_localVideoStream` — only pauses it via `track.enabled = false`, keeping the V4L2 device OPEN for the whole channel session. libwebrtc's V4L2 `StopCapture()` does not join its CaptureThread, so closing + reopening `/dev/video*` races the RaceChecker and aborts the process (`video_capture_v4l2.cc:417`). (Dec 25: the machine code of the libwebrtc.so we ship now DOES join that thread; nobody has retested a reopen, so the rule stays.) The device is released exactly once in `closeAll()`, where nothing reopens after. Windows/macOS stop+dispose the stream normally (no V4L2, no race).
 
 ### Renegotiation
 
@@ -476,6 +476,40 @@ the fleet probe never runs it) (bounded at 3 s, a meeting host steps
 out). The guard in `call_lost_by_peer_test` sweeps `lib/` for any other
 `exit(`, `SystemNavigator.pop(` or `windowManager.destroy(`.
 `test/call_lost_by_peer_test.dart`, `test/link_resilience_test.dart`.
+
+### Background blur (#31, after 0.15.3)
+
+`camera_open.dart` = the door (`openCameraCapture`, `closeCameraCapture`), `camera_blur.dart` = the wish,
+the switch and the watch (`CameraBlur`, one per owner), `camera_preview.dart` = the check in Settings, an
+owner of its own. The model, the mixing and the holding back are native (`rust/hollow_blur`, HOLLOW_FORK).
+
+- `Helper.cameraBlurSet` / `cameraBlurStats` are keyed by the track id of the capture. Error =
+  `blur_unavailable`. Off works on a dead filter; on with a dead one makes the camera hold everything.
+  While a picture HANGS inside the filter either switch is refused after at most 1 s, on all platforms;
+  Dart waits 3 s itself. The watch stops only at a real `{on: false}`.
+- The watch reads once a second while blur is on. `held` rising at TWO readings in a row with nothing sent
+  for 1 s = the filter refuses: off. (One picture held just before an app switch is a quiet camera.) Nothing sent AND nothing held = ask the filter again (a hang refuses); if it answers,
+  the camera itself is quiet and gets 5 s (its start, a webcam pulled out). Not counted: a flip
+  (`flipping`), a phone off the screen or behind a system prompt (lifecycle not resumed), a camera that
+  is off (`running` false), an open one still being asked for (no watch yet).
+- A failure switches the camera's track off at once (black), then `onDead(id)`; the owner takes the camera's
+  lock, asks `failureOf(id)` (null = that camera is gone, another runs), tells the person and ends it as
+  `CameraChange.lost` / `onCameraLost` do. It repeats until done.
+- The door answers `(camera, noBlur)`; the owner picks the words (`CameraBlurProblem`): `notStarted` when
+  the person turned it on, `kept` when a picked camera would not blur and the old one runs on, `stopped` when
+  a running one could not be opened again, `quiet` for a camera without pictures.
+- `waive()` = "Use without blur": until `ended()` (call over, room left; a media rebuild keeps it), never
+  saved; `choose(true)` ends it. `loaded()` = a saved choice read late: on yes, off never.
+- Camera presses carry their wish: `setVideo(on)` (call) and `setCamera(on)` (room) are read AT THE PRESS.
+  "The other way" read behind the camera lock turned an ended camera back on (a double press on "off" did it
+  without blur as well). The call provider compares with the state AFTER the wait, tells the far side only a
+  real change, and `_cameraPressed == false` keeps a rebuild or a video call's start from turning it on.
+- Speed: `CameraLane.noteBlur` steps 30, 20, 15 pictures a second for the rest of the call when the filter
+  takes over a third of the time at level 2, or falls to level 3 (everything blurred). Native comes back
+  from level 3 by itself after 30 calm seconds. The person is told (one toast per press, "All blurred"
+  on the own tile) unless a camera is being opened slower right then.
+- Linux: `openCameraCapture` waits 2 s after the last close, for the check in Settings before a call.
+- Not measured on a phone yet: the numbers in `CameraBlurPace`.
 
 ### Camera modes and their ladders (after 0.15.3)
 

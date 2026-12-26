@@ -11,6 +11,7 @@ import 'package:hollow/src/core/call_invite_decision.dart';
 import 'package:hollow/src/core/call_setup_trace.dart';
 import 'package:hollow/src/core/models/call_record.dart';
 import 'package:hollow/src/core/mute_deafen.dart';
+import 'package:hollow/src/core/providers/camera_blur_provider.dart';
 import 'package:hollow/src/core/providers/camera_quality_provider.dart';
 import 'package:hollow/src/core/services/camera_lane.dart';
 import 'package:hollow/src/core/providers/call_records_provider.dart';
@@ -332,10 +333,15 @@ class CallNotifier extends Notifier<CallState> {
   /// starts, so a second claim on the same recovery would forget the camera.
   bool _restoreVideoAfterRestart = false;
 
-  /// Remember that the camera was on before a rebuild took it down.
+  /// Remember that the camera was on before a rebuild took it down. Whether
+  /// its person still wants it is asked when it comes back.
   void _claimVideoRestore() {
     if (state.isVideoEnabled) _restoreVideoAfterRestart = true;
   }
+
+  /// The person's last press on Camera in this call, answered or not; null
+  /// before the first. Nothing the app does by itself goes against an "off".
+  bool? _cameraPressed;
 
   /// Last user-chosen remote volume — restored when un-deafening.
   double _lastRemoteVolume = 1.0;
@@ -733,6 +739,12 @@ class CallNotifier extends Notifier<CallState> {
       if (!state.isMuted && !state.isDeafened) _setMic(_micModel.tapMute());
     };
     _voiceService!.cameraModeFor = () => loadCameraMode(ref);
+    final blur = cameraBlurLines(ref);
+    _voiceService!
+      ..cameraBlurFor = blur.saved
+      ..onCameraBlur = blur.live
+      ..onCameraBlurProblem = blur.problem
+      ..onCameraBlurWaived = blur.waived;
     _voiceService!.onCameraLadder = (ladder, {required started}) => started
         ? _linkWatch?.cameraStarted(ladder)
         : _linkWatch?.setLadder(ladder);
@@ -827,7 +839,7 @@ class CallNotifier extends Notifier<CallState> {
         _listenForShareAudio();
 
         // Both sides auto-enable the camera once audio is up; a side without a
-        // camera sees toggleVideo() no-op and stays audio-only. The mid-call
+        // camera sees _setVideo() no-op and stays audio-only. The mid-call
         // addTrack/renegotiate path is the proven flow for cross-peer video.
         if (state.isVideoCall) {
           final autoEnableMs = _cameraAutoEnableDelayMs(peerId);
@@ -836,15 +848,17 @@ class CallNotifier extends Notifier<CallState> {
           Future.delayed(Duration(milliseconds: autoEnableMs), () {
             if (state.status == CallStatus.active &&
                 state.isVideoCall &&
-                !state.isVideoEnabled) {
+                !state.isVideoEnabled &&
+                _cameraPressed != false) {
               _callLog('[HOLLOW-CALL] Auto-enabling camera for video call');
-              // toggleVideo re-asserts the speaker route after the renegotiation: a
+              // _setVideo re-asserts the speaker route after the renegotiation: a
               // camera flip restarts the platform audio unit and can drop the route.
-              toggleVideo();
+              _setVideo(true);
             } else {
               _callLog('[HOLLOW-CALL] Auto-toggle skipped: '
                   'status=${state.status} isVideoCall=${state.isVideoCall} '
-                  'isVideoEnabled=${state.isVideoEnabled}');
+                  'isVideoEnabled=${state.isVideoEnabled} '
+                  'pressed=$_cameraPressed');
             }
           });
         }
@@ -911,6 +925,10 @@ class CallNotifier extends Notifier<CallState> {
       unawaited(_voiceService?.setCameraMode(next).catchError((_) {}) ??
           Future.value());
     });
+    listenToCameraBlur(
+        ref,
+        (on, {required pressed}) =>
+            _voiceService?.setCameraBlur(on, pressed: pressed));
     ref.listen(audioOutputDeviceProvider, (prev, next) {
       if (prev?.valueOrNull == next.valueOrNull) return;
       unawaited(
@@ -971,7 +989,7 @@ class CallNotifier extends Notifier<CallState> {
     }
   }
 
-  /// Renegotiate after a mid-call sender swap, same glare guard as [toggleVideo].
+  /// Renegotiate after a mid-call sender swap, same glare guard as [setVideo].
   /// Any new trigger must respect the queue rules (feedback_renegotiation_glare).
   Future<void> _sendDeviceSwitchReneg(String what, {bool force = false}) async {
     final peerId = state.peerId;
@@ -1249,12 +1267,12 @@ class CallNotifier extends Notifier<CallState> {
         'in ${delayMs}ms');
     unawaited(Future<void>.delayed(Duration(milliseconds: delayMs), () {
       if (state.status != CallStatus.active) return;
-      // The user can beat us to it; toggling would turn their camera back off.
-      if (state.isVideoEnabled) {
-        _callLog('[HOLLOW-CALL] Camera already back on — restore not needed');
+      if (state.isVideoEnabled || _cameraPressed == false) {
+        _callLog('[HOLLOW-CALL] Camera already back on, or turned off by its '
+            'person: restore not needed');
         return;
       }
-      toggleVideo();
+      _setVideo(true);
     }));
   }
 
@@ -1774,22 +1792,36 @@ class CallNotifier extends Notifier<CallState> {
     await ref.read(audioRouteProvider.notifier).select(route);
   }
 
-  /// Toggle camera on/off.
-  ///
+  /// The other way than the camera is shown now.
+  @visibleForTesting
+  Future<void> toggleVideo() => setVideo(!state.isVideoEnabled);
+
+  /// The person turned the camera on or off. [withoutBlur] = their own press for
+  /// no blur in this call.
+  Future<void> setVideo(bool on, {bool withoutBlur = false}) async {
+    if (state.status != CallStatus.active) return;
+    _cameraPressed = on;
+    await _setVideo(on, withoutBlur: withoutBlur);
+  }
+
   /// Sends a plaintext `video_state` so the remote UI updates its layout, AND
   /// renegotiates: `replaceTrack()` alone never fires `onTrack` on the remote
   /// side, so the renderer is never created and the layout stays audio-only.
-  Future<void> toggleVideo() async {
+  Future<void> _setVideo(bool on, {bool withoutBlur = false}) async {
     if (state.status != CallStatus.active) return;
 
+    final pressedIn = state.callId;
+    final enabled = await _service.setVideo(on, withoutBlur: withoutBlur);
+    if (state.callId != pressedIn) return;
+    // Read after the wait: the camera may have ended by itself meanwhile, and
+    // the far side was told so.
     final wasEnabled = state.isVideoEnabled;
-    final enabled = await _service.toggleVideo();
     state = state.copyWith(
       isVideoEnabled: enabled,
       isFrontCamera: _service.useFrontCamera,
     );
 
-    // Only on a real flip: toggleVideo returns unchanged state with no camera.
+    // Only on a real flip: setVideo returns unchanged state with no camera.
     if (enabled != wasEnabled) {
       SoundService.instance.play(HollowSound.toggle, duringCall: true);
     }
@@ -1814,9 +1846,9 @@ class CallNotifier extends Notifier<CallState> {
     final callId = state.callId;
     if (peerId == null || callId == null) return;
 
-    // Same state back means the toggle was a no-op: nothing to communicate.
+    // Same state back: nothing to communicate.
     if (enabled == wasEnabled) {
-      _callLog('[HOLLOW-CALL] toggleVideo: no-op (enabled=$enabled)');
+      _callLog('[HOLLOW-CALL] setVideo: no-op (enabled=$enabled)');
       return;
     }
 
@@ -1829,7 +1861,7 @@ class CallNotifier extends Notifier<CallState> {
     // Avoids glare with an inbound renegotiation or an offer of ours nobody
     // answered yet.
     if (_renegotiationInProgress || !_service.negotiationSettled) {
-      _callLog('[HOLLOW-CALL] toggleVideo: a renegotiation is already '
+      _callLog('[HOLLOW-CALL] setVideo: a renegotiation is already '
           'under way, the offer waits for it');
       _renegWhenSettled('camera');
       return;
@@ -1843,11 +1875,11 @@ class CallNotifier extends Notifier<CallState> {
           'sdp': offerSdp,
         });
         _sendSignal(peerId, 'sdp_offer', offerPayload);
-        _callLog('[HOLLOW-CALL] toggleVideo: sent renegotiation offer '
+        _callLog('[HOLLOW-CALL] setVideo: sent renegotiation offer '
             '(enabled=$enabled)');
       }
     } catch (e) {
-      _callLog('[HOLLOW-CALL] toggleVideo: renegotiation failed: $e');
+      _callLog('[HOLLOW-CALL] setVideo: renegotiation failed: $e');
     } finally {
       _renegotiationInProgress = false;
     }
@@ -3781,6 +3813,7 @@ class CallNotifier extends Notifier<CallState> {
     _forcedRebuildRetry = null;
     _forcedRebuilds.clear();
     _restoreVideoAfterRestart = false;
+    _cameraPressed = null;
     RealtimeSessionFlag.release('dm-call');
     CallAudioHold.release('dm-call');
     ref.read(callLinkHealthProvider.notifier).clear();

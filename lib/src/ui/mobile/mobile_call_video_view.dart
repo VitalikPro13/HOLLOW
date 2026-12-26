@@ -21,6 +21,7 @@ import 'package:hollow/src/ui/call/call_person_tile.dart';
 import 'package:hollow/src/ui/call/call_stage_data.dart';
 import 'package:hollow/src/ui/call/call_stage_sources.dart';
 import 'package:hollow/src/ui/call/call_theme.dart';
+import 'package:hollow/src/ui/call/camera_blur_control.dart';
 import 'package:hollow/src/ui/components/call_duration_text.dart';
 import 'package:hollow/src/ui/components/hollow_avatar.dart';
 import 'package:hollow/src/ui/components/peer_id_text.dart';
@@ -309,7 +310,7 @@ class _MobileCallScreenState extends ConsumerState<MobileCallScreen> {
         onPanUpdate: (d) => setState(() => _pip = inside(_pip - d.delta)),
         child: SizedBox.fromSize(
           size: size,
-          child: CallPersonTile(person: me, size: CallTileSize.strip),
+          child: MobileOwnPicture(person: me, size: CallTileSize.strip),
         ),
       ),
     );
@@ -328,7 +329,7 @@ class _MobileCallScreenState extends ConsumerState<MobileCallScreen> {
           Positioned.fill(
             child: Padding(
               padding: const EdgeInsets.all(HollowSpacing.md),
-              child: CallPersonTile(person: big, size: CallTileSize.large),
+              child: MobileOwnPicture(person: big, size: CallTileSize.large),
             ),
           ),
           if (pip != null) _selfPicture(pip, box.biggest),

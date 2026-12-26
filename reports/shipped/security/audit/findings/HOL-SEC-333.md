@@ -14,7 +14,7 @@ Boundary:    TB-2 (peer <-> peer)
 Traces to:   R-ME-28
 Attacker:    none: a race on the person's own computer
 Found:       2026-12-25 (work on the fix for HOL-SEC-332, by reading the code)
-Affected:    0.8.0 to 0.15.2, 1:1 calls, voice rooms and meetings, every platform
+Affected:    0.8.0 to 0.15.3, 1:1 calls, voice rooms and meetings, every platform
 Fix commit:  not merged yet
 Disclosure:  published with the release that carries the fix
 ```
@@ -49,7 +49,7 @@ refuses to remove from a connection.
 
 ## Residuals
 
-- Someone on 0.15.2 or older keeps the old behaviour for their own microphone.
+- Someone on 0.15.3 or older keeps the old behaviour for their own microphone.
 
 ## Test
 

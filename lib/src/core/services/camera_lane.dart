@@ -11,6 +11,7 @@ import 'dart:math' as math;
 import 'package:flutter/foundation.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart' show MediaStreamTrack;
 
+import 'camera_blur.dart';
 import 'camera_quality.dart';
 import 'video_quality_ladder.dart';
 
@@ -147,6 +148,18 @@ class CameraLane {
   int _rest = 0;
   double _fpsAtStep = 0;
 
+  /// The blur filter of this camera, as last heard.
+  bool _blurOn = false;
+  int _blurLevel = 0;
+
+  /// The pictures a second the filter can follow, for the rest of the call.
+  int? _blurRate;
+  int _blurRest = 0;
+
+  /// The rate has to be held at the camera: no viewer's cap slows the filter.
+  bool _slowCamera = false;
+  int? _openedFps;
+
   /// This capture's speed at its size is settled.
   bool _speedKnown = false;
   final _legs = <String, _LegReadings>{};
@@ -180,13 +193,80 @@ class CameraLane {
           _loadCapture?.resolution),
       _loadCapture?.frameRate ?? _wanted.frameRate);
 
+  /// The most pictures a second the capture may be asked for; null = the
+  /// mode's own.
+  int? get captureFps => _blurOn && _slowCamera ? _blurRate : null;
+
+  @visibleForTesting
+  static bool? debugFiltersBeforeCap;
+
+  /// Apple filters a picture before libwebrtc drops any for the senders'
+  /// frame rate caps, so there only a slower camera eases the filter.
+  static bool get _filtersBeforeCap =>
+      debugFiltersBeforeCap ?? (Platform.isIOS || Platform.isMacOS);
+
+  /// What the blur filter says about its speed. A slow device is asked for
+  /// fewer pictures a second before a picture blurred as a whole is accepted.
+  /// [viewers] is how many legs carry the camera: with none there is no cap to
+  /// hold it to.
+  CameraAdvice noteBlur(CameraBlurReading r, {required int viewers}) {
+    if (_opened == null) return CameraAdvice.none;
+    final before = _blurLevel;
+    final wasOn = _blurOn;
+    _blurOn = true;
+    _blurLevel = r.level;
+    if (_blurRest > 0) _blurRest--;
+    final rate = math.min(_blurRate ?? 60, _at60 ? 60 : 30);
+    final wholeNow = r.level >= 3 && before < 3;
+    final busy = r.level == 2 &&
+        _blurRest == 0 &&
+        r.msAverage * rate / 1000 > CameraBlurPace.slowShare;
+    final next = CameraBlurPace.rates
+        .where((f) =>
+            f < rate && (wholeNow || busy || r.wants30 && f == 30 && rate > 30))
+        .firstOrNull;
+    final caps = viewers > 0 && !_filtersBeforeCap;
+    if (next == null) {
+      // Switched on again with a rate learned earlier in this call.
+      if (wasOn || _blurRate == null) return CameraAdvice.none;
+      return caps ? CameraAdvice.ladder : _easeCamera();
+    }
+    _blurRate = next;
+    _blurRest = CameraBlurPace.rateReadings;
+    log?.call('The blur takes ${r.msAverage.toStringAsFixed(1)} ms a picture '
+        '(level ${r.level}), $next fps for the rest of the call');
+    return caps ? CameraAdvice.ladder : _easeCamera();
+  }
+
+  CameraAdvice _easeCamera() {
+    if (deviceStaysOpen) return CameraAdvice.ladder;
+    _slowCamera = true;
+    return CameraAdvice.reopen;
+  }
+
+  /// A camera is about to be opened with blur on.
+  void blurStarts() => _blurOn = true;
+
+  /// Blur went off: the rate it needed is not held any more.
+  CameraAdvice blurOff() {
+    if (!_blurOn) return CameraAdvice.none;
+    _blurOn = false;
+    _blurLevel = 0;
+    if (_blurRate == null) return CameraAdvice.none;
+    return _openedFps == null ? CameraAdvice.ladder : CameraAdvice.reopen;
+  }
+
   /// A capture of [device] runs. [lines] when the platform says what it
   /// picked; [refused] the mode it would not open in, not asked for again
-  /// until the camera starts anew.
+  /// until the camera starts anew; [fps] the [captureFps] it was opened with,
+  /// which may have moved meanwhile.
   void opened(CameraMode mode, String device,
-      {int? lines, CameraMode? refused}) {
+      {int? lines, CameraMode? refused, int? fps}) {
     _opened = mode;
     _refused = refused;
+    _openedFps = fps;
+    // A new filter, not heard yet.
+    _blurLevel = 0;
     _aim(device, lines);
   }
 
@@ -215,6 +295,8 @@ class CameraLane {
   void closed() {
     _opened = null;
     _refused = null;
+    _openedFps = null;
+    _blurLevel = 0;
     _lines = null;
     _aspect = null;
     _gives30 = false;
@@ -226,6 +308,10 @@ class CameraLane {
     _sends30 = false;
     _loadSize = null;
     _loadCapture = null;
+    _blurOn = false;
+    _blurRate = null;
+    _blurRest = 0;
+    _slowCamera = false;
   }
 
   /// Whether the running capture has to be opened again. A smaller choice
@@ -233,6 +319,7 @@ class CameraLane {
   bool get needsReopen {
     final opened = _opened;
     if (opened == null) return false;
+    if (_openedFps != captureFps) return true;
     final target = modeToOpen(_device);
     if (target == _refused) return false;
     final limit = _sizeLimit[_device];
@@ -251,10 +338,28 @@ class CameraLane {
       _wanted.frameRate == CameraFrameRate.fps60 &&
       (_opened ?? _wanted).frameRate == CameraFrameRate.fps60 &&
       !_gives30 &&
-      !_sends30;
+      !_sends30 &&
+      !(_blurOn && _blurRate != null);
 
   /// The rungs our camera is sent on to each of [viewers] people.
-  List<VideoRung> ladder({int viewers = 1}) => cameraLadder(
+  List<VideoRung> ladder({int viewers = 1}) {
+    final rungs = _fullLadder(viewers);
+    final cap = _blurOn ? _blurRate : null;
+    return cap == null
+        ? rungs
+        : [
+            for (final r in rungs)
+              r.maxFramerate <= cap
+                  ? r
+                  : VideoRung(
+                      label: r.label,
+                      scaleDownBy: r.scaleDownBy,
+                      maxBitrateBps: r.maxBitrateBps,
+                      maxFramerate: cap),
+          ];
+  }
+
+  List<VideoRung> _fullLadder(int viewers) => cameraLadder(
         CameraMode(_smaller(_wanted.resolution, _loadSize),
             _at60 ? CameraFrameRate.fps60 : CameraFrameRate.fps30),
         viewers: math.max(1, viewers),
@@ -305,11 +410,16 @@ class CameraLane {
     }
     if (lines == null) return false;
     final reshaped = !_alike(_aspect ?? 16 / 9, aspect);
-    if (reshaped) _aspectOf[(_device, _opened!)] = _aspect = aspect;
+    // A filter short of time sends a smaller picture, sometimes before we hear
+    // so: with blur on a size says nothing about the camera itself.
+    if (reshaped) {
+      _aspect = aspect;
+      if (!_blurOn) _aspectOf[(_device, _opened!)] = aspect;
+    }
     final named = _named(lines);
     final known = _lines ?? _opened!.resolution.height;
     if (_alike(known, named)) return reshaped;
-    _linesOf[(_device, _opened!)] = named;
+    if (!_blurOn) _linesOf[(_device, _opened!)] = named;
     _lines = named;
     log?.call('Camera gives $named lines, asked for $_opened');
     return true;
@@ -446,6 +556,7 @@ class CameraLane {
     if (fps == null ||
         fps < 1 ||
         cap < 30 ||
+        _blurLevel > 1 ||
         r.limitedBy == 'cpu' ||
         r.limitedBy == 'bandwidth') {
       seen.slow.clear();

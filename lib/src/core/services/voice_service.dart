@@ -4,7 +4,9 @@ import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter_webrtc/flutter_webrtc.dart';
+import 'camera_blur.dart';
 import 'camera_lane.dart';
+import 'camera_open.dart';
 import 'camera_quality.dart';
 
 import '../../rust/api/network.dart' as network_api;
@@ -103,6 +105,28 @@ class VoiceService {
   /// The rungs our camera is sent on.
   List<VideoRung> get cameraLadderNow => _camera.ladder();
 
+  /// The saved blur choice, asked before every capture.
+  Future<bool> Function()? cameraBlurFor;
+
+  /// The running camera's blur; null while no camera runs.
+  void Function(CameraBlurLive? live)? onCameraBlur;
+  void Function(CameraBlurProblem problem)? onCameraBlurProblem;
+
+  /// The person lets this call see them without blur, or it ended.
+  void Function(bool waived)? onCameraBlurWaived;
+
+  late final CameraBlur _blur = CameraBlur(
+    onLive: (live) => onCameraBlur?.call(live),
+    onProblem: (problem) => onCameraBlurProblem?.call(problem),
+    onDead: (id) => unawaited(_withCamera(() => _endFailedCamera(id))
+        .catchError((Object e) => _log(
+            '[HOLLOW-VOICE] Turning off the camera without its blur: $e'))),
+    onWaived: (waived) => onCameraBlurWaived?.call(waived),
+    onReading: (reading) =>
+        _takeBlurAdvice(_camera.noteBlur(reading, viewers: 1)),
+    log: (line) => _log('[HOLLOW-VOICE] $line'),
+  );
+
   /// The camera's ladder moved; [started] when its sender is new, which begins
   /// at the start rung instead of the last one's place.
   void Function(List<VideoRung> ladder, {required bool started})?
@@ -112,7 +136,7 @@ class VoiceService {
   /// either way the call owner renegotiates.
   void Function(CameraChange change)? onCameraChange;
 
-  /// Serializes [toggleVideo] so two `getUserMedia` calls cannot overlap on
+  /// Serializes [setVideo] so two `getUserMedia` calls cannot overlap on
   /// the same V4L2 device: that races the old capturer's teardown against the
   /// new one's start, which libwebrtc's RaceChecker aborts on Linux and which
   /// leaks the orphaned capture thread elsewhere.
@@ -224,6 +248,7 @@ class VoiceService {
   void debugAdoptPeerConnection(RTCPeerConnection? pc,
       {String? callId, MediaStream? localStream, String? peerId}) {
     _pc = pc;
+    if (pc != null) _tearingDown = false;
     if (callId != null) _activeCallId = callId;
     if (localStream != null) _localStream = localStream;
     if (pc != null) _activePeerId ??= 'peer';
@@ -292,7 +317,7 @@ class VoiceService {
 
   /// Creates the initial SDP offer for a DM call. Audio only, always: the
   /// call's key comes after its connection, so a camera could not be sealed
-  /// yet, and [toggleVideo] on a fresh transceiver makes the remote `onTrack`
+  /// yet, and [setVideo] on a fresh transceiver makes the remote `onTrack`
   /// fire reliably.
   ///
   /// Media is captured BEFORE the peer connection exists, so ICE gathering
@@ -975,7 +1000,10 @@ class VoiceService {
     if (_pc != null) await setRemoteAudioVolume(_remoteVolume);
   }
 
-  /// Toggles the camera and returns the new state.
+  /// Turns the camera on or off and returns the new state. The caller says
+  /// which the person pressed: "the other way" would be read once the camera is
+  /// free, and an off pressed while it ended by itself would open it again.
+  /// [withoutBlur] = their own press for no blur in this call.
   ///
   /// Every enable creates a fresh transceiver and every disable removes it:
   /// the receiver-side `replaceTrack` reuse pattern fails silently on
@@ -983,9 +1011,22 @@ class VoiceService {
   /// and never recovers when sender RTP resumes. The caller must trigger an
   /// SDP renegotiation after a successful return.
   ///
-  /// Serialized so concurrent toggles cannot open two V4L2 capturers at once
+  /// Serialized so concurrent presses cannot open two V4L2 capturers at once
   /// (see [_videoToggleLock]).
-  Future<bool> toggleVideo() => _withCamera(_toggleVideoInner);
+  Future<bool> setVideo(bool on, {bool withoutBlur = false}) async {
+    // A call keeps its id until its teardown is through, and what is pressed
+    // meanwhile would stay for the next one: a camera, or a picture without blur.
+    if (_tearingDown) return false;
+    final pressedIn = _activeCallId;
+    if (withoutBlur) await _blur.waive();
+    return _withCamera(() async =>
+        !_tearingDown &&
+        _activeCallId == pressedIn &&
+        await _setVideoLocked(on));
+  }
+
+  @visibleForTesting
+  Future<bool> toggleVideo() => setVideo(!_isVideoEnabled);
 
   /// Runs [body] once every earlier use of the camera is done.
   Future<T> _withCamera<T>(Future<T> Function() body) async {
@@ -1002,8 +1043,9 @@ class VoiceService {
     }
   }
 
-  Future<bool> _toggleVideoInner() async {
+  Future<bool> _setVideoLocked(bool on) async {
     if (_pc == null) return false;
+    if (on == _isVideoEnabled) return on;
     final build = _build;
 
     // LINUX: the prebuilt V4L2 capturer's StopCapture() does NOT join its
@@ -1013,7 +1055,7 @@ class VoiceService {
     // first enable and toggled purely via `track.enabled`, torn down at
     // endCall where nothing reopens. The tradeoff is a camera LED that may
     // stay lit while "off"; Windows and macOS keep addTrack/removeTrack.
-    if (_isVideoEnabled) {
+    if (!on) {
       await _turnCameraOff();
       return false;
     }
@@ -1028,6 +1070,7 @@ class VoiceService {
   Future<void> _turnCameraOff() async {
     if (CameraLane.deviceStaysOpen) {
       _localVideoStream?.getVideoTracks().firstOrNull?.enabled = false;
+      _blur.running = false;
     } else {
       final pc = _pc;
       if (pc != null) await _takeCameraOff(pc);
@@ -1098,6 +1141,7 @@ class VoiceService {
       if (!sent) {
         if (CameraLane.deviceStaysOpen) {
           stream.getVideoTracks().first.enabled = false;
+          _blur.running = false;
         } else {
           _localVideoStream = null;
           _camera.closed();
@@ -1122,12 +1166,15 @@ class VoiceService {
   Future<bool> _resumeCamera(int build) async {
     try {
       final stream = _localVideoStream!;
+      if (!await _blur.confirm()) return false;
+      _checkBuild(build);
       final senders = await _pc!.getSenders();
       final sealed = senders.any((s) => s.track?.kind == 'video')
           ? await _sealCamera()
           : await _sendCamera(_pc!, stream);
       if (!sealed) return false;
       stream.getVideoTracks().first.enabled = true;
+      _blur.running = true;
       await _startCameraLadder();
       _checkBuild(build);
       _isVideoEnabled = true;
@@ -1149,7 +1196,8 @@ class VoiceService {
     final device = preferredCameraDeviceId;
     final target = _camera.modeToOpen(_cameraKey(device));
     final opened = await _openCamera(
-        build, device, [target, const CameraMode(CameraResolution.p480)]);
+        build, device, [target, const CameraMode(CameraResolution.p480)],
+        refusal: CameraBlurProblem.notStarted);
     if (opened == null) {
       _log('[HOLLOW-VOICE] No camera available');
       return false;
@@ -1163,36 +1211,42 @@ class VoiceService {
       deviceId ?? (_useFrontCamera ? 'front' : 'back');
 
   /// Opens the camera in the first of [modes] it takes; null when it takes
-  /// none. EVERY camera capture of a call goes through here.
-  Future<({MediaStream stream, CameraMode mode})?> _openCamera(
-      int build, String? deviceId, List<CameraMode> modes) async {
-    for (final mode in {...modes}) {
-      try {
-        final stream =
-            await _capture(build, _videoCaptureConstraints(deviceId, mode));
-        if (stream.getVideoTracks().isNotEmpty) {
-          return (stream: stream, mode: mode);
-        }
-        await stream.dispose();
-        _log('[HOLLOW-VOICE] Camera capture at $mode returned no video track');
-      } on MediaSuperseded {
-        rethrow;
-      } catch (e) {
-        _log('[HOLLOW-VOICE] Failed to capture camera at $mode: $e');
-      }
-      _checkBuild(build);
+  /// none. EVERY camera capture of a call goes through here. [refusal] = what a
+  /// camera that will not blur means for the person here.
+  Future<OpenedCamera?> _openCamera(
+      int build, String? deviceId, List<CameraMode> modes,
+      {required CameraBlurProblem refusal}) async {
+    await _blur.refresh(cameraBlurFor,
+        starting: refusal == CameraBlurProblem.notStarted);
+    _checkBuild(build);
+    _blur.wanted ? _camera.blurStarts() : _camera.blurOff();
+    final (camera: opened, :noBlur) = await openCameraCapture(
+      blur: _blur,
+      modes: modes,
+      deviceId: deviceId,
+      front: _useFrontCamera,
+      maxFps: _camera.captureFps,
+      current: () => build == _build,
+      log: (line) => _log('[HOLLOW-VOICE] $line'),
+    );
+    if (build != _build && opened != null) {
+      await closeCameraCapture(_blur, opened.stream);
     }
-    return null;
+    _checkBuild(build);
+    if (noBlur) _blur.refused(refusal);
+    return opened;
   }
 
-  void _adoptCamera(({MediaStream stream, CameraMode mode}) opened,
-      String? deviceId, {required CameraMode asked}) {
+  void _adoptCamera(OpenedCamera opened, String? deviceId,
+      {required CameraMode asked}) {
     _localVideoStream = opened.stream;
+    _blur.running = true;
     _flipped = false;
     _capturedCameraDeviceId = deviceId;
     _camera.opened(opened.mode, _cameraKey(deviceId),
         lines: cameraLinesOf(opened.stream.getVideoTracks().first),
-        refused: opened.mode == asked ? null : asked);
+        refused: opened.mode == asked ? null : asked,
+        fps: opened.fps);
   }
 
   /// Puts the camera on a sender of its own (a fresh transceiver with a fresh
@@ -1251,6 +1305,32 @@ class VoiceService {
     await _withCamera(_reopenCamera);
   }
 
+  /// The person switched the blur, camera on or off; not [pressed] = only the
+  /// saved choice was read, which never turns it off. In force when this
+  /// returns, or the camera is on its way off. Not behind the camera's lock:
+  /// that may wait for a sender, and the room would show meanwhile.
+  Future<void> setCameraBlur(bool on, {bool pressed = true}) async {
+    await (pressed ? _blur.choose(on) : _blur.loaded(on));
+    if (_blur.wanted || _camera.blurOff() == CameraAdvice.none) return;
+    if (_isVideoEnabled) onCameraLadder?.call(cameraLadderNow, started: false);
+    _slowOrFreeCamera();
+  }
+
+  /// Behind the lock, so a camera being opened right now is judged as well.
+  void _slowOrFreeCamera() {
+    if (CameraLane.deviceStaysOpen) return;
+    unawaited(_withCamera(_reopenCamera).catchError((Object e) =>
+        _log('[HOLLOW-VOICE] Another frame rate for the blur: $e')));
+  }
+
+  /// True when something is done about the filter's speed.
+  bool _takeBlurAdvice(CameraAdvice advice) {
+    if (advice == CameraAdvice.none || !_isVideoEnabled) return false;
+    onCameraLadder?.call(cameraLadderNow, started: false);
+    if (advice == CameraAdvice.reopen) _slowOrFreeCamera();
+    return true;
+  }
+
   /// Whether an offer made now would be the only one under way; a connection
   /// that never negotiated has no state yet.
   bool get negotiationSettled {
@@ -1294,7 +1374,8 @@ class VoiceService {
     var sent = false;
     try {
       _checkBuild(build);
-      final opened = await _openCamera(build, device, [target, before]);
+      final opened = await _openCamera(build, device, [target, before],
+          refusal: CameraBlurProblem.stopped);
       if (opened != null) {
         _adoptCamera(opened, device, asked: target);
         sent = await _sendCamera(pc, opened.stream);
@@ -1319,6 +1400,15 @@ class VoiceService {
     }
   }
 
+  /// The camera with this track id does not blur any more: off, unless another
+  /// one took its place while this waited for the lock.
+  Future<void> _endFailedCamera(String id) async {
+    final failure = _blur.failureOf(id);
+    if (!_isVideoEnabled || failure == null) return;
+    onCameraBlurProblem?.call(failure);
+    await _loseCamera();
+  }
+
   /// The camera cannot go on: off, and the call owner is told.
   Future<void> _loseCamera() async {
     if (!_isVideoEnabled) return;
@@ -1332,26 +1422,13 @@ class VoiceService {
   /// Stops every track on [stream], then disposes it. Callers wrap this in
   /// their own try/catch where failures must be swallowed or logged.
   Future<void> _stopTracksAndDispose(MediaStream stream) async {
+    _blur.released(stream);
+    final camera = stream.getVideoTracks().isNotEmpty;
     for (final t in stream.getTracks()) {
       await t.stop();
     }
     await stream.dispose();
-  }
-
-  /// Builds getUserMedia constraints for a camera capture. flutter_webrtc
-  /// native uses 'sourceId' in the optional array; 'deviceId' is ignored by
-  /// GetUserVideo(). With no device id, facingMode picks front or back.
-  Map<String, dynamic> _videoCaptureConstraints(
-      String? deviceId, CameraMode mode) {
-    final video = cameraCaptureConstraints(mode);
-    if (deviceId != null) {
-      video['optional'] = [
-        {'sourceId': deviceId}
-      ];
-    } else {
-      video['facingMode'] = _useFrontCamera ? 'user' : 'environment';
-    }
-    return {'audio': false, 'video': video};
+    if (camera) noteCameraClosed();
   }
 
   /// Local camera facing (true = front); the UI mirrors only the front one.
@@ -1362,7 +1439,8 @@ class VoiceService {
   Future<bool> switchCamera() => _withCamera(() async {
         final track = _localVideoStream?.getVideoTracks().firstOrNull;
         if (!_isVideoEnabled || track == null) return _useFrontCamera;
-        _useFrontCamera = await Helper.switchCamera(track);
+        _useFrontCamera =
+            await _blur.flipping(() => Helper.switchCamera(track));
         _log('[HOLLOW-VOICE] Camera switched, front=$_useFrontCamera');
         if (_camera.openedMode != null) {
           _flipped = true;
@@ -1554,18 +1632,19 @@ class VoiceService {
 
     // Capture the NEW camera first — on failure keep the old one.
     final CameraMode target;
-    final ({MediaStream stream, CameraMode mode})? opened;
+    final OpenedCamera? opened;
     try {
       await _camera.refresh(cameraModeFor);
       _checkBuild(build);
       target = _camera.modeToOpen(_cameraKey(deviceId));
-      opened = await _openCamera(build, deviceId, [target]);
+      opened = await _openCamera(build, deviceId, [target],
+          refusal: CameraBlurProblem.kept);
     } on MediaSuperseded {
       return false;
     }
     if (opened == null) return false;
 
-    // removeTrack + addTrack, never replaceTrack (see [toggleVideo]).
+    // removeTrack + addTrack, never replaceTrack (see [setVideo]).
     var sent = false;
     try {
       await _takeCameraOff(_pc!);
@@ -1903,6 +1982,7 @@ class VoiceService {
     _rebuildCallId = null;
     if (keep == null) {
       _camera.callEnded();
+      _blur.ended();
       _micTries.stop();
     }
     _log('[HOLLOW-VOICE] Ending call with $_activePeerId');

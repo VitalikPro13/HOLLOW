@@ -1,0 +1,32 @@
+[package]
+name = "hollow_blur"
+version = "0.1.0"
+edition = "2021"
+# The models are Google's MediaPipe selfie segmentation, Apache-2.0; see NOTICE.
+license = "Apache-2.0"
+publish = false
+description = "Camera background blur: finds the person, blurs the rest, mixes the picture"
+
+# No dependencies: this runs on the camera thread of five platforms.
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+
+# The tests run the real models; unoptimized kernels take minutes.
+[profile.test]
+opt-level = 3
+
+[profile.bench]
+inherits = "release"
+
+[workspace]
+
+[lints.clippy]
+# Kernels index fixed register arrays on purpose, and keep slice chunking that older toolchains have.
+needless_range_loop = "allow"
+chunks_exact_to_as_chunks = "allow"
+# `max` then `min` turns NaN into the lower bound, `clamp` keeps it; the code picks on purpose.
+manual_clamp = "allow"

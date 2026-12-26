@@ -22,6 +22,7 @@ import 'package:hollow/src/ui/components/name_text.dart';
 import 'package:hollow/src/ui/animations/hollow_curves.dart';
 import 'package:hollow/src/ui/call/call_actions.dart';
 import 'package:hollow/src/ui/call/call_person_tile.dart';
+import 'package:hollow/src/ui/call/camera_blur_control.dart';
 import 'package:hollow/src/ui/call/call_stage_data.dart';
 import 'package:hollow/src/ui/call/call_theme.dart';
 import 'package:hollow/src/ui/call/share_tile.dart';
@@ -40,6 +41,7 @@ import 'package:hollow/src/ui/mobile/mobile_screen_share_sheet.dart';
 import 'package:hollow/src/ui/mobile/mobile_voice_channel_route.dart';
 import 'package:hollow/src/ui/mobile/server/mobile_server_navigation.dart';
 import 'package:hollow/src/core/providers/name_color_provider.dart';
+import 'package:hollow/src/ui/components/hollow_spinner.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
 
@@ -666,7 +668,7 @@ class MobileRoomGrid extends StatelessWidget {
                 onLongPressStart: press == null || p.onMenu == null
                     ? null
                     : (d) => press(p, d.globalPosition),
-                child: CallPersonTile(
+                child: MobileOwnPicture(
                   person: p,
                   size: CallTileSize.large,
                   avatarSize: MobileCallMetrics.roomAvatar,
@@ -907,25 +909,50 @@ class MobileScrimIconButton extends StatelessWidget {
   final String label;
   final VoidCallback? onTap;
 
+  /// A switch that is on: dark on light instead.
+  final bool selected;
+
+  /// The press is still being answered; another one counts all the same.
+  final bool busy;
+
+  /// Drawn at 32 inside the same touch target, for a small picture.
+  final bool small;
+
   const MobileScrimIconButton({
     super.key,
     required this.icon,
     required this.label,
     required this.onTap,
+    this.selected = false,
+    this.busy = false,
+    this.small = false,
   });
 
   @override
   Widget build(BuildContext context) {
     final hollow = HollowTheme.of(context);
+    final fill = selected ? HollowColors.onMedia : HollowColors.mediaScrim;
+    final radius = BorderRadius.circular(hollow.radiusMd);
+    Widget mark = busy
+        ? const Center(child: HollowSpinner(color: HollowColors.onMedia))
+        : Icon(icon,
+            size: 20,
+            color:
+                selected ? HollowColors.mediaBlack : HollowColors.onMedia);
+    if (small) {
+      mark = Center(
+        child: DecoratedBox(
+          decoration: BoxDecoration(color: fill, borderRadius: radius),
+          child: SizedBox.square(dimension: HollowSpacing.xxl, child: mark),
+        ),
+      );
+    }
     return HollowPressable(
       onTap: onTap,
       semanticLabel: label,
-      borderRadius: BorderRadius.circular(hollow.radiusMd),
-      backgroundColor: HollowColors.mediaScrim,
-      child: SizedBox.square(
-        dimension: MobileCallMetrics.touch,
-        child: Icon(icon, size: 20, color: HollowColors.onMedia),
-      ),
+      borderRadius: radius,
+      backgroundColor: small ? null : fill,
+      child: SizedBox.square(dimension: MobileCallMetrics.touch, child: mark),
     );
   }
 }

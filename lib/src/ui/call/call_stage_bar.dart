@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:hollow/src/core/providers/camera_blur_provider.dart';
 import 'package:hollow/src/core/providers/recording_provider.dart';
 import 'package:hollow/src/core/providers/settings_place_provider.dart';
 import 'package:hollow/src/core/services/macos_version.dart';
@@ -14,6 +15,7 @@ import 'package:hollow/src/theme/hollow_typography.dart';
 import 'package:hollow/src/ui/call/call_route.dart';
 import 'package:hollow/src/ui/call/call_stage_data.dart';
 import 'package:hollow/src/ui/call/call_theme.dart';
+import 'package:hollow/src/ui/call/camera_blur_control.dart';
 import 'package:hollow/src/ui/components/call_duration_text.dart';
 import 'package:hollow/src/ui/components/hollow_divider.dart';
 import 'package:hollow/src/ui/components/hollow_icon_button.dart';
@@ -378,6 +380,8 @@ class CallStageBar extends ConsumerWidget {
             const HollowMenuCustom(ShareVolumePanel(), alignToRows: true),
             const HollowMenuDivider(),
           ],
+          ?cameraBlurMenuItem(
+              buttonContext, menuRef.watch(cameraBlurViewProvider)),
           HollowMenuItem(
             icon: LucideIcons.settings2,
             label: 'Audio and video settings',

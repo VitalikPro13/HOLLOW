@@ -396,20 +396,22 @@ void main() {
   });
 
   test('every camera is opened in the chosen mode, through one door', () {
-    for (final (path, build) in [
-      ('lib/src/core/services/voice_service.dart', '_videoCaptureConstraints('),
-      ('lib/src/core/services/voice_channel_service.dart',
-          'cameraCaptureConstraints('),
+    for (final path in [
+      'lib/src/core/services/voice_service.dart',
+      'lib/src/core/services/voice_channel_service.dart',
     ]) {
       final src = _src(path);
       expect(src, isNot(contains("'ideal'")),
           reason: '$path asks for a size of its own');
-      expect(
-          _body(src, 'Future<({MediaStream stream, CameraMode mode})?> _openCamera('),
-          contains(build));
-      expect(RegExp(r'await _capture\(').allMatches(src), hasLength(2),
-          reason: 'the microphone and the camera, nothing beside them');
+      expect(_body(src, 'Future<OpenedCamera?> _openCamera('),
+          contains('openCameraCapture('));
+      expect('openCameraCapture('.allMatches(src), hasLength(1));
+      expect(RegExp(r'await _capture\(').allMatches(src), hasLength(1),
+          reason: 'the microphone, nothing beside it');
     }
+    // What is left of getUserMedia: test/camera_open_guard_test.dart.
+    expect(_src('lib/src/core/services/camera_open.dart'),
+        contains('cameraCaptureConstraints('));
   });
 
   test('a voice is forwarded only under SFrame and read back as forwarded', () {

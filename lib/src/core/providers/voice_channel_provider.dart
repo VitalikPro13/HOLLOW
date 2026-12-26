@@ -8,6 +8,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 
+import 'package:hollow/src/core/providers/camera_blur_provider.dart';
 import 'package:hollow/src/core/providers/camera_quality_provider.dart';
 import 'package:hollow/src/core/providers/relay_denial_provider.dart';
 import 'package:hollow/src/core/providers/relay_status_provider.dart';
@@ -1482,6 +1483,12 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     svc.preferredCameraDeviceId =
         await ref.read(cameraDeviceProvider.future);
     svc.cameraModeFor = () => loadCameraMode(ref);
+    final blur = cameraBlurLines(ref);
+    svc
+      ..cameraBlurFor = blur.saved
+      ..onCameraBlur = blur.live
+      ..onCameraBlurProblem = blur.problem
+      ..onCameraBlurWaived = blur.waived;
 
     final preset = await ref.read(audioQualityProvider.future);
     svc.opusBitrate = preset.bitrate;
@@ -1614,7 +1621,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     // A camera the service could not seal toward someone is off, not in clear.
     svc.onCameraUnsealed = () {
       if (state.isCameraOn && !_leaving) {
-        unawaited(toggleCamera().catchError((_) {}));
+        unawaited(setCamera(false).catchError((_) {}));
       }
     };
     svc.onCameraLost = svc.onCameraUnsealed;
@@ -1707,6 +1714,10 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
         unawaited(_service?.setCameraMode(next).catchError((_) {}) ??
             Future.value());
       });
+      listenToCameraBlur(
+          ref,
+          (on, {required pressed}) =>
+              _service?.setCameraBlur(on, pressed: pressed));
       ref.listen(audioOutputDeviceProvider, (prev, next) {
         if (prev?.valueOrNull == next.valueOrNull) return;
         unawaited(_service
@@ -2289,18 +2300,26 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     } catch (_) {}
   }
 
-  Future<void> toggleCamera() async {
-    if (_service == null || !state.isInVoiceChannel || _leaving) return;
+  /// The other way than the camera is shown now.
+  @visibleForTesting
+  Future<void> toggleCamera() => setCamera(!state.isCameraOn);
 
-    if (!state.isCameraOn) {
-      final svc = _service!;
-      final stream = await svc.startCamera();
+  /// Turns the camera on or off. [withoutBlur] = the person's own press for no
+  /// blur in this room.
+  Future<void> setCamera(bool on, {bool withoutBlur = false}) async {
+    if (_service == null || !state.isInVoiceChannel || _leaving) return;
+    final svc = _service!;
+
+    if (on) {
+      final stream = await svc.startCamera(withoutBlur: withoutBlur);
       if (stream == null) return;
 
       final renderer = RTCVideoRenderer();
       await renderer.initialize();
-      // Left or turned off meanwhile: whoever did it knows no renderer.
+      // Left or turned off meanwhile: whoever did it knows no renderer. Or a
+      // second press for "on" was quicker.
       if (_leaving ||
+          state.isCameraOn ||
           _teardownInFlight != null ||
           !identical(_service, svc) ||
           !svc.isCameraOn) {
@@ -2323,13 +2342,17 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
         _setSpeakerRoute(true);
       }
     } else {
-      await _service!.stopCamera();
+      await svc.stopCamera();
 
-      if (_localCameraRenderer != null) {
-        _localCameraRenderer!.srcObject = null;
-        await _localCameraRenderer!.dispose();
-        _localCameraRenderer = null;
+      // Taken first: a second "off", or the end of a camera that failed, runs
+      // here at the same time.
+      final renderer = _localCameraRenderer;
+      _localCameraRenderer = null;
+      if (renderer != null) {
+        renderer.srcObject = null;
+        await renderer.dispose();
       }
+      if (!identical(_service, svc) || !state.isCameraOn) return;
 
       state = state.copyWith(isCameraOn: false);
       SoundService.instance.play(HollowSound.toggle, duringCall: true);

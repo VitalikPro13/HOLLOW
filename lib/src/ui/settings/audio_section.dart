@@ -29,6 +29,7 @@ import 'package:hollow/src/ui/components/hollow_toast.dart';
 import 'package:hollow/src/ui/components/hollow_toggle.dart';
 import 'package:hollow/src/ui/call/call_ringtone.dart';
 import 'package:hollow/src/ui/dialogs/ringtone_clip_editor_dialog.dart';
+import 'package:hollow/src/ui/settings/camera_blur_rows.dart';
 import 'package:hollow/src/ui/settings/input_threshold_rows.dart';
 import 'package:hollow/src/ui/settings/keybind_capture_field.dart';
 import 'package:hollow/src/ui/settings/settings_kit.dart';
@@ -662,7 +663,11 @@ class _AudioVideoSettingsViewState
           children: [
             if (_isDesktop) _buildSpeakerRow(touch),
             if (_isDesktop) _buildCameraRow(touch),
-            if (!_noCamera) const CameraQualityRows(),
+            if (!_noCamera) ...const [
+              CameraQualityRows(),
+              CameraBlurRow(),
+              CameraCheckRow(),
+            ],
             if (ref.watch(hasEarpieceProvider).valueOrNull ?? false)
               const StartCallsOnSpeakerRow(),
             SettingsChoiceRow<AudioQualityPreset>(

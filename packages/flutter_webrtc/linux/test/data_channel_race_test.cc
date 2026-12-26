@@ -38,8 +38,31 @@
 //                its run, one we stop is not, and its log lines arrive
 //   sharegone    the plugin's end and a Dart restart end every helper
 //
+// The camera's background blur (run_native_tests.sh camera-blur, with
+// hollow_core's blur ABI faked by blur_abi_stub.c), on a camera thread:
+//
+//   blurabsent   without the key there is no filter; the camera's gate answers
+//                off and stats, and holds everything once blur is asked for
+//   bluron       the filter is made before the capture and every picture that
+//                leaves went through it; a second camera has its own
+//   bluranswers  only the answer 1 sends; a dead filter stays dead, and off is
+//                still the person's to press
+//   blurswitch   on and off under running frames: once answered, no picture of
+//                the other kind leaves
+//   blurhang     a picture that hangs inside is never sent and stalls no call;
+//                after a second neither switch is promised any more
+//   blurclose    a camera closed or an app ended under a source that still runs
+//                sends nothing more, and its filter is freed once, unused
+//   blurpause    a switched-off track costs no filter and shows black; it comes
+//                back with a mask of its own
+//   blurshape    another size or rotation starts over; the filter's size is asked
+//                per picture and the true lengths go in
+//   blurmissing  no hollow_core, another ABI or a missing symbol: asking for blur
+//                opens no camera, switching it on holds everything
+//
 // run_native_tests.sh data-channels builds and runs them under TSan and ASan.
 
+#include <dlfcn.h>
 #include <signal.h>
 #include <unistd.h>
 
@@ -62,6 +85,7 @@
 
 #include <flutter/method_result_functions.h>
 
+#include "blur_abi_stub.h"
 #include "flutter_webrtc.h"
 #include "helper.h"
 #include "rtc_dtls_transport.h"
@@ -220,12 +244,17 @@ class FakeVideoTrack : public RTCVideoTrack {
   const string kind() const override { return "video"; }
   const string id() const override { return id_.c_str(); }
   bool enabled() const override { return true; }
-  bool set_enabled(bool enable) override { return true; }
+  bool set_enabled(bool enable) override {
+    if (on_enabled) on_enabled(enable);
+    return true;
+  }
   void AddRenderer(
       RTCVideoRenderer<scoped_refptr<RTCVideoFrame>>* renderer) override {}
   void RemoveRenderer(
       RTCVideoRenderer<scoped_refptr<RTCVideoFrame>>* renderer) override {}
   void SetContentHint(ContentHint hint) override {}
+
+  std::function<void(bool)> on_enabled;
 
  private:
   std::string id_;
@@ -643,6 +672,174 @@ class FakeConstraints : public RTCMediaConstraints {
 
 FakePeerConnection* last_connection = nullptr;
 
+// ---- a camera ---------------------------------------------------------------
+
+constexpr uint8_t kRoom = 200;    // what the lens sees
+constexpr uint8_t kBlurred = 7;   // what blur_abi_stub.c makes of it
+constexpr uint8_t kBlack = 16;
+
+class FakeFrame : public RTCVideoFrame {
+ public:
+  FakeFrame(int width, int height, int pad, uint8_t luma,
+            VideoRotation rotation = kVideoRotation_0)
+      : width_(width), height_(height), pad_(pad), rotation_(rotation),
+        // The last row ends with the picture, as a cropped buffer's may.
+        y_(size_t(StrideY()) * (height - 1) + width, luma),
+        u_(size_t(StrideU()) * ((height + 1) / 2 - 1) + (width + 1) / 2, 128),
+        v_(u_) {}
+  scoped_refptr<RTCVideoFrame> Copy() override { return this; }
+  int width() const override { return width_; }
+  int height() const override { return height_; }
+  VideoRotation rotation() override { return rotation_; }
+  const uint8_t* DataY() const override { return y_.data(); }
+  const uint8_t* DataU() const override { return u_.data(); }
+  const uint8_t* DataV() const override { return v_.data(); }
+  int StrideY() const override { return width_ + pad_; }
+  int StrideU() const override { return (width_ + 1) / 2 + pad_; }
+  int StrideV() const override { return StrideU(); }
+  int ConvertToARGB(Type, uint8_t*, int, int, int) override { return 0; }
+
+ private:
+  int width_, height_, pad_;
+  VideoRotation rotation_;
+  std::vector<uint8_t> y_, u_, v_;
+};
+
+struct Sent {
+  uint8_t luma = 0;
+  int width = 0;
+  int height = 0;
+  int shot = 0;  // the picture it came from
+};
+
+class FakeCapturer;
+
+// libwebrtc's VideoCapturer: a frame passes the processors under their lock,
+// then every sink (self view, encoders, recorder) gets the one result. It
+// outlives the plugin's entry through a sender.
+class FakeCamera {
+ public:
+  void Add(RTCVideoProcessor* processor) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    processors_.push_back(processor);
+  }
+  void Remove(RTCVideoProcessor* processor) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (auto it = processors_.begin(); it != processors_.end(); ++it) {
+      if (*it == processor) {
+        processors_.erase(it);
+        return;
+      }
+    }
+  }
+  // One picture, on the calling thread.
+  void Deliver(scoped_refptr<RTCVideoFrame> frame) {
+    const int shot = ++shots;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      for (auto* processor : processors_) {
+        frame = processor->Process(frame);
+        if (!frame) return;
+      }
+    }
+    Sent one;
+    one.luma = frame->DataY()[0];
+    one.width = frame->width();
+    one.height = frame->height();
+    one.shot = shot;
+    for (int row = 0; row < one.height; row += one.height - 1) {
+      const uint8_t* y = frame->DataY() + size_t(row) * frame->StrideY();
+      Check(y[0] == one.luma && y[one.width - 1] == one.luma,
+            "a picture of two kinds");
+    }
+    std::lock_guard<std::mutex> lock(sent_mutex_);
+    sent_.push_back(one);
+  }
+  // A picture from the camera's own thread, done when this returns.
+  void Shoot(int width = 64, int height = 48, int pad = 0,
+             RTCVideoFrame::VideoRotation rotation =
+                 RTCVideoFrame::kVideoRotation_0) {
+    std::thread([&] {
+      Deliver(new RefCountedObject<FakeFrame>(width, height, pad, kRoom,
+                                              rotation));
+    }).join();
+  }
+  std::vector<Sent> TakeSent() {
+    std::lock_guard<std::mutex> lock(sent_mutex_);
+    return std::move(sent_);
+  }
+  std::atomic<int> shots{0};
+
+ private:
+  std::mutex mutex_;
+  std::vector<RTCVideoProcessor*> processors_;
+  std::mutex sent_mutex_;
+  std::vector<Sent> sent_;
+};
+
+int captures_started = 0;
+int captures_running = 0;
+bool capture_refused = false;
+std::function<void()> on_capture_start;
+
+class FakeCapturer : public RTCVideoCapturer {
+ public:
+  bool StartCapture() override {
+    if (on_capture_start) on_capture_start();
+    captures_started++;
+    if (capture_refused) return false;
+    running_ = true;
+    captures_running++;
+    return true;
+  }
+  bool CaptureStarted() override { return running_; }
+  void StopCapture() override {
+    Check(running_, "a stopped camera was stopped again");
+    running_ = false;
+    captures_running--;
+  }
+
+ private:
+  bool running_ = false;
+};
+
+class FakeVideoDevice : public RTCVideoDevice {
+ public:
+  uint32_t NumberOfDevices() override { return 1; }
+  int32_t GetDeviceName(uint32_t, char* name, uint32_t, char* id, uint32_t,
+                        char*, uint32_t) override {
+    std::strcpy(name, "Camera");
+    std::strcpy(id, "camera-id");
+    return 0;
+  }
+  scoped_refptr<RTCVideoCapturer> Create(const char*, uint32_t, size_t, size_t,
+                                         size_t) override {
+    return new RefCountedObject<FakeCapturer>();
+  }
+};
+
+// Kept past the source, as a sender keeps the real one.
+std::shared_ptr<FakeCamera> last_camera;
+scoped_refptr<FakeVideoTrack> last_video_track;
+
+class FakeVideoSource : public RTCVideoSource {
+ public:
+  FakeVideoSource() : camera_(std::make_shared<FakeCamera>()) {
+    last_camera = camera_;
+  }
+  void OnCapturedFrame(scoped_refptr<RTCVideoFrame>) override {}
+  SourceType GetSourceType() const override { return SourceType::kCustom; }
+  void AddProcessor(RTCVideoProcessor* processor) override {
+    camera_->Add(processor);
+  }
+  void RemoveProcessor(RTCVideoProcessor* processor) override {
+    camera_->Remove(processor);
+  }
+
+ private:
+  std::shared_ptr<FakeCamera> camera_;
+};
+
 class FakeFactory : public RTCPeerConnectionFactory {
  public:
   bool Initialize() override { return true; }
@@ -659,7 +856,9 @@ class FakeFactory : public RTCPeerConnectionFactory {
   scoped_refptr<RTCAudioProcessing> GetAudioProcessing() override {
     return nullptr;
   }
-  scoped_refptr<RTCVideoDevice> GetVideoDevice() override { return nullptr; }
+  scoped_refptr<RTCVideoDevice> GetVideoDevice() override {
+    return new RefCountedObject<FakeVideoDevice>();
+  }
   scoped_refptr<RTCDesktopDevice> GetDesktopDevice() override {
     return nullptr;
   }
@@ -675,7 +874,7 @@ class FakeFactory : public RTCPeerConnectionFactory {
   scoped_refptr<RTCVideoSource> CreateVideoSource(
       scoped_refptr<RTCVideoCapturer>, const string,
       scoped_refptr<RTCMediaConstraints>) override {
-    return nullptr;
+    return new RefCountedObject<FakeVideoSource>();
   }
   scoped_refptr<RTCVideoSource> CreateCustomVideoSource(
       string, scoped_refptr<RTCMediaConstraints>) override {
@@ -691,8 +890,9 @@ class FakeFactory : public RTCPeerConnectionFactory {
     return new RefCountedObject<FakeAudioTrack>(id.std_string());
   }
   scoped_refptr<RTCVideoTrack> CreateVideoTrack(scoped_refptr<RTCVideoSource>,
-                                                const string) override {
-    return nullptr;
+                                                const string id) override {
+    last_video_track = new RefCountedObject<FakeVideoTrack>(id.std_string());
+    return last_video_track;
   }
   scoped_refptr<RTCMediaStream> CreateStream(const string id) override {
     return new RefCountedObject<FakeStream>(id.std_string(), nullptr);
@@ -719,6 +919,24 @@ void LibWebRTC::Terminate() {}
 scoped_refptr<RTCPeerConnectionFactory>
 LibWebRTC::CreateRTCPeerConnectionFactory() {
   return new RefCountedObject<FakeFactory>();
+}
+scoped_refptr<RTCVideoFrame> RTCVideoFrame::Create(
+    int width, int height, const uint8_t* data_y, int stride_y,
+    const uint8_t* data_u, int stride_u, const uint8_t* data_v, int stride_v) {
+  // Reads every byte the real copy reads.
+  int sum = 0;
+  for (int row = 0; row < height; row++) {
+    for (int x = 0; x < width; x++) sum += data_y[row * stride_y + x];
+  }
+  for (int row = 0; row < (height + 1) / 2; row++) {
+    for (int x = 0; x < (width + 1) / 2; x++) {
+      Check(data_u[row * stride_u + x] == 128 &&
+                data_v[row * stride_v + x] == 128,
+            "a colour plane from somewhere else");
+    }
+  }
+  Check(sum == width * height * data_y[0], "a picture put together wrongly");
+  return new RefCountedObject<FakeFrame>(width, height, 0, data_y[0]);
 }
 string Helper::CreateRandomUuid() {
   static std::atomic<int> next{0};
@@ -921,8 +1139,10 @@ struct Outcome {
   Outcome(const Outcome& other)
       : answered(other.answered.load()),
         error(other.error),
+        message(other.message),
         value(other.value) {}
   std::string error;
+  std::string message;
   EncodableMap value;
 };
 
@@ -944,6 +1164,7 @@ class ResultProxy : public MethodResultProxy {
   }
   void Error(const std::string& code, const std::string& message) override {
     outcome_->error = code;
+    outcome_->message = message;
     outcome_->answered = true;
   }
   void NotImplemented() override { Error("notImplemented", ""); }
@@ -1765,6 +1986,475 @@ void ShareGone() {
   Check(!Alive(second), "a helper outlived the plugin");
 }
 
+// ---- the camera's background blur --------------------------------------------
+
+struct Stub {
+  Stub() {
+    void* core = dlopen("libhollow_core.so", RTLD_NOW | RTLD_LOCAL);
+    Check(core != nullptr, "no stub library");
+    set = reinterpret_cast<StubSetFn>(dlsym(core, "stub_set"));
+    read = reinterpret_cast<StubSeenFn>(dlsym(core, "stub_seen"));
+  }
+  StubSeen Seen() const {
+    StubSeen now;
+    read(&now);
+    return now;
+  }
+  // No call the ABI forbids, whatever the case did.
+  void Clean() const {
+    const StubSeen now = Seen();
+    Check(now.stale == 0, "a freed filter was used again");
+    Check(now.bad == 0, "a picture broke the ABI's rules");
+    Check(now.freed_busy == 0, "a filter was freed under its picture");
+  }
+  StubSetFn set;
+  StubSeenFn read;
+};
+
+struct Camera {
+  std::string error;
+  std::string message;
+  std::string id;
+  EncodableMap settings;
+  std::shared_ptr<FakeCamera> lens;
+};
+
+Camera OpenCamera(App& app, EncodableMap video) {
+  last_camera = nullptr;
+  const Outcome made = app.Call("getUserMedia", Map({{"constraints",
+      Map({{"audio", false}, {"video", video}})}}));
+  Camera camera;
+  camera.error = made.error;
+  camera.message = made.message;
+  if (!made.error.empty()) return camera;
+  const EncodableList tracks = findList(made.value, "videoTracks");
+  if (tracks.empty()) return camera;
+  const EncodableMap track = GetValue<EncodableMap>(tracks[0]);
+  camera.id = findString(track, "id");
+  camera.settings = findMap(track, "settings");
+  camera.lens = last_camera;
+  return camera;
+}
+
+Camera OpenBlur(App& app, bool on) {
+  return OpenCamera(app, Map({{"backgroundBlur", on}}));
+}
+
+Outcome SetBlur(App& app, const std::string& id, bool on) {
+  const Outcome answer =
+      app.Call("cameraBlurSet", Map({{"trackId", id}, {"on", on}}));
+  if (answer.error.empty()) {
+    Check(answer.value.count(EncodableValue("on")) == 1 &&
+              findBoolean(answer.value, "on") == on,
+          "the answer names the other state");
+  }
+  return answer;
+}
+
+EncodableMap BlurStats(App& app, const std::string& id) {
+  const Outcome answer = app.Call("cameraBlurStats", Map({{"trackId", id}}));
+  Check(answer.error.empty(), "no stats: " + answer.error);
+  for (const char* key : {"level", "trouble", "wants30", "width", "height",
+                          "sent", "held", "msSinceSent"}) {
+    const auto it = answer.value.find(EncodableValue(key));
+    Check(it != answer.value.end() && (TypeIs<int32_t>(it->second) ||
+                                       TypeIs<int64_t>(it->second)),
+          std::string("stats without a number for ") + key);
+  }
+  Check(TypeIs<bool>(answer.value.at(EncodableValue("on"))), "stats: on");
+  Check(TypeIs<double>(answer.value.at(EncodableValue("msAverage"))),
+        "stats: msAverage");
+  return answer.value;
+}
+
+int64_t Stat(App& app, const std::string& id, const char* key) {
+  return findLongInt(BlurStats(app, id), key);
+}
+
+void OnlySent(const Camera& camera, size_t count, uint8_t luma,
+              const std::string& when) {
+  const auto sent = camera.lens->TakeSent();
+  for (const Sent& one : sent) {
+    Check(one.luma == luma, when + ": luma " + std::to_string(one.luma));
+  }
+  Check(sent.size() == count, when + ": " + std::to_string(sent.size()) +
+                                  " pictures left");
+}
+
+void BlurAbsent() {
+  Stub stub;
+  App app;
+  Camera camera = OpenCamera(app, Map({{"frameRate", 30}}));
+  Check(stub.Seen().created == 0, "a filter nobody asked for");
+  Check(camera.settings.count(EncodableValue("backgroundBlur")) == 0,
+        "an answer about blur nobody asked for");
+  camera.lens->Shoot();
+  OnlySent(camera, 1, kRoom, "a camera without the key");
+  Check(BlurStats(app, camera.id).at(EncodableValue("on")) ==
+                EncodableValue(false) &&
+            Stat(app, camera.id, "sent") == 1 &&
+            Stat(app, camera.id, "level") == 0,
+        "stats of a camera without the key");
+  Check(SetBlur(app, camera.id, false).error.empty(), "off without a filter");
+  camera.lens->Shoot();
+  OnlySent(camera, 1, kRoom, "off without a filter");
+  // The person asked for blur and this camera cannot: nothing leaves.
+  Check(SetBlur(app, camera.id, true).error == "blur_unavailable",
+        "on without a filter");
+  camera.lens->Shoot();
+  OnlySent(camera, 0, 0, "on without a filter");
+  Check(Stat(app, camera.id, "held") == 1, "the held picture is not counted");
+  Check(SetBlur(app, camera.id, false).error.empty(), "off again");
+  camera.lens->Shoot();
+  OnlySent(camera, 1, kRoom, "off again");
+
+  // `video: true` opens a camera too, with nowhere to name the key.
+  const Outcome bare = app.Call("getUserMedia", Map({{"constraints",
+      Map({{"audio", false}, {"video", true}})}}));
+  const std::string bare_id = findString(
+      GetValue<EncodableMap>(findList(bare.value, "videoTracks").at(0)), "id");
+  Check(SetBlur(app, bare_id, true).error == "blur_unavailable", "bare: on");
+  last_camera->Shoot();
+  Check(last_camera->TakeSent().empty(), "bare: a clear picture after ON");
+  Check(stub.Seen().created == 0, "a filter nobody asked for");
+
+  Check(SetBlur(app, "nobody", true).error == "blur_unavailable", "no track");
+  Check(SetBlur(app, "nobody", false).error == "blur_unavailable", "no track");
+  Check(app.Call("cameraBlurStats", Map({{"trackId", "nobody"}})).error ==
+            "blur_unavailable", "stats of no track");
+
+  // A wish nobody can read is a wish for blur.
+  Camera odd = OpenCamera(app, Map({{"backgroundBlur", "no"}}));
+  Check(findBoolean(odd.settings, "backgroundBlur"), "an odd wish read as off");
+  odd.lens->Shoot();
+  OnlySent(odd, 1, kBlurred, "an odd wish");
+  SetBlur(app, odd.id, false);
+  Check(app.Call("cameraBlurSet", Map({{"trackId", odd.id}, {"on", 0}}))
+            .error.empty(), "an odd switch");
+  odd.lens->Shoot();
+  OnlySent(odd, 1, kBlurred, "an odd switch");
+}
+
+void BlurOn() {
+  Stub stub;
+  App app;
+  int made_before = -1;
+  on_capture_start = [&] { made_before = stub.Seen().created; };
+  Camera camera = OpenBlur(app, true);
+  Check(made_before == 1, "the capture started before its filter existed");
+  Check(findBoolean(camera.settings, "backgroundBlur"), "the answer says off");
+  Check(BlurStats(app, camera.id).at(EncodableValue("on")) ==
+            EncodableValue(true), "stats say off");
+  Check(Stat(app, camera.id, "msSinceSent") == -1, "sent before the first");
+  for (int i = 0; i < 5; i++) camera.lens->Shoot();
+  OnlySent(camera, 5, kBlurred, "blur on");
+  Check(Stat(app, camera.id, "sent") == 5 && Stat(app, camera.id, "held") == 0,
+        "wrong counts");
+  Check(Stat(app, camera.id, "width") == 64 &&
+            Stat(app, camera.id, "height") == 48, "wrong size");
+  Check(Stat(app, camera.id, "level") == 2 &&
+            Stat(app, camera.id, "trouble") == 1 &&
+            Stat(app, camera.id, "wants30") == 1, "the filter's own stats");
+  Check(BlurStats(app, camera.id).at(EncodableValue("msAverage")) ==
+            EncodableValue(4.5), "the filter's own time");
+  const int64_t since = Stat(app, camera.id, "msSinceSent");
+  Check(since >= 0 && since < 5000, "msSinceSent");
+
+  // A second camera, off, does not share the first one's filter or switch.
+  Camera other = OpenBlur(app, false);
+  Check(made_before == 2, "the second capture started before its filter");
+  Check(other.settings.count(EncodableValue("backgroundBlur")) == 1 &&
+            !findBoolean(other.settings, "backgroundBlur"), "off says on");
+  other.lens->Shoot();
+  camera.lens->Shoot();
+  OnlySent(other, 1, kRoom, "the second camera");
+  OnlySent(camera, 1, kBlurred, "the first camera beside it");
+  app.Call("trackDispose", Map({{"trackId", other.id}}));
+  camera.lens->Shoot();
+  OnlySent(camera, 1, kBlurred, "the first camera after the second closed");
+  Check(stub.Seen().freed == 1, "the closed camera kept its filter");
+
+  // No camera: no track, and no filter left behind.
+  capture_refused = true;
+  Camera none = OpenBlur(app, true);
+  Check(none.error.empty() && none.id.empty(), "a camera that did not start");
+  Check(stub.Seen().created == 3 && stub.Seen().freed == 2,
+        "a filter without a camera stayed");
+  stub.Clean();
+}
+
+void BlurAnswers() {
+  Stub stub;
+  App app;
+  Camera camera = OpenBlur(app, true);
+  int held = 0;
+  for (int answer : {0, 2, -1, -2, -4, 255}) {
+    stub.set("answer", answer);
+    camera.lens->Shoot();
+    OnlySent(camera, 0, 0, "answer " + std::to_string(answer));
+    Check(Stat(app, camera.id, "held") == ++held, "a held picture not counted");
+  }
+  stub.set("answer", 1);
+  stub.set("refuse_size", 1);
+  camera.lens->Shoot();
+  OnlySent(camera, 0, 0, "a refused size");
+  stub.set("refuse_size", 0);
+  camera.lens->Shoot();
+  OnlySent(camera, 1, kBlurred, "a filter that recovered");
+
+  stub.set("answer", -3);
+  camera.lens->Shoot();
+  stub.set("answer", 1);
+  camera.lens->Shoot();
+  OnlySent(camera, 0, 0, "a dead filter");
+  Check(SetBlur(app, camera.id, true).error == "blur_unavailable",
+        "a dead filter was switched on");
+  camera.lens->Shoot();
+  OnlySent(camera, 0, 0, "a dead filter switched on");
+  Check(BlurStats(app, camera.id).at(EncodableValue("on")) ==
+            EncodableValue(true), "a dead filter switched itself off");
+  Check(SetBlur(app, camera.id, false).error.empty(), "off is the person's");
+  camera.lens->Shoot();
+  OnlySent(camera, 1, kRoom, "a dead filter switched off");
+  Check(SetBlur(app, camera.id, true).error == "blur_unavailable",
+        "a dead filter came back");
+  camera.lens->Shoot();
+  OnlySent(camera, 0, 0, "a dead filter switched on again");
+  stub.Clean();
+}
+
+void BlurSwitch() {
+  Stub stub;
+  App app;
+  Camera camera = OpenBlur(app, true);
+  std::atomic<bool> stop{false};
+  std::thread lens([&] {
+    while (!stop) {
+      camera.lens->Deliver(
+          new RefCountedObject<FakeFrame>(64, 48, 0, kRoom));
+    }
+  });
+  bool on = true;
+  for (int i = 0; i < 300; i++) {
+    const bool was = on;
+    on = !on;
+    const int resets = stub.Seen().resets;
+    Check(SetBlur(app, camera.id, on).error.empty(), "a refused switch");
+    // Pictures up to this one may have been on their way.
+    const int shot = camera.lens->shots;
+    if (on && !was) {
+      Check(stub.Seen().resets == resets + 1, "switched on with an old mask");
+    }
+    while (camera.lens->shots < shot + 3) std::this_thread::yield();
+    int judged = 0;
+    for (const Sent& one : camera.lens->TakeSent()) {
+      if (one.shot <= shot) continue;
+      judged++;
+      Check(one.luma == (on ? kBlurred : kRoom),
+            on ? "a clear picture after ON was answered"
+               : "a blurred picture after OFF was answered");
+    }
+    Check(judged > 0, "nothing left the camera");
+  }
+  // Pressing on twice is no reason to forget the mask.
+  if (!on) SetBlur(app, camera.id, true);
+  const int resets = stub.Seen().resets;
+  SetBlur(app, camera.id, true);
+  Check(stub.Seen().resets == resets, "on twice reset the mask");
+  stop = true;
+  lens.join();
+  stub.Clean();
+}
+
+void BlurHang() {
+  Stub stub;
+  App app;
+  Camera camera = OpenBlur(app, true);
+  camera.lens->Shoot();
+  OnlySent(camera, 1, kBlurred, "before the hang");
+  stub.set("hang", 1);
+  std::thread lens([&] {
+    camera.lens->Deliver(new RefCountedObject<FakeFrame>(64, 48, 0, kRoom));
+  });
+  while (stub.Seen().inside == 0) std::this_thread::yield();
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  // Every call answers although the picture never comes out.
+  Check(Stat(app, camera.id, "msSinceSent") >= 20, "a hang looks alive");
+  Check(SetBlur(app, camera.id, true).error.empty(), "on during a hang");
+  std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+  Check(SetBlur(app, camera.id, true).error == "blur_unavailable",
+        "a hung filter says it works");
+  Check(SetBlur(app, camera.id, false).error == "blur_unavailable",
+        "off with a stuck camera looks fine");
+  Check(BlurStats(app, camera.id).at(EncodableValue("on")) ==
+            EncodableValue(true), "a refused off switched blur off");
+  OnlySent(camera, 0, 0, "a hanging filter");
+  stub.set("hang", 0);
+  lens.join();
+  camera.lens->TakeSent();
+  camera.lens->Shoot();
+  OnlySent(camera, 1, kBlurred, "after the hang");
+
+  // Off before a second has passed is granted, and stays granted.
+  stub.set("hang", 1);
+  lens = std::thread([&] {
+    camera.lens->Deliver(new RefCountedObject<FakeFrame>(64, 48, 0, kRoom));
+  });
+  while (stub.Seen().inside == 0) std::this_thread::yield();
+  Check(SetBlur(app, camera.id, false).error.empty(), "off during a hang");
+  std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+  Check(SetBlur(app, camera.id, false).error.empty(), "off when it is off");
+  stub.set("hang", 0);
+  lens.join();
+  OnlySent(camera, 0, 0, "a blurred picture after OFF was answered");
+  camera.lens->Shoot();
+  OnlySent(camera, 1, kRoom, "off after the hang");
+  stub.Clean();
+}
+
+void BlurClose() {
+  Stub stub;
+  std::shared_ptr<FakeCamera> kept;
+  {
+    App app;
+    Camera camera = OpenBlur(app, true);
+    camera.lens->Shoot();
+    app.Call("trackDispose", Map({{"trackId", camera.id}}));
+    Check(captures_running == 0, "the camera still runs");
+    Check(stub.Seen().freed == 1, "the filter was not freed");
+    camera.lens->TakeSent();
+    // A sender still holds the source, and a late picture comes.
+    camera.lens->Shoot();
+    OnlySent(camera, 0, 0, "after the camera closed");
+
+    // Closed while a picture is inside: the picture ends first.
+    camera = OpenBlur(app, true);
+    stub.set("hang", 1);
+    std::thread lens([&] {
+      camera.lens->Deliver(new RefCountedObject<FakeFrame>(64, 48, 0, kRoom));
+    });
+    while (stub.Seen().inside == 0) std::this_thread::yield();
+    app.Call("trackDispose", Map({{"trackId", camera.id}}));
+    Check(stub.Seen().freed == 1, "freed under a picture");
+    stub.set("hang", 0);
+    lens.join();
+    Check(stub.Seen().freed == 2, "the last picture did not free the filter");
+    camera.lens->Shoot();
+    OnlySent(camera, 0, 0, "after closing under a picture");
+
+    // With blur off only the closed gate holds a late clear picture.
+    camera = OpenBlur(app, false);
+    camera.lens->Shoot();
+    OnlySent(camera, 1, kRoom, "off");
+    app.Call("trackDispose", Map({{"trackId", camera.id}}));
+    camera.lens->Shoot();
+    OnlySent(camera, 0, 0, "a clear picture after the camera closed");
+
+    camera = OpenBlur(app, true);
+    kept = camera.lens;
+  }
+  Check(stub.Seen().freed == 4, "the plugin's end kept a filter");
+  kept->Shoot();
+  Check(kept->TakeSent().empty(), "a picture after the plugin's end");
+  stub.Clean();
+}
+
+void BlurPause() {
+  Stub stub;
+  App app;
+  Camera camera = OpenBlur(app, true);
+  camera.lens->Shoot();
+  OnlySent(camera, 1, kBlurred, "before the pause");
+  const auto enable = [&](bool on) {
+    app.Call("mediaStreamTrackSetEnable",
+             Map({{"trackId", camera.id}, {"enabled", on}}));
+  };
+  // The camera is filtered again before anybody can see it.
+  last_video_track->on_enabled = [&](bool on) {
+    const int before = stub.Seen().processed;
+    camera.lens->Shoot();
+    Check(stub.Seen().processed == before + 1,
+          on ? "shown before it was filtered" : "hidden after the filter");
+  };
+  enable(false);
+  camera.lens->TakeSent();
+  const int processed = stub.Seen().processed;
+  for (int i = 0; i < 3; i++) camera.lens->Shoot(66, 50);
+  OnlySent(camera, 3, kBlack, "a switched-off camera");
+  Check(stub.Seen().processed == processed, "a switched-off camera is filtered");
+  Check(Stat(app, camera.id, "msSinceSent") < 5000, "a pause looks broken");
+  enable(true);
+  Check(stub.Seen().fresh == 1, "back with the old mask");
+  OnlySent(camera, 1, kBlurred, "back again");
+
+  // With blur off nothing changes: libwebrtc blackens a disabled track itself.
+  SetBlur(app, camera.id, false);
+  last_video_track->on_enabled = nullptr;
+  enable(false);
+  camera.lens->Shoot();
+  OnlySent(camera, 1, kRoom, "off and paused");
+  SetBlur(app, camera.id, true);
+  camera.lens->Shoot();
+  OnlySent(camera, 1, kBlack, "on while paused");
+  enable(true);
+  camera.lens->Shoot();
+  OnlySent(camera, 1, kBlurred, "on after the pause");
+  stub.Clean();
+}
+
+void BlurShape() {
+  Stub stub;
+  App app;
+  Camera camera = OpenBlur(app, true);
+  camera.lens->Shoot(64, 48, 13);
+  camera.lens->Shoot(64, 48);
+  Check(stub.Seen().resets == 0, "the same shape started over");
+  camera.lens->Shoot(33, 17, 5);
+  Check(stub.Seen().resets == 1 && stub.Seen().fresh == 1, "another size");
+  camera.lens->Shoot(33, 17, 0, RTCVideoFrame::kVideoRotation_90);
+  Check(stub.Seen().resets == 2 && stub.Seen().rotation == 90 &&
+            stub.Seen().fresh == 1, "another rotation");
+  OnlySent(camera, 4, kBlurred, "shapes");
+  stub.set("half", 1);
+  camera.lens->Shoot(64, 48);
+  const auto sent = camera.lens->TakeSent();
+  Check(sent.size() == 1 && sent[0].width == 32 && sent[0].height == 24,
+        "the filter's size was not used");
+  Check(Stat(app, camera.id, "width") == 32 &&
+            Stat(app, camera.id, "height") == 24, "stats name the old size");
+  stub.set("half", 0);
+  camera.lens->Shoot(64, 48);
+  Check(camera.lens->TakeSent().at(0).width == 64, "an old size was reused");
+  stub.Clean();
+}
+
+void BlurMissing() {
+  App app;
+  const Camera refused = OpenBlur(app, true);
+  Check(refused.error == "blur_unavailable", "blur without a core");
+  // Dart sees the text only.
+  Check(refused.message.rfind("blur_unavailable", 0) == 0,
+        "the text does not name the error");
+  Check(captures_started == 0, "a camera light without blur");
+  // Asked for off: the camera works, and says what it is.
+  Camera camera = OpenBlur(app, false);
+  Check(camera.settings.count(EncodableValue("backgroundBlur")) == 1 &&
+            !findBoolean(camera.settings, "backgroundBlur"), "claims a filter");
+  camera.lens->Shoot();
+  OnlySent(camera, 1, kRoom, "off without a core");
+  Check(SetBlur(app, camera.id, true).error == "blur_unavailable",
+        "on without a core");
+  camera.lens->Shoot();
+  OnlySent(camera, 0, 0, "on without a core");
+  Check(Stat(app, camera.id, "level") == 0 && Stat(app, camera.id, "held") == 1,
+        "stats without a core");
+  Check(SetBlur(app, camera.id, false).error.empty(), "off without a core");
+  camera.lens->Shoot();
+  OnlySent(camera, 1, kRoom, "off again without a core");
+  // An app without the filter opens every other camera.
+  Check(!OpenCamera(app, EncodableMap()).id.empty(), "no camera at all");
+}
+
 int main(int argc, char** argv) {
   const std::string name = argc > 1 ? argv[1] : "";
   alarm(60);  // a deadlock between the two threads dies here
@@ -1809,6 +2499,24 @@ int main(int argc, char** argv) {
     ShareQuits();
   } else if (name == "sharegone") {
     ShareGone();
+  } else if (name == "blurabsent") {
+    BlurAbsent();
+  } else if (name == "bluron") {
+    BlurOn();
+  } else if (name == "bluranswers") {
+    BlurAnswers();
+  } else if (name == "blurswitch") {
+    BlurSwitch();
+  } else if (name == "blurhang") {
+    BlurHang();
+  } else if (name == "blurclose") {
+    BlurClose();
+  } else if (name == "blurpause") {
+    BlurPause();
+  } else if (name == "blurshape") {
+    BlurShape();
+  } else if (name == "blurmissing") {
+    BlurMissing();
   } else {
     std::fprintf(stderr, "unknown case: %s\n", name.c_str());
     return 2;

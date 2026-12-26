@@ -140,6 +140,17 @@ One row for every page, desktop and phone:
   mode waits for the next call, and during a call the line under the title says it too.
   `debugAudioVideoOnPhone` draws the phone's page in a test.
   `test/widget/camera_quality_settings_test.dart`, pictures `camera_quality_screenshot_test`.
+- **Blur background** and **Check your camera** (`camera_blur_rows.dart`, #31), under the two camera
+  choices on a computer and a phone. The switch shows native's word while a camera runs (a spinner by the
+  name until it answers) and is hidden where native does not know the call, unless blur is on. The check
+  opens the camera as a call would (`cameraPreviewProvider`) and closes with the page, a call or room, the
+  app lock and a phone's app switch. The same switch: a call's More menu (`cameraBlurMenuItem`) and the
+  button on a phone's own picture (`MobileOwnPicture`), all in `call/camera_blur_control.dart`, with the
+  toast texts. Pressing Camera when blur cannot work asks (`toggleCallCamera`): "Keep camera off" is the
+  highlighted answer, "Use without blur" counts for that call or room only, and every other way out keeps the
+  camera off. The visible line carries what the blur can miss; the "i" never repeats it. The check keeps its
+  room free before the picture comes (405 px high at most, 320 on touch), so the page never moves. After a press the
+  phone's own picture says "Blur on" or "Blur off" for two seconds, once native answered. `test/widget/camera_blur_ui_test.dart`, pictures `camera_blur_screenshot_test`.
 - **NSFW** (`NsfwSection` in `network_section.dart`): "Show NSFW channels" (#137), this device's own switch, asked once (`confirmShowNsfwChannels`), on every device whose 18+ gate is open; beside it on a computer "Allow NSFW on my phones" (the identity's choice, `confirmAllowOnPhones` first), on a sideloaded Android phone "Allow NSFW on this phone" (`confirmAllowOnThisPhone`). An iPhone and a store Android have no section until a computer allowed it (`NsfwSection.shows`), and the search follows (`NsfwRow`). After this computer's own 18+ join `offerAgeGateForPhones` offers the phones' setting once. Wiki `ui_mobile` "NSFW servers and channels on phones". The word is NSFW everywhere, "18 or older" only where a person is asked their age (choice G).
 - **Get help** (0.14, `settings/pages/get_help_page.dart`, lifeBuoy icon): stands apart with About at the END of the rail (`SettingsCategory.help`, no group). Emergency numbers and hotlines from a bundled list, never fetched; wiki `ui_help` "Get help".
 

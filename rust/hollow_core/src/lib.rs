@@ -460,6 +460,8 @@ pub mod push_enrich;
 /// runtime by the forked flutter_webrtc capture processors. Outside `api` for the
 /// same reason as `push_enrich`.
 pub mod voice_ffi;
+/// The same for the camera background blur (`hollow_blur`), bound by the camera filters.
+pub mod blur_ffi;
 mod crdt;
 mod engine_gone;
 mod crypto;

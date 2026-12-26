@@ -284,6 +284,11 @@ void FlutterWebRTCBase::EnsureWebRTCInitialized(bool enable_warp,
 FlutterWebRTCBase::~FlutterWebRTCBase() {
   // Drain queued audio ops while the factory/tracks are still alive.
   audio_op_queue_.Shutdown();
+  // Cameras may still run below: their gates close and stay.
+  for (auto& filter : camera_filters_) {
+    FlutterCameraFilter::Retire(std::move(filter.second));
+  }
+  camera_filters_.clear();
   if (anchor_peerconnection_) {
     factory_->Delete(anchor_peerconnection_);
     anchor_peerconnection_ = nullptr;
@@ -429,7 +434,29 @@ bool FlutterWebRTCBase::RemoveVideoProcessor(const std::string& track_id,
   return true;
 }
 
+void FlutterWebRTCBase::SetCameraFilter(
+    const std::string& track_id,
+    std::unique_ptr<FlutterCameraFilter> filter) {
+  auto it = video_sources_.find(track_id);
+  if (it == video_sources_.end())
+    return;
+  // Not in the entry's list: RemoveVideoSourceForId must not take it off.
+  it->second.source->AddProcessor(filter.get());
+  camera_filters_[track_id] = std::move(filter);
+}
+
+FlutterCameraFilter* FlutterWebRTCBase::CameraFilterForId(
+    const std::string& track_id) {
+  auto it = camera_filters_.find(track_id);
+  return it == camera_filters_.end() ? nullptr : it->second.get();
+}
+
 void FlutterWebRTCBase::RemoveVideoSourceForId(const std::string& track_id) {
+  auto filter = camera_filters_.find(track_id);
+  if (filter != camera_filters_.end()) {
+    FlutterCameraFilter::Retire(std::move(filter->second));
+    camera_filters_.erase(filter);
+  }
   auto it = video_sources_.find(track_id);
   if (it == video_sources_.end())
     return;

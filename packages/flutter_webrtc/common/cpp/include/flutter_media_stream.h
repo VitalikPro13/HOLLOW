@@ -17,9 +17,18 @@ class FlutterMediaStream {
                     scoped_refptr<RTCMediaStream> stream,
                     EncodableMap& params);
 
+  // `filter` = the camera's background blur, null when the caller named none.
   void GetUserVideo(const EncodableMap& constraints,
                     scoped_refptr<RTCMediaStream> stream,
-                    EncodableMap& params);
+                    EncodableMap& params,
+                    std::unique_ptr<FlutterCameraFilter> filter);
+
+  // cameraBlurSet and cameraBlurStats (#31). Platform thread.
+  void CameraBlurSet(const std::string& track_id,
+                     bool on,
+                     std::unique_ptr<MethodResultProxy> result);
+  void CameraBlurStats(const std::string& track_id,
+                       std::unique_ptr<MethodResultProxy> result);
 
   void GetSources(std::unique_ptr<MethodResultProxy> result);
 

@@ -105,12 +105,14 @@ unsafe-libopus = "0.2"
 # capture-processor ports bind lives in src/voice_ffi.rs; the chain and its offline
 # render live in the sibling crate.
 hollow_voice = { path = "../hollow_voice" }
+# The camera background blur (#31); its C ABI for the camera filters is src/blur_ffi.rs.
+hollow_blur = { path = "../hollow_blur" }
 # Ringtone trim waveform (audio_peaks.rs): pure-Rust decode of the formats the
 # ringtone picker accepts, so it rides every cross-compile with no native lib.
 symphonia = { version = "0.5", default-features = false, features = ["mp3", "aac", "isomp4", "ogg", "vorbis", "wav", "pcm", "adpcm", "flac"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
-# JNI exports for the fork's VoiceBridge.java (see voice_ffi.rs).
+# JNI exports for the fork's VoiceBridge.java and BlurBridge.java (voice_ffi.rs, blur_ffi.rs).
 jni = "0.21"
 
 # Forwarder deps are DESKTOP-ONLY: the `forwarder` feature flag is passed to
@@ -214,4 +216,7 @@ opt-level = 3
 [profile.dev.package.hollow_dpdf]
 opt-level = 3
 [profile.dev.package.nnnoiseless]
+opt-level = 3
+# The same for the camera thread: 33 ms for a whole picture.
+[profile.dev.package.hollow_blur]
 opt-level = 3

@@ -6,16 +6,19 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:hollow/src/core/providers/call_provider.dart';
+import 'package:hollow/src/core/providers/camera_blur_provider.dart';
 import 'package:hollow/src/core/providers/camera_quality_provider.dart';
 import 'package:hollow/src/core/providers/identity_provider.dart';
 import 'package:hollow/src/core/providers/settings_provider.dart';
 import 'package:hollow/src/core/providers/voice_channel_provider.dart';
+import 'package:hollow/src/core/services/camera_blur.dart';
 import 'package:hollow/src/core/services/camera_lane.dart';
 import 'package:hollow/src/core/services/camera_quality.dart';
 import 'package:hollow/src/core/services/sound_service.dart';
 import 'package:hollow/src/core/services/voice_service.dart';
 import 'package:hollow/src/rust/frb_generated.dart';
 
+import 'helpers/fake_blur.dart';
 import 'helpers/fake_frame_cryptor.dart';
 import 'helpers/fake_jsep.dart';
 import 'helpers/test_app.dart';
@@ -171,6 +174,41 @@ void main() {
       gate.complete();
       await toggling;
       expect(preview()!.srcObject?.id, vc.service!.localVideoStream!.id);
+    });
+
+    test('the saved blur is asked for, and a press is in force at once',
+        () async {
+      await c.read(cameraBlurProvider.notifier).choose(true);
+      await vc.toggleCamera();
+      expect(fakeBlur.asked, [true]);
+      expect(c.read(cameraBlurLiveProvider), const CameraBlurLive(on: true));
+      await c.read(cameraBlurProvider.notifier).choose(false);
+      await settle();
+      expect(fakeBlur.clear, hasLength(1));
+      await c.read(cameraBlurProvider.notifier).choose(true);
+      await settle();
+      expect(fakeBlur.clear, isEmpty);
+    });
+
+    test('a blur that fails turns the toggle off, and says so', () async {
+      await vc.toggleCamera();
+      fakeBlur.dead = true;
+      await c.read(cameraBlurProvider.notifier).choose(true);
+      await until(() => !c.read(voiceChannelProvider).isCameraOn);
+      expect(c.read(voiceChannelProvider).isCameraOn, isFalse);
+      expect(openCameras(), isEmpty);
+      expect(preview(), isNull);
+      expect(c.read(cameraBlurNewsProvider)!.problem,
+          CameraBlurProblem.stopped);
+      expect(c.read(cameraBlurLiveProvider), isNull);
+    });
+
+    test('off pressed twice is off, told once', () async {
+      await vc.toggleCamera();
+      await Future.wait([vc.toggleCamera(), vc.toggleCamera()]);
+      expect(openCameras(), isEmpty);
+      expect(c.read(voiceChannelProvider).isCameraOn, isFalse);
+      expect(preview(), isNull);
     });
 
     test('a camera that never opens again turns the toggle off', () async {
@@ -354,6 +392,275 @@ void main() {
       expect(camera(), isNull);
     });
 
+    test('the saved blur is asked for, and one that fails ends the camera on '
+        'both ends', () async {
+      await c.read(cameraBlurProvider.notifier).choose(true);
+      await call.toggleVideo();
+      await answerAll();
+      expect(fakeBlur.asked, [true]);
+      await c.read(cameraBlurProvider.notifier).choose(false);
+      await settle();
+      expect(fakeBlur.clear, hasLength(1));
+      fakeBlur.dead = true;
+      await c.read(cameraBlurProvider.notifier).choose(true);
+      await until(() => !c.read(callProvider).isVideoEnabled);
+      expect(c.read(callProvider).isVideoEnabled, isFalse);
+      expect(heard('video_state').last.$2['enabled'], isFalse);
+      expect(camera(), isNull);
+      expect(c.read(cameraBlurNewsProvider)!.problem,
+          CameraBlurProblem.stopped);
+    });
+
+    group('their last press counts, whatever holds the camera meanwhile:', () {
+      Future<void> isOff() async {
+        await answerAll();
+        await settle(300);
+        await answerAll();
+        expect(openCameras(), isEmpty, reason: 'their press was "off"');
+        expect(c.read(callProvider).isVideoEnabled, isFalse);
+        expect(heard('video_state').map((s) => s.$2['enabled']), [true, false],
+            reason: 'the far side hears what is true, once');
+        expect(camera(), isNull);
+      }
+
+      Future<void> turnOn() async {
+        await call.toggleVideo();
+        await answerAll();
+        expect(heard('video_state').last.$2['enabled'], isTrue);
+      }
+
+      test('off pressed twice is off', () async {
+        await turnOn();
+        await Future.wait([call.toggleVideo(), call.toggleVideo()]);
+        await isOff();
+      });
+
+      test('off pressed while the camera is opened again', () async {
+        await turnOn();
+        final gate = Completer<void>();
+        beforeCamera = (_) => gate.future;
+        await c
+            .read(cameraResolutionProvider.notifier)
+            .choose(CameraResolution.p1080);
+        await until(() => cameraSteps().last.contains('1920'));
+        final off = call.toggleVideo();
+        gate.complete();
+        await off;
+        await isOff();
+      });
+
+      test('off pressed while the camera fails to open again', () async {
+        await turnOn();
+        final gate = Completer<void>();
+        beforeCamera = (_) async {
+          await gate.future;
+          throw StateError('gone');
+        };
+        await c
+            .read(cameraResolutionProvider.notifier)
+            .choose(CameraResolution.p1080);
+        await until(() => cameraSteps().last.contains('1920'));
+        final off = call.toggleVideo();
+        gate.complete();
+        beforeCamera = null;
+        await off;
+        await isOff();
+      });
+
+      test('off pressed as a dead filter ends the camera', () async {
+        await c.read(cameraBlurProvider.notifier).choose(true);
+        await turnOn();
+        Future<void>? pressed;
+        c.listen(cameraBlurNewsProvider, (_, news) {
+          // The very next event: the button still shows the camera as on.
+          pressed ??= Future<void>.delayed(Duration.zero, call.toggleVideo);
+        });
+        fakeBlur.only.sent = 30;
+        final frames =
+            Timer.periodic(const Duration(milliseconds: 100), (_) {
+          for (final id in openCameras().where((i) => i == 'cam-0')) {
+            fakeBlur.camera(id)
+              ..held += 3
+              ..msSinceSent += 100;
+          }
+        });
+        await until(() => pressed != null);
+        frames.cancel();
+        await pressed;
+        await isOff();
+      });
+
+      for (final off in [true, false]) {
+        test('a rebuilt connection ${off ? 'never brings back a camera they '
+            'turned off' : 'brings the camera back'}', () async {
+          await turnOn();
+          final gate = Completer<void>();
+          beforeCamera = (_) => gate.future;
+          await c
+              .read(cameraResolutionProvider.notifier)
+              .choose(CameraResolution.p1080);
+          await until(() => cameraSteps().last.contains('1920'));
+          final pressed = off ? call.toggleVideo() : Future<void>.value();
+          final restarted = call.handleCallSignal('peer', 'media_restart', 'c1');
+          beforeCamera = null;
+          gate.complete();
+          await Future.wait([pressed, restarted]);
+          expect(openCameras(), isEmpty);
+          final opened = cameraSteps().length;
+
+          final s = call.debugVoiceService;
+          final mic = await navigator.mediaDevices
+              .getUserMedia({'audio': true, 'video': false});
+          s.debugAdoptPeerConnection(FakeJsepPc('me again'),
+              callId: 'c1', localStream: mic, peerId: 'peer');
+          await s.setSframeKey('peer', Uint8List(32));
+          s.onConnected!('peer');
+          await settle(1800);
+          expect(cameraSteps(), off ? hasLength(opened) : hasLength(opened + 1));
+          expect(c.read(callProvider).isVideoEnabled, !off);
+        });
+      }
+
+      test('a press that waits never reaches the next call', () async {
+        await turnOn();
+        await call.toggleVideo();
+        final s = call.debugVoiceService;
+        final gate = Completer<void>();
+        beforeCamera = (_) => gate.future;
+        final first = s.setVideo(true);
+        await until(() => cameraSteps().length > 2);
+        final waiting = s.setVideo(true);
+        await s.endCall();
+        final mic = await navigator.mediaDevices
+            .getUserMedia({'audio': true, 'video': false});
+        s.debugAdoptPeerConnection(FakeJsepPc('me again'),
+            callId: 'c2', localStream: mic, peerId: 'peer');
+        // Without its key the next call would refuse any camera.
+        await s.setSframeKey('peer', Uint8List(32));
+        beforeCamera = null;
+        gate.complete();
+        expect(await first, isFalse);
+        expect(await waiting, isFalse);
+        expect(openCameras(), isEmpty);
+      });
+
+      group('pressed while the call is ending:', () {
+        /// Ends the call from the far side and presses [press] while the
+        /// microphone is still being closed; what the service said to it.
+        Future<Object?> asItEnds(Future<Object?> Function() press) async {
+          final gate = Completer<void>();
+          call.debugVoiceService.debugAdoptPeerConnection(pc,
+              callId: 'c1', peerId: 'peer', localStream: _SlowMic(gate.future));
+          final ending = call.handleCallSignal('peer', 'end', 'c1');
+          await settle();
+          expect(c.read(callProvider).status, CallStatus.active,
+              reason: 'precondition: the button is still there');
+          final pressed = press();
+          await settle();
+          gate.complete();
+          await ending;
+          return pressed;
+        }
+
+        for (final (name, press) in <(String, Future<Object?> Function(bool))>[
+          ('the button', (without) => call.setVideo(true, withoutBlur: without)),
+          ('the service', (without) => call.debugVoiceService
+              .setVideo(true, withoutBlur: without)),
+        ]) {
+          test('$name leaves no camera on', () async {
+            await asItEnds(() => press(false));
+            await settle(300);
+            expect(openCameras(), isEmpty, reason: 'the call is over');
+          });
+
+          test('$name, "without blur" never counts for the next call',
+              () async {
+            await c.read(cameraBlurProvider.notifier).choose(true);
+            await asItEnds(() => press(true));
+            await settle();
+            expect(c.read(cameraBlurWaivedProvider), isFalse);
+
+            (call as _Call).next();
+            final s = call.debugVoiceService
+              ..debugAdoptPeerConnection(FakeJsepPc('me again'),
+                  callId: 'c2', peerId: 'peer');
+            await s.setSframeKey('peer', Uint8List(32));
+            expect(await s.setVideo(true), isTrue);
+            expect(fakeBlur.asked, [true]);
+            expect(fakeBlur.clear, isEmpty);
+          });
+        }
+
+        test('a press that already waited opens nothing', () async {
+          await turnOn();
+          final gate = Completer<void>();
+          beforeCamera = (_) => gate.future;
+          final s = call.debugVoiceService;
+          final switching = s.setCameraDevice('dev');
+          await until(() => cameraSteps().length == 2);
+          final off = s.setVideo(false), on = s.setVideo(true);
+          final answer = await asItEnds(() async {
+            beforeCamera = null;
+            gate.complete();
+            return on;
+          });
+          await Future.wait([switching, off]);
+          expect(answer, isFalse);
+          expect(openCameras(), isEmpty);
+        });
+      });
+
+      test('a camera that ends under a press for "on" is told as it is',
+          () async {
+        await c.read(cameraBlurProvider.notifier).choose(true);
+        await turnOn();
+        fakeBlur.only.on = false;
+        await until(() => !c.read(callProvider).isVideoEnabled);
+        await call.toggleVideo();
+        await answerAll();
+        expect(openCameras(), hasLength(1));
+        expect(heard('video_state').map((s) => s.$2['enabled']),
+            [true, false, true]);
+        expect(pc.deliversTo(far, camera()!), isTrue);
+      });
+    });
+
+    test('a saved choice that can be read again never turns blur off',
+        () async {
+      // As if the store had not been open when this app started.
+      api.failures = 99;
+      c.invalidate(cameraBlurProvider);
+      await call.toggleVideo();
+      await answerAll();
+      expect(c.read(cameraBlurViewProvider).on, isTrue);
+      expect(fakeBlur.clear, isEmpty);
+      api.failures = 0;
+      // What the settings row does as it opens.
+      expect(c.read(cameraBlurProvider).hasError, isTrue);
+      c
+        ..invalidate(cameraBlurProvider)
+        ..listen(cameraBlurProvider, (_, _) {});
+      await settle(300);
+      expect(await c.read(cameraBlurProvider.future), isFalse);
+      expect(fakeBlur.clear, isEmpty, reason: 'nobody pressed anything');
+      final shown = c.read(cameraBlurViewProvider);
+      expect((shown.on, shown.working, shown.chosen), (true, false, true),
+          reason: 'the switch says what the camera does');
+      // A camera opened for another reason than their press keeps it too.
+      await c
+          .read(cameraResolutionProvider.notifier)
+          .choose(CameraResolution.p1080);
+      await until(reopened);
+      expect(fakeBlur.clear, isEmpty);
+      await c.read(cameraDeviceProvider.notifier).setDevice('dev');
+      await until(() => cameraSteps().length > 4);
+      expect(fakeBlur.clear, isEmpty);
+      expect(fakeBlur.asked, everyElement(true));
+      await c.read(cameraBlurProvider.notifier).choose(false);
+      await settle();
+      expect(fakeBlur.clear, hasLength(1), reason: 'their own press does');
+    });
+
     test('an answer that never comes holds the offer back only so long',
         () async {
       await call.toggleVideo();
@@ -382,12 +689,32 @@ void main() {
   });
 }
 
+/// A microphone that takes its time to close.
+class _SlowMic extends FakeJsepStream {
+  _SlowMic(this.gate) : super('mic');
+  final Future<void> gate;
+  @override
+  List<MediaStreamTrack> getTracks() => [];
+  @override
+  List<MediaStreamTrack> getAudioTracks() => [];
+  @override
+  List<MediaStreamTrack> getVideoTracks() => [];
+  @override
+  Future<void> dispose() => gate;
+}
+
 class _Call extends CallNotifier {
   @override
   CallState build() => const CallState(
       status: CallStatus.active,
       peerId: 'peer',
       callId: 'c1',
+      direction: CallDirection.outgoing);
+
+  void next() => state = const CallState(
+      status: CallStatus.active,
+      peerId: 'peer',
+      callId: 'c2',
       direction: CallDirection.outgoing);
 
   @override

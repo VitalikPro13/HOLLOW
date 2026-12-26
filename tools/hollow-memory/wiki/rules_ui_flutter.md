@@ -74,7 +74,8 @@ guard catches the breakage, this page says why. Mobile-only UI rules are in
   controls between items is `HollowMenuCustom(child, alignToRows: true)`, so it starts and
   ends on the items' content edges; never pad it by hand (the share audio panel, both volume
   rows). The default stays off for widgets with their own inner layout (the reaction strip,
-  the game search panel). `project_issue61_context_menus`.
+  the game search panel). `isChecked` also says "checked" to a screen reader (`_MenuRow`); a
+  row without it says no state. `project_issue61_context_menus`.
 - `HollowToast` from non-widget code passes `overlayState:`
   (`hollowNavigatorKey.currentState?.overlay`); `Overlay.of(navKey.currentContext)`
   throws; run teardown BEFORE the toast. `feedback_toast_from_nonwidget_overlaystate`.

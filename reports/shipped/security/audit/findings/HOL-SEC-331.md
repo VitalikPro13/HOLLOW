@@ -15,7 +15,7 @@ Boundary:    TB-2 (peer <-> peer)
 Traces to:   R-ME-13
 Attacker:    none known: a local failure, not something a peer or the relay triggers
 Found:       2026-12-25 (work on the camera quality setting, and its review)
-Affected:    0.14.0 to 0.15.2, every platform
+Affected:    0.14.0 to 0.15.3, every platform
 Fix commit:  not merged yet
 Disclosure:  published with the release that carries the fix
 ```
@@ -66,7 +66,7 @@ replaced it.
 
 ## Residuals
 
-- Someone on 0.15.2 or older keeps the old behaviour for the camera they send.
+- Someone on 0.15.3 or older keeps the old behaviour for the camera they send.
 
 ## Test
 

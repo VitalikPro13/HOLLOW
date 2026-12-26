@@ -1,5 +1,6 @@
 #import <objc/runtime.h>
 #import "AudioUtils.h"
+#import "CameraFilter.h"
 #import "CameraUtils.h"
 #import "FlutterRTCFrameCapturer.h"
 #import "FlutterRTCMediaStream.h"
@@ -37,6 +38,8 @@
 }
 
 @end
+
+static NSString* const kBlurUnavailable = @"blur_unavailable";
 
 @implementation FlutterWebRTCPlugin (RTCMediaStream)
 
@@ -236,7 +239,10 @@ typedef void (^NavigatorUserMediaSuccessCallback)(RTCMediaStream* mediaStream);
         });
       }
       errorCallback:^(NSString* errorType, NSString* errorMessage) {
-        result([FlutterError errorWithCode:[NSString stringWithFormat:@"Error %@", errorType]
+        // Hollow fork: a code Dart acts on, so it goes out bare; the message carries it too.
+        const BOOL blur = [errorType isEqualToString:kBlurUnavailable];
+        result([FlutterError errorWithCode:blur ? errorType
+                                                : [NSString stringWithFormat:@"Error %@", errorType]
                                    message:errorMessage
                                    details:nil]);
       }
@@ -485,6 +491,21 @@ typedef void (^NavigatorUserMediaSuccessCallback)(RTCMediaStream* mediaStream);
     }
   }
 
+  // Hollow fork (#31): `backgroundBlur` present = this camera must be able to blur later.
+  // Judged before anything of the camera is touched, so a refusal lights no camera.
+  id blurWish = [videoConstraints isKindOfClass:[NSDictionary class]]
+                    ? videoConstraints[@"backgroundBlur"]
+                    : nil;
+  CameraFilter* cameraFilter = [CameraFilter new];
+  if (videoDevice && blurWish) {
+    const BOOL blur = CameraBlurWished(blurWish);
+    if (![cameraFilter loadBlur] && blur) {
+      errorCallback(kBlurUnavailable, @"blur_unavailable: the filter could not be made");
+      return;
+    }
+    if (blur) [cameraFilter setOn:YES];
+  }
+
   if (videoDevice) {
     RTCVideoSource* videoSource = [self.peerConnectionFactory videoSource];
 #if TARGET_OS_OSX
@@ -493,8 +514,10 @@ typedef void (^NavigatorUserMediaSuccessCallback)(RTCMediaStream* mediaStream);
     }
 #endif
       
-    VideoProcessingAdapter *videoProcessingAdapter = [[VideoProcessingAdapter alloc] initWithRTCVideoSource:videoSource];
+    VideoProcessingAdapter *videoProcessingAdapter = [[VideoProcessingAdapter alloc] initWithRTCVideoSource:videoSource cameraFilter:cameraFilter];
     self.videoCapturer = [[RTCCameraVideoCapturer alloc] initWithDelegate:videoProcessingAdapter];
+    // WebRTC keeps every late picture, and a filter that falls behind would send old ones.
+    if (blurWish) [self videoOutputOf:self.videoCapturer].alwaysDiscardsLateVideoFrames = YES;
       
     AVCaptureDeviceFormat* selectedFormat = [self selectFormatForDevice:videoDevice
                                                             targetWidth:targetWidth
@@ -554,15 +577,18 @@ typedef void (^NavigatorUserMediaSuccessCallback)(RTCMediaStream* mediaStream);
                                                                           : @"unspecified";
     }
 
-    videoTrack.settings = @{
+    NSMutableDictionary* settings = [@{
       @"deviceId" : videoDeviceId,
       @"kind" : @"videoinput",
       @"width" : [NSNumber numberWithInteger:selectedWidth],
       @"height" : [NSNumber numberWithInteger:selectedHeight],
       @"frameRate" : [NSNumber numberWithInteger:selectedFps],
       @"facingMode" : facingMode,
-    };
+    } mutableCopy];
+    if (blurWish) settings[@"backgroundBlur"] = cameraFilter.on ? @YES : @NO;
+    videoTrack.settings = settings;
 
+    self.cameras[trackUUID] = videoProcessingAdapter;
     [mediaStream addVideoTrack:videoTrack];
 
     [self.localTracks setObject:localVideoTrack forKey:trackUUID];

@@ -18,6 +18,7 @@ void main() {
     expect(rust.length, greaterThan(500));
     // Only built with `--features forwarder`, which every app build passes.
     expect(rust, contains('str0m 0.21.0'));
+    expect(rust, contains('hollow_blur 0.1.0'));
     expect(rust, contains('hollow_dpdf 0.1.0'));
     expect(rust, contains('hollow_voice 0.1.0'));
     expect(rust, contains('nnnoiseless 0.5.2'));
@@ -48,6 +49,7 @@ void main() {
       'Noto Color Emoji',
       'Simple Icons',
       'DPDFNet-2 speech enhancement model (Ceva, in hollow_dpdf)',
+      'MediaPipe selfie segmentation models (Google, in hollow_blur)',
     ]) {
       expect(extra, contains(name));
     }

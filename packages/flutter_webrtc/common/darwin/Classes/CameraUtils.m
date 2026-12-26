@@ -1,4 +1,6 @@
 #import "CameraUtils.h"
+#import "CameraFilter.h"
+#import "VideoProcessingAdapter.h"
 
 @implementation FlutterWebRTCPlugin (CameraUtils)
 
@@ -276,6 +278,14 @@
     NSLog(@"Video capturer is null. Can't switch camera");
     return;
   }
+  // Hollow fork (#31): the filter of the camera that runs, whatever track was named. Held
+  // until the new lens runs, so no late picture of the old one takes its fresh mask.
+  RTCCameraVideoCapturer* capturer = self.videoCapturer;
+  id<RTCVideoCapturerDelegate> camera = capturer.delegate;
+  CameraFilter* filter = [(id)camera isKindOfClass:[VideoProcessingAdapter class]]
+                             ? ((VideoProcessingAdapter*)camera).cameraFilter
+                             : nil;
+  const uint64_t hold = [filter hold];
 #if TARGET_OS_IPHONE
   [self.videoCapturer stopCapture];
 #endif
@@ -292,6 +302,13 @@
                                          fps:[self selectFpsForFormat:selectedFormat
                                                             targetFps:self._lastTargetFps]
                            completionHandler:^(NSError* error) {
+                             // Behind the old lens's last picture on the camera's own queue. After
+                             // a failure too: on a Mac the old lens runs on.
+                             dispatch_queue_t pictures =
+                                 [self videoOutputOf:capturer].sampleBufferCallbackQueue;
+                             dispatch_async(pictures ?: dispatch_get_main_queue(), ^{
+                               [filter release:hold];
+                             });
                              if (error != nil) {
                                result([FlutterError errorWithCode:@"Error while switching camera"
                                                           message:@"Error while switching camera"
@@ -302,6 +319,16 @@
                            }];
 }
 
+
+- (AVCaptureVideoDataOutput*)videoOutputOf:(RTCCameraVideoCapturer*)capturer {
+  for (AVCaptureOutput* output in capturer.captureSession.outputs) {
+    if ([output isKindOfClass:[AVCaptureVideoDataOutput class]] &&
+        ((AVCaptureVideoDataOutput*)output).sampleBufferDelegate == (id)capturer) {
+      return (AVCaptureVideoDataOutput*)output;
+    }
+  }
+  return nil;
+}
 
 - (AVCaptureDevice*)findDeviceForPosition:(AVCaptureDevicePosition)position {
   if (position == AVCaptureDevicePositionUnspecified) {

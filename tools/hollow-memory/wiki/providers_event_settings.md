@@ -569,6 +569,15 @@ Provider: `cameraDeviceProvider` -- `AsyncNotifierProvider<CameraDeviceNotifier,
 - Default: `null` (system default).
 - `setDevice(String? deviceId)` -- Persists empty string for null. Uses `sourceId` constraint.
 
+### Background blur (#31)
+File: `lib/src/core/providers/camera_blur_provider.dart`. Local to this device (`camera_blur`, off until chosen;
+unreadable = ERROR state = counts as on). `choose` is in force before it saves. `cameraBlurLiveProvider` = what
+the running camera does, `cameraBlurViewProvider` = what a switch shows, `cameraBlurNewsProvider` = one-off
+problems (`hollow_shell` toasts them; not "too slow" or "can't find you" while the setting itself is on screen,
+`cameraBlurRowShownProvider`), `cameraBlurLines(ref)` wires an owner. `cameraBlurPressProvider` = every press as an
+event of its own (a press for what is already saved counts too), `cameraBlurWaivedProvider` = this call or room goes
+without blur while the saved choice stays on.
+
 ### Camera Resolution and Frame Rate
 File: `lib/src/core/providers/camera_quality_provider.dart`. Both local to this device.
 - `cameraResolutionProvider` (`AsyncNotifier<CameraResolution>`), key `'camera_resolution'`, stored `480` / `720` / `1080`. Default `cameraResolutionDefault`: 1080p on a computer, 720p on a phone or tablet (Vitalik, Dec 24).

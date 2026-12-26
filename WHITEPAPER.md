@@ -544,6 +544,8 @@ In a 1:1 call, each screen-share connection gets its own cryptor, made when the 
 
 Every SFrame-protected track in a session or epoch uses the same key.
 
+Background blur for the camera runs on your own device, before the picture is encoded and encrypted, so no picture is sent anywhere to be blurred.
+
 Voice and video calls are available on all platforms, including mobile (Android and iOS), with the same SFrame encryption. Screen-share sending and system-audio capture are likewise available on every platform: Windows, macOS, Linux, Android (MediaProjection + AudioPlaybackCapture), and iOS (a ReplayKit Broadcast Upload Extension). The platform-specific capture paths are described in §6.8.
 
 ### 6.4 Transport

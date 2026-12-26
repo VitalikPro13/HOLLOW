@@ -1011,6 +1011,15 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
         cameraUtils.setExposurePoint(call, new Point(x, y), result);
         break;
       }
+      case "cameraBlurSet": {
+        // Hollow fork (#31): anything but a clear "off" keeps the room private.
+        Object on = call.argument("on");
+        getUserMediaImpl.setCameraBlur(call.argument("trackId"), !Boolean.FALSE.equals(on), result);
+        break;
+      }
+      case "cameraBlurStats":
+        getUserMediaImpl.cameraBlurStats(call.argument("trackId"), result);
+        break;
       case "mediaStreamTrackSwitchCamera": {
         String trackId = call.argument("trackId");
         getUserMediaImpl.switchCamera(trackId, result);

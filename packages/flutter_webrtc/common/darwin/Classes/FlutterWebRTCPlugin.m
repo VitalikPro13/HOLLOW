@@ -32,6 +32,8 @@
 #import "LocalTrack.h"
 #import "LocalAudioTrack.h"
 #import "LocalVideoTrack.h"
+#import "CameraFilter.h"
+#import "VideoProcessingAdapter.h"
 #import "CaptureGainProcessor.h"
 #import "ScreenAudioPlayer.h"
 #if TARGET_OS_OSX
@@ -416,6 +418,7 @@ static __weak id<RTCAudioDeviceModuleDelegate> gAudioDeviceModuleObserver = nil;
   self.dataCryptors = [NSMutableDictionary new];
   self.keyProviders = [NSMutableDictionary new];
   self.videoCapturerStopHandlers = [NSMutableDictionary new];
+  self.cameras = [NSMutableDictionary new];
   self.recorders = [NSMutableDictionary new];
 #if TARGET_OS_IPHONE
   self.focusMode = @"locked";
@@ -1406,6 +1409,7 @@ static __weak id<RTCAudioDeviceModuleDelegate> gAudioDeviceModuleObserver = nil;
         if(renderer != nil) {
           renderer.videoTrack = nil;
         }
+        [self closeCamera:videoTrack.trackId];
         CapturerStopHandler stopHandler = self.videoCapturerStopHandlers[videoTrack.trackId];
         if (stopHandler) {
           shouldCallResult = NO;
@@ -1533,6 +1537,7 @@ static __weak id<RTCAudioDeviceModuleDelegate> gAudioDeviceModuleObserver = nil;
       }
     }
     [_localTracks removeObjectForKey:trackId];
+    [self closeCamera:trackId];
     if (audioTrack) {
       // Inlined ensureAudioSession, split across threads: the recording
       // flag MUST be computed here (hasLocalAudioTrack reads _localTracks —
@@ -1825,6 +1830,19 @@ static __weak id<RTCAudioDeviceModuleDelegate> gAudioDeviceModuleObserver = nil;
                                      details:nil]);
         }
       }
+  } else if ([@"cameraBlurSet" isEqualToString:call.method]) {
+    NSDictionary* argsMap = call.arguments;
+    const BOOL on = CameraBlurWished(argsMap[@"on"]);
+    CameraFilter* filter = [self cameraFilterForTrack:argsMap[@"trackId"]];
+    if (filter && [filter setOn:on]) {
+      result(@{@"on" : on ? @YES : @NO});
+    } else {
+      result([self blurUnavailable:filter ? @"the camera's filter does not work" : @"no such camera"]);
+    }
+  } else if ([@"cameraBlurStats" isEqualToString:call.method]) {
+    NSDictionary* argsMap = call.arguments;
+    CameraFilter* filter = [self cameraFilterForTrack:argsMap[@"trackId"]];
+    result(filter ? [filter stats] : [self blurUnavailable:@"no such camera"]);
   } else if ([@"mediaStreamTrackSwitchCamera" isEqualToString:call.method]) {
     NSDictionary* argsMap = call.arguments;
     NSString* trackId = argsMap[@"trackId"];
@@ -2661,6 +2679,22 @@ static __weak id<RTCAudioDeviceModuleDelegate> gAudioDeviceModuleObserver = nil;
     [AudioUtils deactiveRtcAudioSession];
   }
 #endif
+}
+
+- (CameraFilter*)cameraFilterForTrack:(NSString*)trackId {
+  return [trackId isKindOfClass:[NSString class]] ? self.cameras[trackId].cameraFilter : nil;
+}
+
+- (void)closeCamera:(NSString*)trackId {
+  [self.cameras[trackId].cameraFilter close];
+  [self.cameras removeObjectForKey:trackId];
+}
+
+- (FlutterError*)blurUnavailable:(NSString*)why {
+  // Dart's getUserMedia passes on the message only, so the code is in it too.
+  return [FlutterError errorWithCode:@"blur_unavailable"
+                             message:[@"blur_unavailable: " stringByAppendingString:why]
+                             details:nil];
 }
 
 - (void)mediaStreamGetTracks:(NSString*)streamId result:(FlutterResult)result {

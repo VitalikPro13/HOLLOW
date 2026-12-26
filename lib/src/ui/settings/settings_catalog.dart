@@ -205,6 +205,8 @@ const List<SettingsSearchEntry> kSettingsSearchIndex = [
   SettingsSearchEntry('Camera', SettingsCategory.audio, 'webcam video'),
   SettingsSearchEntry('Camera resolution', SettingsCategory.audio, 'webcam video quality hd 480p 720p 1080p sharp size'),
   SettingsSearchEntry('Camera frame rate', SettingsCategory.audio, 'webcam video quality fps 30 60 smooth'),
+  SettingsSearchEntry('Blur background', SettingsCategory.audio, 'webcam video camera blurred room privacy virtual hide'),
+  SettingsSearchEntry('Check your camera', SettingsCategory.audio, 'webcam video test preview see myself picture'),
   SettingsSearchEntry.phone('Start calls on the speaker', SettingsCategory.audio, 'speakerphone loudspeaker earpiece hands-free call video headset'),
   SettingsSearchEntry('Call quality', SettingsCategory.audio, 'bitrate music hi-fi stereo'),
   SettingsSearchEntry('Send my voice', SettingsCategory.audio, 'push to talk ptt voice activity'),
