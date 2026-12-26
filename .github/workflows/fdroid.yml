@@ -1,0 +1,133 @@
+# The F-Droid APKs: built by scripts/fdroid/build_apk.sh on three machines (b has fewer
+# CPUs, c another date), once more by F-Droid's own `fdroid build`, then compared
+# byte for byte. F-Droid publishes the APK we signed only when its build is identical, so one
+# differing byte is red.
+#
+# Runs in the test repo (`scripts/ci_remote.sh public <worktree> <run> --fdroid`), or by hand
+# on a tag. A run name that ends in -arm64 builds that ABI alone. It holds no secret and signs
+# nothing.
+name: F-Droid
+
+on:
+  push:
+    branches: ['fdroid-run/**']
+  workflow_dispatch:
+
+concurrency:
+  group: fdroid-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  recipe:
+    name: Recipe lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: docker run --rm -v "$PWD:/hollow:ro" registry.gitlab.com/fdroid/fdroidserver:buildserver-trixie bash /hollow/scripts/fdroid/lint_recipe.sh
+
+  build:
+    name: APK ${{ matrix.abi }} (${{ matrix.side }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        abi: ${{ fromJSON(endsWith(github.ref_name, '-arm64') && '["arm64-v8a"]' || '["armeabi-v7a", "arm64-v8a", "x86_64"]') }}
+        side: [a, b, c]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: bash scripts/fdroid/free_disk.sh
+      - name: Build
+        env:
+          ABI: ${{ matrix.abi }}
+          # F-Droid's machine has another CPU count than this one, so ours differ too. No memory
+          # limit: a build dies in 10 GB, and theirs has 64.
+          HOLLOW_FDROID_DOCKER_ARGS: ${{ matrix.side == 'b' && '--cpuset-cpus=0,1' || '' }}
+          SIDE: ${{ matrix.side }}
+        run: |
+          # F-Droid builds days after us. The clock goes back before the upload, which needs it.
+          if [ "$SIDE" = c ]; then
+            sudo timedatectl set-ntp false || true
+            trap 'sudo date -s "-40 hours"; sudo timedatectl set-ntp true || true' EXIT
+            sudo date -s '+40 hours'
+          fi
+          bash scripts/fdroid/build_apk.sh "$RUNNER_TEMP/apk" "$ABI"
+      - run: df -h / && free -m
+        if: always()
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: apk-${{ matrix.abi }}-${{ matrix.side }}
+          path: ${{ runner.temp }}/apk
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
+
+  fdroidserver:
+    name: fdroid build ${{ matrix.abi }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        abi: ${{ fromJSON(endsWith(github.ref_name, '-arm64') && '["arm64-v8a"]' || '["armeabi-v7a", "arm64-v8a", "x86_64"]') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: bash scripts/fdroid/free_disk.sh
+      - name: fdroid build
+        env:
+          ABI: ${{ matrix.abi }}
+          REPO: ${{ github.server_url }}/${{ github.repository }}.git
+        # The moving tag on purpose: what F-Droid runs today, against our pinned image.
+        run: |
+          mkdir -p "$RUNNER_TEMP/apk"
+          docker run --rm -v "$PWD:/hollow:ro" -v "$RUNNER_TEMP/apk:/out" \
+            registry.gitlab.com/fdroid/fdroidserver:buildserver-trixie \
+            bash /hollow/scripts/fdroid/fdroidserver_build.sh "$REPO" "$GITHUB_SHA" "$ABI"
+      - run: df -h / && free -m
+        if: always()
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: apk-${{ matrix.abi }}-fdroidserver
+          path: ${{ runner.temp }}/apk
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
+
+  compare:
+    name: Compare ${{ matrix.abi }}
+    needs: [build, fdroidserver]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        abi: ${{ fromJSON(endsWith(github.ref_name, '-arm64') && '["arm64-v8a"]' || '["armeabi-v7a", "arm64-v8a", "x86_64"]') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: apk-${{ matrix.abi }}-*
+          path: ${{ runner.temp }}/apk
+      - name: Compare
+        env:
+          ABI: ${{ matrix.abi }}
+        run: bash scripts/fdroid/compare_builds.sh "$RUNNER_TEMP/apk" "$ABI" "$RUNNER_TEMP/report"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: report-${{ matrix.abi }}
+          path: ${{ runner.temp }}/report
+          retention-days: 14

@@ -1,0 +1,157 @@
+Categories:
+  - Messaging
+  - Voice & Video Chat
+License: AGPL-3.0-only
+AuthorName: AnonListen
+WebSite: https://hollow.anonlisten.com
+SourceCode: https://github.com/VitalikPro13/HOLLOW
+IssueTracker: https://github.com/VitalikPro13/HOLLOW/issues
+Changelog: https://github.com/VitalikPro13/HOLLOW/blob/HEAD/changelog.txt
+Donate: https://ko-fi.com/anonlisten
+
+AutoName: Hollow
+
+RepoType: git
+Repo: https://github.com/VitalikPro13/HOLLOW.git
+
+Builds:
+  - versionName: 0.15.3
+    versionCode: 741
+    commit: v0.15.3-beta
+    sudo:
+      - apt-get update
+      - apt-get install -y gcc libc-dev make perl rustup
+    output: build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk
+    binary: 
+      https://github.com/VitalikPro13/HOLLOW/releases/download/v%v-beta/hollow-%v-fdroid-armeabi-v7a-android.apk
+    srclibs:
+      - flutter@stable
+    rm:
+      - flatpak
+      - installer
+      - integration_test
+      - ios
+      - linux
+      - macos
+      - packages/flutter_webrtc/third_party/libwebrtc
+      - push-sidecar
+      - relay-uws
+      - rust/hollow_core/fuzz
+      - rust/hollow_core/src/crypto/fixtures
+      - scripts/macos_dmg
+      - test
+      - test_driver
+      - web
+      - windows
+    prebuild: bash scripts/fdroid/build.sh fetch $$flutter$$
+    scanignore:
+      - rust/hollow_dpdf/weights
+    scandelete:
+      - .pub-cache
+    build: bash scripts/fdroid/build.sh apk $$flutter$$ armeabi-v7a
+    ndk: r28c
+
+  - versionName: 0.15.3
+    versionCode: 742
+    commit: v0.15.3-beta
+    sudo:
+      - apt-get update
+      - apt-get install -y gcc libc-dev make perl rustup
+    output: build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
+    binary: 
+      https://github.com/VitalikPro13/HOLLOW/releases/download/v%v-beta/hollow-%v-fdroid-arm64-v8a-android.apk
+    srclibs:
+      - flutter@stable
+    rm:
+      - flatpak
+      - installer
+      - integration_test
+      - ios
+      - linux
+      - macos
+      - packages/flutter_webrtc/third_party/libwebrtc
+      - push-sidecar
+      - relay-uws
+      - rust/hollow_core/fuzz
+      - rust/hollow_core/src/crypto/fixtures
+      - scripts/macos_dmg
+      - test
+      - test_driver
+      - web
+      - windows
+    prebuild: bash scripts/fdroid/build.sh fetch $$flutter$$
+    scanignore:
+      - rust/hollow_dpdf/weights
+    scandelete:
+      - .pub-cache
+    build: bash scripts/fdroid/build.sh apk $$flutter$$ arm64-v8a
+    ndk: r28c
+
+  - versionName: 0.15.3
+    versionCode: 744
+    commit: v0.15.3-beta
+    sudo:
+      - apt-get update
+      - apt-get install -y gcc libc-dev make perl rustup
+    output: build/app/outputs/flutter-apk/app-x86_64-release.apk
+    binary: 
+      https://github.com/VitalikPro13/HOLLOW/releases/download/v%v-beta/hollow-%v-fdroid-x86_64-android.apk
+    srclibs:
+      - flutter@stable
+    rm:
+      - flatpak
+      - installer
+      - integration_test
+      - ios
+      - linux
+      - macos
+      - packages/flutter_webrtc/third_party/libwebrtc
+      - push-sidecar
+      - relay-uws
+      - rust/hollow_core/fuzz
+      - rust/hollow_core/src/crypto/fixtures
+      - scripts/macos_dmg
+      - test
+      - test_driver
+      - web
+      - windows
+    prebuild: bash scripts/fdroid/build.sh fetch $$flutter$$
+    scanignore:
+      - rust/hollow_dpdf/weights
+    scandelete:
+      - .pub-cache
+    build: bash scripts/fdroid/build.sh apk $$flutter$$ x86_64
+    ndk: r28c
+
+AllowedAPKSigningKeys: 17605758b855d44a61a3674dd4804bfb2cb6d588079d589c40590fae60e6ff10
+
+MaintainerNotes: |-
+  The two steps are scripts in the app's repo, so that a changed step travels with its tag:
+  scripts/fdroid/build.sh runs scripts/fdroid/prepare.sh, which takes firebase_core and
+  firebase_messaging out of pubspec.yaml and pubspec.lock, puts a Dart file without Firebase in
+  place of the one that uses it and deletes the Google lines from Gradle. Push is UnifiedPush.
+  Flutter, Rust and CMake versions are in scripts/toolchain_pins.env.
+
+  Prebuilt code that is not built here:
+  WebRTC is io.github.webrtc-sdk:android from Maven Central (BSD-3-Clause), as in FluffyChat,
+  pinned by SHA-256 in android/gradle/verification-metadata.xml.
+
+  Neural network weights that ship in the APK:
+  rust/hollow_dpdf/weights (scanignore) is DPDFNet-2 by Ceva, the noise filter for calls,
+  Apache-2.0. The repo holds the converted published weights, not their training. The app
+  works without it: its other filter is RNNoise (nnnoiseless from crates.io, BSD-3-Clause),
+  which carries trained weights too.
+
+  Reproducible: the APKs on GitHub are built by scripts/fdroid/build_apk.sh in the buildserver
+  image with the paths of the production server. The library names absolute paths, so another
+  build path gives another APK.
+
+AutoUpdateMode: Version
+UpdateCheckMode: Tags ^v\d+\.\d+\.\d+(\+\d+)?(-beta)?$
+VercodeOperation:
+  - 10 * %c + 1
+  - 10 * %c + 2
+  - 10 * %c + 4
+UpdateCheckData: pubspec.yaml|version:\s.+\+(\d+)|.|version:\s(.+)\+
+CurrentVersion: 0.15.3
+CurrentVersionCode: 744

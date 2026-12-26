@@ -67,6 +67,24 @@ flutter {
     source = "../.."
 }
 
+// F-Droid takes one version code per ABI, the ABI in the last digit. Only there: a phone never
+// goes back to a lower code, so the website's APK keeps the plain one. Flutter's own scheme
+// (ABI * 1000 + code) is switched off, it would win over this one.
+if (project.hasProperty("hollow.fdroid")) {
+    extra["force-version-code-ignoring-abi"] = "true"
+    val abiDigit = mapOf("armeabi-v7a" to 1, "arm64-v8a" to 2, "x86_64" to 4)
+    androidComponents {
+        onVariants { variant ->
+            for (output in variant.outputs) {
+                val abi = output.filters.find {
+                    it.filterType == com.android.build.api.variant.FilterConfiguration.FilterType.ABI
+                }?.identifier ?: continue // A build without --split-per-abi.
+                output.versionCode.set(10 * flutter.versionCode + abiDigit.getValue(abi))
+            }
+        }
+    }
+}
+
 // Google push lives in a file of its own, which the F-Droid build deletes: their scanner
 // refuses the lines themselves, whatever condition stands around them.
 if (!project.hasProperty("hollow.fdroid")) {

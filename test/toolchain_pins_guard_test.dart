@@ -5,9 +5,10 @@ import 'package:flutter_test/flutter_test.dart';
 
 /// CI guard: the Flutter and Android build-tool pins move together.
 ///
-/// The Flutter version lives in four places (CI's installer, the Apple release
-/// workflow, pubspec's lower bound, BUILDING.md); a bump that misses one builds
-/// a release with another SDK. The Android rules pin what Gradle 9 / AGP 9
+/// The versions live in scripts/toolchain_pins.env, which the F-Droid build
+/// reads, and in the files that name them on their own (CI, the Apple release
+/// workflow, the test repo's workflow, pubspec's lower bound, BUILDING.md, the
+/// F-Droid recipe); a bump that misses one builds a release with another SDK. The Android rules pin what Gradle 9 / AGP 9
 /// break silently (wiki `rules_platforms` "Android build").
 void main() {
   String read(String path) {
@@ -73,6 +74,62 @@ void main() {
       expect(read('BUILDING.md'), contains('stable channel, $ciVersion'));
     },
   );
+
+  test('every place that names a build tool agrees with the pins file', () {
+    final pins = {
+      for (final m in RegExp(r'^([A-Z_]+)=(\S+)$', multiLine: true)
+          .allMatches(read('scripts/toolchain_pins.env')))
+        m.group(1)!: m.group(2)!,
+    };
+    expect(pins.keys, [
+      'FLUTTER_VERSION',
+      'FLUTTER_COMMIT',
+      'RUST_VERSION',
+      'NDK_VERSION',
+      'CMAKE_VERSION',
+    ]);
+
+    final apple = read('.github/workflows/release-apple.yml');
+    expect(
+      one(
+        RegExp(r'^FLUTTER_VERSION=(\S+)$', multiLine: true),
+        read('scripts/ci_install_flutter.sh'),
+        'CI pin',
+      ),
+      pins['FLUTTER_VERSION'],
+    );
+    expect(
+      one(RegExp(r'FLUTTER_COMMIT: ([0-9a-f]{40})\n'), apple, 'Apple commit'),
+      pins['FLUTTER_COMMIT'],
+    );
+    for (final path in [
+      '.github/workflows/release-apple.yml',
+      '.github/workflows/ci.yml',
+      'scripts/ci_remote/suite.yml',
+    ]) {
+      expect(
+        one(RegExp(r'HOLLOW_RUST_TOOLCHAIN: "([^"]+)"'), read(path), path),
+        pins['RUST_VERSION'],
+        reason: path,
+      );
+    }
+    expect(read('BUILDING.md'), contains('NDK ${pins['NDK_VERSION']},'));
+
+    // The Gradle build takes the NDK from the Flutter SDK running this test.
+    final sdk = Platform.environment['FLUTTER_ROOT'];
+    if (sdk != null) {
+      expect(
+        one(
+          RegExp(r'val ndkVersion: String = "([^"]+)"'),
+          read(
+            '$sdk/packages/flutter_tools/gradle/src/main/kotlin/FlutterExtension.kt',
+          ),
+          'ndkVersion of the Flutter SDK',
+        ),
+        pins['NDK_VERSION'],
+      );
+    }
+  });
 
   test('Android build tools meet Flutter 3.50 and stay below AGP 10', () {
     final settings = read('android/settings.gradle.kts');

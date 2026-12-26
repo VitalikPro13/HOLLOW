@@ -388,6 +388,22 @@ release pipeline is the `release` skill.
     transitive one fails `test/fdroid_variant_guard_test.dart` with the list to write.
   - The script stops on any line it expects and does not find, writes nothing in that case, and
     looks for leftovers after every run. A new Google or closed-source package needs its own entry.
+  - **It must come out byte for byte as F-Droid builds it**, else they skip the release without a
+    word. `scripts/fdroid/build_apk.sh OUTDIR [abi]` (x86_64 Linux, docker) builds the commit in
+    F-Droid's image under F-Droid's paths, by the steps it reads from the recipe
+    `scripts/fdroid/com.anonlisten.hollow.yml`; both call `scripts/fdroid/build.sh`. Any other path
+    gives another library: never "fix" a difference with remap flags alone. Build from the very
+    commit the release tag will name: its time is in the library, so an amended commit is another APK. Versions come from
+    `scripts/toolchain_pins.env` (guard `toolchain_pins_guard_test`).
+  - Proof: `scripts/ci_remote.sh public <worktree> <run> --fdroid` runs `.github/workflows/fdroid.yml`
+    on the test repo: two machines per ABI and F-Droid's own `fdroid build` with its scanners,
+    compared byte for byte, with a diffoscope report when they part. A run name ending in `-arm64`
+    builds that ABI alone.
+  - Version code per ABI = 10 x code + 1, 2, 4 (armv7, arm64, x86_64), under `hollow.fdroid` only; it
+    needs Flutter's `force-version-code-ignoring-abi`, or Flutter's own ABI x 1000 scheme wins. The
+    website APK's code never changes by this: a published code cannot go down again.
+  - The recipe's `scanignore` and MaintainerNotes name every weight file that ships; a new one needs
+    its line in both, in all three blocks (guard `fdroid_recipe_guard_test`).
 - The OS call session (#154) needs `androidx.core:core-telecom` (1.1.0, minSdk 24),
   `MANAGE_OWN_CALLS`, `FOREGROUND_SERVICE_PHONE_CALL` + `_MICROPHONE` and `HollowCallService`
   typed `phoneCall|microphone` (not exported; Play needs the `phoneCall` FGS declaration with a
