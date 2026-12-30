@@ -69,6 +69,25 @@ void main() {
     }
   });
 
+  // The same for a box that can't be reached or refuses, and no word of the code
+  // in it ("did not answer (connect)").
+  test('every failure of a storage box reaches the screen as written', () {
+    final source = _read('rust/hollow_core/src/node/hbp_client.rs');
+    final block =
+        RegExp(r'mod say \{\n(.*?)\n\}', dotAll: true).firstMatch(source)![1]!;
+    final said = RegExp(r'const \w+: &str = "([^"]+)";')
+        .allMatches(block)
+        .map((m) => m.group(1)!)
+        .toList();
+    expect(said, hasLength('const '.allMatches(block).length));
+    expect(said, hasLength(greaterThan(12)));
+    for (final s in said) {
+      expect(friendlyError(AnyhowException(s)), s);
+      expect(s, isNot(matches(RegExp(r'[(){}:\u2014]|\bnode|roster|status'))),
+          reason: s);
+    }
+  });
+
   test('the scan sees split and interpolated text, and leaves the rest', () {
     List<String> texts(String source) =>
         [for (final (_, t) in _nodeTexts(source)) t];

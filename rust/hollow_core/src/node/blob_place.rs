@@ -302,6 +302,8 @@ struct Device {
     /// Files whose last state told to the app is `uploading`: the app holds Android for
     /// them until a terminal state follows.
     told: HashSet<String>,
+    /// Our box is read again soon ([`read_figures_after`]).
+    figures_due: bool,
     #[cfg(test)]
     transport: Option<Arc<dyn PlaceTransport>>,
 }
@@ -1010,10 +1012,33 @@ async fn finish_placed(ctx: &Ctx, row: &PlacementRow, target: &NodeTarget, id: &
                     d.parks.remove(&n);
                 }
             });
+            read_figures_after(ctx, target);
         }
         Some(Landed::Unbound) => {}
         None => hollow_log!("[HOLLOW-STORAGE] a landed blob's placement could not be settled; its row stays for the next start"),
     }
+}
+
+/// The box repeats one status for five seconds: read sooner after an upload, its figures can
+/// be those from before it.
+const FIGURES_WAIT: Duration = Duration::from_secs(6);
+
+/// An upload took space on our box: its status is read again, once for all that land until
+/// then, and the app re-reads what it shows of it.
+fn read_figures_after(ctx: &Ctx, target: &NodeTarget) {
+    if with(&ctx.device_id, |d| std::mem::replace(&mut d.figures_due, true)) {
+        return;
+    }
+    let (ctx, target) = (ctx.clone(), target.clone());
+    tokio::spawn(async move {
+        tokio::time::sleep(FIGURES_WAIT).await;
+        // Before the ask: what lands during it may be missing from the answer.
+        with(&ctx.device_id, |d| d.figures_due = false);
+        let Some(transport) = transport_for(&ctx.device_id).filter(|_| !stopped()) else { return };
+        let _ = transport.status(&target).await;
+        let ev = NetworkEvent::NodeLinkChanged { peer: ctx.master.clone() };
+        let _ = tokio::time::timeout(END_SEND_WAIT, ctx.event_tx.send(ev)).await;
+    });
 }
 
 /// What `finish_placed`'s store hop decided; `Placed` says whether the row moved.

@@ -125,18 +125,49 @@ pub(crate) enum HbpError {
     Local(String),
 }
 
+/// What a person reads when their box can't be reached or refuses, in the connect dialog and
+/// in Settings: what happened and what to do. The technical word goes to the log
+/// ([`HbpError::kind`]). `storage_box_words_test` reads every line here.
+pub(crate) mod say {
+    pub(crate) const SILENT: &str = "The storage box didn't answer. Check that it's running and that the address is right.";
+    pub(crate) const SLOW: &str = "The storage box didn't answer in time. Check that it's running and that its port is open.";
+    pub(crate) const NO_NAME: &str = "Hollow couldn't look up the box's address. Check the spelling and your internet connection.";
+    pub(crate) const ADDRESS: &str = "That isn't a storage box address. Check it for typos.";
+    pub(crate) const ELSEWHERE: &str = "That address points somewhere else. Enter the one the storage box itself answers at.";
+    pub(crate) const HOME: &str = "This storage box is on a home network, so Hollow can't connect to it from here.";
+    pub(crate) const NOT_A_BOX: &str = "Something answered at that address, but it isn't a storage box. Check the address and the port.";
+    pub(crate) const BEHIND: &str = "The address works, but the storage box behind it doesn't answer. Check that it's running.";
+    pub(crate) const UNPROVEN: &str = "The box at this address couldn't prove which box it is. Check the address, then try again.";
+    pub(crate) const NEW_KEY: &str = "The box at this address has a different key now. Compare its fingerprint again.";
+    pub(crate) const TOKEN: &str = "The box didn't accept that setup token. Copy it again as hollow-blobd printed it.";
+    pub(crate) const TAKEN: &str = "Someone connected this storage box in the meantime. Enter its address again to check.";
+    pub(crate) const BUSY: &str = "The storage box had too many tries and takes no more for now. Try again in an hour.";
+    pub(crate) const SOON: &str = "The storage box was asked too often. Try again in a minute.";
+    pub(crate) const TODAY: &str = "The storage box has reached its limit for today. Try again tomorrow.";
+    pub(crate) const TROUBLE: &str = "The storage box has a problem of its own. Restart it, then try again.";
+    pub(crate) const REFUSED: &str = "The storage box refused the request. Update Hollow and the box, then try again.";
+    pub(crate) const DEVICES: &str = "The storage box can't take a device list this long. Remove devices you no longer use.";
+    pub(crate) const NOT_YET: &str = "Hollow isn't ready to connect a storage box yet. Try again in a moment.";
+    pub(crate) const NONE_SET: &str = "No storage box is connected.";
+}
+
 impl std::fmt::Display for HbpError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            HbpError::Refused(why) => write!(f, "The storage box was not contacted ({why})"),
-            HbpError::Unreachable(why) => write!(f, "The storage box did not answer ({why})"),
+            HbpError::Refused("address") => f.write_str(say::ADDRESS),
+            HbpError::Refused("redirect") => f.write_str(say::ELSEWHERE),
+            HbpError::Refused(HOME) => f.write_str(say::HOME),
+            HbpError::Refused(_) => f.write_str("Hollow didn't contact the storage box"),
+            HbpError::Unreachable("timeout") => f.write_str(say::SLOW),
+            HbpError::Unreachable("name") => f.write_str(say::NO_NAME),
+            HbpError::Unreachable(_) => f.write_str(say::SILENT),
             HbpError::Gone => f.write_str("The storage box does not hold this file"),
             HbpError::WrongBytes(e) => write!(f, "The storage box served wrong bytes ({e:?})"),
             HbpError::BadRef(e) => write!(f, "The file's storage reference is wrong ({e:?})"),
-            HbpError::BadStatus => f.write_str("The storage box's status is not signed by the box we trust"),
-            HbpError::KeyChanged => f.write_str("The storage box now answers with another key"),
-            HbpError::Denied { status, code } => write!(f, "The storage box refused it ({status} {code})"),
-            HbpError::BadAnswer(why) => write!(f, "The storage box's answer is not valid ({why})"),
+            HbpError::BadStatus => f.write_str(say::UNPROVEN),
+            HbpError::KeyChanged => f.write_str(say::NEW_KEY),
+            HbpError::Denied { .. } => f.write_str(say::REFUSED),
+            HbpError::BadAnswer(_) => f.write_str(say::NOT_A_BOX),
             HbpError::Local(why) => write!(f, "The storage transfer failed here ({why})"),
         }
     }
@@ -185,6 +216,13 @@ fn status_failed(e: &HbpError) {
     hollow_log!("[HOLLOW-NODE] A storage node status failed: {why}");
 }
 
+/// The words a person reads for a failed request; its kind goes to the log.
+fn request_failed(e: HbpError) -> String {
+    let why = e.kind();
+    hollow_log!("[HOLLOW-NODE] A storage node request failed: {why}");
+    e.to_string()
+}
+
 fn transport_err(e: reqwest::Error) -> HbpError {
     // reqwest's own Display names the URL: only the kind leaves here, and storage files
     // never bind a reqwest error to a name a log line may format.
@@ -200,7 +238,7 @@ fn transport_err(e: reqwest::Error) -> HbpError {
 }
 
 /// The node's error code from a JSON error body, in its own alphabet or `?`.
-fn error_code(body: &[u8]) -> String {
+pub(crate) fn error_code(body: &[u8]) -> String {
     serde_json::from_slice::<serde_json::Value>(body)
         .ok()
         .and_then(|v| v.get("error").and_then(|c| c.as_str()).map(str::to_string))
@@ -1499,8 +1537,8 @@ impl NodeTransport for HbpClient {
             let body = (!req.body.is_empty() || req.method == "POST").then(|| (reqwest::Body::from(req.body), len));
             let t = self.timeouts();
             let r = Req { method, path: &req.path, query: &req.query, headers: req.headers, body, timeout: t.small, head: t.small };
-            let resp = HbpClient::send(self, &req.endpoint, req.own, r).await.map_err(|e| e.to_string())?;
-            into_reply(resp, MAX_ADMIN_BODY, t.idle).await.map_err(|e| e.to_string())
+            let resp = HbpClient::send(self, &req.endpoint, req.own, r).await.map_err(request_failed)?;
+            into_reply(resp, MAX_ADMIN_BODY, t.idle).await.map_err(request_failed)
         })
     }
 }

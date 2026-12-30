@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
+use super::hbp_client::say;
 use super::node_offer::{self, NodeAddr};
 use super::storage_nodes::{self, NodeTransport, Serves};
 use crate::identity::native_identity::NativeKeypair;
@@ -97,7 +98,7 @@ pub(crate) fn compared(endpoint: &str, node_id: &str, now_ms: i64) -> Result<Nod
 
 /// Canonical form of an address the person typed (our own node: home networks too).
 pub(crate) fn typed_endpoint(typed: &str) -> Result<String, ConnectRefused> {
-    super::node_addr::normalize_typed(typed, false).map_err(|_| ConnectRefused::Failed("That is not a storage box address.".into()))
+    super::node_addr::normalize_typed(typed, false).map_err(|_| ConnectRefused::Failed(say::ADDRESS.into()))
 }
 
 /// Reads the key the node at `typed` names, proves it with a status that key signs over
@@ -106,7 +107,7 @@ pub(crate) async fn probe(t: &dyn NodeTransport, typed: &str, now_ms: i64) -> Re
     let endpoint = typed_endpoint(typed)?;
     let addr = storage_nodes::named_key(t, &endpoint).await.map_err(ConnectRefused::Failed)?;
     let fresh = storage_nodes::fresh_status(t, &addr, true).await.map_err(ConnectRefused::Failed)?;
-    let key = addr.key_bytes().ok_or(ConnectRefused::Failed("The storage box sent no key".into()))?;
+    let key = addr.key_bytes().ok_or(ConnectRefused::Failed(say::NOT_A_BOX.into()))?;
     note_probe(&endpoint, key, now_ms);
     let claimed = fresh.body.get("claimed").and_then(|c| c.as_bool()).unwrap_or(false);
     Ok(Probed { addr, claimed })
@@ -141,7 +142,10 @@ pub(crate) async fn connect(
     let endpoint = typed_endpoint(typed)?;
     let addr = compared(&endpoint, node_id, now_ms)?;
     // The compared key must still answer: a swap since the probe fails here.
-    let fresh = storage_nodes::fresh_status(t, &addr, true).await.map_err(|_| ConnectRefused::KeyMoved)?;
+    let fresh = storage_nodes::fresh_status(t, &addr, true).await.map_err(|why| match why.as_str() {
+        say::NEW_KEY | say::UNPROVEN => ConnectRefused::KeyMoved,
+        _ => ConnectRefused::Failed(why),
+    })?;
     if fresh.body.get("claimed").and_then(|c| c.as_bool()).unwrap_or(false) {
         let mut serves = storage_nodes::serves_us(t, device, &roster.master, &addr).await.map_err(ConnectRefused::Failed)?;
         if serves == Serves::NotThisDevice && storage_nodes::show_device(t, device, &addr, roster).await.map_err(ConnectRefused::Failed)? {

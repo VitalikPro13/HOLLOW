@@ -490,7 +490,7 @@ pub(crate) fn command_step<'a>(
                     (cmd_tx.clone(), device_peer_id.to_owned(), local_master.to_owned(), db_path.to_owned(), db_passphrase.to_owned());
                 tokio::spawn(async move {
                     let Some(send) = super::blob_place::probe_health(&device, &master, &p, &q).await else {
-                        let _ = reply.send(Err("No storage box is set".into()));
+                        let _ = reply.send(Err(super::hbp_client::say::NONE_SET.into()));
                         return;
                     };
                     if tell {
@@ -536,11 +536,11 @@ fn spawn_connect(
     let (cmd_tx, device) = (cmd_tx.clone(), device.clone());
     tokio::spawn(async move {
         let Some(roster) = roster else {
-            let _ = reply.send(Err("This device has no roster to show the box yet".into()));
+            let _ = reply.send(Err(super::hbp_client::say::NOT_YET.into()));
             return;
         };
         let Some(client) = connect_client(&device.peer_id()) else {
-            let _ = reply.send(Err("The storage box client is not running".into()));
+            let _ = reply.send(Err(super::hbp_client::say::NOT_YET.into()));
             return;
         };
         match super::node_connect::connect(&client, &device, &roster, &endpoint, &node_id, &token, super::types::now_ms()).await {

@@ -34,7 +34,8 @@ class StorageNodeSettingsPage extends ConsumerStatefulWidget {
 }
 
 /// How often an open page reads the node's state again: the hourly look and
-/// downloads move it without an event, and "Checked ... ago" ages.
+/// downloads move it without an event, and "Checked ... ago" ages. An upload of
+/// ours that landed is followed by a look and an event of its own (Rust).
 const _kRefresh = Duration(seconds: 30);
 
 class _StorageNodeSettingsPageState
@@ -50,16 +51,26 @@ class _StorageNodeSettingsPageState
       ref.read(storageNodeRevisionProvider.notifier).state++;
       _lookIfUnseen();
     });
-    WidgetsBinding.instance.addPostFrameCallback((_) => _lookIfUnseen());
+    WidgetsBinding.instance.addPostFrameCallback((_) => _look());
   }
 
   /// Only one device of ours looks at the node by itself, so on every other
-  /// one its state is unknown until someone looks: the open page does, once,
-  /// and again with its refresh while no answer came. Quiet on a failure,
-  /// since nobody pressed anything.
+  /// one its state is unknown until someone looks: the open page does again
+  /// with its refresh while no answer came.
   Future<void> _lookIfUnseen() async {
-    if (!mounted || _looking) return;
-    if (ref.read(ownNodeViewProvider)?.health != OwnNodeHealth.checking) return;
+    if (!mounted ||
+        ref.read(ownNodeViewProvider)?.health != OwnNodeHealth.checking) {
+      return;
+    }
+    await _look();
+  }
+
+  /// Asks the node as the page opens: what this device knows of its space can
+  /// be from before an upload another device made. Rust answers asks closer
+  /// together than ten seconds from the last one. Quiet on a failure, since
+  /// nobody pressed anything.
+  Future<void> _look() async {
+    if (!mounted || _looking || ref.read(ownNodeViewProvider) == null) return;
     _looking = true;
     try {
       await ref.read(nodeActionsProvider).test();

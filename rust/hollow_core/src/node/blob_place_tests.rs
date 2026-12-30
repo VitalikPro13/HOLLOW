@@ -1610,3 +1610,40 @@ async fn s9_an_upload_tells_the_throttle_what_it_sent() {
     let cap = heard.lock().unwrap().expect("a cap in the call");
     assert!(cap < MIB as f64, "{cap:.0} B/s after one piece in a tenth of a second and half the packets lost");
 }
+
+/// What the app shows of our box's space comes from its last status, and after an upload that
+/// is the one from before it: the box is asked again, once for all that landed together, and
+/// the app is told.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e16fix2_the_boxs_space_is_read_again_after_uploads_once_for_an_album() {
+    let mut f = Fix::new(MIB);
+    let fids: Vec<String> = (0..4u8).map(|i| format!("{i:0>64}")).collect();
+    for (i, fid) in fids.iter().enumerate() {
+        f.post(fid, &format!("{i:0>32}"), "small", None);
+    }
+    f.start();
+    let placed = |f: &Fix, fid: &str| f.row(fid).is_some_and(|r| r.state == PLACED);
+    f.until("all five placed", |f| placed(f, &f.fid) && fids.iter().all(|fid| placed(f, fid))).await;
+    let asks = f.fake.count("status");
+    f.until("the box asked again", |f| f.fake.count("status") > asks).await;
+    let me = f.master();
+    let told = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match f.rx.recv().await {
+                Some(NetworkEvent::NodeLinkChanged { peer }) if peer == me => break,
+                Some(_) => {}
+                None => std::future::pending().await,
+            }
+        }
+    });
+    assert!(told.await.is_ok(), "an open page hears of the new number");
+    // Absence: one ask for all of them, so nothing marks a second one missing.
+    tokio::time::sleep(FIGURES_WAIT + Duration::from_secs(1)).await;
+    assert_eq!(f.fake.count("status"), asks + 1);
+    // The next upload is asked about as well.
+    f.post(&"d".repeat(64), "dddddddddddddddddddddddddddddddd", "small", None);
+    queued(&f.dev());
+    f.until("placed", |f| placed(f, &"d".repeat(64))).await;
+    let asks = f.fake.count("status");
+    f.until("asked once more", |f| f.fake.count("status") > asks).await;
+}

@@ -106,6 +106,7 @@ impl FakeNodes {
         }
         Ok(match node.auth.admin(op, &r, now) {
             Ok(o) => answer(200, serde_json::json!({ "digest": o.digest }).to_string()),
+            Err(crate::node::hbp_auth::Refusal::BadToken) => answer(403, r#"{"error":"bad_token"}"#),
             Err(e) => answer(403, format!("{e:?}")),
         })
     }

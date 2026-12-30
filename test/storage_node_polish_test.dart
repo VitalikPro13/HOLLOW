@@ -1729,13 +1729,52 @@ void main() {
 
     for (final h in OwnNodeHealth.values) {
       if (h == OwnNodeHealth.checking) continue;
-      testWidgets('a node seen as ${h.name} is not looked at again',
+      testWidgets('a node seen as ${h.name} is looked at as the page opens',
           (tester) async {
         await open(tester, _seen(h));
         await tester.pump(const Duration(minutes: 2));
-        expect(_Looks.looks, 0);
+        expect(_Looks.looks, 1, reason: 'once, not with every refresh');
       });
     }
+
+    // Vitalik's hand test: 0 KB after an upload until the app was started again.
+    testWidgets('the page shows what the box holds now', (tester) async {
+      var used = 0;
+      final asked = Completer<void>();
+      _Looks.hold = asked;
+      final c = await pump(tester,
+          const SingleChildScrollView(child: StorageNodeSettingsPage()),
+          extra: [
+            ownNodeViewProvider.overrideWith((ref) {
+              ref
+                ..watch(storageNodeRevisionProvider)
+                ..watch(_own);
+              return OwnNodeView(
+                  endpoint: _node.endpoint,
+                  nodeId: _node.nodeId,
+                  fingerprint: _node.fingerprint,
+                  health: OwnNodeHealth.ok,
+                  checkedAt: DateTime.now(),
+                  usedBytes: used,
+                  quotaBytes: 500 * _mb);
+            }),
+            ownNodeReadFailedProvider.overrideWithValue(false),
+            nodeSharingProvider.overrideWithValue(const NodeSharingView()),
+            nodeActionsProvider.overrideWith(_Looks.new),
+          ]);
+      expect(find.text('0 KB of 500 MB used'), findsOneWidget);
+      used = 40 * _mb;
+      asked.complete();
+      await settle(tester);
+      expect(find.text('40 MB of 500 MB used'), findsOneWidget,
+          reason: 'what the look on opening found');
+      // Rust read the box again after an upload of ours, the page still open.
+      used = 80 * _mb;
+      c.read(eventStreamProvider.notifier).debugDispatch(
+          const NetworkEvent.nodeLinkChanged(peer: kFriendPeerId1));
+      await settle(tester);
+      expect(find.text('80 MB of 500 MB used'), findsOneWidget);
+    });
 
     testWidgets('no answer yet is asked again with the page, never in a loop',
         (tester) async {

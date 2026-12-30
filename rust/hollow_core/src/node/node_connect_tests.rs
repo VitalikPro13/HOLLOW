@@ -2,6 +2,7 @@
 //! adopted, against nodes that judge with the real `RosterAuthority`.
 
 use super::*;
+use crate::node::hbp_client::HbpError;
 use crate::node::node_offer::tests::{guard, world, Ident};
 use crate::node::storage_nodes::tests::FakeNodes;
 
@@ -101,10 +102,10 @@ async fn s8_an_unclaimed_node_needs_its_setup_token() {
     let id = id_of(&node);
     assert_eq!(connect(&nodes, &w.me.d[0], &roster, &node.endpoint, &id, " ", now()).await, Err(ConnectRefused::NeedsToken));
     assert_eq!(connect(&nodes, &w.me.d[0], &roster, &node.endpoint, &id, "abc", now()).await, Err(ConnectRefused::BadToken));
-    assert!(matches!(
+    assert_eq!(
         connect(&nodes, &w.me.d[0], &roster, &node.endpoint, &id, &token(72), now()).await,
-        Err(ConnectRefused::Failed(_))
-    ));
+        Err(ConnectRefused::Failed(say::TOKEN.into()))
+    );
     assert!(!nodes.counts(&node.endpoint, &w.me.dev(0)));
     let upper = token(71).to_ascii_uppercase();
     assert_eq!(connect(&nodes, &w.me.d[0], &roster, &node.endpoint, &id, &upper, now()).await, Ok(node.clone()));
@@ -437,4 +438,82 @@ fn e16rb_only_the_connect_press_shows_a_node_our_statements() {
     let wire = files.iter().find(|(n, _)| n.ends_with("/node/node_offer_wire.rs")).map(|(_, t)| t.as_str()).unwrap();
     let arm = wire.find("NodeCommand::NodeConnect {").expect("the command's arm");
     assert!(wire[arm..].find("spawn_connect(").is_some_and(|at| at < 600), "spawned by the dialog's command");
+}
+
+/// One answer to everything.
+struct Says(Result<(u16, &'static str), HbpError>);
+
+impl NodeTransport for Says {
+    fn send(&self, _: storage_nodes::NodeRequest) -> storage_nodes::NodeFuture<'_> {
+        let r = match &self.0 {
+            Ok((status, body)) => Ok(storage_nodes::NodeReply { status: *status, headers: Vec::new(), body: body.as_bytes().to_vec() }),
+            Err(e) => Err(e.to_string()),
+        };
+        Box::pin(async move { r })
+    }
+}
+
+/// Whatever stands in the way of a connect, the dialog says what happened and what to do,
+/// never the client's own word for it.
+#[tokio::test]
+async fn e16fix2_a_box_that_cannot_be_read_says_what_to_do() {
+    for (answer, said) in [
+        (Err(HbpError::Unreachable("connect")), say::SILENT),
+        (Err(HbpError::Unreachable("transport")), say::SILENT),
+        (Err(HbpError::Unreachable("timeout")), say::SLOW),
+        (Err(HbpError::Unreachable("name")), say::NO_NAME),
+        (Err(HbpError::Refused("redirect")), say::ELSEWHERE),
+        (Err(HbpError::Refused("address")), say::ADDRESS),
+        (Err(HbpError::Refused(super::super::hbp_client::HOME)), say::HOME),
+        (Err(HbpError::BadAnswer("too large")), say::NOT_A_BOX),
+        (Ok((404, "")), say::NOT_A_BOX),
+        (Ok((200, "<html>")), say::NOT_A_BOX),
+        (Ok((200, "{}")), say::NOT_A_BOX),
+        (Ok((502, "")), say::BEHIND),
+    ] {
+        let why = format!("{answer:?}");
+        let got = probe(&Says(answer), "https://words.s8.example.com", now()).await;
+        assert_eq!(got.map_err(|e| e.to_string()), Err(said.to_string()), "{why}");
+    }
+    assert_eq!(probe(&Says(Ok((200, ""))), "not an address", now()).await.map_err(|e| e.to_string()), Err(say::ADDRESS.to_string()));
+}
+
+/// What a box answers to a claim or a roster read, in words; never its status or code.
+#[test]
+fn e16fix2_a_box_that_refuses_says_what_to_do() {
+    let said = |status, body: &str| {
+        storage_nodes::refused(&storage_nodes::NodeReply { status, headers: Vec::new(), body: body.as_bytes().to_vec() })
+    };
+    assert_eq!(said(403, r#"{"error":"bad_token"}"#), say::TOKEN);
+    assert_eq!(said(409, r#"{"error":"claimed"}"#), say::TAKEN);
+    let soon = "The storage box was asked too often. Try again in a minute.";
+    assert_eq!(said(429, r#"{"error":"too_many_refused"}"#), say::BUSY);
+    assert_eq!(said(429, r#"{"error":"slow_down"}"#), soon, "one more every ten seconds");
+    assert_eq!(said(429, r#"{"error":"nonce_cache_full"}"#), soon);
+    assert_eq!(said(429, "a proxy's own page"), soon);
+    for daily in ["daily_writes", "daily_bytes"] {
+        assert_eq!(
+            said(429, &format!(r#"{{"error":"{daily}"}}"#)),
+            "The storage box has reached its limit for today. Try again tomorrow.",
+        );
+    }
+    assert_eq!(said(503, r#"{"error":"retry"}"#), say::TROUBLE);
+    assert_eq!(said(400, r#"{"error":"bad_pass"}"#), say::REFUSED);
+}
+
+/// A box that went away after the compare is not told as one with another key; either way
+/// nothing is claimed.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn e16fix2_a_box_gone_after_the_compare_is_not_called_changed() {
+    let _g = guard();
+    let w = world(Ident::new(73, 1), &[]);
+    let roster = crate::node::roster_book::load(&w.store, &w.me.master()).unwrap();
+    let nodes = FakeNodes::default();
+    let node = nodes.add("https://gone.s8.example.com/", 74, 0);
+    probe(&nodes, &node.endpoint, now()).await.unwrap();
+    let gone = Says(Err(HbpError::Unreachable("connect")));
+    let got = connect(&gone, &w.me.d[0], &roster, &node.endpoint, &id_of(&node), &token(74), now()).await;
+    assert_eq!(got, Err(ConnectRefused::Failed(say::SILENT.into())));
+    assert!(!nodes.counts(&node.endpoint, &w.me.dev(0)));
 }

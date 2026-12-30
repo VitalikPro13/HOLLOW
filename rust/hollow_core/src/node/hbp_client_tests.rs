@@ -485,7 +485,7 @@ async fn s4_a_redirect_is_refused_never_followed() {
     let (r, _) = read_all(&c, std::slice::from_ref(&target), &s.m).await;
     assert_eq!(r.unwrap_err().tried, vec![HbpError::Refused("redirect")]);
     let e = storage_nodes::fresh_status(&c, &target.addr, true).await.unwrap_err();
-    assert!(e.contains("redirect") && !e.contains("own.test") && !e.contains(&raw.port.to_string()), "{e}");
+    assert_eq!(e, say::ELSEWHERE, "and the words name neither address");
     assert_eq!(elsewhere.accepts.load(Ordering::SeqCst), 0, "the redirect target was never contacted");
 }
 

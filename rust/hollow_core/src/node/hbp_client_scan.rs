@@ -368,7 +368,8 @@ fn error_texts_name_nothing_of_the_node() {
     ];
     for e in all {
         let t = e.to_string();
-        assert!(!t.contains("http") && !t.contains("/b/") && !t.contains('.'), "{t}");
+        let host = t.split_whitespace().any(|w| w.trim_end_matches('.').contains('.'));
+        assert!(!t.contains("http") && !t.contains("/b/") && !host, "{t}");
     }
     assert_eq!(error_code(br#"{"error":"not_counted"}"#), "not_counted");
     assert_eq!(error_code(br#"{"error":"https://evil.example/x"}"#), "?");

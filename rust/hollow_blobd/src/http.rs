@@ -205,6 +205,12 @@ fn budgets_of(node: &Shared, keys: &[BudgetKey]) -> Vec<Budget> {
         .collect()
 }
 
+/// The address had its refusals for this hour. Its own word: `slow_down` frees up in seconds,
+/// and the app tells people how long to wait.
+fn locked_out() -> Response {
+    err(StatusCode::TOO_MANY_REQUESTS, "too_many_refused")
+}
+
 fn preauth_refused(node: &Shared, ctx: &Ctx, now: i64, r: Response) -> Response {
     node.preauth.refused(ctx.ip, now);
     refused(node, r)
@@ -215,7 +221,7 @@ fn preauth_refused(node: &Shared, ctx: &Ctx, now: i64, r: Response) -> Response 
 async fn authorize(node: &Shared, ctx: &Ctx, headers: &HeaderMap, method: &'static str, cl: u64) -> Result<Authed, Response> {
     let now = (node.clock)() as i64;
     if node.preauth.blocked(ctx.ip, now) {
-        return Err(refused(node, err(StatusCode::TOO_MANY_REQUESTS, "slow_down")));
+        return Err(refused(node, locked_out()));
     }
     let env = envelope::parse(headers, now).map_err(|e| preauth_refused(node, ctx, now, env_err(e)))?;
     let req = env.request(method, &ctx.path, &ctx.query, cl, None);
@@ -1151,7 +1157,7 @@ struct ClaimBody {
 async fn admin_claim(State(node): State<Shared>, ctx: Ctx, req: Request) -> Response {
     let now = (node.clock)() as i64;
     if node.preauth.blocked(ctx.ip, now) {
-        return refused(&node, err(StatusCode::TOO_MANY_REQUESTS, "slow_down"));
+        return refused(&node, locked_out());
     }
     let (parts, body) = req.into_parts();
     let env = match envelope::parse(&parts.headers, now) {
@@ -1237,7 +1243,7 @@ async fn admin_change(
 async fn push_roster(State(node): State<Shared>, ctx: Ctx, req: Request) -> Response {
     let now = (node.clock)() as i64;
     if node.preauth.blocked(ctx.ip, now) {
-        return refused(&node, err(StatusCode::TOO_MANY_REQUESTS, "slow_down"));
+        return refused(&node, locked_out());
     }
     let (parts, body) = req.into_parts();
     let env = match envelope::parse(&parts.headers, now) {

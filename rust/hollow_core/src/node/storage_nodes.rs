@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 
 use super::hbp_auth;
+use super::hbp_client::say;
 use super::node_offer::{self, NodeAddr};
 use super::types::NetworkEvent;
 use crate::identity::native_identity::NativeKeypair;
@@ -180,13 +181,12 @@ pub(crate) enum StatusFault {
 
 impl std::fmt::Display for StatusFault {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            StatusFault::NotOk(code) => write!(f, "The storage box answered {code}"),
-            StatusFault::Unsigned => f.write_str("The storage box's status is not signed"),
-            StatusFault::NotOurs => f.write_str("The storage box's status is not signed by this box for our challenge"),
-            StatusFault::KeyChanged => f.write_str("The storage box now answers with another key"),
-            StatusFault::Unreadable => f.write_str("The storage box's status can't be read"),
-        }
+        f.write_str(match self {
+            StatusFault::NotOk(500..) => say::BEHIND,
+            StatusFault::NotOk(_) | StatusFault::Unsigned | StatusFault::Unreadable => say::NOT_A_BOX,
+            StatusFault::NotOurs => say::UNPROVEN,
+            StatusFault::KeyChanged => say::NEW_KEY,
+        })
     }
 }
 
@@ -404,12 +404,24 @@ async fn admin_request(
         }
         return Ok(reply);
     }
-    Err("The storage box refused it twice".into())
+    Err(say::REFUSED.into())
 }
 
-fn refused(reply: &NodeReply) -> String {
-    let code: String = String::from_utf8_lossy(&reply.body).chars().filter(|c| c.is_ascii_graphic()).take(40).collect();
-    format!("The storage box refused it ({} {code})", reply.status)
+pub(crate) fn refused(reply: &NodeReply) -> String {
+    let (status, code) = (reply.status, super::hbp_client::error_code(&reply.body));
+    hollow_log!("[HOLLOW-NODE] A storage node refused a request: {status} {code}");
+    match status {
+        403 if code == "bad_token" => say::TOKEN,
+        409 => say::TAKEN,
+        // An hour's wait for an address that was refused 32 times; the day's limits by the day;
+        // anything else, a proxy's own word too, frees up in seconds.
+        429 if code == "too_many_refused" => say::BUSY,
+        429 if matches!(code.as_str(), "daily_writes" | "daily_bytes") => say::TODAY,
+        429 => say::SOON,
+        500.. => say::TROUBLE,
+        _ => say::REFUSED,
+    }
+    .into()
 }
 
 // -- Claim, push, pull (A2, A3) --
@@ -418,7 +430,7 @@ fn refused(reply: &NodeReply) -> String {
 /// proves it with [`fresh_status`] and the person compares its fingerprint (Q12).
 pub(crate) async fn named_key(t: &dyn NodeTransport, endpoint: &str) -> Result<NodeAddr, String> {
     if super::node_addr::endpoint_canonical(endpoint, false).as_deref() != Ok(endpoint) {
-        return Err("This storage box address is not valid".into());
+        return Err(say::ADDRESS.into());
     }
     let reply = t
         .send(NodeRequest {
@@ -432,10 +444,10 @@ pub(crate) async fn named_key(t: &dyn NodeTransport, endpoint: &str) -> Result<N
         })
         .await?;
     if reply.status != 200 || reply.body.len() > MAX_STATUS_BYTES {
-        return Err("The storage box did not answer with its status".into());
+        return Err(StatusFault::NotOk(reply.status).to_string());
     }
-    let shown: serde_json::Value = serde_json::from_slice(&reply.body).map_err(|_| "The storage box's status can't be read")?;
-    let key = shown.get("node").and_then(|v| v.as_str()).and_then(lower_hex::<32>).ok_or("The storage box sent no key")?;
+    let shown: serde_json::Value = serde_json::from_slice(&reply.body).map_err(|_| say::NOT_A_BOX)?;
+    let key = shown.get("node").and_then(|v| v.as_str()).and_then(lower_hex::<32>).ok_or(say::NOT_A_BOX)?;
     Ok(NodeAddr { key: hex::encode(key), endpoint: endpoint.to_string() })
 }
 
@@ -515,7 +527,7 @@ pub(crate) async fn show_device(t: &dyn NodeTransport, device: &NativeKeypair, n
 async fn post_roster(t: &dyn NodeTransport, device: &NativeKeypair, node: &NodeAddr, roster: &Roster) -> Result<NodeReply, String> {
     let body = serde_json::to_vec(roster).map_err(|e| e.to_string())?;
     if body.len() > MAX_ROSTER_BYTES {
-        return Err("Our roster is over the size a box takes".into());
+        return Err(say::DEVICES.into());
     }
     admin_request(t, device, &hbp_auth::personal_scope(&roster.master), node, "POST", "/admin/roster", body).await
 }

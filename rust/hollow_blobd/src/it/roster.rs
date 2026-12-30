@@ -114,7 +114,8 @@ async fn the_roster_read_is_for_counted_devices_at_the_push_rate() {
     for _ in 1..crate::limits::BUCKET_SIZE {
         assert_eq!(read(&device(1)).await.status, 200);
     }
-    assert_eq!(read(&device(1)).await.status, 429);
+    let spent = read(&device(1)).await;
+    assert_eq!((spent.status, spent.error().as_str()), (429, "slow_down"));
     assert_eq!(n.push(&device(1), &owner_roster()).await.status, 429, "pushes share the bucket");
     assert_eq!(read(&device(2)).await.status, 200, "per device");
     n.set_now(n.now() + 10);
@@ -254,9 +255,12 @@ async fn pre_auth_refusals_from_one_address_are_bounded() {
         let h = n.signed(&kp(200), &n.pass(&kp(200)), "DELETE", &path, 0);
         assert_eq!(n.req("DELETE", &path, &h, b"").await.error(), "not_counted");
     }
-    // The share is spent: even a valid request from it is refused before any work.
+    // The share is spent: even a valid request from it is refused before any work, in words
+    // that tell an hour's wait from the roster bucket's ten seconds.
     let h = n.signed(&device(1), &n.pass(&device(1)), "DELETE", &path, 0);
-    assert_eq!(n.req("DELETE", &path, &h, b"").await.error(), "slow_down");
+    assert_eq!(n.req("DELETE", &path, &h, b"").await.error(), "too_many_refused");
+    let push = n.push(&device(1), &owner_roster()).await;
+    assert_eq!((push.status, push.error().as_str()), (429, "too_many_refused"));
     assert_eq!(n.get(&path, &[]).await.status, 404, "reads are never refused for it");
     n.set_now(n.now() + 3600);
     let h = n.signed(&device(1), &n.pass(&device(1)), "DELETE", &path, 0);
