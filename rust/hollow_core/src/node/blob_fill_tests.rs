@@ -731,7 +731,7 @@ impl Table {
                 negatives: Vec::new(),
                 first_asked_at: now,
                 last_asked_at: Since::At(now),
-                node: NodeAsk { leg, node_only, explicit: true, own: false, waits_slot: false, fill: Some(f.ctx.clone()), tries: 0, fill_gen: 0, young_until: 0, large: false, unset: None },
+                node: NodeAsk { leg, node_only, explicit: true, own: false, waits_slot: false, fill: Some(f.ctx.clone()), tries: 0, fill_gen: 0, young_until: 0, large: false, unset: None, probed: None },
                 tapped: false,
             },
         );
@@ -1373,6 +1373,7 @@ async fn s7_young_404_is_pending_old_404_is_gone() {
     t.pending.get_mut(&f.fid).unwrap().node.young_until = now + 60_000;
     t.fill_ended(&f, Outcome::Gone).await;
     assert_eq!(t.leg(&f), NodeLeg::Pending, "a 404 on a young post waits");
+    assert!(t.pending[&f.fid].node.probed.is_some(), "and has had its turn");
     assert_eq!(t.pending[&f.fid].dead_end_for_test().0, "node_pending");
     t.pending.get_mut(&f.fid).unwrap().node.own = true;
     assert_eq!(t.pending[&f.fid].dead_end_for_test().0, "own_node_pending");
@@ -1418,7 +1419,7 @@ async fn s7_pending_retries_to_one_node_are_coalesced() {
                 negatives: Vec::new(),
                 first_asked_at: later,
                 last_asked_at: Since::At(later),
-                node: NodeAsk { leg: NodeLeg::Pending, node_only: true, explicit: true, own: false, waits_slot: false, fill: Some(f.ctx.clone()), tries: 0, fill_gen: 0, young_until: now + 60_000, large: false, unset: None },
+                node: NodeAsk { leg: NodeLeg::Pending, node_only: true, explicit: true, own: false, waits_slot: false, fill: Some(f.ctx.clone()), tries: 0, fill_gen: 0, young_until: now + 60_000, large: false, unset: None, probed: Some(later) },
                 tapped: false,
             },
         );
@@ -1426,10 +1427,10 @@ async fn s7_pending_retries_to_one_node_are_coalesced() {
     file_asks::pending_due_now_for_test(&f.author);
     t.retries(&f).await;
     let probed = t.pending.values().filter(|a| a.node.leg != NodeLeg::Pending).count();
-    assert_eq!(probed, 1, "one probe of the node for every young ask of its author");
-    assert!(t.pending[&f.fid].node.leg != NodeLeg::Pending, "the oldest ask is the probe");
+    assert_eq!(probed, 2, "as many as can load at once, not every young ask of the author");
+    assert!(t.pending[&f.fid].node.leg != NodeLeg::Pending, "the one asked about longest ago goes first");
     t.retries(&f).await;
-    assert_eq!(t.pending.values().filter(|a| a.node.leg != NodeLeg::Pending).count(), 1, "no second probe while one runs");
+    assert_eq!(t.pending.values().filter(|a| a.node.leg != NodeLeg::Pending).count(), 2, "no other while they run");
     file_asks::forget_pending_for_test();
 }
 

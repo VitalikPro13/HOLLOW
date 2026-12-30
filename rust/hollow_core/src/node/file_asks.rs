@@ -155,13 +155,15 @@ pub(crate) struct NodeAsk {
     /// Our own post on a node we have not set: our node's generation then. The tick clears it
     /// once one is set, and the ask goes again.
     pub(crate) unset: Option<u64>,
+    /// When its node last said a young post is not there: the waiting asks take turns.
+    pub(crate) probed: Option<Instant>,
 }
 
 impl Default for NodeAsk {
     fn default() -> Self {
         NodeAsk {
             leg: NodeLeg::Off, node_only: false, explicit: false, own: false, waits_slot: false, fill: None, tries: 0, fill_gen: 0, young_until: 0,
-            large: false, unset: None,
+            large: false, unset: None, probed: None,
         }
     }
 }
@@ -176,8 +178,13 @@ impl NodeAsk {
 
 /// How long a post is young: its author's upload may still be under way (D10).
 pub(crate) const YOUNG_MS: i64 = 7 * 86_400_000;
-/// The steps between probes of a node a young post was not on yet; then hourly.
+/// The steps between probes of a node a young post was not on yet, while no device of its
+/// author is online and so nothing is being copied there; then hourly.
 const PENDING_STEPS_MIN: [u64; 5] = [1, 5, 15, 30, 60];
+/// While one is, the wait is this share of the time waited so far: no message says a copy
+/// has ended, and a long one should not be asked about as often as a short one.
+const PENDING_SHARE: u32 = 8;
+const PENDING_WAIT: std::ops::RangeInclusive<Duration> = Duration::from_secs(15)..=Duration::from_secs(3600);
 
 /// When `young_until` ends: the earlier of the card's first store and the signed post
 /// time (clamped to now), so a sender's time can only shorten the wait and an old post
@@ -187,8 +194,17 @@ pub(crate) fn young_until(created_at: i64, post_ms: Option<i64>, now_ms: i64) ->
     first.saturating_add(YOUNG_MS)
 }
 
-/// Per author: (step, next probe due; `None` while a probe runs).
-type PendingBook = std::sync::Mutex<HashMap<String, (usize, Option<Instant>)>>;
+/// The probes of one author's node.
+#[derive(Clone, Copy)]
+struct Probes {
+    step: usize,
+    /// When the last one ended; `None` from the start of a turn until the first of it ends.
+    ended: Option<Instant>,
+    /// Since when a device of the author is online; `None` while none is.
+    online: Option<Instant>,
+}
+
+type PendingBook = std::sync::Mutex<HashMap<String, Probes>>;
 
 fn pending_book() -> &'static PendingBook {
     static B: std::sync::OnceLock<PendingBook> = std::sync::OnceLock::new();
@@ -199,17 +215,18 @@ fn step_wait(step: usize) -> Duration {
     Duration::from_secs(60 * PENDING_STEPS_MIN[step.min(PENDING_STEPS_MIN.len() - 1)])
 }
 
-/// A young post's node said 404: the author's next probe is the next step (one at a time).
+/// A young post's node said 404: the author's next probes are the next step.
 fn note_pending(author: &str) {
     let mut b = pending_book().lock().unwrap_or_else(|p| p.into_inner());
-    let now = Instant::now();
-    match b.get(author).copied() {
-        Some((_, Some(_))) => {}
-        Some((step, None)) => {
-            b.insert(author.to_owned(), (step + 1, Some(now + step_wait(step + 1))));
+    let now = Some(Instant::now());
+    match b.get_mut(author) {
+        Some(Probes { ended: Some(_), .. }) => {}
+        Some(p) => {
+            p.step += 1;
+            p.ended = now;
         }
         None => {
-            b.insert(author.to_owned(), (0, Some(now + step_wait(0))));
+            b.insert(author.to_owned(), Probes { step: 0, ended: now, online: None });
         }
     }
 }
@@ -217,30 +234,62 @@ fn note_pending(author: &str) {
 /// The probe of `author`'s node ended some other way: the next one waits the same step.
 fn pending_probe_ended(author: &str) {
     let mut b = pending_book().lock().unwrap_or_else(|p| p.into_inner());
-    if let Some((step, due)) = b.get_mut(author)
-        && due.is_none()
-    {
-        *due = Some(Instant::now() + step_wait(*step));
+    if let Some(p) = b.get_mut(author) {
+        p.ended.get_or_insert_with(Instant::now);
     }
 }
 
-/// The asks whose author's probe is due: ONE per author (its oldest), marked running.
-fn pending_due(pending: &HashMap<String, PendingFileAsk>, now: Instant) -> Vec<String> {
+/// Whether a device of `author` other than this one is in a room with us: only that one can
+/// be copying the file.
+fn author_online(ws_room_peers: &HashMap<String, HashSet<String>>, author: &str, local_device: &str) -> bool {
+    online_devices_for(ws_room_peers, author).iter().any(|d| d != local_device)
+}
+
+/// How long after its last probe an author's node is asked again. While the author is
+/// online the time waited counts from the newest thing that can have changed: they came
+/// online, or another of their files was asked for.
+fn pending_wait(p: &Probes, ended: Instant, newest_ask: Instant) -> Duration {
+    match p.online {
+        Some(online) => {
+            let waited = ended.saturating_duration_since(online.max(newest_ask));
+            (waited / PENDING_SHARE).clamp(*PENDING_WAIT.start(), *PENDING_WAIT.end())
+        }
+        None => step_wait(p.step),
+    }
+}
+
+/// Files of one author asked for at once while they wait on its node: as many as load at once.
+const PROBES_AT_ONCE: usize = super::blob_fill::FILLS_PER_DEVICE;
+
+/// The asks whose author's probes are due, marked running: at most [`PROBES_AT_ONCE`] per
+/// author, those asked about longest ago, so a file that never comes holds back no other.
+/// `online` = the author has a device online.
+fn pending_due(pending: &HashMap<String, PendingFileAsk>, online: impl Fn(&str) -> bool, now: Instant) -> Vec<String> {
     let mut b = pending_book().lock().unwrap_or_else(|p| p.into_inner());
     b.retain(|author, _| pending.values().any(|a| a.sender == *author && a.node.leg == NodeLeg::Pending));
     let mut out = Vec::new();
-    for (author, entry) in b.iter_mut() {
-        if entry.1.is_none_or(|d| d > now) {
+    for (author, p) in b.iter_mut() {
+        p.online = online(author).then(|| p.online.unwrap_or(now));
+        let probing = |a: &&PendingFileAsk| {
+            a.sender == *author && a.node.probed.is_some() && matches!(a.node.leg, NodeLeg::Ready | NodeLeg::Running | NodeLeg::Queued)
+        };
+        let running = pending.values().filter(probing).count();
+        // One the person stopped, or that went another way, never says that it ended.
+        if running == 0 {
+            p.ended.get_or_insert(now);
+        }
+        let Some(ended) = p.ended else { continue };
+        let asks = || pending.iter().filter(|(_, a)| a.sender == *author && a.node.leg == NodeLeg::Pending);
+        let Some(newest) = asks().map(|(_, a)| a.first_asked_at).max() else { continue };
+        if now < ended + pending_wait(p, ended, newest) {
             continue;
         }
-        let oldest = pending
-            .iter()
-            .filter(|(_, a)| a.sender == *author && a.node.leg == NodeLeg::Pending)
-            .min_by_key(|(_, a)| a.first_asked_at)
-            .map(|(f, _)| f.clone());
-        if let Some(f) = oldest {
-            entry.1 = None;
-            out.push(f);
+        let mut turn: Vec<_> = asks().collect();
+        turn.sort_by_key(|(_, a)| (a.node.probed, a.first_asked_at));
+        turn.truncate(PROBES_AT_ONCE.saturating_sub(running));
+        if !turn.is_empty() {
+            p.ended = None;
+            out.extend(turn.into_iter().map(|(f, _)| f.clone()));
         }
     }
     out
@@ -248,8 +297,9 @@ fn pending_due(pending: &HashMap<String, PendingFileAsk>, now: Instant) -> Vec<S
 
 #[cfg(test)]
 pub(crate) fn pending_due_now_for_test(author: &str) {
-    if let Some(e) = pending_book().lock().unwrap_or_else(|p| p.into_inner()).get_mut(author) {
-        e.1 = Some(Instant::now() - Duration::from_secs(1));
+    if let Some(p) = pending_book().lock().unwrap_or_else(|p| p.into_inner()).get_mut(author) {
+        p.step = 0;
+        p.ended = Some(Instant::now() - step_wait(0) - Duration::from_secs(1));
     }
 }
 
@@ -777,6 +827,7 @@ fn new_node(pull: &NodePull) -> NodeAsk {
         young_until: pull.young_until,
         large: pull.large,
         unset: pull.unset,
+        probed: None,
     }
 }
 
@@ -1087,7 +1138,7 @@ pub(crate) async fn retry_stale_asks(
         .map(|(f, _)| f.clone())
         .collect();
     let mut due = due;
-    for f in pending_due(pending, now) {
+    for f in pending_due(pending, |author| author_online(ws_room_peers, author, local_device), now) {
         if let Some(a) = pending.get_mut(&f) {
             a.node.leg = NodeLeg::Ready;
         }
@@ -1301,6 +1352,7 @@ pub(crate) async fn node_fill_ended(
             Outcome::Ref | Outcome::NoPlan(NoPlan::Dead) => n.leg = NodeLeg::Dead,
             Outcome::Gone if super::types::now_ms() < n.young_until => {
                 n.leg = NodeLeg::Pending;
+                n.probed = Some(Instant::now());
                 note_pending(&ask.sender);
             }
             Outcome::Gone => n.leg = NodeLeg::Gone,
@@ -1434,8 +1486,149 @@ mod s7_pending_tests {
             [("a".repeat(64), young(author, now)), ("b".repeat(64), young(author, now))].into_iter().collect();
         note_pending(author);
         note_pending(author);
-        assert!(pending_due(&pending, Instant::now()).is_empty(), "the first step's wait still holds");
-        assert_eq!(pending_due(&pending, Instant::now() + step_wait(0) + Duration::from_secs(1)).len(), 1, "then one probe");
+        let away = |_: &str| false;
+        assert!(pending_due(&pending, away, Instant::now()).is_empty(), "the first step's wait still holds");
+        assert_eq!(pending_due(&pending, away, Instant::now() + step_wait(0) + Duration::from_secs(1)).len(), 2, "then both are asked for");
+        forget_pending_for_test();
+    }
+
+    /// Walks the retry tick over `ask` in simulated time until `until`, every probe answered
+    /// "not there" at once; when each was sent, in seconds after `t0`.
+    fn probes(author: &str, mut pending: HashMap<String, PendingFileAsk>, t0: Instant, online: impl Fn(u64) -> bool, until: u64) -> Vec<(u64, String)> {
+        let set = |at: Instant, step: Option<usize>| {
+            let mut b = pending_book().lock().unwrap_or_else(|p| p.into_inner());
+            let p = b.entry(author.to_owned()).or_insert(Probes { step: 0, ended: None, online: None });
+            p.ended = Some(at);
+            p.step = step.unwrap_or(p.step + 1);
+        };
+        set(t0, Some(0));
+        let mut out = Vec::new();
+        for s in (0..until).step_by(5) {
+            let now = t0 + Duration::from_secs(s);
+            for f in pending_due(&pending, |_| online(s), now) {
+                pending.get_mut(&f).unwrap().node.probed = Some(now);
+                set(now, None);
+                out.push((s, f));
+            }
+        }
+        out
+    }
+
+    /// Our other device asked before the copy to the box had ended: with the device that
+    /// copies online, it asks again after an eighth of the time waited so far, so the file
+    /// comes soon after the copy ends and a week of waiting stays about 200 small asks.
+    #[test]
+    fn e16fix2_a_waiting_file_is_asked_for_soon_after_its_copy_ends_while_its_author_is_online() {
+        let author = "e16fix2-pending-online";
+        let t0 = Instant::now();
+        let one = || HashMap::from([("a".repeat(64), young(author, t0))]);
+        let week = 7 * 86_400;
+        let asked = probes(author, one(), t0, |_| true, week);
+        for w in asked.windows(2) {
+            let (from, to) = (w[0].0, w[1].0);
+            assert!(to - from >= 15, "asked twice within 15 s: {from} {to}");
+            assert!(to - from <= (from / 8).clamp(15, 3600) + 5, "a copy that ended at {from} s waited until {to} s");
+        }
+        assert!(asked[0].0 <= 20, "the first retry came after {} s", asked[0].0);
+        assert!(asked.len() < 230, "{} asks in a week", asked.len());
+        // Nobody copies while no device of the author is there: the slow steps, as before.
+        let slow: Vec<u64> = probes(author, one(), t0, |_| false, 8 * 3600).iter().map(|p| p.0 / 60).collect();
+        assert_eq!(slow[..5], [1, 6, 21, 51, 111]);
+        // Back after an hour away: asked at once, then again as a fresh copy.
+        let back = probes(author, one(), t0, |s| s >= 8 * 3600, 9 * 3600);
+        let after: Vec<u64> = back.iter().map(|p| p.0).filter(|s| *s >= 8 * 3600).collect();
+        assert!(after[0] <= 8 * 3600 + 15 && after[1] <= after[0] + 20, "after the return: {:?}", &after[..2]);
+        forget_pending_for_test();
+    }
+
+    /// Our own post waits on our OTHER devices: this one being online copies nothing.
+    #[test]
+    fn e16fix2_only_another_device_of_the_author_counts_as_online() {
+        let rooms = |who: &str| HashMap::from([("room".to_owned(), HashSet::from([who.to_owned()]))]);
+        assert!(!author_online(&rooms("e16fix2-me"), "e16fix2-me", "e16fix2-me"));
+        assert!(author_online(&rooms("e16fix2-other"), "e16fix2-other", "e16fix2-me"));
+        assert!(!author_online(&rooms("e16fix2-other"), "e16fix2-third", "e16fix2-me"));
+    }
+
+    /// Ten files wait on one box: each look asks for as many as can load at once, those asked
+    /// about longest ago first, and never for more while they are being asked for.
+    #[test]
+    fn e16fix2_the_files_waiting_on_one_box_are_asked_for_two_at_a_time() {
+        let author = "e16fix2-pending-many";
+        let t0 = Instant::now();
+        let mut pending: HashMap<String, PendingFileAsk> = (0..10u64)
+            .map(|i| (format!("{i:0>64}"), young(author, t0 + Duration::from_millis(i))))
+            .collect();
+        note_pending(author);
+        let mut asked: Vec<String> = Vec::new();
+        for turn in 1..=5u64 {
+            let now = Instant::now() + Duration::from_secs(120 * turn);
+            let mut due = pending_due(&pending, |_| true, now);
+            due.sort();
+            assert_eq!(due.len(), 2, "turn {turn}");
+            assert!(due.iter().all(|f| !asked.contains(f)), "asked again before the others had their turn: {due:?}");
+            for f in &due {
+                let n = &mut pending.get_mut(f).unwrap().node;
+                (n.leg, n.probed) = (NodeLeg::Running, Some(now));
+            }
+            assert!(pending_due(&pending, |_| true, now + Duration::from_secs(3600)).is_empty(), "no more while both run");
+            // One ends: one place is free.
+            pending.get_mut(&due[0]).unwrap().node.leg = NodeLeg::Pending;
+            note_pending(author);
+            assert_eq!(pending_due(&pending, |_| true, now + Duration::from_secs(3600)).len(), 1, "turn {turn}");
+            pending.get_mut(&due[1]).unwrap().node.leg = NodeLeg::Pending;
+            note_pending(author);
+            asked.extend(due);
+        }
+        assert_eq!(asked.len(), 10);
+        forget_pending_for_test();
+    }
+
+    /// Stopping the downloads a retry started does not end the retries of the author's other
+    /// waiting files.
+    #[test]
+    fn e16fix2_stopping_a_retried_download_leaves_the_other_files_their_turn() {
+        let author = "e16fix2-pending-stopped";
+        let t0 = Instant::now();
+        let mut pending: HashMap<String, PendingFileAsk> = (0..5u64)
+            .map(|i| (format!("{i:0>64}"), young(author, t0 + Duration::from_millis(i))))
+            .collect();
+        note_pending(author);
+        let now = Instant::now() + Duration::from_secs(120);
+        let due = pending_due(&pending, |_| true, now);
+        assert!(!due.is_empty(), "premise");
+        for f in &due {
+            let n = &mut pending.get_mut(f).unwrap().node;
+            (n.leg, n.probed) = (NodeLeg::Running, Some(now));
+        }
+        for f in &due {
+            cancel(&mut pending, &mut HashMap::new(), f);
+        }
+        // Noticed at the next look, asked for the usual wait after it.
+        let _ = pending_due(&pending, |_| true, now + Duration::from_secs(20));
+        let next = pending_due(&pending, |_| true, now + Duration::from_secs(3 * 3600));
+        assert!(!next.is_empty() && next.iter().all(|f| !due.contains(f)), "nothing asks for the others: {next:?}");
+        forget_pending_for_test();
+    }
+
+    /// One file whose copy never comes does not keep the author's other files waiting: the
+    /// asks take turns, and a new one brings the short waits back.
+    #[test]
+    fn e16fix2_the_files_waiting_on_one_box_take_turns() {
+        let author = "e16fix2-pending-turns";
+        let t0 = Instant::now();
+        let (stuck, fresh) = ("a".repeat(64), "b".repeat(64));
+        let hours = 4 * 3600;
+        let mut pending = HashMap::from([(stuck.clone(), young(author, t0))]);
+        pending.insert(fresh.clone(), young(author, t0 + Duration::from_secs(hours)));
+        pending.get_mut(&stuck).unwrap().node.probed = Some(t0);
+        pending.get_mut(&fresh).unwrap().node.probed = Some(t0 + Duration::from_secs(1));
+        let asked = probes(author, pending, t0, |_| true, hours + 120);
+        let late: Vec<&(u64, String)> = asked.iter().filter(|p| p.0 >= hours).collect();
+        assert!(late.len() >= 6, "the new file is asked for often: {}", late.len());
+        for w in late.windows(2) {
+            assert_ne!(w[0].1, w[1].1, "one file asked for twice in a row while the other waits");
+        }
         forget_pending_for_test();
     }
 }

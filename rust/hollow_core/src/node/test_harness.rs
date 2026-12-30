@@ -101459,3 +101459,97 @@ async fn e16ld_an_older_door_moves_once_where_a_member_lost_a_device() {
     assert!(back && !again, "a second start moves it again");
     assert!(spared, "nobody in the other server lost a device");
 }
+
+// e16-fix2
+
+/// Our second device asked for a large file before the copy to our box had ended. Nothing
+/// tells it that the copy ended, so it asks again soon while the copying device is online,
+/// and the file comes without a second tap.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn e16fix2_our_second_device_gets_a_file_soon_after_its_copy_ends() {
+    let _g = test_guard();
+    super::file_asks::forget_pending_for_test();
+    let tmp = crate::test_tmp::tempdir().expect("tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", tmp.path()); }
+    let relay = MockRelay::new();
+    let mut p = s7_pair_with(&relay, [58, 59, 60, 61], Some(true), true, Some((62, true)), |_| {}).await;
+    let mut o2 = p.o2.take().expect("O2");
+    s7_crowded_call(&p.o).await;
+    let body = s6_body(40 * S6_MIB + 19, 36);
+    let fid = s6_post(&p.o, tmp.path(), &p.b_master, "e16fix2-wait", "big.bin", &body).await;
+    assert!(wait_until(60, async || super::blob_ref::bound_blob(&o2.store(), &p.o_master, &fid).is_some()).await, "our sibling holds the ref");
+    drain_events(&mut o2);
+    s6_tap(&o2, &fid, &p.o_master).await;
+    let (states, _) = s6_watch(&mut o2, &fid, 60, Some("own_node_pending")).await;
+    assert_eq!(states.last().map(String::as_str), Some("own_node_pending"), "premise: the copy has not ended: {states:?}");
+    set_presence(&p.o, "", "").await;
+    assert!(
+        wait_until(180, async || s7_state(&p.o, &fid).as_deref() == Some(super::blob_place::PLACED)).await,
+        "placed once the call ended: {:?}",
+        s7_state(&p.o, &fid),
+    );
+    let t0 = std::time::Instant::now();
+    let (states, done) = s6_watch(&mut o2, &fid, 30, None).await;
+    let path = done.unwrap_or_else(|| panic!("not here 30 s after the copy ended: {states:?}"));
+    hollow_log!("[HARNESS] the second device had the file {:?} after the copy ended", t0.elapsed());
+    assert!(s6_bytes(&path) == body);
+    super::file_asks::forget_pending_for_test();
+}
+
+/// Vitalik's hand test: after an upload the storage box page stood at 0 KB until the app was
+/// started again. The box's figures come from its last status; one is read after an upload
+/// has landed, late enough that the box no longer repeats the one from before.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn e16fix2_the_page_shows_the_space_an_upload_took_without_a_restart() {
+    let _g = test_guard();
+    let tmp = crate::test_tmp::tempdir().expect("tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", tmp.path()); }
+    let relay = MockRelay::new();
+    let mut p = s7_pair(&relay, [63, 64, 65, 66], Some(true), true).await;
+    let target = super::hbp_client::NodeTarget { addr: super::node_offer::own_node(&p.o.store(), &p.o_master).unwrap(), own: true };
+    // As `storage_node_own_health` reads it.
+    let used = || super::hbp_client::fresh_status_body(&target, 24 * 3_600_000).and_then(|b| b.get("used_bytes")?.as_u64());
+    // The box repeats a status for five seconds of its own clock, which stands still here.
+    let (t0, mut told) = (std::time::Instant::now(), 0);
+    let mut on = |node: &super::blobd_fixture::Blobd| {
+        let s = t0.elapsed().as_secs();
+        node.advance(s - told);
+        told = s;
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    p.o.cmd_tx.send(NodeCommand::NodeTest { reply: tx }).await.unwrap();
+    assert_eq!(rx.await.unwrap(), Ok(()));
+    let before = used().expect("premise: the page shows a number");
+    drain_events(&mut p.o);
+    let body = s6_body(3 * S6_MIB + 5, 41);
+    let fid = s6_post(&p.o, tmp.path(), &p.b_master, "e16fix2-space", "a.bin", &body).await;
+    assert!(
+        wait_until(90, async || {
+            on(&p.node);
+            s7_state(&p.o, &fid).as_deref() == Some(super::blob_place::PLACED)
+        })
+        .await,
+        "placed: {:?}",
+        s7_state(&p.o, &fid),
+    );
+    let now = || used().unwrap_or(0);
+    assert!(
+        wait_until(20, async || {
+            on(&p.node);
+            now() >= before + body.len() as u64
+        })
+        .await,
+        "still {} bytes after an upload of {}, {before} before it",
+        now(),
+        body.len(),
+    );
+    let me = p.o_master.clone();
+    assert!(
+        wait_event(&mut p.o, std::time::Duration::from_secs(5), |ev| matches!(ev, NetworkEvent::NodeLinkChanged { peer } if *peer == me)).await,
+        "an open page is told",
+    );
+}
