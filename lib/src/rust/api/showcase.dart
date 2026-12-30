@@ -6,7 +6,7 @@
 import '../frb_generated.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `decode_asset_bundle`, `encode_asset_bundle`, `fetch_cdn_image`, `make_asset`
+// These functions are ignored because they are not marked as `pub`: `decode_asset_bundle`, `encode_asset_bundle`, `fetch_cdn_image`, `is_game_details`, `make_asset`, `shown_assets`
 
 /// Search IGDB via the website's write-through cache. Authoring-time only.
 Future<List<GameSearchResult>> showcaseGameSearch({required String query}) =>

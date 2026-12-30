@@ -30,11 +30,16 @@ class NotificationMessage {
   final String text;
   final DateTime timestamp;
 
+  /// It landed further up in its conversation than the screen shows, so having that
+  /// conversation open does not mean it was seen.
+  final bool outOfSight;
+
   const NotificationMessage({
     required this.senderPeerId,
     required this.senderName,
     required this.text,
     required this.timestamp,
+    this.outOfSight = false,
   });
 }
 
@@ -265,6 +270,7 @@ class SystemNotificationNotifier extends Notifier<List<NotificationCard>> {
     required String text,
     required String? replyToMid,
     String? messageId,
+    bool outOfSight = false,
   }) async {
     final notifSettings = ref.read(notificationSettingsProvider.notifier);
     if (!notifSettings.isDmEnabled(fromPeerId)) {
@@ -310,6 +316,7 @@ class SystemNotificationNotifier extends Notifier<List<NotificationCard>> {
           senderName: senderName,
           text: text,
           timestamp: DateTime.now(),
+          outOfSight: outOfSight,
         ),
       );
       return;

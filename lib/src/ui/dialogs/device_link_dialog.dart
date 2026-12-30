@@ -8,7 +8,11 @@ import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/providers/device_link_sync_provider.dart';
 import 'package:hollow/src/core/providers/connection_status_provider.dart';
 import 'package:hollow/src/core/providers/storage_provider.dart'
-    show formatBytes;
+    show
+        formatBytes,
+        kLinkVaultLimitMb,
+        keptFilesPast,
+        storageBreakdownProvider;
 import 'package:hollow/src/theme/hollow_spacing.dart';
 import 'package:hollow/src/theme/hollow_theme.dart';
 import 'package:hollow/src/theme/hollow_typography.dart';
@@ -658,6 +662,12 @@ class _DeviceLinkContentState extends ConsumerState<_DeviceLinkContent>
   }
 
   Widget _scopeToggles(HollowTheme hollow) {
+    final kept = _includeVault
+        ? keptFilesPast(
+            ref.watch(storageBreakdownProvider).valueOrNull,
+            kLinkVaultLimitMb,
+          )
+        : null;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -675,6 +685,15 @@ class _DeviceLinkContentState extends ConsumerState<_DeviceLinkContent>
           _includeVault,
           (v) => setState(() => _includeVault = v),
         ),
+        if (kept != null)
+          Text(
+            'The files you keep for your servers take ${formatBytes(kept)}. '
+            'A link carries up to $kLinkVaultLimitMb MB of them, so they stay '
+            'on this device.',
+            style: HollowTypography.bodySmall.copyWith(
+              color: hollow.textSecondary,
+            ),
+          ),
         const SizedBox(height: HollowSpacing.xs),
         Text(
           'Messages, friends and profile always transfer. Files download '
@@ -753,7 +772,13 @@ class _DeviceLinkContentState extends ConsumerState<_DeviceLinkContent>
     try {
       await notifier.acceptPush(
         peerId,
-        includeVault: _includeVault,
+        includeVault:
+            _includeVault &&
+            keptFilesPast(
+                  ref.read(storageBreakdownProvider).valueOrNull,
+                  kLinkVaultLimitMb,
+                ) ==
+                null,
         includeFiles: _includeFiles,
       );
     } catch (e) {

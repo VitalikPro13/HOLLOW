@@ -1,6 +1,6 @@
 # cargo-deny policy for every Rust crate in the repo: hollow_core (with the
-# `forwarder` feature), hollow_voice, hollow_dpdf, hollow_blur, hollow_art and
-# hollow_manifest. Each has its own Cargo.lock, so CI runs it once per crate:
+# `forwarder` feature), hollow_voice, hollow_dpdf, hollow_blur, hollow_art,
+# hollow_manifest and hollow_blobd. Each has its own Cargo.lock, so CI runs it once per crate:
 #   cargo deny --manifest-path rust/<crate>/Cargo.toml --config rust/deny.toml check
 #
 # The bar for an advisory ignore: we cannot fix it by bumping, and one

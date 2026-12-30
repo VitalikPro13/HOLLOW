@@ -276,6 +276,11 @@ impl JoinLockState {
         self.newest().map(|(public, door)| (door.n, public.as_str()))
     }
 
+    /// When the newest op that set a door was written, by its author's clock.
+    pub fn door_ms(&self) -> Option<u64> {
+        self.door_hlc.as_ref().map(|h| h.physical_ms)
+    }
+
     fn newest(&self) -> Option<(&String, &Door)> {
         self.doors.iter().max_by(|a, b| a.1.n.cmp(&b.1.n).then_with(|| b.0.cmp(a.0)))
     }

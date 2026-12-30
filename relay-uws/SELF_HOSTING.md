@@ -10,6 +10,10 @@ You never have to run a relay. The official one at `relay.anonlisten.com` is
 free, open to everyone, and stays that way. People run their own for a network
 nobody else is on.
 
+To keep copies of your files on a computer of your own, see
+[A storage box](#a-storage-box). It works with any relay, the official one
+included.
+
 ## What a relay is
 
 Every Hollow app connects to one relay. The relay passes encrypted traffic
@@ -526,7 +530,8 @@ nano .env
 | `SESSION_GRACE_SECS` | Optional, 30 to 600. Empty means 120. See [Dropped connections](#dropped-connections). |
 | `HOLLOW_CONN_RATE_EXEMPT` | Optional, best left empty. See [Connection limits](#connection-limits). |
 | `CONN_LIMIT_IPV4` and the other limits | Optional, best left empty. See [Connection limits](#connection-limits). |
-| `OLD_CLIENTS` | Optional, best left empty. `admit` lets apps older than 0.14 in. See [Apps older than 0.14](#apps-older-than-014). |
+| `CLIENT_FLOOR` | Optional, best left empty. The oldest app version the relay lets in, like `0.16`. Empty means 0.15. See [Old app versions](#old-app-versions). |
+| `OLD_CLIENTS` | Optional, best left empty. `admit` lets apps of every version in. See [Old app versions](#old-app-versions). |
 | `PUBLIC_STATS` | Optional. `off` hides the online count and the traffic figures. See [Public stats](#public-stats). |
 | `HOLLOW_CAKE`, `HOLLOW_CAKE_MBIT` | `on` and the bandwidth of the host's CAKE queue, which the stats page shows. See [Fair share of the upload](#fair-share-of-the-upload). |
 | `HOLLOW_SEND_BUDGET_BYTES` | Optional, best left empty. See [Send budget](#send-budget). |
@@ -1395,6 +1400,130 @@ login you confirmed, and the summary says which step didn't happen. Run
 `sudo hollow-relay-setup` and choose **Turn SSH password logins off** to try
 again.
 
+## A storage box
+
+A storage box keeps copies of the files you send in direct messages and Saved
+messages. Your other devices fetch them from it while the device that sent them
+is off, and so do the friends you offer it to. It is also the only way to send a
+direct message file larger than 34 MB. It runs a separate program, `hollow-blobd`,
+and it does not need a relay of your own. It can be the relay's server, a rented
+server, a NAS or a computer at home that stays on.
+
+The box stores only encrypted pieces. It never holds a key, so it cannot open a
+file, and it does not learn names, exact sizes or who the files are for. It does
+see the addresses of the devices that upload to it or download from it, roughly
+how large each file is, and when. Each box belongs to one person: the first app
+that connects with its setup token owns it, and only that person's devices can
+store files on it.
+
+### What it needs
+
+- Linux or another Unix (it does not run on Windows), with disk for the files.
+  Your upload speed is every downloader's speed from the box.
+- A name with a TLS certificate that apps trust, and a port the apps can reach.
+  The certificate your relay already has works when the box runs beside it.
+- For friends, the name must point only at public addresses. A friend's app
+  refuses a box whose name points into a home or office network, so a DuckDNS
+  name that holds your LAN address works for your own devices only. Your own
+  devices may also reach it over your LAN or Tailscale.
+
+### Install it
+
+Build `hollow-blobd` on the box or on another machine of the same kind. You need a
+current stable Rust (from rustup), a C compiler and a full copy of this repository,
+because the program shares some of its code with the app. The submodules can stay
+empty. In the repository's folder:
+
+```bash
+cargo build --release --manifest-path rust/hollow_blobd/Cargo.toml
+# the program is rust/hollow_blobd/target/release/hollow-blobd
+```
+
+Every setting lives in one file. Copy
+[`deploy/hollow-blobd.env.example`](deploy/hollow-blobd.env.example) to
+`blobd.env` and set at least the address, the certificate and the space it may
+use. Then install the program, the settings and the service
+([`deploy/hollow-blobd.service`](deploy/hollow-blobd.service)), which runs the
+program under its own account and in its own sandbox:
+
+```bash
+sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin hollow-blobd
+sudo install -m 0755 hollow-blobd /usr/local/bin/hollow-blobd
+sudo install -d -m 0750 -g hollow-blobd /etc/hollow-blobd
+sudo install -m 0640 -g hollow-blobd blobd.env /etc/hollow-blobd/blobd.env
+sudo install -m 0640 -g hollow-blobd /etc/hollow-relay/fullchain.pem /etc/hollow-relay/privkey.pem /etc/hollow-blobd/
+sudo cp relay-uws/deploy/hollow-blobd.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now hollow-blobd
+sudo ufw allow 8443/tcp
+```
+
+The fourth `install` line copies the relay's certificate. Without a relay on the
+same server, point `BLOBD_TLS_CERT` and `BLOBD_TLS_KEY` at your own pair. When
+certbot renews, copy the new pair to `/etc/hollow-blobd/` again, for example in
+the deploy hook that already copies it for the relay. The program picks up a
+changed pair by itself, with no restart.
+
+An unknown or mistyped setting stops the program from starting, so it never runs on
+a default you did not mean. `sudo journalctl -u hollow-blobd` says which one.
+Behind a reverse proxy that handles TLS, set `BLOBD_TLS=off`. The program then
+listens on `127.0.0.1:8090` and the proxy sends it the requests unchanged, with
+no path in front of them.
+Switch off the proxy's access log for this name: nginx otherwise writes down the
+address of everyone who fetches a file, and which file it was. Don't let the
+proxy cache answers either, or a file you delete stays in its cache.
+
+### Connect your app
+
+On the box, print the one-time setup token and the box's fingerprint:
+
+```bash
+sudo -u hollow-blobd sh -c 'set -a; . /etc/hollow-blobd/blobd.env; exec /usr/local/bin/hollow-blobd setup-token'
+```
+
+In Hollow on a computer, open **Settings**, then **Storage box**, and choose
+**Connect**. Type the address from `BLOBD_PUBLIC_URL` and the setup token. The app
+reads the fingerprint from the box itself. Choose **They match** only if it is
+the one the command printed. Your other devices, phones included, start using
+the box on their own.
+
+To offer it to friends, open **Settings**, then **Security**, and under
+**Who may use my storage box** choose all friends or the ones you pick. Each of
+them sees an offer in your conversation and decides.
+
+### Check it
+
+`curl https://storage.example.org:8443/status` answers with the box's key, its
+space and its file size limit. In the app, **Settings**, then **Storage box**,
+shows whether the box is working, how full it is, and **Test connection**.
+
+### Limits
+
+`BLOBD_QUOTA_GB` is the disk the box may fill. When it is full, the oldest copies
+make room for new ones. A file over 34 MB comes only from the box, so if your friend
+hasn't downloaded it by then, you have to send it again. `BLOBD_MAX_FILE_MB` is the
+largest file it takes (500 by default, never less than 34, or `none`). The app reads
+both from the box and refuses a file that would not fit before sending anything. The
+daily budgets cap what each device, and all of them together, may upload in a day.
+
+### Keep it, move it, remove it
+
+The box's identity is its key, `/var/lib/hollow-blobd/node.key`. Back it up
+with the rest of `/var/lib/hollow-blobd`, which holds the files and their index,
+and copy the folder to move the box. A box with a new key is a new box: every
+app that trusted the old key stops using the address and asks its owner to
+compare the new fingerprint.
+
+If you lose all your devices and restore from your recovery phrase, connect the
+box again in **Settings**, then **Storage box**, on a computer. It needs no
+setup token. Run `hollow-blobd node-key` the same way as the setup token command
+above to see the fingerprint you compare.
+
+To hand a box to another person, stop the service, run `hollow-blobd release-owner`
+the same way, start the service again, and print a new setup token. To remove it,
+choose **Remove this box** in the app first, so friends who use it are told, then
+`sudo systemctl disable --now hollow-blobd` and delete
+`/var/lib/hollow-blobd`.
+
 ## Reference
 
 ### Ports
@@ -1408,8 +1537,9 @@ again.
 | 5349 | TCP and UDP | Calls through TURN over TLS | Only with TURN |
 | 49152 to 65535 | UDP | Call media through TURN | Only with TURN |
 | 40000 to 40199 | UDP | Screen shares through the forwarder | Only with the forwarder |
+| 8443 (or the port you chose) | TCP | Your devices and the friends who use your box | Only with a [storage box](#a-storage-box), which the setup does not install |
 
-The setup opens exactly these and finds the port your SSH server really listens
+The setup opens all of these but the storage box's, and finds the port your SSH server really listens
 on, so the firewall never shuts you out. If your provider or your router has its
 own firewall in front of the server, open them there too.
 
@@ -1453,7 +1583,8 @@ setting means the default.
 | `LOGIN_WINDOW_TOTAL` | 10,000 | 256 to 1,000,000 | Logins in progress on the whole relay |
 | `CONNECTED_LIMIT` | Set from memory | 1,024 to 4,194,304 | Connections on the whole relay |
 | `BREAKER_MODE` | `enforce` | `enforce` or `shadow` | See [Circuit breaker](#circuit-breaker) |
-| `OLD_CLIENTS` | `refuse` | `refuse` or `admit` | See [Apps older than 0.14](#apps-older-than-014) |
+| `CLIENT_FLOOR` | `0.15` | `0.14` or newer | See [Old app versions](#old-app-versions) |
+| `OLD_CLIENTS` | `refuse` | `refuse` or `admit` | See [Old app versions](#old-app-versions) |
 
 When too many logins are in progress, the relay first closes the ones that have
 not moved for five seconds, from the address with the most of them. A burst of
@@ -1475,25 +1606,37 @@ Every other limit still applies to them. The relay skips local, broadcast and
 multicast addresses on the list, such as 127.0.0.1 or ::1, since no outside
 machine connects from them.
 
-### Apps older than 0.14
+### Old app versions
 
-The relay turns away Hollow apps older than 0.14. They miss changes that 0.14 and newer
-apps rely on, so a relay that let them in would leave their users with conversations that
-half work. An old app gets no connection. An app from 0.13 tries again about once a day,
-and an app from 0.12 about every 30 seconds for as long as it runs, and each try is turned
-away the same way. Its user needs to update the app. Apps from 0.14 on are not affected,
-and neither is the public channel viewer on the website.
+The relay turns away Hollow apps older than 0.15. They miss changes that newer apps rely
+on, so a relay that let them in would leave their users with conversations that half work.
+Since 0.15.1 an app tells the relay its version when it logs in, and the relay tells the app
+the oldest version it lets in. An app that names no version counts as 0.14, because 0.14 and
+0.15.0 look the same to the relay. So by default 0.15.0 is turned away too, and 0.15.1 and
+newer get in.
+
+An app that is turned away gets no connection. Apps from 0.13 to 0.15.0 try again about
+once a day, and an app from 0.12 about every 30 seconds for as long as it runs. Its user
+needs to update the app. The media forwarder is not judged by version, and neither is a
+device that a destroy order signed with its owner's recovery phrase is waiting for: it gets
+in so the order can reach it.
 
 A phone that was turned away while it ran 0.13 and then updated itself to 0.14 may get no
 notifications until its user opens the app once.
 
-If you must let old apps in for a while, set `OLD_CLIENTS=admit` in `.env` (Docker) or in
-`/etc/hollow-relay/relay.env` (systemd) and restart the relay. Remove the line, or set
-`OLD_CLIENTS=refuse`, to turn them away again. An old app that was turned away earlier
-tries again within a day, or as soon as it is restarted. `hollow-relay --check-limits`
-and the host checks say which way the relay is set. The relay also needs the media
-forwarder's id (`FORWARDER_PEER_ID`, see [the media forwarder](#the-media-forwarder))
-to let the forwarder in while it refuses old apps.
+To pick the oldest version yourself, set `CLIENT_FLOOR` in `.env` (Docker) or in
+`/etc/hollow-relay/relay.env` (systemd) and restart the relay. `CLIENT_FLOOR=0.16` turns
+away everything older than 0.16. `CLIENT_FLOOR=0.14` lets 0.14 and 0.15.0 in again. The
+relay can't go lower than 0.14 this way, since it can't tell older apps apart closely
+enough. Apps put files on a storage box only through a relay set to 0.15 or newer, because
+a 0.14 app drops such a message whole.
+
+If you must let apps of every version in for a while, leave `CLIENT_FLOOR` empty and set
+`OLD_CLIENTS=admit`. When both are set, `CLIENT_FLOOR` counts. An app that was turned away
+earlier tries again within a day, or as soon as it is restarted. `hollow-relay
+--check-limits` and the host checks say which apps the relay lets in. The relay also needs
+the media forwarder's id (`FORWARDER_PEER_ID`, see [the media
+forwarder](#the-media-forwarder)) to let the forwarder in while it turns old apps away.
 
 ### Send budget
 
@@ -1574,11 +1717,17 @@ relay sees the file is gone and deletes `reports.json.bak` as well.
 
 Notes for people who already run a relay, newest first.
 
+### 0.16
+
+- The relay turns away Hollow apps older than 0.15.1 as soon as it is updated, 0.15.0
+  included. Update your own apps first. `CLIENT_FLOOR=0.14` lets 0.14 and 0.15.0 in again.
+  See [Old app versions](#old-app-versions).
+
 ### 0.15
 
 - The relay turns away Hollow apps older than 0.14 as soon as it is updated. Apps from
-  0.14 on keep working. `OLD_CLIENTS=admit` lets old apps in. See [Apps older than
-  0.14](#apps-older-than-014).
+  0.14 on keep working. `OLD_CLIENTS=admit` lets old apps in. See [Old app
+  versions](#old-app-versions).
 - On the first start after the update, apps do not pick up the connections they had
   before it. Each one logs in again once, on its own, and calls going on at that moment
   stall briefly, so update at a quiet time.

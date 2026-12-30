@@ -245,7 +245,8 @@ pub(crate) fn reconcile_dirty(
         revoked_rows(store, m, &state, local_device);
         point_resolver(m, &state, local_master, local_device);
         out.removed.extend(removed_ids(&state, local_device));
-        let dropped: Vec<String> = store.take_roster_dropped(m).into_iter().filter(|d| d != local_device).collect();
+        // They stay stored until the lock keeper wrote down the moves they owe.
+        let dropped: Vec<String> = store.roster_dropped(Some(m)).into_iter().map(|(_, d)| d).filter(|d| d != local_device).collect();
         if !dropped.is_empty() {
             out.dropped.push((m.clone(), dropped));
         }
@@ -1826,7 +1827,7 @@ fn stored_ingest(
     if master.is_empty() || master == local_master {
         return false;
     }
-    let Some(Folded { prev, now, upgrade_admitted, changed, dropped, .. }) =
+    let Some(Folded { prev, now, upgrade_admitted, changed, .. }) =
         fold_in(db_path, db_passphrase, &incoming, sender, local_master, local_device, source)
     else {
         return false;
@@ -1834,9 +1835,6 @@ fn stored_ingest(
     let Ok(store) = MessageStore::lease(db_path, db_passphrase) else { return true };
     // The running app holds the resolver this process just moved: it re-reads.
     if changed {
-        if !dropped.is_empty() {
-            let _ = store.add_roster_dropped(&master, &dropped);
-        }
         let _ = store.mark_roster_dirty(&master, now_ms());
     }
     if now.members.difference(&prev.members).next().is_some() {
@@ -2107,6 +2105,12 @@ fn fold_in_store(
         Some(before) if changed => dropped_by_recovery(before, &prev, &merged, &now, local_device),
         _ => Vec::new(),
     };
+    // With the roster, or a stop before the lock keeper hears of them would lose them: no
+    // later fold sees this change of base.
+    if let Err(e) = store.add_roster_dropped(master, &dropped) {
+        hollow_log!("[HOLLOW-ROSTER] Dropped {master}'s roster from {sender}: what its recovery left out was not recorded ({e})");
+        return None;
+    }
     Some(Folded { prev, now, changed, upgrade_admitted, own_news, dropped })
 }
 
@@ -2602,7 +2606,7 @@ mod tests {
         };
         for (from, to, gate) in [
             ("if let Ok(msg) = parsed {", "if msg.live_only()", "roster_book::heard_from(&from, &msg)"),
-            ("let rate_ok", "if !rate_ok", "resolver::is_bare_master(&from)"),
+            ("let free = replay.is_some()", "if !free {", "resolver::is_bare_master(&frame.from)"),
             ("WsEvent::BinaryDirect { room, from, data } => {", "ws_stream_receive(", "resolver::is_bare_master(&from)"),
             ("WsEvent::PeerJoined { room, peer_id } => {", "ws_room_peers.entry(", "bare_presence.admits(&peer_id)"),
             ("WsEvent::RoomMembers { room, peers } => {", "ws_room_peers.insert(", "bare_presence.admits(p)"),
@@ -4756,6 +4760,7 @@ mod tests {
         let (out, noted) = super::super::lock_keeper::noted_while(me.ingest(&kept.peer_id(), &recovered)).await;
         assert!(out.newly_revoked.is_empty(), "setup: a recovery removes nobody");
         assert_eq!(noted, vec![(Some(bob.peer_id()), dropped.peer_id())]);
+        assert_eq!(me.store().roster_dropped(None), vec![(bob.peer_id(), dropped.peer_id())], "stored with the roster, for a stop before the lock keeper reads it");
 
         // A roster that keeps its base drops nothing.
         let (_, again) = super::super::lock_keeper::noted_while(me.ingest(&kept.peer_id(), &recovered)).await;
@@ -4809,6 +4814,7 @@ mod tests {
         .await;
         assert_eq!(out.masters, vec![bob.peer_id()], "setup: the node follows the stored roster");
         assert_eq!(noted, vec![(Some(bob.peer_id()), dropped.peer_id())], "the dropped device moves the lock");
+        assert_eq!(me.store().roster_dropped(None).len(), 1, "it stays stored until its move is written down");
         assert!(reconcile_dirty(&me.store(), None, &me.master.peer_id(), &me.device.peer_id()).dropped.is_empty(), "once");
     }
 

@@ -442,7 +442,7 @@ async fn connect(ctx: &Ctx, hidden: bool) -> Result<Arc<Client>, String> {
     let msg = format!("hollow-ws-auth3\n{}\n{}\n{}\n{}\nfull\n\nnew\n0", ctx.domain, nonce, id.peer_id, ts);
     let sig = base64::engine::general_purpose::STANDARD.encode(id.key.sign(msg.as_bytes()).to_bytes());
     let auth = json!({
-        "type": "auth", "v": 3, "peer_id": id.peer_id, "public_key": id.pub_b64, "timestamp": ts,
+        "type": "auth", "app": "0.16.0", "v": 3, "peer_id": id.peer_id, "public_key": id.pub_b64, "timestamp": ts,
         "signature": sig, "nonce": nonce, "domain": ctx.domain, "session": "new", "in_h": 0,
     });
     sink.send(Message::text(auth.to_string())).await.map_err(|e| e.to_string())?;

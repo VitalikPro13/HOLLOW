@@ -29,6 +29,11 @@ class MediaPlaybackSession extends ChangeNotifier {
   final Set<Object> _holders = <Object>{};
   bool _released = false;
 
+  /// Keeps the media budget off a file that is open here, even while paused.
+  void Function()? _letGo;
+
+  void _holdFile() => _letGo = AtRest.keep(diskPath);
+
   /// Opens a controller on an at-rest file. Throws when the source cannot be
   /// opened, leaving no controller behind.
   static Future<MediaPlaybackSession> open(String diskPath) async {
@@ -45,10 +50,27 @@ class MediaPlaybackSession extends ChangeNotifier {
       rethrow;
     }
     await controller.setLooping(false);
-    return MediaPlaybackSession._(controller, diskPath);
+    return MediaPlaybackSession._(controller, diskPath).._holdFile();
   }
 
-  /// Stands in for [open] in widget tests, which have no player to open.
+  /// Opens a controller on a loopback [url] that is not an at-rest file yet (a
+  /// storage-node download). [key] stands in for the path in the fullscreen
+  /// handoff.
+  static Future<MediaPlaybackSession> openUrl(String url, String key) async {
+    final debug = debugOpen;
+    if (debug != null) return debug(key);
+    final controller = VideoPlayerController.networkUrl(Uri.parse(url));
+    try {
+      await controller.initialize();
+    } catch (_) {
+      await controller.dispose();
+      rethrow;
+    }
+    await controller.setLooping(false);
+    return MediaPlaybackSession._(controller, key);
+  }
+
+  /// Stands in for [open] and [openUrl] in widget tests, which have no player to open.
   @visibleForTesting
   static Future<MediaPlaybackSession> Function(String diskPath)? debugOpen;
 
@@ -79,6 +101,7 @@ class MediaPlaybackSession extends ChangeNotifier {
     if (!_holders.remove(holder)) return;
     if (_holders.isNotEmpty || _released) return;
     _released = true;
+    _letGo?.call();
     await _controller.pause();
     await _controller.dispose();
   }

@@ -116,7 +116,7 @@ pub fn relay_frames(data: &[u8]) {
     for event in crate::node::ws_client::fuzz_hooks::relay_frames(&frames) {
         use crate::node::ws_client::WsEvent;
         match event {
-            WsEvent::Message { room, from, data } => {
+            WsEvent::Message { room, from, data, .. } => {
                 for delivery in [Delivery::Room, Delivery::Direct { device: &me.id, master: &me.id }] {
                     if let Ok(opened) = frame_auth::open(&data, &from, &room, delivery, now_ms()) {
                         haven_body(opened.body);
@@ -1054,7 +1054,7 @@ mod seeds {
             out.put("peer_images", &[&[pick][..], &webp].concat());
             out.put("peer_images", &[&[pick][..], &png].concat());
         }
-        out.put("snapshot_zip", &zip_of(&[("identity.key", b"k"), ("messages.db", b"db"), ("files/a.bin", b"f"), ("vault/b", b"v")]));
+        out.put("snapshot_zip", &zip_of(&[("identity.key", b"k"), ("messages.db", b"db"), ("files/a.bin", b"f"), ("vault/b", b"v"), (&format!("vault/{}.shard", "ab".repeat(32)), b"v")]));
         out.put("snapshot_zip", &zip_of(&[("../identity.key", b"k")]));
         for fv in 1..=3u32 {
             let manifest = serde_json::json!({

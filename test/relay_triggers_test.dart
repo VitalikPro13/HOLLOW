@@ -9,8 +9,10 @@ import 'package:hollow/src/core/providers/conference_provider.dart';
 import 'package:hollow/src/core/providers/connection_status_provider.dart';
 import 'package:hollow/src/core/providers/device_link_sync_provider.dart';
 import 'package:hollow/src/core/providers/member_panel_provider.dart';
+import 'package:hollow/src/core/services/keep_alive_controller.dart';
 import 'package:hollow/src/core/services/realtime_session_flag.dart';
 import 'package:hollow/src/core/services/relay_triggers.dart';
+import 'package:hollow/src/core/services/storage_keep_alive.dart';
 
 /// What iOS grants: [grant] from `begin`, and an expiry the test fires.
 class _FakeTask implements RelayBackgroundTask {
@@ -54,6 +56,7 @@ class _Rig {
       backgroundTask: task,
       now: () => now,
       inCall: inCall ?? () => realtime,
+      unsentPost: () => unsent,
       log: (_) {},
     );
     // A failed expect must not leave this observer on the shared binding.
@@ -65,6 +68,7 @@ class _Rig {
   final task = _FakeTask();
   Completer<void>? suspendGate;
   bool realtime;
+  bool unsent = false;
   DateTime now = DateTime(2026, 10, 6, 12);
   late final RelayTriggers triggers;
 
@@ -117,6 +121,108 @@ void main() {
     // Each test starts in the foreground.
     TestWidgetsFlutterBinding.ensureInitialized()
         .handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+  });
+
+  // A large file's message is signed only once the file is prepared. Closing
+  // the socket before that left the post on the phone until Hollow was opened
+  // again, while its file was already on the storage node.
+  group('an unsent post in the background', () {
+    testWidgets('keeps the socket, hidden, until it is on its way',
+        (tester) async {
+      final rig = _Rig(phone: true)..unsent = true;
+      rig.triggers.start();
+      _lifecycle(tester, _toBackground);
+      await rig.wait(tester, kSuspendAfterBackground * 6);
+      expect(rig.control, ['background:true'],
+          reason: 'told away at once and nothing since: hidden all along');
+      rig.unsent = false;
+      rig.triggers.onPostsSettled(true);
+      await rig.wait(tester, kSuspendAfterBackground - _tick);
+      expect(rig.suspends, 0, reason: 'the message is leaving');
+      await rig.wait(tester, _tick * 2);
+      expect(rig.control, ['background:true', 'suspend']);
+      rig.triggers.dispose();
+    });
+
+    testWidgets('that nothing follows closes the socket at once',
+        (tester) async {
+      final rig = _Rig(phone: true)..unsent = true;
+      rig.triggers.start();
+      _lifecycle(tester, _toBackground);
+      await rig.wait(tester, kSuspendAfterBackground * 2);
+      rig.unsent = false;
+      rig.triggers.onPostsSettled(false);
+      expect(rig.suspends, 1);
+      rig.triggers.dispose();
+    });
+
+    testWidgets('settled before the suspend is due changes nothing',
+        (tester) async {
+      final rig = _Rig(phone: true)..unsent = true;
+      rig.triggers.start();
+      _lifecycle(tester, _toBackground);
+      await rig.wait(tester, const Duration(seconds: 4));
+      rig.unsent = false;
+      rig.triggers.onPostsSettled(false);
+      expect(rig.suspends, 0);
+      await rig.wait(tester, const Duration(seconds: 6) + _tick);
+      expect(rig.suspends, 1, reason: '10 s after it left, as ever');
+      rig.triggers.dispose();
+    });
+
+    testWidgets('whose end was never told is looked at again', (tester) async {
+      final rig = _Rig(phone: true)..unsent = true;
+      rig.triggers.start();
+      _lifecycle(tester, _toBackground);
+      await rig.wait(tester, kSuspendAfterBackground + _tick);
+      rig.unsent = false;
+      await rig.wait(tester, kUnsentPostRecheck);
+      expect(rig.suspends, 1);
+      rig.triggers.dispose();
+    });
+
+    testWidgets('comes back up on its own when the network returns',
+        (tester) async {
+      final rig = _Rig(phone: true)..unsent = true;
+      rig.triggers.start();
+      _lifecycle(tester, _toBackground);
+      await rig.wait(tester, kSuspendAfterBackground * 2);
+      await _native(tester, 'network');
+      expect(rig.sent, ['network']);
+      // The reconnect arms no suspend of its own before the post left.
+      rig.triggers.onRelayConnected();
+      await rig.wait(tester, kSuspendAfterBackground * 3);
+      expect(rig.suspends, 0);
+      rig.triggers.dispose();
+    });
+
+    testWidgets('and a return on screen is an ordinary return', (tester) async {
+      final rig = _Rig(phone: true)..unsent = true;
+      rig.triggers.start();
+      _lifecycle(tester, _toBackground);
+      await rig.wait(tester, kSuspendAfterBackground * 2);
+      _lifecycle(tester, _toForeground);
+      rig.unsent = false;
+      rig.triggers.onPostsSettled(true);
+      await rig.wait(tester, kSuspendAfterBackground * 4);
+      expect(rig.control, ['background:true', 'background:false']);
+      rig.triggers.dispose();
+    });
+
+    for (final android in [true, false]) {
+      test(android ? 'holds on Android' : 'never holds an iPhone socket', () {
+        KeepAliveController.instance.resetForTest();
+        addTearDown(KeepAliveController.instance.resetForTest);
+        final c = ProviderContainer(overrides: [
+          storageKeepAliveSupportedProvider.overrideWithValue(android),
+        ]);
+        addTearDown(c.dispose);
+        final holds = c.read(unsentPostHoldsRelayProvider);
+        expect(holds(), isFalse);
+        KeepAliveController.instance.onLargePass('pass:m', 'film.mkv', 10);
+        expect(holds(), android);
+      });
+    }
   });
 
   group('foreground (phones)', () {

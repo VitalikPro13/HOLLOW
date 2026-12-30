@@ -174,12 +174,11 @@ Reconstructs a file from its manifest and collected shards:
 
 Decrypted files are cached in `~/.hollow/vault_cache/{content_id}.{ext}`.
 
-- `pipeline:VAULT_CACHE_CAP` — 1 GB hard cap.
+- The vault cache has no cap of its own since 0.16: the media budget (`node/media_budget.rs`) counts and evicts it with the other server media.
 - `pipeline:vault_cache_dir()` — returns path, creates directory if needed.
 - `pipeline:cache_path(content_id, ext)` — deterministic cache file path.
 - `pipeline:check_cache(content_id, ext)` — returns Some(path) if file exists on disk.
 - `pipeline:write_to_cache(content_id, ext, data)` — writes decrypted data to cache, returns path.
-- `pipeline:evict_cache_if_needed(max_bytes, exempt_paths)` — LRU eviction. Sorts cache files by modified time (oldest first). Evicts until total size <= 80% of max_bytes. Files in `exempt_paths` HashSet are skipped (e.g., currently playing video). Returns bytes freed. No-op if already under limit.
 
 ### Utility Functions
 
@@ -236,7 +235,7 @@ Created on `open()`:
 
 ### Disk Layout
 
-Shard files live at `{base_dir}/{sanitized_server_id}/{sanitized_shard_key}.shard`. The base_dir is typically `~/.hollow/vault/`. `sanitize_path_component()` keeps only alphanumeric, hyphen, underscore.
+Shard files live at `{base_dir}/{sanitized_server_id}/{sanitized_shard_key}.shard`. The base_dir is typically `~/.hollow/vault/`. `sanitize_path_component()` keeps only alphanumeric, hyphen, underscore. In a backup or link snapshot the pieces lie loose (`vault/<key>.shard`) and the landing files them by row, see `rust_ffi_crdt_storage` "Backup and Restore". A row without its piece (a backup made up to 0.15.2) is dropped by the integrity check at every fresh relay connect. An app up to 0.15.2 leaves a newer backup's pieces loose; `settle_loose_pieces` files or erases them at the next node start.
 
 ### Shard Operations
 

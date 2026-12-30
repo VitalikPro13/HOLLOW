@@ -694,7 +694,7 @@ Takes a map of `serverId -> List<channelId>` and a list of DM peer IDs. For each
 - Otherwise, increments `channelUnreadCounts[key]` by 1 and updates `channelLatestId[key]`.
 
 **`onDmMessage(peerId, messageId, isCurrentlyViewing)`**:
-- Same pattern: auto-mark-seen if viewing, otherwise increment count.
+- Same pattern: auto-mark-seen if viewing, otherwise increment count. `at:` = when it was written: `dmLatestId` takes only a newer one, and a late one is kept apart (`_lateDms`, wiki `providers_chat`).
 
 ### Mark-Seen Methods
 
@@ -706,7 +706,7 @@ Takes a map of `serverId -> List<channelId>` and a list of DM peer IDs. For each
 
 **`markDmSeen(peerId, latestMessageId)`**:
 - Same pattern: update `dmLastSeen`, clear `dmUnreadCounts`, persist.
-- `late: false` (a send, an arrival or a sync at the bottom, the app or window coming back in front, the self-heal, a file that failed) moves the marker and leaves the count of late posts, which stand above the rows on screen (wiki `providers_chat`).
+- `late: false` (a send, an arrival or a sync at the bottom, the app or window coming back in front, the self-heal, a file that failed) moves the marker and leaves the count of late posts, which stand above the rows on screen (wiki `providers_chat`). An id older than the marker's own row leaves the marker where it is, and with `late: false` the counts too; when memory does not hold both rows the store decides (`save_app_setting` keeps the newer row, read back by `_tookBack`, which then recounts).
 - **A null `latestMessageId` is a NO-OP**, exactly as in `markChannelSeen`. That is why
   `openDmConversation`'s trailing `markDmSeen(peerId, null)` has never actually cleared anything, and why
   anything that only knows a PEER has to resolve a watermark first (below).
@@ -717,7 +717,8 @@ Takes a map of `serverId -> List<channelId>` and a list of DM peer IDs. For each
 **`markDmSeenLatest(peerId)` / `markAllDmsSeen()`** (issue #61 phase 4):
 - For surfaces that know only the peer: a DM tile's context menu, and the Home button's "Mark all DMs as read".
 - Resolves the newest message id from `dmLatestId` first (live, set by `onDmMessage`), then from the DB via
-  `storage_api.loadMessages(peerId, limit: 1)` — a conversation never opened this session has no live entry.
+  `storage_api.loadMessages(peerId, limit: 1)` — a conversation never opened this session has no live entry,
+  and one where only late posts came has none either.
 - **If neither yields an id, the COUNT is dropped without moving the watermark.** A badge with no message behind
   it is a number the user can never clear by any other means, which is the whole reason the Home row exists.
 - `markAllDmsSeen()` loops `dmUnreadCounts.keys` through `markDmSeenLatest` and returns how many conversations it

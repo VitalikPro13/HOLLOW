@@ -5,6 +5,11 @@ import 'package:hollow/src/core/providers/banner_provider.dart';
 import 'package:hollow/src/core/providers/profile_anim_provider.dart';
 import 'package:hollow/src/core/providers/profile_provider.dart';
 import 'package:hollow/src/core/providers/selected_peer_provider.dart';
+import 'package:hollow/src/core/providers/device_link_provider.dart';
+import 'package:hollow/src/core/providers/storage_node_provider.dart';
+import 'package:hollow/src/ui/components/hollow_section_header.dart';
+import 'package:hollow/src/ui/storage_node/node_link_status.dart';
+import 'package:hollow/src/ui/storage_node/storage_node_copy.dart';
 import 'package:hollow/src/rust/api/crdt.dart' as crdt_api;
 import 'package:hollow/src/theme/hollow_spacing.dart';
 import 'package:hollow/src/theme/hollow_colors.dart';
@@ -106,6 +111,8 @@ class MobileProfileSheet extends StatelessWidget {
     final board = ShowcaseBoard.decode(
       ref.watch(profileProvider.select((p) => p[peerId]?.showcaseBoard)),
     );
+    final showNode = ref.watch(nodeLinkShownProvider(
+        ref.watch(deviceLinkProvider).identityOf(peerId)));
     final hasBanner =
         (watchAnimatedBanner(ref, peerId) ??
                 ref.watch(bannerProvider(peerId)).valueOrNull)
@@ -139,6 +146,16 @@ class MobileProfileSheet extends StatelessWidget {
                       onEditProfile: () => _editProfile(context),
                       onEditShowcase: () =>
                           showShowcaseEditorDialog(context),
+                      aboveAbout: showNode
+                          ? Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                const HollowSectionHeader(kNodeLinkSection,
+                                    dense: true),
+                                NodeLinkSummary(peerId: peerId, touch: true),
+                              ],
+                            )
+                          : null,
                     ),
                     if (!board.isEmpty)
                       Padding(

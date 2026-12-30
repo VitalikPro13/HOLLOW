@@ -394,6 +394,7 @@ General-purpose KV store for app settings (license key, layout mode, last-seen m
 
 - `messages.rs:save_setting()` -- `INSERT ... ON CONFLICT(key) DO UPDATE SET value`.
 - `messages.rs:load_setting()` -- `SELECT value FROM app_settings WHERE key = ?1`. Returns `Option<String>`.
+- `messages.rs:save_app_setting()` / `load_app_setting()` -- what the FFI uses: the same, but a `seen:dm:` marker never goes back to an older row and `seen_ts:` answers `read_marker_floor`.
 
 ## Table: verified_peers (RAT Files Identity Verification)
 
@@ -445,6 +446,7 @@ Indexes:
 - `idx_files_message ON files (message_id)`
 - `idx_files_context ON files (context_type, context_id)`
 - `idx_files_content ON files (content_id)`, linked cards only, and `idx_files_video_content ON files (json_extract(video_thumb_json, '$.cid'))`, only where the value is JSON (0.16, sr-t0): the cards of a vault content are looked up for every shard ask. The queries use the constants `LINKED_TO_CONTENT` and `POSTER_OF_CONTENT`: a partial index answers only a query that repeats its condition.
+- `idx_files_dm_unfetched ON files (context_type, size_bytes) WHERE context_type = 'dm' AND completed_at IS NULL` (0.16): `dm_posts_without_ref`, read once per friend device at a reconnect; without it each file card was read whole, thumbnail included
 
 ### File Operations
 

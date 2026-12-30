@@ -12,11 +12,13 @@ import 'package:flutter/material.dart';
 import 'package:flutter_local_notifications_platform_interface/flutter_local_notifications_platform_interface.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:hollow/src/core/file_send_limit.dart';
 import 'package:hollow/src/core/models/file_attachment.dart';
 import 'package:hollow/src/core/providers/channel_chat_provider.dart';
 import 'package:hollow/src/core/providers/channel_provider.dart';
 import 'package:hollow/src/core/providers/chat_provider.dart';
 import 'package:hollow/src/core/providers/connection_status_provider.dart';
+import 'package:hollow/src/core/providers/file_transfer_provider.dart';
 import 'package:hollow/src/core/providers/server_provider.dart';
 import 'package:hollow/src/core/providers/unsent_files_provider.dart';
 import 'package:hollow/src/core/services/at_rest.dart';
@@ -33,12 +35,13 @@ import 'package:hollow/src/ui/mobile/mobile_chat_route.dart';
 import 'package:hollow/src/ui/mobile/mobile_page_route.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
+import '../helpers/large_send_rows.dart';
 import '../helpers/test_app.dart';
 import '../helpers/test_data.dart';
 
 const _line = "This file wasn't sent.";
 
-class _Api implements RustLibApi {
+class _Api with LargeSendRows implements RustLibApi {
   final settings = <String, String>{};
   final sent = <String>[];
 
@@ -110,7 +113,8 @@ class _Api implements RustLibApi {
     String? album,
   }) async {
     sent.add(filePath);
-    return true;
+    return !takeLarge(
+        peer: peerId, mid: messageId, path: filePath, text: messageText, album: album);
   }
 
   @override
@@ -140,7 +144,8 @@ void main() {
     dir = Directory.systemTemp.createTempSync('hollow_unsent_card');
     api
       ..settings.clear()
-      ..sent.clear();
+      ..sent.clear()
+      ..forgetLarge();
     AtRest.debugReadImage = (_) async => throw Exception('no picture');
   });
   tearDown(() {
@@ -260,6 +265,70 @@ void main() {
     expect(find.text(_line), findsNothing);
   });
 
+  /// The card of a large send through our storage node that failed for [error].
+  Future<FileAttachment> largeCard(WidgetTester tester, ProviderContainer c,
+      {String name = 'film.mkv', String error = kRefusedSourceChanged}) async {
+    final path = '${dir.path}/$name';
+    File(path).openSync(mode: FileMode.write)
+      ..truncateSync(kMaxFileSendBytes + 1)
+      ..closeSync();
+    c.read(chatProvider.notifier).addFileMessage(
+        kFriendPeerId1, name, name, kMaxFileSendBytes + 1, 'mkv', false, path);
+    await tester.runAsync(() async {
+      unawaited(c.read(fileTransferProvider.notifier).sendFile(
+          peerId: kFriendPeerId1,
+          filePath: path,
+          messageId: name,
+          viaNode: true));
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+    });
+    api.settleLarge(name, failed: error);
+    c.read(fileTransferProvider.notifier).onFileFailed(name, error);
+    await tester.pump();
+    return c.read(chatProvider)[kFriendPeerId1]!.last.fileAttachment!;
+  }
+
+  testWidgets('an album counts an ordinary and a large file in one line',
+      (tester) async {
+    final a = unsent('one.mp4', error: 'Image conversion failed');
+    late ProviderContainer c;
+    final shown = ValueNotifier<List<FileAttachment>>([a.attachment]);
+    c = await pumpCards(
+        tester,
+        [a],
+        SizedBox(
+          width: 340,
+          child: ValueListenableBuilder(
+            valueListenable: shown,
+            builder: (_, files, _) => AlbumBubble(items: [
+              for (final f in files)
+                AlbumItem(
+                    attachment: f,
+                    messageId: f.fileId,
+                    senderId: 'me',
+                    timestampMs: 0,
+                    isMine: true),
+            ]),
+          ),
+        ),
+        extra: [chatProvider.overrideWith(ChatNotifier.new)]);
+    shown.value = [a.attachment, await largeCard(tester, c)];
+    await tester.pump();
+    expect(find.text(kNotSentMark), findsNWidgets(2));
+    expect(find.text("2 files weren't sent."), findsOneWidget);
+    api.sent.clear();
+    await tester.runAsync(() async {
+      await tester.tap(find.text('Try again'));
+      await Future<void>.delayed(const Duration(milliseconds: 600));
+    });
+    await tester.pump();
+    expect(api.sent, [a.path, '${dir.path}/film.mkv']);
+    expect(c.read(unsentFilesProvider), isEmpty);
+    expect(c.read(fileTransferProvider).values.where((t) => t.notSent), isEmpty);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(minutes: 1));
+  });
+
   testWidgets('an album marks the tiles and names the file', (tester) async {
     final a = unsent('one.mp4', error: kRefusedDetails);
     final b = unsent('two.mp4', error: 'Image conversion failed');
@@ -320,17 +389,20 @@ void main() {
   });
 
   for (final phone in [false, true]) {
-    for (final channel in [false, true]) {
+    for (final (channel, large) in [(false, false), (true, false), (false, true)]) {
       testWidgets(
-          'after a restart ${channel ? 'a channel' : 'a DM'} on '
+          '${large ? 'a large send that failed in' : 'after a restart'} '
+          '${channel ? 'a channel' : 'a DM'} on '
           '${phone ? 'a phone' : 'a computer'} still says it, and the card can '
           'only be sent again or deleted', (tester) async {
         tester.view.physicalSize =
             phone ? const Size(400, 800) : const Size(1280, 800);
         tester.view.devicePixelRatio = 1.0;
         addTearDown(tester.view.reset);
-        api.settings[kUnsentFilesKey] =
-            jsonEncode([unsent('notes.txt', channel: channel).toJson()]);
+        if (!large) {
+          api.settings[kUnsentFilesKey] =
+              jsonEncode([unsent('notes.txt', channel: channel).toJson()]);
+        }
         final ch = testChannels[kChannelId1]!;
         final nav = GlobalKey<NavigatorState>();
         await tester.pumpWidget(ProviderScope(
@@ -377,6 +449,12 @@ void main() {
         }
 
         await settle();
+        if (large) {
+          await largeCard(
+              tester, ProviderScope.containerOf(tester.element(find.byType(Scaffold).last)),
+              name: 'notes.txt', error: 'the node stopped');
+          await settle();
+        }
         expect(find.text(_line), findsOneWidget);
         expect(find.text('Try again'), findsOneWidget);
 

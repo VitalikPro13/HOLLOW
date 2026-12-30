@@ -521,6 +521,14 @@ static void resume_session(RelayState& state, SSLWebSocket* ws, PerSocketData* d
                            uint64_t in_h, const std::string& challenge);
 static void send_kill_signals(RelayState& state, SSLWebSocket* ws, const std::string& peer);
 
+// Every login and resume tells the app the relay's client floor (old_clients.h), the value its
+// refusals judge by; a relay that admits every app tells none.
+static void say_client_floor(const RelayState& state, json& answer) {
+    if (!old_clients::admits_every_app(state.limits.client_floor)) {
+        answer["client_floor"] = client_version::render(state.limits.client_floor);
+    }
+}
+
 // The key a socket's license seat is held under (license_pool.h).
 static SeatToken seat_token(SSLWebSocket* ws) { return reinterpret_cast<SeatToken>(ws); }
 
@@ -652,13 +660,29 @@ static bool handle_auth(SSLWebSocket* ws, PerSocketData* data,
         return false;
     }
 
+    // A device its own identity ordered destroyed (kill_list.h's proven slot) is let past
+    // both refusals below: only a login hands it the order (send_kill_signals).
+    const bool proven_kill = state.kill_list.find_proven(peer_id) != nullptr;
+
     // An app before 0.12.1 logs in full without a session (old_clients.h). It is told at
     // the login, where its retries back off; past the login they would start over. Its
-    // device is marked, so the push fetch socket of a 0.12.0 phone is turned away too.
-    if (old_clients::login_is_old(state.limits.old_clients_admit, !guest && !fetch, frame->version == 3, peer_id,
-                                  config.forwarder_peer_id)) {
-        state.old_clients.mark(breaker_hash(state, 'o', peer_id), socket_share(state, data));
+    // device is marked, let in or not, so the push fetch socket of a 0.12.0 phone is turned
+    // away too.
+    const bool old_login =
+        old_clients::login_is_old(old_clients::admits_every_app(state.limits.client_floor), !guest && !fetch,
+                                  frame->version == 3, peer_id, config.forwarder_peer_id);
+    if (old_login) state.old_clients.mark(breaker_hash(state, 'o', peer_id), socket_share(state, data));
+    if (old_clients::old_login_refused(old_login, proven_kill)) {
         close_once(ws, 1008, "client_outdated", R"({"type":"auth_failed","error":"client_outdated"})");
+        return false;
+    }
+
+    // An app older than the relay's client floor, a resume included, is told at the login
+    // too, before it takes a seat or a session. Its fetch socket names its version itself.
+    if (old_clients::floor_refuses(state.limits.client_floor, guest, peer_id, config.forwarder_peer_id, frame->app,
+                                   proven_kill)) {
+        close_once(ws, 1008, "client_outdated",
+                   old_clients::floor_refusal(state.limits.client_floor, frame->app_named));
         return false;
     }
 
@@ -772,7 +796,8 @@ static bool handle_auth(SSLWebSocket* ws, PerSocketData* data,
             resume_failed = "unknown";
         } else if (!it->second.ring.can_resume_from(frame->in_h)) {
             resume_failed = "bad_h";
-        } else if (old_clients::resume_is_old(state.limits.old_clients_admit, it->second.restored,
+        } else if (old_clients::resume_is_old(old_clients::admits_every_app(state.limits.client_floor),
+                                              it->second.restored,
                                               it->second.restored_pv)) {
             // Said as a lost session: the app logs in afresh and its joins are judged.
             resume_failed = "unknown";
@@ -833,9 +858,13 @@ static bool handle_auth(SSLWebSocket* ws, PerSocketData* data,
         // A full socket without a session pays from its own buckets, as a device.
         // Its answer stays as before: only a 0.13 client (v3, a session) paces.
         begin_payer(state, data->acct, peer_id, breaker::Kind::Full, fresh_credit(state, data));
-        send_json(ws, {{"type", "auth_ok"}});
+        json ok = {{"type", "auth_ok"}};
+        say_client_floor(state, ok);
+        send_json(ws, ok);
     } else {
-        send_json(ws, {{"type", "auth_ok"}});
+        json ok = {{"type", "auth_ok"}};
+        say_client_floor(state, ok);
+        send_json(ws, ok);
     }
     send_kill_signals(state, ws, peer_id);
     // privacy: no connection logging
@@ -3642,7 +3671,7 @@ static void handle_roster_check(SSLWebSocket* ws, PerSocketData* data, const jso
 // when the socket closed; past that its user data is gone.
 static bool refuses_old_client(SSLWebSocket* ws, PerSocketData* data, RelayState& state, const std::string& room,
                                bool pv2) {
-    if (state.limits.old_clients_admit) return false;
+    if (old_clients::admits_every_app(state.limits.client_floor)) return false;
     const bool any_marked = state.old_clients.size() != 0;
     if (pv2) {
         if (any_marked && !data->is_guest) state.old_clients.clear(breaker_hash(state, 'o', data->peer_id));
@@ -4127,6 +4156,7 @@ static void mint_session(RelayState& state, SSLWebSocket* ws, PerSocketData* dat
     // The relay answers `roster_check`: told on every login and resume, so a client never
     // asks a relay a restart replaced by one without it.
     ok["roster_check"] = true;
+    say_client_floor(state, ok);
     // The relay takes quiet directs (0x0B): told on login and resume like `roster_check`.
     ok["quiet_direct"] = true;
     if (resume_failed) ok["resume_failed"] = resume_failed;
@@ -4266,6 +4296,7 @@ static void resume_session(RelayState& state, SSLWebSocket* ws, PerSocketData* d
     // Said again on a resume: a restart may have brought up a relay that enforces.
     if (breaker::enforced()) resumed["enforced"] = true;
     resumed["roster_check"] = true;
+    say_client_floor(state, resumed);
     resumed["quiet_direct"] = true;
     write_raw(ws, resumed.dump(), uWS::OpCode::TEXT);
     session_bounds::ring_ack(state, s, in_h);

@@ -37,6 +37,13 @@ max-threads = 1
 filter = 'test(platform_keystore)'
 test-group = 'os-keychain'
 
+# H15 (`s7_big_*`, ignored unless asked for): 3 GiB through the large send pass, the node
+# and a fill, in a debug build (several passes over 3 GiB of unoptimized hollow_core). They
+# log progress each minute and bound each phase at an hour themselves.
+[[profile.default.overrides]]
+filter = 'test(/s7_big_/)'
+slow-timeout = { period = "300s", terminate-after = 30 }
+
 # CI: same thing, plus retries. A harness test that fails once on a loaded
 # shared runner and passes on retry is a timing artifact of the runner, not a
 # regression — but it is still reported as flaky rather than hidden.

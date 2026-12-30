@@ -150,11 +150,15 @@ struct Relay {
     auth_stamps: Vec<u64>,
     /// The `app` each auth frame named (null when none).
     auth_apps: Vec<Value>,
+    /// The `client_floor` every `auth_ok` and `resumed` carries, as written (none when unset).
+    client_floor: Option<Value>,
     /// Refuse every socket before its challenge with this `auth_failed` code, as the relay
     /// does a network on its denylist.
     deny_hello: Option<&'static str>,
     /// Refuse every login with this `auth_failed` code, as the relay does a listed account.
     deny_auth: Option<&'static str>,
+    /// Refuse every login as below this client floor, as a relay at a higher floor does.
+    outdated: Option<&'static str>,
 }
 
 /// The operator's refusal: its code, then the 1008 close.
@@ -375,6 +379,15 @@ async fn serve(state: Arc<Mutex<Relay>>, tcp: TcpStream) {
     if let Some(d) = delay {
         tokio::time::sleep(d).await;
     }
+    let below = state.lock().unwrap().outdated;
+    if let Some(floor) = below {
+        let refusal = json!({ "type": "auth_failed", "error": "client_outdated", "client_floor": floor });
+        let _ = w.send(Message::Text(refusal.to_string().into())).await;
+        let close = tokio_tungstenite::tungstenite::protocol::CloseFrame { code: 1008.into(), reason: "client_outdated".into() };
+        let _ = w.send(Message::Close(Some(close))).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        return;
+    }
     let refused = state.lock().unwrap().deny_auth;
     if let Some(code) = refused {
         deny(&mut w, code).await;
@@ -418,7 +431,11 @@ async fn serve(state: Arc<Mutex<Relay>>, tcp: TcpStream) {
         let mut first = Vec::new();
         let mut sid_of_conn = None;
         if v != 3 {
-            first.push(text(json!({ "type": "auth_ok" })));
+            let mut ok = json!({ "type": "auth_ok" });
+            if let Some(floor) = &s.client_floor {
+                ok["client_floor"] = floor.clone();
+            }
+            first.push(text(ok));
         } else {
             let resumable = !s.forget_sessions
                 && s.sessions.get(&session).is_some_and(|x| in_h >= x.acked && in_h <= x.sent);
@@ -444,6 +461,9 @@ async fn serve(state: Arc<Mutex<Relay>>, tcp: TcpStream) {
                 });
                 if s.enforced {
                     resumed["enforced"] = json!(true);
+                }
+                if let Some(floor) = &s.client_floor {
+                    resumed["client_floor"] = floor.clone();
                 }
                 if s.quiet_direct {
                     resumed["quiet_direct"] = json!(true);
@@ -479,6 +499,9 @@ async fn serve(state: Arc<Mutex<Relay>>, tcp: TcpStream) {
                 }
                 if failed {
                     ok["resume_failed"] = json!(reason);
+                }
+                if let Some(floor) = &s.client_floor {
+                    ok["client_floor"] = floor.clone();
                 }
                 first.push(text(ok));
                 sid_of_conn = Some(sid);
@@ -642,6 +665,8 @@ struct Client {
     ctl: mpsc::UnboundedSender<Control>,
     events: mpsc::UnboundedReceiver<WsEvent>,
     log: Vec<String>,
+    /// The session events and every `RelayFloor`, in the order they came.
+    seq: Vec<String>,
     directs: Vec<Vec<u8>>,
     flushed: usize,
     _task: tokio::task::JoinHandle<()>,
@@ -669,7 +694,7 @@ fn spawn_client_with(url: &str, timing: Timing, queued: Vec<WsCommand>) -> Clien
         event_tx,
         ctl_rx,
     );
-    Client { cmd, ctl, events, log: Vec::new(), directs: Vec::new(), flushed: 0, _task: task }
+    Client { cmd, ctl, events, log: Vec::new(), seq: Vec::new(), directs: Vec::new(), flushed: 0, _task: task }
 }
 
 fn spawn_client(url: &str, timing: Timing) -> Client {
@@ -701,6 +726,10 @@ impl Client {
     fn take(&mut self, e: &WsEvent) {
         if SESSION_KINDS.contains(&e.kind()) {
             self.log.push(label(e));
+            self.seq.push(label(e));
+        }
+        if let WsEvent::RelayFloor { floor } = e {
+            self.seq.push(format!("RelayFloor{floor:?}"));
         }
         if let WsEvent::DirectMessage { data, .. } = e {
             self.directs.push(data.clone());
@@ -1320,7 +1349,7 @@ fn spawn_seamed_client(
         event_tx,
         ctl_rx,
     );
-    Client { cmd, ctl, events, log: Vec::new(), directs: Vec::new(), flushed: 0, _task: task }
+    Client { cmd, ctl, events, log: Vec::new(), seq: Vec::new(), directs: Vec::new(), flushed: 0, _task: task }
 }
 
 /// An address on no interface of this machine: the OS "now" routes the relay elsewhere.
@@ -2767,6 +2796,68 @@ async fn every_login_names_the_app_version_unsigned() {
         .await
         .expect("the fetch login stands");
     assert_eq!(relay.with(|r| r.auth_apps.clone()), vec![version]);
+}
+
+// e16-a9: the relay's client floor
+
+/// The floor reaches the node on every login and resume: after a lost session's
+/// `SessionLost` (which clears it) and before the `Connected` or `Resumed` the node acts on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a9_the_floor_is_told_before_connected_and_on_every_resume() {
+    let relay = FakeRelay::start(true).await;
+    relay.with(|r| r.client_floor = Some(json!("0.15")));
+    let mut c = spawn_client(&relay.url(), quick());
+    c.wait_kind("Connected", T).await;
+    relay.kill();
+    c.wait_kind("Resumed", T).await;
+    relay.with(|r| {
+        r.forget_sessions = true;
+        r.client_floor = Some(json!("0.16"));
+    });
+    relay.kill();
+    c.wait_kind("Connected", T).await;
+    assert_eq!(
+        c.seq,
+        [
+            "RelayFloorSome(15)", "Connected", "Suspended", "RelayFloorSome(15)", "Resumed{gap:false}", "Suspended",
+            "SessionLost", "RelayFloorSome(16)", "Connected",
+        ]
+    );
+}
+
+/// A relay that says no floor, or says it in another shape, leaves the floor unknown, and
+/// the login stands either way; a relay without sessions tells it too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a9_no_floor_or_a_misshapen_one_is_unknown_and_the_login_stands() {
+    for (floor, sessions, want) in [
+        (None, true, "RelayFloorNone"),
+        (Some(json!(15)), true, "RelayFloorNone"),
+        (Some(json!("0.015")), true, "RelayFloorNone"),
+        (Some(json!({ "v": "0.15" })), true, "RelayFloorNone"),
+        (Some(json!("0.15")), false, "RelayFloorSome(15)"),
+    ] {
+        let relay = FakeRelay::start(sessions).await;
+        relay.with(|r| r.client_floor = floor.clone());
+        let mut c = spawn_client(&relay.url(), quick());
+        c.wait_kind("Connected", T).await;
+        assert_eq!(c.seq, [want, "Connected"], "{floor:?}, sessions {sessions}");
+    }
+}
+
+/// e16-a9 review 3: a relay whose floor is above this build says so once, with its floor,
+/// and the client waits it out as an operator refusal (hours, or the app's next start)
+/// instead of signing in again every 30 s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a9_a_relay_above_our_version_is_told_once_and_not_asked_again() {
+    let relay = FakeRelay::start(true).await;
+    relay.with(|r| r.outdated = Some("0.17"));
+    let mut c = spawn_client(&relay.url(), quick());
+    let told = c.wait_kind("RelayDenied", T).await;
+    assert!(matches!(told, WsEvent::RelayDenied { kind: RelayDenial::Outdated { floor: Some(17) } }), "{told:?}");
+    assert_eq!(RelayDenial::Outdated { floor: Some(17) }.code(), "client_outdated");
+    let seen = relay.with(|r| r.auths_seen);
+    c.settle(Duration::from_millis(1500)).await;
+    assert_eq!(relay.with(|r| r.auths_seen), seen, "no login again while the relay refuses this version");
 }
 
 /// x2-wakes: a quiet direct goes as 0x0B only to a relay that said it takes them; an

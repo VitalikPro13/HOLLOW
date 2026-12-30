@@ -2274,6 +2274,18 @@ t_build_outputs() {
 }
 in_sub t_build_outputs
 
+# Cargo reads the manifest of every path crate hollow_core names, tests' ones too, so
+# each place that hands the forwarder's sources on has to hold them all.
+t_forwarder_sources() {
+    local core=$RELAY/../rust/hollow_core/Cargo.toml crate f
+    for crate in hollow_core hollow_dpdf $(sed -n 's/^\(hollow_[a-z]*\) = { path = "\.\.\/.*/\1/p' "$core"); do
+        for f in deploy/lib/docker.sh deploy/lib/native.sh Dockerfile.forwarder Dockerfile.forwarder.dockerignore ../scripts/build_relay_binaries.sh; do
+            has "$f hands on $crate" "$(cat "$RELAY/$f")" "rust/$crate"
+        done
+    done
+}
+t_forwarder_sources
+
 # a_source_build_stages_cargos_hard_linked_output (#153): cargo leaves
 # target/release/<bin> as a second name of its copy under deps/, which root
 # must never stage, so the build account copies it out first.
@@ -2282,10 +2294,10 @@ t_source_build_outputs() {
     local S=$TMP/srcbuild calls=$TMP/srcbuild.calls
     REPO=$S/repo BUILD_DIR=$S/bld STATE_DIR=$S/state BUILD_USER=$(id -un) CFG_FORWARDER=yes DRY_RUN=0
     mkdir -p "$REPO/relay-uws/src" "$REPO/relay-uws/uWebSockets/src" "$REPO/relay-uws/uSockets" \
-        "$REPO/rust/hollow_core" "$REPO/rust/hollow_voice" "$REPO/rust/hollow_dpdf" "$REPO/rust/hollow_blur" "$S/installed"
+        "$REPO/rust/hollow_core" "$REPO/rust/hollow_voice" "$REPO/rust/hollow_dpdf" "$REPO/rust/hollow_blur" "$REPO/rust/hollow_blobd" "$S/installed"
     touch "$REPO/relay-uws/src/main.cpp" "$REPO/relay-uws/CMakeLists.txt" "$REPO/relay-uws/uWebSockets/src/App.h" \
         "$REPO/relay-uws/uSockets/Makefile" "$REPO/rust/hollow_core/Cargo.toml" "$REPO/rust/hollow_voice/lib.rs" "$REPO/rust/hollow_dpdf/lib.rs" \
-        "$REPO/rust/hollow_blur/lib.rs"
+        "$REPO/rust/hollow_blur/lib.rs" "$REPO/rust/hollow_blobd/lib.rs"
     printf '#define HOLLOW_RELAY_VERSION "9.9.9"\n' >"$REPO/relay-uws/src/version.h"
     step() { :; }
     apt_install() { :; }

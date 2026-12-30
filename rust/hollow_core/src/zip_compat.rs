@@ -80,12 +80,10 @@ fn write_zip_fixtures() {
     let root = tmp.path().join("data");
     let keypair = data_root(&root, 0x5a);
 
-    // A channel with a message, its attachment on disk and a vault shard file.
+    // A channel with a message and its attachment on disk.
     let attachment = png(32);
     std::fs::create_dir_all(root.join("files")).unwrap();
     std::fs::write(root.join("files").join(format!("{FILE_ID}.png")), &attachment).unwrap();
-    std::fs::create_dir_all(root.join("vault")).unwrap();
-    std::fs::write(root.join("vault").join("cafe01.shard"), [7u8; 300]).unwrap();
     with_store(|s| {
         s.insert_channel_message(
             SERVER, CHANNEL, &keypair.peer_id(), "hello **zip**", true, 1_700_000_000_000,
@@ -100,6 +98,23 @@ fn write_zip_fixtures() {
         .unwrap();
         s.wal_checkpoint().unwrap();
     });
+
+    // A vault shard with its manifest, opened the way the shard export opens the store.
+    {
+        let proto = keypair.to_protobuf_encoding().unwrap();
+        let store = crate::vault::content_store::ContentStore::open(
+            root.join("messages.db").to_str().unwrap(),
+            &hex::encode(&proto[..32]),
+            &root.join("vault"),
+        )
+        .unwrap();
+        let (shard, manifest) = fixture_shard(&keypair.peer_id());
+        let cid = manifest.content_id.clone();
+        store.save_manifest(SERVER, CHANNEL, &manifest).unwrap();
+        store
+            .store_shard(SERVER, &cid, 0, 0, 0, 512, crate::vault::content_store::StorageTier::from_str("standard"), &shard)
+            .unwrap();
+    }
 
     std::fs::write(out.join("snapshot.zip"), crate::api::storage::build_snapshot_bytes(true, true).unwrap()).unwrap();
     std::fs::write(out.join("backup.hollow"), crate::api::storage::export_backup_bytes(PASS, true, true).unwrap()).unwrap();
@@ -146,22 +161,6 @@ fn write_zip_fixtures() {
     .unwrap();
     std::fs::write(out.join("art.hollowpack"), pack).unwrap();
 
-    // A vault shard with its manifest, opened the way the shard export opens the store.
-    {
-        let proto = keypair.to_protobuf_encoding().unwrap();
-        let store = crate::vault::content_store::ContentStore::open(
-            root.join("messages.db").to_str().unwrap(),
-            &hex::encode(&proto[..32]),
-            &root.join("vault"),
-        )
-        .unwrap();
-        let (shard, manifest) = fixture_shard(&keypair.peer_id());
-        let cid = manifest.content_id.clone();
-        store.save_manifest(SERVER, CHANNEL, &manifest).unwrap();
-        store
-            .store_shard(SERVER, &cid, 0, 0, 0, 512, crate::vault::content_store::StorageTier::from_str("standard"), &shard)
-            .unwrap();
-    }
     crate::api::archive::export_server_shards(
         SERVER.into(),
         out.join("server.hollow-shards").to_string_lossy().into_owned(),
@@ -210,14 +209,22 @@ fn load_one(path: &Path, work: &Path) -> Result<String, String> {
         crate::identity::encryption::clear_session_key();
         root
     };
-    let landed = |root: &Path| -> Result<String, String> {
+    // A snapshot written up to 0.15.2 carries no piece, so it owes none.
+    let carries_pieces = |zip: &[u8]| -> bool {
+        let archive = zip::ZipArchive::new(std::io::Cursor::new(zip)).expect("a snapshot is a zip");
+        let any = archive.file_names().flatten().any(|n| {
+            n.strip_prefix("vault/").and_then(crate::vault::content_store::piece_key).is_some()
+        });
+        any
+    };
+    let landed = |root: &Path, pieces: bool| -> Result<String, String> {
         let key = NativeKeypair::from_secret_bytes(&[0x5a; 32]).to_protobuf_encoding().unwrap();
         if std::fs::read(root.join("identity.key")).map_err(|e| e.to_string())? != key {
             return Err("identity.key differs".into());
         }
         let files = std::fs::read_dir(root.join("files")).map(|d| d.count()).unwrap_or(0);
         let vault = std::fs::read_dir(root.join("vault")).map(|d| d.count()).unwrap_or(0);
-        if !root.join("messages.db").exists() || files == 0 || vault == 0 {
+        if !root.join("messages.db").exists() || files == 0 || (pieces && vault == 0) {
             return Err(format!("landed incomplete: files {files}, vault {vault}"));
         }
         let pass = crate::api::storage::derive_db_key_public()?;
@@ -235,12 +242,12 @@ fn load_one(path: &Path, work: &Path) -> Result<String, String> {
         }
         let root = fresh("snapshot");
         crate::api::storage::import_snapshot_bytes(&bytes)?;
-        return landed(&root);
+        return landed(&root, carries_pieces(&bytes));
     }
     if name.ends_with(".hollow") {
         let root = fresh("backup");
         crate::api::storage::import_backup_bytes(&bytes, PASS)?;
-        return landed(&root);
+        return landed(&root, carries_pieces(&crate::api::storage::decrypt_backup_bytes(&bytes, PASS)?));
     }
     if name.ends_with(".hollow-archive") {
         let root = fresh("archive");

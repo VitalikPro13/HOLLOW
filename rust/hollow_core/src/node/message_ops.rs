@@ -387,6 +387,10 @@ pub(crate) async fn fan_out_dm_envelope(
     {
         return;
     }
+    // A storage node offer names an endpoint: only devices the roster counts get it (S3).
+    let recipient_devices = super::node_offer_wire::offer_envelope_audience(
+        envelope_json, recipient_master, recipient_devices, db_path, db_passphrase,
+    );
     for device_peer in &recipient_devices {
         send_dm_to_device(
             olm, crypto_store, event_tx, ws_cmd_tx, ws_room_peers,
@@ -418,6 +422,9 @@ pub(crate) async fn fan_out_dm_envelope(
         }
     }
     siblings.remove(&own_master);
+    let siblings = super::node_offer_wire::offer_envelope_audience(
+        sibling_json, &own_master, siblings.into_iter().collect(), db_path, db_passphrase,
+    );
     for sibling in &siblings {
         if recipient_devices.contains(sibling) {
             continue;
@@ -2204,8 +2211,10 @@ pub(crate) async fn handle_delete_dm_message(
     // from "dm" to prevent replay; v2 also binds the row's structural fields.
     let mut sig = None;
     let mut pk = None;
+    let mut never_sent = false;
     {
         if let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) {
+            never_sent = store.large_send_end(&message_id).unwrap_or(false);
             let row = RowExtras::load_dm(&store, &message_id);
             let current_text = row.text.clone().unwrap_or_default();
             (sig, pk) = sign_message_versioned(
@@ -2217,6 +2226,16 @@ pub(crate) async fn handle_delete_dm_message(
                 sig.as_deref(), pk.as_deref(), StampLimit::stored_now(),
             );
         }
+    }
+
+    // A large send ended before its post: nobody has it, so nobody is told to delete it.
+    if never_sent {
+        let _ = event_tx.send(NetworkEvent::DmMessageDeleted {
+            peer_id: super::resolver::resolve(&peer_id_str),
+            message_id,
+            deleted_at: delete_timestamp,
+        }).await;
+        return;
     }
 
     let envelope = MessageEnvelope::DeleteMessage {
@@ -4032,7 +4051,7 @@ mod tests {
     }
 
     fn file_meta_for(fid: &str, sender: &str, name: &str) -> crate::node::types::SyncFileMetaItem {
-        crate::node::types::SyncFileMetaItem { dev: None, held_ref: None, vm: None,
+        crate::node::types::SyncFileMetaItem { dev: None, blob: None, vm: None,
             fid: fid.to_string(), name: name.to_string(), ext: "pdf".to_string(),
             mime: "application/pdf".to_string(), size: 10, img: false, w: None, h: None,
             mid: None, ts: 1_000, sender: sender.to_string(), vthumb: None, thumb: None, sha256: None,

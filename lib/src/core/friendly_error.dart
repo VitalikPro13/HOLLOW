@@ -124,8 +124,8 @@ const _rules = <_Rule>[
     'Hollow is still starting up. Try again in a moment.',
   ),
   _Rule(
-    ['no space left', 'disk full', 'not enough space', 'os error 28',
-        'os error 112'],
+    ['no space left', 'disk full', 'disk is full', 'not enough space',
+        'os error 28', 'os error 112'],
     'Your disk is full. Free some space and try again.',
   ),
   _Rule(

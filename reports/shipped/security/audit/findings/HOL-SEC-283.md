@@ -80,8 +80,9 @@ A movie of sound (music, a podcast, an audiobook, a voice recording) keeps its t
 M4A always did: title, artist, cover. It loses only where, when and on what it was
 recorded (`strip_sound`): `©xyz` and 3GPP `loci` user data become padding, and in
 QuickTime's key list (`mdta`) the location keys, the capture date, make and model are
-blanked and their values freed. The recording times in the movie header stay: on music
-they are the encoder's. A sound file whose boxes do not parse keeps its bytes unless it
+blanked and their values freed. The recording times in the movie header stayed in
+0.15: on music they are the encoder's. 0.16 removes them, together with the recording dates
+in user data, QuickTime's key list, an XMP packet and a `prft` box (HOL-SEC-299). A sound file whose boxes do not parse keeps its bytes unless it
 still holds Apple's location key or a `©xyz` box, which refuses it. Under a video's name
 (`.mp4`, `.mov`...) a movie of sound is cleaned as a video, as before.
 
@@ -136,8 +137,9 @@ unchanged.
 - Audio outside an ISO movie: MP3, Ogg, WAV and AIFF (whose iXML, XMP or GPS chunks
   stay), and Matroska audio (`.mka`, `.weba`), which is cleaned like a video (tags and
   attached files other than fonts go).
-- A movie of sound's recording times in its movie header, and a voice recording's
-  title when the recorder named it after a place.
+- A movie of sound's recording dates in 0.15 (header times, user data, key list, XMP;
+  closed in 0.16 by HOL-SEC-299, except a date an app writes into the iTunes year tag),
+  and a voice recording's title when the recorder named it after a place.
 - Video formats no strip reads, which leave unchanged under any name, as since
   HOL-SEC-150: MPEG-TS and AVCHD (`.ts`, `.mts`, `.m2ts`; Sony and Panasonic camcorders
   keep GPS in the H.264 stream), ASF and WMV, FLV.

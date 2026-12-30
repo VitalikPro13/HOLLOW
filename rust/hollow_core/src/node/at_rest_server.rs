@@ -19,16 +19,26 @@ const MAX_HEAD_BYTES: usize = 8 * 1024;
 const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const MAX_CONNECTIONS: usize = 64;
 const STREAM_PIECE: usize = 1024 * 1024;
+/// How long a fill request waits for the first chunk of its range, and for each later chunk,
+/// before the connection is cut so the player reconnects with a Range (never a 503: AVPlayer
+/// fails an item whose first request gets one). Measured Nov 22 (S6 finding 4): AVPlayer and
+/// ExoPlayer both played through holds of 20 s and reconnected after cuts; holding stalls less.
+pub(crate) const FILL_HEAD_WAIT: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 1 } else { 19 });
+pub(crate) const FILL_CHUNK_WAIT: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 1 } else { 19 });
+const FILL_ROUTE: &str = "~fill/";
+const RENAME_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The data-root folders whose files are content (HOL-SEC-254). The token rides
 /// every URL a player is handed, so nothing else under the root (identity,
-/// database, logs, profiles.json, temp but an open archive view) is ever served. Of a phone's kept picks
-/// only the ringtone plays; a kept archive (whole conversations) never leaves.
-const CONTENT_FOLDERS: [&str; 5] = ["files", "audio_cache", "vault_cache", "shares", "kept/ringtone"];
+/// database, logs, profiles.json, temp but an open archive view) is ever served. Of a phone's
+/// kept picks only the ringtone plays; a kept archive (whole conversations) never leaves. Not
+/// shares/: Hollow Share is gone (HOL-SEC-270), its folder is erased at every start and
+/// nothing writes it.
+const CONTENT_FOLDERS: [&str; 4] = ["files", "audio_cache", "vault_cache", "kept/ringtone"];
 
 /// The content folder `rel` (relative to the data root) lies in, or `None`.
-/// Dot-named temps inside a folder hold that folder's own content in flight, so
-/// they are not refused: refusing them guarded nothing and broke dot-named shares.
+/// A dot-named file inside a folder is that folder's content (a file a sender named so)
+/// and plays; only the exact in-flight shapes of `in_flight_name` are refused.
 fn content_folder(rel: &Path) -> Option<PathBuf> {
     if !matches!(rel.components().next(), Some(Component::Normal(_))) {
         return None;
@@ -80,6 +90,14 @@ pub fn media_url(path: &Path) -> Result<String, String> {
 
     let (port, token) = ensure_started()?;
     Ok(format!("http://127.0.0.1:{port}/{token}/{}", percent_encode(&rel)))
+}
+
+/// The loopback URL of a storage-node fill stream (`blob_stream`). The extension only picks
+/// the player's demuxer; the entry's own extension sets Content-Type.
+pub(crate) fn fill_url(stream_id: &str, ext: &str) -> Result<String, String> {
+    let (port, token) = ensure_started()?;
+    let ext: String = ext.chars().filter(|c| c.is_ascii_alphanumeric()).take(8).collect();
+    Ok(format!("http://127.0.0.1:{port}/{token}/{FILL_ROUTE}{stream_id}.{ext}"))
 }
 
 fn canonical_root() -> Result<PathBuf, String> {
@@ -208,9 +226,18 @@ async fn respond(
     token: &str,
     keep: bool,
 ) -> std::io::Result<()> {
+    match fill_route(&req.target, token) {
+        FillRoute::NotFill => {}
+        FillRoute::Refused => return write_status(stream, 404, "Not Found", keep).await,
+        FillRoute::Stream(e) => return respond_fill(stream, req, &e, keep).await,
+    }
     let Some(path) = resolve(&req.target, token) else {
         return write_status(stream, 404, "Not Found", keep).await;
     };
+    // Playing: the media budget leaves this file alone while a response is open, and each
+    // request keeps its view fresh (S10).
+    let _serving = crate::node::media_budget::serving(&path);
+    crate::node::media_budget::note_view(&path);
     let Ok(total) = at_rest::plaintext_len(&path) else {
         return write_status(stream, 404, "Not Found", keep).await;
     };
@@ -295,10 +322,128 @@ fn resolve(target: &str, token: &str) -> Option<PathBuf> {
     let full = std::fs::canonicalize(root.join(relp)).ok()?;
     let resolved = full.strip_prefix(&root).ok()?;
     // Windows opens a folder as a file of length 0, so only regular files pass.
-    if !full.is_file() {
+    if !full.is_file() || holds_in_flight(resolved) {
         return None;
     }
     (content_folder(resolved).as_ref() == Some(&folder)).then_some(full)
+}
+
+/// A storage-node partial or a transfer temp, which the path route never serves: a partial
+/// only through its fill stream (verified chunks, revocation honoured), a temp not at all.
+/// Only these exact shapes: any other dot-named file is a user's file and plays.
+pub(crate) fn in_flight_name(name: &str) -> bool {
+    const TEMPS: [&str; 4] = [".stream_send_", ".stream_shard_", ".ws_recv_", ".send_"];
+    super::blob_fill::is_partial_name(name) || (TEMPS.iter().any(|t| name.starts_with(t)) && name.ends_with(".tmp"))
+}
+
+/// Any component of `rel` (the path as resolved, links followed) is an in-flight name.
+fn holds_in_flight(rel: &Path) -> bool {
+    rel.components().any(|c| in_flight_name(&c.as_os_str().to_string_lossy()))
+}
+
+enum FillRoute {
+    NotFill,
+    Refused,
+    Stream(std::sync::Arc<super::blob_stream::FillStream>),
+}
+
+/// `/{token}/~fill/{id}.{ext}`: the token compared in constant time first, then a live or
+/// completed entry by its random id. Any other `~fill/` form is refused.
+fn fill_route(target: &str, token: &str) -> FillRoute {
+    let target = target.split(['?', '#']).next().unwrap_or(target);
+    let Some((given, rel)) = target.strip_prefix('/').and_then(|r| r.split_once('/')) else {
+        return FillRoute::NotFill;
+    };
+    let Some(name) = rel.strip_prefix(FILL_ROUTE) else { return FillRoute::NotFill };
+    if !constant_time_eq(given.as_bytes(), token.as_bytes()) {
+        return FillRoute::Refused;
+    }
+    let id = name.split_once('.').map_or(name, |(id, _)| id);
+    let shaped = id.len() == 32 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    match shaped.then(|| super::blob_stream::by_id(id)).flatten() {
+        Some(e) => FillRoute::Stream(e),
+        None => FillRoute::Refused,
+    }
+}
+
+/// Serve a fill stream: only chunks the fill marked present, waiting a bounded time for a
+/// missing one; past the wait, or once the entry is revoked, the connection ends.
+async fn respond_fill(
+    stream: &mut TcpStream,
+    req: &Request,
+    e: &super::blob_stream::FillStream,
+    keep: bool,
+) -> std::io::Result<()> {
+    use super::blob_stream::{Wait, CHUNK};
+    e.touch();
+    let total = e.size;
+    let (start, end, partial) = match req.range.as_deref() {
+        None => (0u64, total.saturating_sub(1), false),
+        Some(spec) => match parse_range(spec, total) {
+            Some(r) => (r.0, r.1, true),
+            None => return write_status(stream, 416, "Range Not Satisfiable", keep).await,
+        },
+    };
+    if total == 0 {
+        return write_status(stream, 404, "Not Found", keep).await;
+    }
+    match e.wait_present((start / CHUNK) as u32, FILL_HEAD_WAIT).await {
+        Wait::Ready => {}
+        Wait::Gone => return write_status(stream, 404, "Not Found", keep).await,
+        Wait::Timeout => return Err(std::io::Error::other("fill head chunk not here yet")),
+    }
+    let len = end - start + 1;
+    let mut head = String::new();
+    if partial {
+        head.push_str("HTTP/1.1 206 Partial Content\r\n");
+        head.push_str(&format!("Content-Range: bytes {start}-{end}/{total}\r\n"));
+    } else {
+        head.push_str("HTTP/1.1 200 OK\r\n");
+    }
+    head.push_str(&format!("Content-Type: {}\r\n", content_type(Path::new(&format!("x.{}", e.ext())))));
+    head.push_str(&format!("Content-Length: {len}\r\n"));
+    head.push_str("Accept-Ranges: bytes\r\n");
+    head.push_str("Cache-Control: no-store\r\n");
+    head.push_str(if keep { "Connection: keep-alive\r\n\r\n" } else { "Connection: close\r\n\r\n" });
+    stream.write_all(head.as_bytes()).await?;
+    if req.head_only {
+        return stream.flush().await;
+    }
+    let mut at = start;
+    while at <= end {
+        let chunk = (at / CHUNK) as u32;
+        if e.wait_present(chunk, FILL_CHUNK_WAIT).await != Wait::Ready {
+            return Err(std::io::Error::other("fill chunk not here in time"));
+        }
+        let chunk_end = (u64::from(chunk) + 1) * CHUNK - 1;
+        let take = ((end.min(chunk_end) - at + 1) as usize).min(STREAM_PIECE);
+        let bytes = read_fill_piece(e, at, take).await?;
+        e.touch();
+        stream.write_all(&bytes).await?;
+        at += bytes.len() as u64;
+    }
+    stream.flush().await
+}
+
+/// One piece of a present chunk. A read that races the rename to the final file waits briefly
+/// for the entry to move and reads its new path once.
+async fn read_fill_piece(e: &super::blob_stream::FillStream, at: u64, take: usize) -> std::io::Result<Vec<u8>> {
+    async fn read(p: PathBuf, at: u64, take: usize) -> Option<Vec<u8>> {
+        match tokio::task::spawn_blocking(move || at_rest::read_range(&p, at, take)).await {
+            Ok(Ok(b)) if b.len() == take => Some(b),
+            _ => None,
+        }
+    }
+    let first = e.path();
+    if let Some(b) = read(first.clone(), at, take).await {
+        return Ok(b);
+    }
+    e.wait_moved(&first, RENAME_GRACE).await;
+    let now = e.path();
+    if now == first || e.state() == super::blob_stream::State::Revoked {
+        return Err(std::io::Error::other("fill read failed"));
+    }
+    read(now, at, take).await.ok_or_else(|| std::io::Error::other("fill read failed"))
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -438,6 +583,41 @@ mod tests {
         (head, body)
     }
 
+    /// S10: the media budget leaves a file alone while a response streams it, and each
+    /// request keeps its view fresh.
+    #[test]
+    fn s10_server_marks_path_in_use_while_serving() {
+        use crate::node::media_budget::{in_use_for_test, viewed_for_test, MediaKey};
+        let _g = crate::node::resolver::test_lock();
+        let dir = crate::test_tmp::tempdir().expect("tempdir");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", dir.path()) };
+        at_rest::reset_for_test();
+        let db = dir.path().join("messages.db").to_string_lossy().to_string();
+        at_rest::init(&db, &"5c".repeat(32)).expect("ring");
+        let media = dir.path().join("files").join("clip0011.mp4");
+        at_rest::write_all(&media, &vec![7u8; 24 << 20]).expect("write");
+        let key = MediaKey::File("clip0011".into());
+
+        let url = media_url(&media).expect("url");
+        let rest = url.strip_prefix("http://127.0.0.1:").expect("loopback only");
+        let (port_s, path) = rest.split_once('/').expect("path");
+        let port: u16 = port_s.parse().expect("port");
+        let mut sock = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        sock.write_all(format!("GET /{path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").as_bytes()).expect("send");
+        let mut first = [0u8; 64];
+        sock.read_exact(&mut first).expect("the response starts");
+        // The body is far larger than the socket buffers, so the response stays open.
+        assert!(in_use_for_test(dir.path()).contains(&key), "a file being played is not in use");
+        assert!(viewed_for_test(dir.path(), &key), "playing a file stamps its view");
+        drop(sock);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while in_use_for_test(dir.path()).contains(&key) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(!in_use_for_test(dir.path()).contains(&key), "a finished response still pins the file");
+        crate::node::media_budget::forget_all();
+    }
+
     #[test]
     fn at_rest_server_range_semantics() {
         let _g = crate::node::resolver::test_lock();
@@ -574,7 +754,8 @@ mod tests {
         std::fs::write(root.join("logs").join("x.mp4"), b"sibling").expect("sibling");
         std::fs::create_dir_all(root.join("temp")).expect("temp");
         std::fs::write(root.join("temp").join("voice.ogg"), b"staged").expect("staged");
-        at_rest::write_all(&root.join("shares").join(".clip.mp4"), b"dot-named share").expect("dot share");
+        at_rest::write_all(&root.join("vault_cache").join(".clip.mp4"), b"dot-named content").expect("dot content");
+        at_rest::write_all(&root.join("shares").join("clip.mp4"), b"an old share").expect("old share");
 
         let url = media_url(&root.join("files").join("clip.mp4")).expect("url");
         let rest = url.strip_prefix("http://127.0.0.1:").expect("loopback only");
@@ -588,8 +769,8 @@ mod tests {
         }
         let s = status_of(port, &format!("/{token}/files/legacy.ogg"));
         assert!(s.starts_with("HTTP/1.1 200"), "a plaintext file in a content folder still plays: {s}");
-        let s = status_of(port, &format!("/{token}/shares/.clip.mp4"));
-        assert!(s.starts_with("HTTP/1.1 200"), "a share named with a leading dot still plays: {s}");
+        let s = status_of(port, &format!("/{token}/vault_cache/.clip.mp4"));
+        assert!(s.starts_with("HTTP/1.1 200"), "a file named with a leading dot still plays: {s}");
 
         let refused = [
             "profiles.json",
@@ -605,6 +786,8 @@ mod tests {
             "%2Fprofiles.json",
             "FILES/clip.mp4",
             "files_x/clip.mp4",
+            // Hollow Share is gone (HOL-SEC-270): its folder is no content folder.
+            "shares/clip.mp4",
         ];
         for rel in refused {
             let s = status_of(port, &format!("/{token}/{rel}"));
@@ -617,10 +800,10 @@ mod tests {
                 .expect("symlink out");
             let s = status_of(port, &format!("/{token}/files/link.mp4"));
             assert!(s.starts_with("HTTP/1.1 404"), "a link out of files/ must not be served: {s}");
-            std::os::unix::fs::symlink(root.join("logs"), root.join("shares").join("logs"))
+            std::os::unix::fs::symlink(root.join("logs"), root.join("audio_cache").join("logs"))
                 .expect("dir symlink out");
-            let s = status_of(port, &format!("/{token}/shares/logs/x.mp4"));
-            assert!(s.starts_with("HTTP/1.1 404"), "a linked folder out of shares/ must not be served: {s}");
+            let s = status_of(port, &format!("/{token}/audio_cache/logs/x.mp4"));
+            assert!(s.starts_with("HTTP/1.1 404"), "a linked folder out of audio_cache/ must not be served: {s}");
             std::os::unix::fs::symlink(root.join("files").join("clip.mp4"), root.join("vault_cache").join("hop.mp4"))
                 .expect("symlink across");
             let s = status_of(port, &format!("/{token}/vault_cache/hop.mp4"));
@@ -640,9 +823,9 @@ mod tests {
             junction(&root.join("vault_cache").join("hop"), &root.join("files"));
             let s = status_of(port, &format!("/{token}/vault_cache/hop/clip.mp4"));
             assert!(s.starts_with("HTTP/1.1 404"), "a junction must stay inside the folder it names: {s}");
-            junction(&root.join("shares").join("logs"), &root.join("logs"));
-            let s = status_of(port, &format!("/{token}/shares/logs/x.mp4"));
-            assert!(s.starts_with("HTTP/1.1 404"), "a junction out of shares/ must not be served: {s}");
+            junction(&root.join("audio_cache").join("logs"), &root.join("logs"));
+            let s = status_of(port, &format!("/{token}/audio_cache/logs/x.mp4"));
+            assert!(s.starts_with("HTTP/1.1 404"), "a junction out of audio_cache/ must not be served: {s}");
             junction(&root.join("files").join("same"), &root.join("files"));
             let s = status_of(port, &format!("/{token}/files/same/clip.mp4"));
             assert!(s.starts_with("HTTP/1.1 200"), "a junction inside its own folder still plays: {s}");
@@ -674,8 +857,10 @@ mod tests {
         assert!(media_url(&root.join("audio_cache").join("a.wav")).is_ok());
         assert!(media_url(&root.join("profiles.json")).is_err(), "a root file gets no URL");
         assert!(media_url(&root.join("temp").join("voice.ogg")).is_err(), "temp/ gets no URL");
-        at_rest::write_all(&root.join("shares").join(".clip.mp4"), b"dot share").expect("dot share");
-        assert!(media_url(&root.join("shares").join(".clip.mp4")).is_ok(), "a dot-named share gets a URL");
+        at_rest::write_all(&root.join("files").join(".clip.mp4"), b"dot file").expect("dot file");
+        assert!(media_url(&root.join("files").join(".clip.mp4")).is_ok(), "a dot-named file gets a URL");
+        at_rest::write_all(&root.join("shares").join("clip.mp4"), b"old share").expect("old share");
+        assert!(media_url(&root.join("shares").join("clip.mp4")).is_err(), "shares/ gets no URL (HOL-SEC-270)");
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(root.join("profiles.json"), root.join("audio_cache").join("l.wav"))
@@ -734,20 +919,20 @@ mod tests {
         at_rest::init(&db, &"6c".repeat(32)).expect("ring");
         let root = rootp.as_path();
         at_rest::write_all(&root.join("files").join("clip.mp4"), b"content").expect("content");
-        at_rest::write_all(&root.join("shares").join("send_00ff").join(".v.mp4"), b"copy").expect("copy");
+        at_rest::write_all(&root.join("files").join(".v.mp4"), b"copy").expect("copy");
         std::fs::write(root.join("profiles.json"), b"{\"secret\":1}").expect("profiles");
         std::fs::create_dir_all(root.join("files_x")).unwrap();
         std::fs::write(root.join("files_x").join("a.mp4"), b"x").unwrap();
         std::fs::create_dir_all(root.join(".replaced")).unwrap();
         std::fs::write(root.join(".replaced").join("messages.db"), b"db").unwrap();
 
-        let url = media_url(&root.join("shares").join("send_00ff").join(".v.mp4")).expect("send copy gets a url");
+        let url = media_url(&root.join("files").join(".v.mp4")).expect("a dot-named file gets a url");
         let rest = url.strip_prefix("http://127.0.0.1:").expect("loopback");
         let (port_s, path) = rest.split_once('/').expect("path");
         let port: u16 = port_s.parse().expect("port");
         let token = path.split('/').next().expect("token").to_string();
         let s = status_of(port, &format!("/{path}"));
-        assert!(s.starts_with("HTTP/1.1 200"), "a dot-named send copy plays through its own url: {s}");
+        assert!(s.starts_with("HTTP/1.1 200"), "a dot-named file plays through its own url: {s}");
         let s = status_of(port, &format!("/{token}/files/clip.mp4"));
         assert!(s.starts_with("HTTP/1.1 200"), "content plays under a linked root: {s}");
 
@@ -779,6 +964,59 @@ mod tests {
         {
             let s = status_of(port, &format!("/{token}/files/r/messages.db"));
             assert!(s.starts_with("HTTP/1.1 404"), "linked dot folder at root: {s}");
+        }
+        unsafe { std::env::remove_var("HOLLOW_DATA_DIR") };
+    }
+
+    /// The merged path route (HOL-SEC-254 folder rule, then S6's in-flight shapes): in every
+    /// content folder a dot-named file plays and each temp shape and partial is refused, also
+    /// one folder down and through a link with an ordinary name; outside the content folders
+    /// a dot-named file is refused by the folder rule.
+    #[test]
+    fn merged_route_plays_dot_content_and_refuses_every_in_flight_shape() {
+        let _g = crate::node::resolver::test_lock();
+        let dir = crate::test_tmp::tempdir().expect("tempdir");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", dir.path()) };
+        at_rest::reset_for_test();
+        let db = dir.path().join("messages.db").to_string_lossy().to_string();
+        at_rest::init(&db, &"7e".repeat(32)).expect("ring");
+        let root = dir.path();
+        let in_flight = [".blob_part_aa_bb.mp4", ".stream_send_ab.tmp", ".stream_shard_ab.tmp", ".ws_recv_ab.0.tmp", ".send_ab_0.tmp"];
+        for folder in CONTENT_FOLDERS {
+            at_rest::write_all(&root.join(folder).join(".holiday.mp4"), b"dot content").expect("dot");
+            for name in in_flight {
+                at_rest::write_all(&root.join(folder).join(name), b"in flight").expect("temp");
+                at_rest::write_all(&root.join(folder).join("sub").join(name), b"in flight").expect("temp below");
+            }
+        }
+        std::fs::create_dir_all(root.join("logs")).expect("logs");
+        std::fs::write(root.join("logs").join(".holiday.mp4"), b"not content").expect("outside");
+
+        let url = media_url(&root.join("files").join(".holiday.mp4")).expect("url");
+        let rest = url.strip_prefix("http://127.0.0.1:").expect("loopback only");
+        let (port_s, path) = rest.split_once('/').expect("path");
+        let port: u16 = port_s.parse().expect("port");
+        let token = path.split('/').next().expect("token").to_string();
+
+        for folder in CONTENT_FOLDERS {
+            let s = status_of(port, &format!("/{token}/{folder}/.holiday.mp4"));
+            assert!(s.starts_with("HTTP/1.1 200"), "{folder}/.holiday.mp4 is content and plays: {s}");
+            for name in in_flight {
+                for rel in [format!("{folder}/{name}"), format!("{folder}/sub/{name}")] {
+                    let s = status_of(port, &format!("/{token}/{rel}"));
+                    assert!(s.starts_with("HTTP/1.1 404"), "{rel} is in flight and must not be served: {s}");
+                }
+            }
+        }
+        let s = status_of(port, &format!("/{token}/logs/.holiday.mp4"));
+        assert!(s.starts_with("HTTP/1.1 404"), "outside the content folders nothing plays: {s}");
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("files").join(".blob_part_aa_bb.mp4"), root.join("files").join("plain.mp4"))
+                .expect("link");
+            let s = status_of(port, &format!("/{token}/files/plain.mp4"));
+            assert!(s.starts_with("HTTP/1.1 404"), "a link to a partial is the partial: {s}");
         }
         unsafe { std::env::remove_var("HOLLOW_DATA_DIR") };
     }

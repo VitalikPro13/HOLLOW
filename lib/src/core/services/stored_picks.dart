@@ -9,14 +9,18 @@ import 'package:hollow/src/core/services/attachment_export.dart';
 import 'package:hollow/src/core/services/picked_copies.dart';
 import 'package:hollow/src/core/services/setting_edits.dart';
 import 'package:hollow/src/rust/api/storage.dart' as storage_api;
+import 'package:hollow/src/rust/api/storage_node.dart' as node_api;
 import 'package:path/path.dart' as p;
 
 /// The launch's sweep of plaintext a killed or older app left outside the
 /// data root, before anything can pick or stage. Until the picks an earlier
 /// version stored by path are kept ([keepPicksStoredBeforeThisVersion]), only
-/// Save stages go: those picks lie in the folders the rest empties.
+/// Save stages go: those picks lie in the folders the rest empties. The same
+/// while a large send an earlier run left may read its pick again
+/// ([settleStoredPicks] sweeps then).
 Future<void> sweepAtLaunch() async {
-  if (await PickedCopies.storedPicksKept()) {
+  if (await PickedCopies.storedPicksKept() &&
+      !await PickedCopies.sendsHoldPicks()) {
     await PickedCopies.sweep();
     await sweepStaleSaveStages();
   } else {
@@ -26,13 +30,48 @@ Future<void> sweepAtLaunch() async {
 
 /// Once the database is open and before the shell opens on it: the first
 /// launch's [keepPicksStoredBeforeThisVersion], then every kept pick no
-/// setting names goes. True when the settings may have changed, so the caller
-/// reads them again.
+/// setting names goes, and every picker copy no unfinished large send reads.
+/// True when the settings may have changed, so the caller reads them again.
 Future<bool> settleStoredPicks() async {
   final changed = await keepPicksStoredBeforeThisVersion();
+  await _sweepAroundSends();
   final named = await _namedPicks();
   if (named != null) await PickedCopies.sweepKept(named);
   return changed;
+}
+
+/// Tells Rust where this run's picker folders are: the row of a large send
+/// names its pick relative to them. Before anything reads or writes one.
+Future<void> namePickFolders() async {
+  final folders = await PickedCopies.pickFolders();
+  node_api.storageNodePickFolders(
+      documents: folders.documents, temp: folders.temp);
+}
+
+/// The files Rust's unfinished large sends read; null when it cannot be asked,
+/// so nothing is judged unneeded.
+Future<List<String>?> _sendSources() async {
+  try {
+    return [
+      for (final s in await node_api.storageNodeLargeSends()) s.path ?? '',
+    ];
+  } catch (_) {
+    return null;
+  }
+}
+
+/// The sweep [sweepAtLaunch] held back for the large sends an earlier run
+/// left, sparing the picks they read and what this run picked meanwhile.
+Future<void> _sweepAroundSends() async {
+  if (!await PickedCopies.storedPicksKept() ||
+      !await PickedCopies.sendsHoldPicks()) {
+    return;
+  }
+  final sources = await _sendSources();
+  if (sources == null) return;
+  await PickedCopies.sweep(spareThisRun: true, spare: sources);
+  await sweepStaleSaveStages();
+  if (sources.isEmpty) await PickedCopies.clearSendMark();
 }
 
 /// Every pick a setting names, as this run finds it; null when a setting
@@ -98,8 +137,13 @@ Future<bool> keepPicksStoredBeforeThisVersion() async {
       archives: [for (final a in failedArchives) p.basename(a)],
     );
   }
+  final sending = await PickedCopies.sendsHoldPicks()
+      ? await _sendSources()
+      : const <String>[];
   await PickedCopies.markStoredPicksKept();
-  await PickedCopies.sweep(spareThisRun: true);
+  // Unread, they may read any of the copies: the next launch looks again.
+  if (sending == null) return true;
+  await PickedCopies.sweep(spareThisRun: true, spare: sending);
   await sweepStaleSaveStages();
   return true;
 }

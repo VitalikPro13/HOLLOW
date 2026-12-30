@@ -847,6 +847,8 @@ fn every_file_answer_is_judged() {
     let arm = &swarm[swarm.find("HavenMessage::FileRequest { file_id, chunks, offset: _ } => {").expect("the arm")..];
     let arm = &arm[..arm.find("HavenMessage::FileUnavailable { file_id, reason } => {").expect("its end")];
     let judged = arm.find("vault_shard_asks.files.judge(").expect("a file leaves unjudged");
-    assert!(arm.find("if !requester_is_member").expect("the gate") < judged);
+    for gate in ["blocklist::is_blocked(peer_str)", "relay_denial::denied", "if !requester_is_member", "if let Some(reason) = unservable"] {
+        assert!(arm.find(gate).unwrap_or_else(|| panic!("the arm lost {gate}")) < judged, "a file waits before {gate}");
+    }
     assert!(judged < arm.find("servable_file_bytes(").expect("the read"));
 }

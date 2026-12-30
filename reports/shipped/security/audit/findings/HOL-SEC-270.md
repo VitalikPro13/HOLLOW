@@ -38,6 +38,12 @@ Two smaller gaps went with them: the vault upload read a whole file before any s
 check, and a holder answered a pull of an over-limit file (an old Share download) by
 streaming it, so each holder the asker moved on to streamed it again.
 
+The limit also closed a third gap, noticed only in December 2026 while reading the code for
+0.16. Through 0.14.3 a chat read a downloaded picture whole before anything judged its size,
+so a Share download of gigabytes named as a picture could exhaust the app's memory each time
+its chat opened. Since 0.14.4 no file that large arrives. This was read from the code of the
+releases and not reproduced on one.
+
 ## Fix
 
 - A file stream with no header of its own is held to the send limit, a pull we asked for

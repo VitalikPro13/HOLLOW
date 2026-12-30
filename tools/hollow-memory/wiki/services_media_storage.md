@@ -101,7 +101,7 @@ Transcode Opus files to cached PCM WAV via the bundled ffmpeg before handing the
 1. Extracts the file extension from `inputPath`.
 2. Short-circuits and returns `inputPath` unchanged if: (a) not on Windows, or (b) the extension is not in `_needsTranscode` (`{'ogg', 'opus'}`).
 3. Locates ffmpeg via `VideoThumbnailService.findFfmpegBinary()`. Returns null if not found.
-4. Checks if the input file exists. Returns null if not.
+4. Checks if the input file exists. Returns null if not, or if it is over the send limit (34 MB): the source goes to ffmpeg through memory, so the bubble says it could not open the file.
 5. Computes a deterministic cache path via `_cachePathFor()` based on input path + file modification time.
 6. If the cache file already exists and is non-empty, returns the cached path (cache hit).
 7. Runs ffmpeg synchronously: `-y -i <input> -c:a pcm_s16le -ar 16000 -ac 1 <cachePath>`. This produces a 16 kHz mono PCM16LE WAV file.
@@ -112,6 +112,7 @@ Transcode Opus files to cached PCM WAV via the bundled ffmpeg before handing the
 
 - **Location:** `%APPDATA%/Hollow/audio_cache/` (or `$HOME/Hollow/audio_cache/`)
 - **Key:** Non-crypto hash (multiply-and-add, mod `0x1fffffff`) of `"<inputPath>|<mtime_epoch_ms>"`. Re-downloads with different mtimes invalidate the cache automatically.
+- **Trim (S10):** the media budget pass (`node/media_budget.rs::trim_audio`) removes WAVs named exactly `{hex}_{hex}.wav` untouched for 30 days, then the oldest down to 512 MB, never one touched in the last 10 minutes, each through `at_rest` (key row with it). Not counted in the server media total: a WAV cannot be mapped back to its row, and play rebuilds it from the kept ogg.
 - **Filename pattern:** `{hash_hex8}_{mtime_hex}.wav`
 - **No eviction policy** -- WAV files accumulate until manually cleaned.
 
@@ -129,7 +130,7 @@ Static-only service that extracts audio duration metadata using the bundled ffmp
 
 1. Checks the in-memory cache (`_cache` -- static `Map<String, int>`). Returns immediately if cached.
 2. Locates ffmpeg via `VideoThumbnailService.findFfmpegBinary()`. Returns null if not found.
-3. Checks that the file exists synchronously (`existsSync()`). Returns null if not.
+3. Checks that the file exists synchronously (`existsSync()`). Returns null if not. A stored file over the send limit gets null too (`AtRest.read` refuses it); the player reports the length once it plays.
 4. Runs ffmpeg: `-i <audioPath> -f null -`. This triggers format detection and probe without producing output. Uses `stdoutEncoding: null, stderrEncoding: null` for raw byte capture.
 5. 5-second timeout. On timeout, logs and returns null.
 6. Parses duration from ffmpeg stderr via `_parseDuration()`.
@@ -248,7 +249,7 @@ Platform path (`_extractNative`, channel `hollow/video_poster`): `sample {path, 
 ### Cache and result
 
 - `thumbCachePathFor(videoPath)`: `<data root>/files/<sha256(absolute path|size|mtime)[:32]>.thumb.webp` (two picks named `IMG_0001.MOV` in different folders, or a file replaced in place, are different videos; the basename alone used to share one poster); the bytes may be JPEG on phones and macOS (displays go through `read_at_rest_image`, which sniffs content). `cachedThumbFor` = sync existence check, safe in `build()`.
-- `ensureCachedThumb(videoPath)`: returns the cache, else extracts and writes through `AtRest.write`. The bubble calls it for our own video or after the tap only (C-FILES-02).
+- `ensureCachedThumb(videoPath)`: returns the cache, else extracts and writes through `AtRest.write`. One try a run for each file: callers share a running cut, and a failed one is not repeated when the chat reopens. The key holds the file's size and modification time, so the same video downloaded anew gets its own try, also in a bubble that stayed open (`video_bubble_poster_retry_test`). A stored video over the send limit is never read, so it gets no local poster (`whole_file_read_test`). The bubble calls it for our own video or after the tap only (C-FILES-02).
 - `VideoThumbnailResult`: `posterBytes` (WebP from ffmpeg, JPEG from a platform decoder), `posterExt` (`webp`/`jpg`, used to name the vault path's temp so Rust's image path decodes it by its real format), `durationMs`, `sourceWidth`/`sourceHeight` (the SOURCE video, not the still).
 - Rust only re-encodes what Dart hands it (`file_handler::encode_video_poster`, lossy WebP at 400/320/256 px under the wire budget). Posters already cached before t18 are not recut.
 - Tests: `video_poster_pick_test.dart` (rule, args, split, platform path, ciphertext never reaches the platform decoder), `video_poster_ffmpeg_test.dart` (real ffmpeg on a 2 s fade-in, a 0.3 s clip, a black clip; `HOLLOW_TEST_FFMPEG` names the binary, `HOLLOW_TEST_POSTER_CLIPS` a folder of clips for builds that cannot make them), `video_poster_native_test.dart` (both Swift copies identical, every runner registers the channel).

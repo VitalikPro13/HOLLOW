@@ -6,11 +6,26 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/models/chat_message.dart';
 import 'package:hollow/src/core/models/file_attachment.dart';
 import 'package:hollow/src/core/providers/deleted_messages_provider.dart';
+import 'package:hollow/src/core/providers/file_transfer_provider.dart';
 import 'package:hollow/src/core/providers/service_providers.dart';
 import 'package:hollow/src/core/providers/unread_provider.dart';
 import 'package:hollow/src/core/providers/unsent_files_provider.dart';
+import 'package:hollow/src/core/services/picked_copies.dart';
 import 'package:hollow/src/rust/api/network.dart' as network_api;
 import 'package:hollow/src/rust/api/storage.dart' as storage_api;
+import 'package:hollow/src/rust/api/storage_node.dart' as node_api;
+
+/// Where a message that came in stands for whoever has the conversation open.
+enum Arrival {
+  /// The end of the conversation, or close enough above it to be on screen there.
+  atEnd,
+
+  /// Among the rows a reader further up has on screen.
+  inSight,
+
+  /// Further up than the screen shows, in memory or not: they have to be told.
+  outOfSight,
+}
 
 class ChatNotifier extends Notifier<Map<String, List<ChatMessage>>> {
   @override
@@ -58,10 +73,10 @@ class ChatNotifier extends Notifier<Map<String, List<ChatMessage>>> {
 
   /// Receive a message from a peer; Rust persists it with the sender's timestamp.
   ///
-  /// False for a late one older than every row in memory with rows between them on
-  /// disk: it is stored and scrolling up reads it in its place. Here it would stand
-  /// as the oldest row, and that is where scrolling up goes on from.
-  bool receiveMessage(String fromPeer, String text, int timestamp,
+  /// A late one older than every row in memory with rows between them on disk is
+  /// kept out: it is stored and scrolling up reads it in its place. Here it would
+  /// stand as the oldest row, and that is where scrolling up goes on from.
+  Arrival receiveMessage(String fromPeer, String text, int timestamp,
       String messageId, String replyToMid,
       {network_api.LinkPreviewRef? linkPreview,
       String? signature,
@@ -88,21 +103,49 @@ class ChatNotifier extends Notifier<Map<String, List<ChatMessage>>> {
     // copy is authoritative, since it reflects any edit already applied.
     if (msg.messageId != null) {
       final current = state[fromPeer];
+      // Its file's header may have brought it from the database first.
       if (current != null &&
           current.any((m) => m.messageId == msg.messageId)) {
-        return true;
+        return _arrivalAt(fromPeer, ts);
       }
       if (_isAbove(fromPeer, ts)) {
         _toOldest[fromPeer] = false;
         _olderDone.remove(fromPeer);
         _loads[fromPeer]?.stale = true;
         _loadingOlder[fromPeer]?.stale = true;
-        return false;
+        return Arrival.outOfSight;
       }
     }
-    _addMessage(fromPeer, msg);
-    return true;
+    final arrival = _arrivalAt(fromPeer, ts);
+    _addMessage(fromPeer, msg, inPlace: arrival != Arrival.atEnd);
+    return arrival;
   }
+
+  /// A post this young is live, whatever stands below its place: two people who
+  /// write at once each get the other's a moment older than their own.
+  static const live = Duration(seconds: 10);
+
+  /// How a post of [at] arrives in the open panes of [peerId]. One that belongs
+  /// further up, where the reader at the bottom sees it, arrives as any other.
+  Arrival _arrivalAt(String peerId, DateTime at) {
+    var arrival = Arrival.atEnd;
+    if (DateTime.now().difference(at) < live) return arrival;
+    for (final MapEntry(key: isAway, value: shows)
+        in (_panes[peerId] ?? const {}).entries) {
+      switch (shows?.call(at)) {
+        case true:
+          return isAway() ? Arrival.inSight : Arrival.atEnd;
+        case false:
+          arrival = Arrival.outOfSight;
+        case null:
+      }
+    }
+    return arrival;
+  }
+
+  /// Whether the place of a post of [at] is on screen in an open pane of [peerId].
+  bool isShown(String peerId, DateTime at) =>
+      _panes[peerId]?.values.any((shows) => shows?.call(at) ?? false) ?? false;
 
   /// Hydrate signature, public key and (critically) timestamp on an existing
   /// in-memory message: the optimistic Dart `DateTime.now()` is replaced with
@@ -114,12 +157,15 @@ class ChatNotifier extends Notifier<Map<String, List<ChatMessage>>> {
     if (current == null) return;
     final idx = current.indexWhere((m) => m.messageId == messageId);
     if (idx == -1) return;
-    final updatedList = List<ChatMessage>.from(current);
-    updatedList[idx] = updatedList[idx].copyWith(
-      timestamp: DateTime.fromMillisecondsSinceEpoch(timestampMs),
-      signature: signature,
-      publicKey: publicKey,
-    );
+    final at = DateTime.fromMillisecondsSinceEpoch(timestampMs);
+    final cards = _cardsInPlace(current, {messageId: at});
+    final updatedList = [
+      for (final m in current)
+        if (m.messageId == messageId)
+          m.copyWith(timestamp: at, signature: signature, publicKey: publicKey)
+        else
+          cards[m.messageId] ?? m,
+    ];
     final updated = Map.of(state);
     updated[peerId] = updatedList;
     state = updated;
@@ -198,8 +244,27 @@ class ChatNotifier extends Notifier<Map<String, List<ChatMessage>>> {
 
   /// Delete (hide) a message we sent.
   Future<void> deleteMessage(String peerId, String messageId) async {
+    // One that was not sent has no post to delete anywhere, only its card.
     final unsent = ref.read(unsentFilesProvider.notifier);
     if (unsent.has(messageId)) return unsent.discard(messageId);
+    final transfers = ref.read(fileTransferProvider.notifier);
+    final notSent = transfers.isNotSent(messageId);
+    if (notSent || transfers.isPreparing(messageId)) {
+      // The same for a large one, and what would send it ends too. One whose
+      // post was stored a moment ago is deleted as any is.
+      final ended =
+          await node_api.storageNodeEndLargeSend(messageId: messageId);
+      if (ended ||
+          (notSent &&
+              !await node_api.storageNodeLargeSendStored(
+                  messageId: messageId))) {
+        return dropUnsent(peerId, messageId);
+      }
+      transfers.forgetSend(messageId);
+      await PickedCopies.largeSendOver(messageId);
+    } else if (transfers.callOff(messageId)) {
+      return dropUnsent(peerId, messageId);
+    }
     await network_api.deleteDmMessage(
       peerId: peerId,
       messageId: messageId,
@@ -366,6 +431,31 @@ class ChatNotifier extends Notifier<Map<String, List<ChatMessage>>> {
   bool _isOnItsWay(ChatMessage m) =>
       isOnItsWay(ref.read(unsentFilesProvider), m.messageId, m.fileAttachment);
 
+  /// Whether [m] is a message sent or received, neither such a card nor a
+  /// notice of ours.
+  bool _isPost(ChatMessage m) => m.messageId != null && !_isCardOnly(m);
+
+  /// The cards of our files without a post in [rows], by message id, dated so
+  /// each stays below the rows of ours it stands below: a post's time ([times],
+  /// by message id) is the node's, later than the one its card had, and by time
+  /// alone an album's sent photo would pass the files still on their way.
+  Map<String, ChatMessage> _cardsInPlace(
+      List<ChatMessage> rows, Map<String, DateTime> times) {
+    final out = <String, ChatMessage>{};
+    DateTime? above;
+    for (final m in rows) {
+      if (!m.isMe) continue;
+      final id = m.messageId;
+      var at = times[id] ?? m.timestamp;
+      if (id != null && _isCardOnly(m)) {
+        if (above != null && at.isBefore(above)) at = above;
+        out[id] = at == m.timestamp ? m : m.copyWith(timestamp: at);
+      }
+      if (above == null || at.isAfter(above)) above = at;
+    }
+    return out;
+  }
+
   /// The messages of [peerId] in memory that have a post, by id.
   Map<String, ChatMessage> _postsInMemory(String peerId) => {
         for (final m in state[peerId] ?? const <ChatMessage>[])
@@ -399,17 +489,40 @@ class ChatNotifier extends Notifier<Map<String, List<ChatMessage>>> {
     return oldest != null && at.isBefore(oldest.timestamp);
   }
 
+  /// Whether Rust's unread count takes a post of [at] for read, with the conversation read
+  /// up to [readTo] (null: the row its marker names, [seen], is gone, or it has none): it
+  /// counts from there or from our own newest post, whichever is later.
+  bool countsAsRead(String peerId, DateTime at,
+      {required bool seen, required DateTime? readTo}) {
+    var read = readTo;
+    for (final m in state[peerId] ?? const <ChatMessage>[]) {
+      if (!m.isMe || !_isPost(m)) continue;
+      if (read == null || m.timestamp.isAfter(read)) read = m.timestamp;
+    }
+    return read == null ? seen : !at.isAfter(read);
+  }
+
+  /// Whether the post [messageId] stands above the post [otherId]; null when memory does
+  /// not hold both, and only the store knows.
+  bool? isOlder(String peerId, String messageId, String otherId) {
+    DateTime? at(String id) => state[peerId]
+        ?.where((m) => m.messageId == id && _isPost(m))
+        .firstOrNull
+        ?.timestamp;
+    final one = at(messageId), other = at(otherId);
+    return one == null || other == null ? null : one.isBefore(other);
+  }
+
   /// The newest message of [peerId] in memory that was sent, which is what a
   /// read marker may name.
-  String? newestSentId(String peerId) {
-    final unsent = ref.read(unsentFilesProvider);
-    final rows = state[peerId] ?? const <ChatMessage>[];
-    for (final m in rows.reversed) {
-      if (m.messageId != null && !unsent.containsKey(m.messageId)) {
-        return m.messageId;
-      }
-    }
-    return null;
+  String? newestSentId(String peerId) =>
+      _newestSent(state[peerId] ?? const [])?.messageId;
+
+  ChatMessage? _newestSent(List<ChatMessage> rows) {
+    final notSent = ref.read(notSentIdsProvider);
+    return rows.reversed
+        .where((m) => m.messageId != null && !notSent.contains(m.messageId))
+        .firstOrNull;
   }
 
   /// Load chat history from SQLCipher for a peer.
@@ -454,11 +567,22 @@ class ChatNotifier extends Notifier<Map<String, List<ChatMessage>>> {
     try {
       final storageService = ref.read(storageServiceProvider);
       ref.read(unsentFilesProvider.notifier).ensureLoaded().catchError((_) {});
+      final transfers = ref.read(fileTransferProvider.notifier);
+      // Before the rows: a send whose row came after they were read is not over.
+      final kept = transfers.keptSends;
+      // Before the posts: a send that becomes one in between is then in both,
+      // never in neither.
+      final large = await _largeSends(peerId);
       final stored = await storageService.loadMessages(
         peerId: peerId,
         limit: _maxMessages,
       );
       final messages = await _toChatMessages(stored);
+      final over = large == null
+          ? const <String, ChatMessage?>{}
+          : await _endedSends(peerId, kept,
+              held: {for (final row in large) row.messageId},
+              loaded: {for (final m in messages) ?m.messageId});
       var whole = stored.length < _maxMessages;
       while (!_reachesHeld(peerId, messages, whole: whole)) {
         whole = await _readAbove(peerId, messages);
@@ -486,11 +610,22 @@ class ChatNotifier extends Notifier<Map<String, List<ChatMessage>>> {
           if (m.messageId != null &&
               !loadedIds.contains(m.messageId) &&
               !unsent.containsKey(m.messageId))
-            m,
+            if (!over.containsKey(m.messageId)) m else ?over[m.messageId],
       ];
+      // Before the read marker moves: the post of a send that is over may be the
+      // newest one.
+      over.keys.forEach(transfers.forgetSend);
       rows.length > _maxMessages ? _paged.add(peerId) : _paged.remove(peerId);
       bool stays(ChatMessage m) =>
           !full || rows.isEmpty || !m.timestamp.isBefore(rows.first.timestamp);
+      final inPlace = _cardsInPlace(
+          existing, {for (final m in rows) ?m.messageId: m.timestamp});
+      final cards = <ChatMessage>[];
+      for (final row in large ?? const <node_api.LargeSendFfi>[]) {
+        if (loadedIds.contains(row.messageId)) continue;
+        transfers.restoreSend(row);
+        cards.add(_largeCard(row));
+      }
       // STABLE sort: List.sort is unstable and timestamps are millisecond
       // wall-clock, so rapid messages share a millisecond and an unstable resort
       // shuffles them. Tie-break by pre-sort index instead.
@@ -501,11 +636,15 @@ class ChatNotifier extends Notifier<Map<String, List<ChatMessage>>> {
       ]);
       // Our unsent files older than every row in memory come with the page they
       // belong to. A file still on its way stays wherever its time puts it: until
-      // its post is stored only memory knows it.
+      // its post is stored only memory, or Rust for a large one, knows it. A card
+      // in memory stays the one it is.
       final merged = _joined(sent, [
         ..._unsentRows(peerId,
             from: full ? sent.firstOrNull?.timestamp : null),
-        ...carryOver.where(_isOnItsWay),
+        for (final m in carryOver)
+          if (_isOnItsWay(m)) inPlace[m.messageId] ?? m,
+        for (final card in cards)
+          if (!carryOver.any((m) => m.messageId == card.messageId)) card,
       ]);
       // Rows may have landed below the oldest one read (the history fill), so a
       // pane at its top may read again.
@@ -514,16 +653,17 @@ class ChatNotifier extends Notifier<Map<String, List<ChatMessage>>> {
       final updated = Map.of(state);
       updated[peerId] = merged;
       state = updated;
+      for (final mid in over.keys) {
+        unawaited(PickedCopies.largeSendOver(mid));
+      }
 
       // Self-heal the unread pill: if the newest message here is our own there is
       // nothing for US to read below it, so advance the seen-pointer to it.
-      if (merged.isNotEmpty) {
-        final newest = merged.last;
-        if (newest.isMe && newest.messageId != null) {
-          ref
-              .read(unreadProvider.notifier)
-              .markDmSeen(peerId, newest.messageId, late: false);
-        }
+      final newest = _newestSent(merged);
+      if (newest != null && newest.isMe) {
+        ref
+            .read(unreadProvider.notifier)
+            .markDmSeen(peerId, newest.messageId, late: false);
       }
     } catch (e) {
       debugPrint('[HOLLOW] Failed to load history for $peerId: $e');
@@ -539,7 +679,7 @@ class ChatNotifier extends Notifier<Map<String, List<ChatMessage>>> {
     final panes = _panes[peerId];
     return panes == null
         ? _paged.contains(peerId)
-        : panes.any((isAway) => isAway());
+        : panes.keys.any((isAway) => isAway());
   }
 
   /// Whether [rows], the newest ones on this device ([whole]: all there are), need
@@ -616,6 +756,54 @@ class ChatNotifier extends Notifier<Map<String, List<ChatMessage>>> {
     };
   }
 
+  /// Our large sends to [peerId] that are over though Rust holds no row for
+  /// them ([held]), each with the post that takes its card's place. Null when
+  /// the card only goes: the post is among those just [loaded] or above every
+  /// row read, or the send was ended with its friend. Only Rust knows whether
+  /// a post is stored, since the newest page may not reach it; an error claims
+  /// nothing.
+  Future<Map<String, ChatMessage?>> _endedSends(
+      String peerId, Set<String> kept,
+      {required Set<String> held, required Set<String> loaded}) async {
+    final transfers = ref.read(fileTransferProvider.notifier);
+    final over = <String, ChatMessage?>{};
+    for (final mid in transfers.preparingSends) {
+      if (transfers.sendPeerOf(mid) != peerId || held.contains(mid)) continue;
+      if (loaded.contains(mid)) {
+        over[mid] = null;
+        continue;
+      }
+      try {
+        if (await node_api.storageNodeLargeSendStored(messageId: mid)) {
+          over[mid] = await _postInPlaceOf(peerId, mid);
+        } else if (kept.contains(mid)) {
+          over[mid] = null;
+        }
+      } catch (e) {
+        debugPrint('[HOLLOW] Failed to look for the post of $mid: $e');
+      }
+    }
+    return over;
+  }
+
+  /// The stored post [messageId], when its card stands among the rows read: no
+  /// scroll-up reads that stretch again. Null above them, where one will.
+  Future<ChatMessage?> _postInPlaceOf(String peerId, String messageId) async {
+    final list = state[peerId] ?? const <ChatMessage>[];
+    final at = list.indexWhere((m) => m.messageId == messageId);
+    if (at < 0 || !list.take(at).any(_isPost)) return null;
+    final below = list.skip(at).where(_isPost).firstOrNull;
+    if (below == null) return null;
+    final stored = await ref.read(storageServiceProvider).loadMessagesBefore(
+          peerId: peerId,
+          beforeTs: below.timestamp.millisecondsSinceEpoch,
+          beforeMid: below.messageId,
+          limit: olderPage,
+        );
+    final post = stored.where((m) => m.messageId == messageId);
+    return (await _toChatMessages(post.toList())).firstOrNull;
+  }
+
   /// Rows a scroll-up reads per page.
   static const olderPage = 100;
 
@@ -648,11 +836,13 @@ class ChatNotifier extends Notifier<Map<String, List<ChatMessage>>> {
   final _loads = <String, _Load>{};
 
   /// The open panes of a conversation: each says whether its reader is away from
-  /// the newest message.
-  final _panes = <String, List<bool Function()>>{};
+  /// the newest message, and whether the place of a post of some time is on screen.
+  final _panes = <String, Map<bool Function(), bool? Function(DateTime at)?>>{};
 
-  void paneOpened(String peerId, bool Function() isAway) =>
-      _panes.putIfAbsent(peerId, () => []).add(isAway);
+  /// [shows] answers null for a post that belongs below every row the pane shows.
+  void paneOpened(String peerId, bool Function() isAway,
+          {bool? Function(DateTime at)? shows}) =>
+      _panes.putIfAbsent(peerId, () => {})[isAway] = shows;
 
   /// Safe from `dispose`, where provider state may not change.
   void paneClosed(String peerId, bool Function() isAway) {
@@ -839,8 +1029,8 @@ class ChatNotifier extends Notifier<Map<String, List<ChatMessage>>> {
       diskPath: info.diskPath,
       videoThumb: info.videoThumb,
       expiredAt: info.expiredAt?.toInt(),
+      evictedAt: info.evictedAt?.toInt(),
       thumbB64: info.thumbB64,
-      nodePinned: info.nodePinned,
     );
   }
 
@@ -856,6 +1046,7 @@ class ChatNotifier extends Notifier<Map<String, List<ChatMessage>>> {
     String text = '',
     String? albumId,
   }) {
+    ref.read(fileTransferProvider.notifier).queueSend(messageId, fileName);
     _addMessage(
       peerId,
       ChatMessage(
@@ -876,6 +1067,85 @@ class ChatNotifier extends Notifier<Map<String, List<ChatMessage>>> {
         ),
       ),
     );
+  }
+
+  /// Failed sends that went out again: their rows end once the new send is
+  /// Rust's, and no reload brings their cards back meanwhile.
+  final _sentAgain = <String>{};
+
+  /// Our large sends to [peerId] whose post does not exist, as Rust keeps them
+  /// across restarts. Null when they cannot be read.
+  Future<List<node_api.LargeSendFfi>?> _largeSends(String peerId) async {
+    try {
+      return [
+        for (final row in await node_api.storageNodeLargeSends())
+          if (row.peerId == peerId && !_sentAgain.contains(row.messageId)) row,
+      ];
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static ChatMessage _largeCard(node_api.LargeSendFfi row) => ChatMessage(
+        text: row.text,
+        isMe: true,
+        timestamp: DateTime.fromMillisecondsSinceEpoch(row.timestamp),
+        messageId: row.messageId,
+        albumId: row.album,
+        fileAttachment: FileAttachment(
+          fileId: row.messageId,
+          fileName: row.fileName,
+          fileExt: row.fileExt,
+          mimeType: 'application/octet-stream',
+          sizeBytes: row.sizeBytes.toInt(),
+          isImage: row.isImage,
+          totalChunks: 0,
+          isComplete: true,
+          diskPath: row.path ?? '',
+        ),
+      );
+
+  /// Takes the card of a large send without a post off the chat.
+  Future<void> dropUnsent(String peerId, String messageId) async {
+    applyDelete(peerId, messageId, 0);
+    ref.read(fileTransferProvider.notifier).forgetSend(messageId);
+    await PickedCopies.largeSendOver(messageId);
+  }
+
+  /// Sends the large file whose send [messageId] failed again: the same file,
+  /// caption and album under a fresh id, since the first one may already be
+  /// bound to rows Rust still clears. Its card stands at the end of the chat,
+  /// where the post will be, and the failed one goes; its row only once Rust
+  /// has the new send, so a kill in between leaves one of the two.
+  Future<void> resendFile(String messageId) async {
+    final transfers = ref.read(fileTransferProvider.notifier);
+    final peerId = transfers.sendPeerOf(messageId);
+    if (peerId == null || !transfers.isNotSent(messageId)) return;
+    final failed = state[peerId]
+        ?.where((m) => m.messageId == messageId)
+        .firstOrNull;
+    final file = failed?.fileAttachment;
+    final path = file?.diskPath;
+    if (failed == null || file == null || path == null) return;
+    final again = ref.read(networkServiceProvider).mintDmMessageId(peerId);
+    _sentAgain.add(messageId);
+    PickedCopies.largeSendAgain(messageId, again);
+    addFileMessage(peerId, again, file.fileName, file.sizeBytes, file.fileExt,
+        file.isImage, path,
+        text: failed.text, albumId: failed.albumId);
+    await dropUnsent(peerId, messageId);
+    await transfers.sendFile(
+      peerId: peerId,
+      filePath: path,
+      messageId: again,
+      messageText: failed.text,
+      album: failed.albumId,
+      viaNode: true,
+      name: file.fileName,
+      isImage: file.isImage,
+    );
+    if (transfers.isNotSent(again)) return;
+    await node_api.storageNodeEndLargeSend(messageId: messageId);
   }
 
   /// Update a message's file attachment (e.g., when file transfer completes).
@@ -935,7 +1205,9 @@ class ChatNotifier extends Notifier<Map<String, List<ChatMessage>>> {
   /// Max messages kept in memory per conversation.
   static const _maxMessages = 200;
 
-  void _addMessage(String peerId, ChatMessage message) {
+  /// [inPlace]: where its time puts it, for a late one whose place is not at the end.
+  void _addMessage(String peerId, ChatMessage message,
+      {bool inPlace = false}) {
     final current = state[peerId] ?? <ChatMessage>[];
     // Guard against duplicate inserts of the same identified message. Messages
     // without a messageId (system/failure notices) always append.
@@ -953,10 +1225,12 @@ class ChatNotifier extends Notifier<Map<String, List<ChatMessage>>> {
       if (_toOldest.containsKey(peerId)) _toOldest[peerId] = false;
     }
     final updated = Map.of(state);
-    updated[peerId] = [
-      ...past > 0 ? _withoutOldest(current, past) : current,
-      message,
-    ];
+    final rows = [...past > 0 ? _withoutOldest(current, past) : current];
+    final below = inPlace
+        ? rows.indexWhere((m) => m.timestamp.isAfter(message.timestamp))
+        : -1;
+    rows.insert(below < 0 ? rows.length : below, message);
+    updated[peerId] = rows;
     state = updated;
   }
 
@@ -1011,11 +1285,11 @@ class LastDmMessageNotifier extends Notifier<Map<String, ChatMessage>> {
   Map<String, ChatMessage> build() {
     final history = ref.watch(chatProvider);
     // A file that was not sent is not the conversation's last word.
-    final unsent = ref.watch(unsentFilesProvider);
+    final unsent = ref.watch(notSentIdsProvider);
     return {
       for (final entry in history.entries)
         entry.key: ?entry.value.reversed
-            .where((m) => !unsent.containsKey(m.messageId))
+            .where((m) => !unsent.contains(m.messageId))
             .firstOrNull,
     };
   }

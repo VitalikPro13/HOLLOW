@@ -7,7 +7,7 @@ sections. Content ships **bundled in the app** (`assets/help/`), loaded locally,
 
 ## Files
 
-- `assets/help/manifest.json` — all Help content (7 modules, 28 lessons). Edited per app release.
+- `assets/help/manifest.json` — all Help content (7 modules, 30 lessons). Edited per app release.
 - `assets/help/media/` — small inline screenshots (icon/control shots). `.gitkeep` placeholder; most lessons are text-only.
 - `lib/src/ui/guides/guides_models.dart` — `GuidesManifest → GuidesModule → GuidesLesson → GuidesSection`. A lesson is ONE scrollable page of `sections` (each = optional `media` asset path + markdown `text`). All have `fromJson`.
 - `lib/src/core/providers/help_manifest_provider.dart` — `helpManifestProvider` (`FutureProvider<GuidesManifest>`) loads `assets/help/manifest.json` via `rootBundle` + `jsonDecode`. Cached by Riverpod; `ref.invalidate` retries on error.

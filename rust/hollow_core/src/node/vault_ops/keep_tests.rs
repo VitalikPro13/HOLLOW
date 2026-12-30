@@ -368,7 +368,7 @@ fn a_kept_video_goes_wherever_its_card_goes() {
     store.null_disk_path_for_context("channel", "srv:srv-general").unwrap();
     assert_eq!(store.kept_video_names().unwrap().len(), 0);
 
-    // The storage limit took the file: the note goes too.
+    // The file went outside the app: the note goes too.
     let (_, path) = video("m-two", true);
     store.reset_stale_file_paths().unwrap();
     assert!(kept("m-two").is_some(), "a video still here was forgotten");

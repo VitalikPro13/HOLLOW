@@ -26,6 +26,7 @@ import 'package:hollow/src/ui/chat/chat_pane.dart';
 import 'package:hollow/src/ui/mobile/mobile_chat_route.dart';
 import 'package:scrollable_positioned_list/scrollable_positioned_list.dart';
 
+import '../helpers/large_send_rows.dart';
 import '../helpers/test_app.dart';
 import '../helpers/test_data.dart';
 
@@ -37,7 +38,7 @@ typedef _Post = ({int n, String? album, String? replyTo});
 
 /// One conversation on "this device", served as a DM and as a channel; every
 /// other FFI call stays pending so the panes sit still around it.
-class _Db implements RustLibApi {
+class _Db with LargeSendRows implements RustLibApi {
   final posts = <_Post>[];
 
   /// Photos whose file card is stored.
@@ -170,7 +171,6 @@ class _Db implements RustLibApi {
               senderId: _peer,
               isMine: false,
               createdAt: 1,
-              nodePinned: false,
             );
 
   @override

@@ -29,6 +29,8 @@ import 'package:hollow/src/core/shop_availability.dart';
 import 'package:hollow/src/core/age_gate.dart';
 import 'package:hollow/src/ui/app.dart';
 import 'package:hollow/src/ui/components/hollow_toast.dart';
+import 'package:hollow/src/ui/dialogs/storage_node_exit_guard.dart';
+import 'package:hollow/src/rust/api/storage_node.dart' as node_api;
 import 'package:hollow/src/core/crash_log.dart';
 import 'package:hollow/src/core/push/fcm_link.dart';
 import 'package:hollow/src/core/hollow_data_dir.dart';
@@ -168,6 +170,7 @@ Future<void> main(List<String> args) async {
   if (Platform.isAndroid || Platform.isIOS || isPortableMode || isPinnedProfile) {
     await identity_api.setDataDir(path: hollowDataDir);
   }
+  if (Platform.isAndroid || Platform.isIOS) await namePickFolders();
   // The portable verdict into hollow_debug.log, so a "marker not picked up"
   // report is diagnosable from the log alone.
   if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
@@ -288,6 +291,7 @@ Future<void> main(List<String> args) async {
 /// Full app shutdown: tray "Quit Hollow", and the close button when
 /// minimize-to-tray is off (Windows and macOS; Linux quits via [_linuxQuit]).
 Future<void> _quitApp() async {
+  if (!await _mayQuit()) return;
   await windowManager.hide();
   await runBeforeAppExit();
   try {
@@ -300,6 +304,22 @@ Future<void> _quitApp() async {
   await TrayService.instance.destroyIcon();
   SingleInstanceLock.release();
   await windowManager.destroy();
+}
+
+/// A file still on its way to our storage node asks before a quit (A-S7-8);
+/// the window comes forward first, since the tray quits a hidden one.
+Future<bool> _mayQuit() async {
+  try {
+    final busy = node_api.storageNodeBusy();
+    if (busy.sealing == 0 && busy.waiting == 0 && busy.nodeOnlyCopying == 0) {
+      return true;
+    }
+    await TrayService.instance.restoreWindow();
+  } catch (_) {
+    return true;
+  }
+  return confirmExitWhileStorageBusy(hollowNavigatorKey.currentContext,
+      restart: false);
 }
 
 /// Set when a Linux close press issued a `minimize()` the window manager may
@@ -346,6 +366,7 @@ void _warnLinuxCloseIgnored() {
 
 /// Clean shutdown on Linux (no tray to clean up).
 Future<void> _linuxQuit() async {
+  if (!await _mayQuit()) return;
   await runBeforeAppExit();
   try {
     await _container.read(webRtcProvider.notifier).disposeAll();

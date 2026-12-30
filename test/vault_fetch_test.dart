@@ -215,6 +215,20 @@ void main() {
     expect((await got).path, '/cache/fresh.mp4');
   });
 
+  // The node pulls since before the press, so nothing here asked the cache.
+  test('nor when the node was pulling it already', () async {
+    final c = ProviderContainer();
+    addTearDown(c.dispose);
+    final transfers = c.read(fileTransferProvider.notifier);
+    transfers.onVaultDownloadComplete('vid', '/cache/dropped.mp4');
+    final got = fetchFromVault(c,
+        serverId: 'srv', contentId: 'vid', asked: false, wanted: () => true);
+    await Future<void>.delayed(const Duration(milliseconds: 1200));
+    transfers.onVaultDownloadComplete('vid', '/cache/fresh.mp4');
+    expect((await got).path, '/cache/fresh.mp4');
+    expect(api.vault, isEmpty);
+  });
+
   testWidgets('a node that says nothing any more ends the wait', (tester) async {
     final handle = tester.ensureSemantics();
     await pump(tester);

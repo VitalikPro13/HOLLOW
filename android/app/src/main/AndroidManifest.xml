@@ -13,6 +13,10 @@
     <uses-permission android:name="android.permission.MANAGE_OWN_CALLS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_PHONE_CALL" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <!-- Storage node uploads in the background (StorageKeepAlive.kt): a user-initiated data
+         transfer job on Android 14+, a dataSync foreground service below. -->
+    <uses-permission android:name="android.permission.RUN_USER_INITIATED_JOBS" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <!-- allowAudioPlaybackCapture=false: Hollow's OWN playback (call voices,
          received screen-share audio) is never re-captured by AudioPlaybackCapture,
          killing the echo loop when this phone shares its screen with audio.
@@ -87,6 +91,15 @@
             android:name=".LinkKeepAliveService"
             android:exported="false"
             android:foregroundServiceType="shortService" />
+        <!-- Hold the process while a storage node upload runs (StorageKeepAlive.kt). -->
+        <service
+            android:name=".StorageKeepAliveJob"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
+        <service
+            android:name=".StorageKeepAliveService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
         <!-- The call foreground service and its notification buttons (#154). -->
         <service
             android:name=".HollowCallService"

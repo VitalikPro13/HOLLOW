@@ -1,6 +1,6 @@
 // Apps before 0.14 (old_clients.h), included by test_relay_live.cpp before main: the refuse
-// variant runs a relay with the default OLD_CLIENTS and the forwarder BRK_FORWARDER_SEED
-// names; every other variant admits old apps, as its cases join the way they did. The
+// variant runs a relay with CLIENT_FLOOR=0.14 (these apps name no version) and the forwarder
+// BRK_FORWARDER_SEED names; every other variant admits old apps, as its cases join the way they did. The
 // restart case (old_clients_restart) runs under fdstore_restart.py, an admitting relay
 // handing its sessions to a refusing one.
 
@@ -57,13 +57,100 @@ static bool heard_of(Peer& viewer, const std::string& room, const std::string& p
     return heard;
 }
 
+// A DestroyIdentity of `m`'s whole identity, signed by the master and the recovery key `r`,
+// as node/crypto_handler.rs builds it, base64 of its JSON.
+static std::string own_kill_blob(const Ident& m, const Ident& r, int64_t at) {
+    kill_order::Order o;
+    o.master_peer_id = m.peer;
+    o.issued_at_ms = at;
+    const std::string p = kill_order::payload(o);
+    const json j = {{"master_pubkey_b64", m.pub_b64}, {"master_peer_id", m.peer}, {"issued_at_ms", at},
+                    {"targets", json::array()}, {"notify_friends", false}, {"sig_b64", m.sign(p)},
+                    {"r_pub", b64(r.pk, 32)}, {"sig_r", r.sign(p)}};
+    const std::string text = j.dump();
+    return b64(reinterpret_cast<const unsigned char*>(text.data()), text.size());
+}
+
+// Parks, from `a`, a phrase-signed destroy order for its sibling `b_id`: `a` shows the relay
+// their identity's roster first, so the order takes the proven slot. The order's blob.
+static std::string park_own_order(Peer& a, const Ident& a_id, const Ident& b_id) {
+    Ident m, r;
+    const int64_t at = wall_ms();
+    roster::Roster held = roster::Roster::named(m.peer);
+    held.r_pub = b64(r.pk, 32);
+    roster::Recovery rec;
+    rec.at_ms = at - 5000;
+    rec.keep = {a_id.peer, b_id.peer};
+    std::sort(rec.keep.begin(), rec.keep.end());
+    const std::string rp = roster::recovery_payload(m.peer, held.r_pub, rec.at_ms, rec.keep, false);
+    rec.sig_r = r.sign(rp);
+    rec.sig_m = m.sign(rp);
+    held.recoveries.push_back(rec);
+    for (const Ident* d : {&a_id, &b_id}) held.consents.push_back({d->peer, d->sign(roster::consent_payload(m.peer, d->peer))});
+    join(a, "inbox:" + m.peer, {{"pv", 2}, {"inbox_roster", json::parse(roster::to_json(held).dump())}});
+    const std::string blob = own_kill_blob(m, r, at);
+    a.send({{"type", "kill_deposit"}, {"blob", blob}, {"issued_at_ms", at}, {"targets", json::array({b_id.peer})}});
+    auto stored = next_json(a, typed("kill_deposited"));
+    check("(the phrase-signed order is parked)", stored && stored->value("stored", 0) == 1);
+    return blob;
+}
+
+// Whether `p` is handed the destroy order `blob`.
+static bool handed_order(Peer& p, const std::string& blob) {
+    return next_json(p, json_where([&](const json& j) {
+               return j.value("type", "") == "kill_signal" && j.value("blob", "") == blob;
+           })).has_value();
+}
+
+// An old app a phrase-signed destroy order waits for hears it before any refusal, and gets
+// nothing else: 0.12.0, the one release that logs in full without a session and knows
+// `kill_signal`, was refused at the login and never heard it.
+static void old_clients_hear_their_destroy_order(Peer& a, const Ident& a_id, const std::string& room) {
+    Ident b_id;
+    const std::string blob = park_own_order(a, a_id, b_id);
+    auto b = login_v2_any(b_id);
+    check("old_clients_kill_login: a full login without a session passes for a waiting order", b->ok);
+    check("old_clients_kill_delivered: and is handed it", handed_order(*b, blob));
+    auto bf = login_v2_any(b_id, "fetch");
+    check("old_clients_kill_fetch: so is its fetch socket", bf->ok && handed_order(*bf, blob));
+    bf->send({{"type", "join"}, {"room", room}});
+    check("old_clients_kill_marks: whose join without pv is refused, the login having marked it", refused_as_old(*bf));
+
+    // 0.12.0 joins its rooms before it reads anything: the order still goes out first.
+    auto b2 = login_v2_any(b_id);
+    b2->send({{"type", "join"}, {"room", room}});
+    check("old_clients_kill_join_refused: its full join is refused", b2->ok && refused_as_old(*b2));
+    check("old_clients_kill_before_close: the order came before the close", handed_order(*b2, blob));
+    check("and no members answer did", !got(*b2, typed("members", room)));
+    auto b3 = login3(b_id, "new", 0);
+    b3->send({{"type", "join"}, {"room", room}});
+    check("old_clients_kill_v3_join: a 0.13 app hears it before its join is refused too",
+          b3->ok && refused_as_old(*b3) && handed_order(*b3, blob));
+    check("the room heard nothing of it", !heard_of(a, room, b_id.peer));
+
+    auto b4 = login_v2_any(b_id);
+    b4->send({{"type", "kill_ack"}});
+    check("(it acks the order)", b4->ok && sync(*b4));
+    auto b5 = login_v2_any(b_id);
+    check("old_clients_kill_acked: with nothing waiting the login is refused again", !b5->ok && refused_as_old(*b5));
+
+    Ident c_id;
+    a.send({{"type", "kill_deposit"}, {"blob", "AAAA"}, {"issued_at_ms", wall_ms()}, {"targets", json::array({c_id.peer})}});
+    auto stored = next_json(a, typed("kill_deposited"));
+    check("(an opaque deposit is parked)", stored && stored->value("stored", 0) == 1);
+    auto c = login_v2_any(c_id);
+    check("old_clients_kill_junk: an opaque deposit buys no login",
+          !c->ok && c->answer.value("error", "") == "client_outdated" && refused_as_old(*c));
+}
+
 static void test_old_clients_refused() {
-    printf("apps before 0.14 are refused (OLD_CLIENTS unset)\n");
+    printf("apps before 0.14 are refused (CLIENT_FLOOR=0.14)\n");
     const std::string room = room_name("old-room");
 
     // A 0.14 app: a session, and joins that say pv:2.
     Ident a_id;
     auto a = login3(a_id, "new", 0);
+    check("floor_014_announced: a relay holding 0.14 tells it so", a->answer.value("client_floor", "") == "0.14");
     auto ma = join(*a, room, {{"pv", 2}});
     check("old_clients_pv2_join_works: a 0.14 app joins with pv:2", a->ok && ma.has_value() && !a->ws.closed());
 
@@ -154,6 +241,8 @@ static void test_old_clients_refused() {
     xf->send({{"type", "join"}, {"room", room}});
     check("old_clients_guest_clears_nothing: its fetch join without pv is still refused", xf->ok && refused_as_old(*xf));
 
+    old_clients_hear_their_destroy_order(*a, a_id, room);
+
     check("the 0.14 app stayed throughout", sync(*a) && !a->ws.closed());
 }
 
@@ -163,6 +252,9 @@ static void test_old_clients_admitted() {
     const std::string room = room_name("old-admit");
     auto v2 = login_v2_any(Ident());
     check("old_clients_admit_login: a full v2 login passes", v2->ok);
+    check("floor_admit_untold: a relay admitting every app tells no floor", !v2->answer.contains("client_floor"));
+    auto v3 = login3(Ident(), "new", 0);
+    check("nor on a session", v3->ok && !v3->answer.contains("client_floor"));
     auto m = join(*v2, room);
     check("old_clients_admit_join: a join without pv passes", m.has_value() && sync(*v2) && !v2->ws.closed());
 }

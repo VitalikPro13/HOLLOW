@@ -657,13 +657,18 @@ fn collect_files(
 }
 
 /// Read file bytes from disk, hash them, and stash them for the zip.
-/// Returns `(sha256_hex, included)`.
+/// Returns `(sha256_hex, included)`. A file over the send limit (a storage node carried
+/// it) stays a card without bytes: the export and the viewer both hold the zip in memory.
 fn read_file_for_archive(
     file_path: &Path,
     file_id: &str,
     file_ext: &str,
     file_bytes_map: &mut BTreeMap<String, Vec<u8>>,
 ) -> (Option<String>, bool) {
+    let limit = crate::node::file_transfer::DEFAULT_MAX_FILE_SIZE;
+    if crate::node::at_rest::plaintext_len(file_path).is_ok_and(|len| len > limit) {
+        return (None, false);
+    }
     // The archive carries PLAINTEXT attachments and hashes them, so the at-rest
     // layer has to come off on the way out.
     match crate::node::at_rest::read_all(file_path) {
@@ -802,6 +807,25 @@ mod tests {
         let loaded = crate::archive::loader::load_archive(&bytes).unwrap();
         assert_eq!(loaded.manifest.format_version, 2, "the export still writes format 1");
         assert!(loaded.archive_signature_valid, "a format 2 export does not verify");
+    }
+
+    /// A storage node's file can be gigabytes, and the whole zip sits in memory here and
+    /// in the viewer: past the send limit an archive keeps the file's card alone.
+    #[test]
+    fn a_file_over_the_send_limit_stays_a_card_in_an_archive() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let limit = crate::node::file_transfer::DEFAULT_MAX_FILE_SIZE;
+        let sized = |name: &str, len: u64| {
+            let path = tmp.path().join(name);
+            std::fs::File::create(&path).unwrap().set_len(len).unwrap();
+            path
+        };
+        let mut zipped = BTreeMap::new();
+        assert_eq!(read_file_for_archive(&sized("big.mp4", limit + 1), "big", "mp4", &mut zipped), (None, false));
+        assert!(zipped.is_empty(), "the bytes went into the archive");
+        let (hash, included) = read_file_for_archive(&sized("at.mp4", limit), "at", "mp4", &mut zipped);
+        assert!(hash.is_some() && included, "a file at the limit is left out");
+        assert_eq!(zipped["at.mp4"].len() as u64, limit);
     }
 }
 

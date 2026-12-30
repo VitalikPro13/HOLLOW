@@ -98,6 +98,136 @@ class PickedCopies {
     }
   }
 
+  /// Picks a send through our storage node is still reading, by message id:
+  /// that send answers before it has read them.
+  static final _largeSends = <String, String>{};
+
+  /// Notes that the send of [messageId] reads the pick at [path] for a while,
+  /// for the next launch too: it goes on with that send from the same pick.
+  static Future<void> noteLargeSend(String messageId, String path) async {
+    _largeSends[messageId] = path;
+    try {
+      final mark = await _sendMark();
+      if (mark == null || mark.existsSync()) return;
+      mark.parent.createSync(recursive: true);
+      mark.writeAsStringSync('1', flush: true);
+    } catch (_) {}
+  }
+
+  /// Takes up the large send [messageId] an earlier run left, as Rust's row
+  /// names it. A failed one's pick waits for its chat to be opened and closed.
+  static void restoreLargeSend(String messageId,
+      {required String? path, required String peer, required bool failed}) {
+    if (path == null ||
+        _failedSends.containsKey(messageId) ||
+        (_largeSends.containsKey(messageId) && !failed)) {
+      return;
+    }
+    if (failed) {
+      _largeSends.remove(messageId);
+      _failedSends[messageId] = (path: path, peer: peer);
+    } else {
+      _largeSends[messageId] = path;
+      _restoredSends.add(messageId);
+    }
+  }
+
+  /// Pending sends of an earlier run: one that fails keeps its pick though its
+  /// chat was never open, or its card could never offer Try again.
+  static final _restoredSends = <String>{};
+
+  /// Whether a send of an earlier run may still read its pick, so no launch
+  /// empties the picker's folders before Rust says which ones. False off a
+  /// phone.
+  static Future<bool> sendsHoldPicks() async =>
+      (await _sendMark())?.existsSync() ?? false;
+
+  /// Notes that no large send reads a pick any more.
+  static Future<void> clearSendMark() async {
+    try {
+      await (await _sendMark())?.delete();
+    } catch (_) {}
+  }
+
+  static Future<File?> _sendMark() async {
+    final kept = await _keptMarker();
+    return kept == null
+        ? null
+        : File(p.join(kept.parent.path, 'large_send_picks'));
+  }
+
+  /// The folders the picker copies into, for the paths Rust keeps relative to
+  /// them; both null off a phone.
+  static Future<({String? documents, String? temp})> pickFolders() async =>
+      switch (defaultTargetPlatform) {
+        TargetPlatform.iOS => (
+            documents: (await getApplicationDocumentsDirectory()).path,
+            temp: _iosTemp?.path,
+          ),
+        TargetPlatform.android => (
+            documents: null,
+            temp: (await getTemporaryDirectory()).path,
+          ),
+        _ => (documents: null, temp: null),
+      };
+
+  static bool get hasLargeSends => _largeSends.isNotEmpty;
+
+  /// Picks whose large send failed, by message id, each with its chat: held
+  /// for Try again as a staged pick is, so no longer than that chat is open.
+  static final _failedSends = <String, ({String path, String peer})>{};
+
+  /// How many phone chats with each peer are open.
+  static final _openChats = <String, int>{};
+
+  static void chatOpened(String peer) =>
+      _openChats.update(peer, (n) => n + 1, ifAbsent: () => 1);
+
+  /// The last open chat with [peer] closed: the picks its failed sends held go.
+  static Future<void> chatClosed(String peer) async {
+    final left = (_openChats[peer] ?? 1) - 1;
+    if (left > 0) {
+      _openChats[peer] = left;
+      return;
+    }
+    _openChats.remove(peer);
+    final gone = [
+      for (final MapEntry(:key, :value) in _failedSends.entries)
+        if (value.peer == peer) key,
+    ];
+    await forget([for (final id in gone) _failedSends.remove(id)?.path]);
+  }
+
+  /// The send of [messageId] to [peer] failed: its pick waits for Try again
+  /// while that chat is open, and goes now otherwise (one an earlier run left
+  /// waits for the chat to open first).
+  static Future<void> largeSendFailed(String messageId, String? peer) async {
+    final path = _largeSends.remove(messageId);
+    if (path == null) return;
+    final restored = _restoredSends.remove(messageId);
+    if (peer == null || !(restored || _openChats.containsKey(peer))) {
+      return forget([path]);
+    }
+    _failedSends[messageId] = (path: path, peer: peer);
+  }
+
+  /// The failed send [messageId] goes out again as [again], from the same pick.
+  static void largeSendAgain(String messageId, String again) {
+    final held = _failedSends.remove(messageId);
+    if (held != null) _largeSends[again] = held.path;
+  }
+
+  /// Whether the post [messageId] was sent from a pick still kept for it.
+  static bool readsForLargeSend(String messageId) =>
+      _largeSends.containsKey(messageId);
+
+  /// Deletes the pick behind [messageId], if one is kept for it: the post's own
+  /// copy is stored and the chat shows that one, or its failed card was deleted.
+  static Future<void> largeSendOver(String messageId) => forget([
+        _largeSends.remove(messageId),
+        _failedSends.remove(messageId)?.path,
+      ]);
+
   /// A new run, as far as [sweep] can tell: nothing was picked yet.
   @visibleForTesting
   static void debugForgetPicked() => _handedOut.clear();
@@ -106,15 +236,20 @@ class PickedCopies {
   /// themselves (iOS marks `picked_images` out of backups at every start).
   /// At launch nothing has picked yet; the first launch of this version holds
   /// its sweep back until the picks an earlier version stored are kept, and
-  /// then [spareThisRun] keeps what this run picked meanwhile. A wipe takes all.
-  static Future<void> sweep({bool spareThisRun = false}) async {
+  /// then [spareThisRun] keeps what this run picked meanwhile, and [spare] the
+  /// picks named there. A wipe takes all.
+  static Future<void> sweep(
+      {bool spareThisRun = false, Iterable<String> spare = const []}) async {
     final List<Directory> dirs;
     try {
       dirs = await _ownFolders();
     } catch (_) {
       return;
     }
-    final spared = spareThisRun ? _handedOut : const <String>{};
+    final spared = {
+      if (spareThisRun) ..._handedOut,
+      for (final path in spare) resolved(path),
+    };
     for (final dir in dirs) {
       try {
         await for (final entry in dir.list(followLinks: false)) {

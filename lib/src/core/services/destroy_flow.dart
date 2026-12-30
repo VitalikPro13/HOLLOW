@@ -10,6 +10,7 @@ import 'package:hollow/src/core/services/app_lock_service.dart';
 import 'package:hollow/src/core/services/attachment_export.dart'
     show sweepStaleSaveStages;
 import 'package:hollow/src/core/services/desktop_notification_service.dart';
+import 'package:hollow/src/core/services/keep_alive_controller.dart';
 import 'package:hollow/src/core/services/overlay_mic.dart';
 import 'package:hollow/src/core/services/picked_copies.dart';
 import 'package:hollow/src/core/services/push_hints_cache.dart';
@@ -25,6 +26,8 @@ export 'package:hollow/src/core/duress_result.dart';
 /// OS notification history and the push registration. Nothing here waits on
 /// the network, because the duress path wipes before the node ever starts.
 Future<void> clearLocalSecretsAfterDestroy() async {
+  // A storage upload's hold would keep the process and its notification up.
+  KeepAliveController.instance.stopAll();
   // An open mic outside a call must not outlive the identity it served.
   await overlayMic.turnOff().catchError((_) {});
   await CrashLog.erase();
@@ -88,6 +91,7 @@ Future<void> clearTracesOfAGoneIdentity() async {
   await _emptyAppTempDirs();
   // No setting names a pick any more: launches sweep from now on.
   await PickedCopies.markStoredPicksKept().catchError((_) {});
+  await PickedCopies.clearSendMark();
   unawaited(_forgetGoneIdentitySecrets());
 }
 

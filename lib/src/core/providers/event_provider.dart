@@ -13,6 +13,8 @@ import 'package:hollow/src/core/providers/clock_skew_provider.dart';
 import 'package:hollow/src/core/providers/avatar_provider.dart';
 import 'package:hollow/src/core/providers/banner_provider.dart';
 import 'package:hollow/src/core/providers/blocked_users_provider.dart';
+import 'package:hollow/src/core/providers/storage_node_provider.dart';
+import 'package:hollow/src/ui/storage_node/storage_node_copy.dart' show kNodeOfferNotificationBody;
 import 'package:hollow/src/core/providers/roster_provider.dart';
 import 'package:hollow/src/core/providers/showcase_assets_provider.dart';
 import 'package:hollow/src/core/providers/connection_status_provider.dart';
@@ -51,6 +53,11 @@ import 'package:hollow/src/core/providers/shell_tab.dart';
 import 'package:hollow/src/core/providers/profile_anim_provider.dart';
 import 'package:hollow/src/core/providers/profile_background_provider.dart';
 import 'package:hollow/src/core/providers/profile_provider.dart';
+import 'package:hollow/src/core/providers/storage_placement_provider.dart';
+import 'package:hollow/src/core/services/keep_alive_controller.dart';
+import 'package:hollow/src/core/services/picked_copies.dart';
+import 'package:hollow/src/ui/chat/file_card_status.dart'
+    show kFileNotSent, notSentLine;
 import 'package:hollow/src/core/providers/dm_older_progress_provider.dart';
 import 'package:hollow/src/core/providers/sync_progress_provider.dart';
 import 'package:hollow/src/core/providers/storage_provider.dart';
@@ -91,6 +98,7 @@ import 'package:hollow/src/core/message_tokens.dart';
 import 'package:hollow/src/core/models/file_attachment.dart';
 import 'package:hollow/src/core/models/pending_join_info.dart';
 import 'package:hollow/src/rust/api/storage.dart' as storage_api;
+import 'package:hollow/src/rust/api/storage_node.dart' as node_api;
 import 'package:hollow/src/rust/api/wipe.dart' as wipe_api;
 import 'package:hollow/src/ui/app.dart' show hollowNavigatorKey;
 import 'package:hollow/src/ui/components/hollow_toast.dart';
@@ -230,6 +238,25 @@ void _openJoinedServer(ProviderRead read, String serverId) {
     }
   }).catchError((_) {});
 }
+
+/// Card states a real try at a storage node ends in: what it found also moves the
+/// node line in a friend's profile, and our own node's in Settings, with no event
+/// of its own.
+const _heardFromNode = {
+  FileAvailabilityState.ownNode,
+  FileAvailabilityState.ownNodePending,
+  FileAvailabilityState.ownNodeGone,
+  FileAvailabilityState.ownNodeWaiting,
+  FileAvailabilityState.ownNodeUnreachable,
+  FileAvailabilityState.ownNodeChanged,
+  FileAvailabilityState.node,
+  FileAvailabilityState.nodePending,
+  FileAvailabilityState.nodeGone,
+  FileAvailabilityState.nodeWaiting,
+  FileAvailabilityState.nodeUnreachable,
+  FileAvailabilityState.nodeHome,
+  FileAvailabilityState.nodeChanged,
+};
 
 /// Listens to the Rust event stream and dispatches to the right providers.
 class EventStreamNotifier extends Notifier<bool> {
@@ -605,8 +632,7 @@ class EventStreamNotifier extends Notifier<bool> {
         // on the MASTER identity. Belt-and-braces (the main receive path already
         // resolves), protecting the pill from a device-keyed entry markDmSeen misses.
         final dmMaster = ref.read(deviceLinkProvider).identityOf(fromPeer);
-        // False: a late one that only scrolling up finds, so nobody has seen it.
-        final shown = ref.read(chatProvider.notifier).receiveMessage(
+        final arrival = ref.read(chatProvider.notifier).receiveMessage(
               fromPeer, text, timestamp, messageId, replyToMid,
               linkPreview: linkPreview,
               signature: signature,
@@ -614,13 +640,15 @@ class EventStreamNotifier extends Notifier<bool> {
               albumId: albumId,
               isOwn: isOwn,
             );
+        // Not shown: a late one that only scrolling up finds, so nobody saw it.
+        final shown = arrival != Arrival.outOfSight;
         // A sibling echo of OUR OWN sent message: outgoing, so it must NOT mark the
         // conversation unread, notify, or read as the friend typing.
         if (isOwn) {
           // We just participated from another device, so clear typing and mark read.
           ref.read(typingProvider.notifier).clearTyping(dmMaster, dmMaster);
           // A late one says nothing of what lies below it.
-          if (shown) {
+          if (arrival == Arrival.atEnd) {
             ref.read(unreadProvider.notifier).markDmSeen(
                 dmMaster, messageId.isNotEmpty ? messageId : null,
                 late: false);
@@ -637,7 +665,8 @@ class EventStreamNotifier extends Notifier<bool> {
         // active check a backgrounded open chat suppressed its OS notification.
         final windowVisible = ref.read(windowVisibleProvider);
         final appActive = _appActive;
-        final isViewingDm = shown && _isViewingDm(dmMaster);
+        final isViewingDm = shown &&
+            _isViewingDm(dmMaster, inSight: arrival == Arrival.inSight);
         // Landed in front of the person (scrolled up or not): never "new".
         if (shown && windowVisible && appActive) {
           ref
@@ -647,10 +676,13 @@ class EventStreamNotifier extends Notifier<bool> {
         final isDmMuted = !ref
             .read(notificationSettingsProvider.notifier)
             .isDmEnabled(dmMaster);
-        if (!isDmMuted) {
+        // On screen further up it was seen as it came, but not what lies below it.
+        final seenAbove = isViewingDm && arrival == Arrival.inSight;
+        if (!isDmMuted && !seenAbove) {
           ref.read(unreadProvider.notifier).onDmMessage(
               dmMaster, messageId, isViewingDm,
-              above: !shown);
+              above: !shown,
+              at: DateTime.fromMillisecondsSinceEpoch(timestamp));
         }
         if (!isViewingDm && !isDmMuted) {
           _albumNotifications.offer(
@@ -1533,10 +1565,15 @@ class EventStreamNotifier extends Notifier<bool> {
         _fileRequestAttempts.remove(fileId);
         ref.read(fileTransferProvider.notifier).onFileCompleted(
               fileId, diskPath);
+        KeepAliveController.instance.onFileStored(fileId);
         _reloadChatForFile(fileId);
-        // Enforce the disk caps so the user-set limits are honored. Signed headers
-        // are kept; only the oldest heavy bytes are evicted.
+        // The emotes and GIFs cap; server media has its own budget in Rust.
         _enforceStorageCaps();
+
+      case NetworkEvent_MediaEvicted(:final fileIds):
+        ref.read(fileTransferProvider.notifier).forgetEvicted(fileIds);
+        _reloadChatsForFiles(fileIds);
+        ref.invalidate(storageBreakdownProvider);
 
       case NetworkEvent_FileFailed(:final fileId, :final error):
         debugPrint('[HOLLOW] File failed: $fileId — $error');
@@ -1546,8 +1583,79 @@ class EventStreamNotifier extends Notifier<bool> {
           // WebRTC receive flips it into a spinner while the push is discarded.
           ref.read(fileTransferProvider.notifier).markDeclined(fileId);
         } else {
-          ref.read(fileTransferProvider.notifier).onFileFailed(fileId, error);
+          final transfers = ref.read(fileTransferProvider.notifier);
+          transfers.onFileFailed(fileId, error);
+          final peer = transfers.sendPeerOf(fileId);
+          // Named by its message id only when it is our own send that failed.
+          unawaited(PickedCopies.largeSendFailed(fileId, peer));
+          KeepAliveController.instance.onLargeSendFailed(fileId);
+          // A large send ends minutes after the press (S7), so its chat may be
+          // closed; an ordinary one says it on its card alone.
+          if (transfers.isNotSent(fileId)) {
+            showEventToast(
+                notSentLine(error,
+                    // The app opened to this one: which file, nobody recalls.
+                    name: transfers.isRestored(fileId)
+                        ? ref.read(fileTransferProvider)[fileId]?.fileName
+                        : null,
+                    friendName: () => peer == null
+                        ? 'Your friend'
+                        : displayNameFor(ref.read(profileProvider), peer)),
+                kind: 'storage_node_send',
+                type: HollowToastType.error);
+          }
         }
+
+      // One of our posts on its way to our storage node (S7).
+      case NetworkEvent_FilePlacement(
+            :final fileId, :final state, :final why, :final sent,
+            :final total, :final nodeOnly):
+        final before = ref.read(ownPlacementsProvider)[fileId];
+        ref.read(ownPlacementsProvider.notifier).onEvent(
+              fileId: fileId,
+              state: state,
+              why: why,
+              sent: sent,
+              total: total,
+              nodeOnly: nodeOnly,
+            );
+        // An upload that moved says how our node is, too; its progress does not.
+        if (before?.state != state || before?.why != why) {
+          ref.read(storageNodeRevisionProvider.notifier).state++;
+        }
+        if (nodeOnly) {
+          if (PickedCopies.hasLargeSends ||
+              ref
+                  .read(fileTransferProvider.notifier)
+                  .preparingSends
+                  .isNotEmpty) {
+            unawaited(_largeSendStored(fileId));
+          }
+          final name = ref.read(fileTransferProvider)[fileId]?.fileName;
+          KeepAliveController.instance.onNodeOnlyPlacement(
+              fileId: fileId,
+              fileName: name ?? '',
+              state: state,
+              sent: sent,
+              total: total);
+        }
+
+      case NetworkEvent_LargePass(
+            :final messageId, :final name, :final sent, :final total,
+            :final done):
+        if (!done) {
+          ref
+              .read(fileTransferProvider.notifier)
+              .onSendPrepared(messageId, sent, total);
+        } else {
+          unawaited(_onPassOver(messageId));
+        }
+        KeepAliveController.instance.onLargePassEvent(
+            messageId: messageId,
+            name: name,
+            sent: sent,
+            total: total,
+            done: done);
 
       // Honest file card states: why the bytes are not here yet, so the card can
       // say it instead of offering a button that would do nothing.
@@ -1557,6 +1665,9 @@ class EventStreamNotifier extends Notifier<bool> {
         ref
             .read(fileTransferProvider.notifier)
             .onFileAvailability(fileId, state, peerId);
+        if (_heardFromNode.contains(state)) {
+          ref.read(storageNodeRevisionProvider.notifier).state++;
+        }
         if (state == FileAvailabilityState.expired) {
           // Rust stamped expired_at on our own row; reload so the message re-renders
           // from the DB as the expired card rather than a caption a rebuild could lose.
@@ -2086,10 +2197,44 @@ class EventStreamNotifier extends Notifier<bool> {
             NetworkEvent_OverlayStreamsChanged():
         applyOverlayEvent(ref.read, event);
 
+      // Storage node offers and our node (S8): every view re-reads; a new
+      // offer also notifies, the way a message from that friend would.
+      case NetworkEvent_NodeOfferReceived(:final owner):
+        ref.read(storageNodeRevisionProvider.notifier).state++;
+        _notifyNodeOffer(owner);
+
+      case NetworkEvent_NodeLinkChanged() ||
+            NetworkEvent_OwnNodeChanged() ||
+            NetworkEvent_NodeForeignOffer():
+        ref.read(storageNodeRevisionProvider.notifier).state++;
+
     }
     } catch (e, st) {
       debugPrint('[HOLLOW] Unhandled dispatch error: $e\n$st');
     }
+  }
+
+  /// A friend's storage node offer notifies like their message would (DM
+  /// mute, App Lock and the OS surfaces included), unless their chat is in
+  /// front of the person, where the note itself shows.
+  void _notifyNodeOffer(String owner) {
+    if (ref.read(peerBlockedProvider(owner))) return;
+    final windowVisible = ref.read(windowVisibleProvider);
+    final appActive = (Platform.isAndroid || Platform.isIOS)
+        ? !ref.read(appLifecycleProvider).isBackground
+        : ref.read(windowFocusedProvider);
+    final viewing = windowVisible &&
+        appActive &&
+        ref.read(selectedPeerProvider) == owner &&
+        ref.read(selectedServerProvider) == null;
+    if (viewing) return;
+    ref
+        .read(systemNotificationProvider.notifier)
+        .notifyDm(
+            fromPeerId: owner,
+            text: kNodeOfferNotificationBody,
+            replyToMid: null)
+        .catchError((_) {});
   }
 
   /// Per-file throttle for the missing-file sweeps: a request that produced no
@@ -2146,30 +2291,25 @@ class EventStreamNotifier extends Notifier<bool> {
   Future<void> _requestMissingFilesForDm(String peerId) async {
     await Future.delayed(const Duration(seconds: 1));
     try {
-      // Auto-download off for this DM (#41): the sweep IS the auto-download for
-      // offline-sent files, so skip it and offer a manual Download button. VOICE
-      // NOTES stay exempt, since they behave like text.
-      final gated = effectiveAutoDownloadMbRead(ref, 'dm:$peerId') == 0;
-      var missingIds =
+      // The sweep IS the auto-download for offline-sent files (#41), so it takes
+      // only what the setting takes: nothing over the threshold, nothing at all
+      // when it is off, voice notes exempt. Rust holds a storage-node fill to the
+      // same rule (R-SN-22); a bigger file waits for its Download tap.
+      final mb = effectiveAutoDownloadMbRead(ref, 'dm:$peerId');
+      final candidates =
           await storage_api.getMissingFileIdsForDm(peerId: peerId);
-      if (gated) {
-        final voiceIds = <String>[];
-        for (final id in missingIds) {
-          final info = await storage_api.getFileMetadata(fileId: id);
-          // Name, extension and size must all agree before a gated sweep pulls a
-          // file: the sender picks the name, so on its own it invites smuggling. The
-          // wire header's `voice` flag does not reach Dart yet (isGenuineVoiceNote).
-          if (info != null &&
-              isGenuineVoiceNote(
-                voice: true,
-                name: info.fileName,
-                ext: info.fileExt,
-                sizeBytes: info.sizeBytes.toInt(),
-              )) {
-            voiceIds.add(id);
-          }
+      final missingIds = <String>[];
+      for (final id in candidates) {
+        final info = await storage_api.getFileMetadata(fileId: id);
+        if (info != null &&
+            dmSweepKeeps(
+              name: info.fileName,
+              ext: info.fileExt,
+              sizeBytes: info.sizeBytes.toInt(),
+              thresholdMb: mb,
+            )) {
+          missingIds.add(id);
         }
-        missingIds = voiceIds;
       }
       if (missingIds.isEmpty) return;
       // ONE source per sweep: the conversation peer when reachable, else an online
@@ -2198,6 +2338,7 @@ class EventStreamNotifier extends Notifier<bool> {
             fileId: fileId,
             peerId: source,
             chunks: [],
+            explicit: false,
           );
         } catch (_) {}
         await Future.delayed(const Duration(milliseconds: 100));
@@ -2207,20 +2348,12 @@ class EventStreamNotifier extends Notifier<bool> {
     }
   }
 
-  /// Reload the chat containing this file so the image preview renders, then
-  /// enforce the downloaded-files + vault cache caps. Signed headers are kept,
-  /// so messages stay re-downloadable. Best-effort.
+  /// Enforce the emotes and GIFs cap after a download. Server media has its own
+  /// budget, enforced in Rust. Best-effort.
   void _enforceStorageCaps() {
-    final filesCap = ref.read(filesCacheCapProvider).valueOrNull ?? 5120;
-    final vaultCap = ref.read(vaultCacheCapProvider).valueOrNull ?? 1024;
     final assetCap = ref.read(assetCacheCapProvider).valueOrNull ?? 512;
     storage_api
-        .enforceStorageCaps(
-          filesCapMb: BigInt.from(filesCap),
-          vaultCacheCapMb: BigInt.from(vaultCap),
-          assetCapMb: BigInt.from(assetCap),
-          exemptPaths: const [],
-        )
+        .enforceStorageCaps(assetCapMb: BigInt.from(assetCap))
         .then<void>((freed) {
       if (freed > BigInt.zero) {
         debugPrint('[HOLLOW-STORAGE] cap enforcement freed $freed bytes');
@@ -2228,6 +2361,128 @@ class EventStreamNotifier extends Notifier<bool> {
     }).catchError((Object e) {
       debugPrint('[HOLLOW-STORAGE] enforceStorageCaps failed: $e');
     });
+  }
+
+  /// A node started, in a new run or again inside this one, and nothing yet
+  /// says where the large sends before it stand. Those Rust holds a row for go
+  /// on or were not sent, as it says; any other one this run was preparing has
+  /// its post by now, which only Rust can say (a chat's newest page may not
+  /// reach it), or was not sent. Nothing is claimed about what cannot be read.
+  Future<void> settleInterruptedSends() async {
+    final transfers = ref.read(fileTransferProvider.notifier);
+    final preparing = transfers.preparingSends;
+    final List<node_api.LargeSendFfi> rows;
+    try {
+      rows = await node_api.storageNodeLargeSends();
+    } catch (e) {
+      debugPrint('[HOLLOW] Failed to read the unfinished large sends: $e');
+      return;
+    }
+    var lost = false;
+    final held = <String>{};
+    final chats = <String>{};
+    for (final row in rows) {
+      final id = row.messageId;
+      held.add(id);
+      chats.add(row.peerId);
+      if (row.failed != null && transfers.isPreparing(id)) {
+        KeepAliveController.instance.onLargeSendFailed(id);
+        lost = true;
+      }
+      PickedCopies.restoreLargeSend(id,
+          path: row.path, peer: row.peerId, failed: row.failed != null);
+      transfers.restoreSend(row);
+    }
+    final posted = <String>{};
+    for (final mid in preparing) {
+      final peer = transfers.sendPeerOf(mid);
+      if (held.contains(mid) || peer == null || !transfers.isPreparing(mid)) {
+        continue;
+      }
+      try {
+        if (await node_api.storageNodeLargeSendStored(messageId: mid)) {
+          posted.add(peer);
+          continue;
+        }
+      } catch (e) {
+        debugPrint('[HOLLOW] Failed to look for the post of $mid: $e');
+        continue;
+      }
+      transfers.onFileFailed(mid, 'the node stopped');
+      KeepAliveController.instance.onLargeSendFailed(mid);
+      await PickedCopies.largeSendFailed(mid, peer);
+      lost = true;
+    }
+    for (final peer in {...chats, ...posted}) {
+      if (posted.contains(peer) || ref.read(chatProvider).containsKey(peer)) {
+        await ref.read(chatProvider.notifier).loadHistory(peer);
+      }
+    }
+    if (lost) {
+      showEventToast(kFileNotSent,
+          kind: 'storage_node_send', type: HollowToastType.error);
+    }
+  }
+
+  /// Our large send [messageId] has no pass any more. One Rust still holds and
+  /// does not work on waits for the connection. When Rust holds no row, its
+  /// chat is loaded again: the post takes the card's place, or the send was
+  /// ended (its friend removed or blocked, its card deleted) and the card goes.
+  /// A failure is told by its own event.
+  Future<void> _onPassOver(String messageId) async {
+    final transfers = ref.read(fileTransferProvider.notifier);
+    final peer = transfers.sendPeerOf(messageId);
+    if (peer == null || !transfers.isPreparing(messageId)) return;
+    try {
+      final rows = await node_api.storageNodeLargeSends();
+      for (final row in rows) {
+        if (row.messageId != messageId) continue;
+        if (row.failed == null && !row.running) transfers.onSendWaits(messageId);
+        return;
+      }
+      transfers.noteKept(messageId);
+      await ref.read(chatProvider.notifier).loadHistory(peer);
+    } catch (e) {
+      debugPrint('[HOLLOW] Failed to settle an ended large send: $e');
+    }
+  }
+
+  /// A post our storage node carries is stored and on its way there: once the
+  /// chat shows it, it is no longer being prepared and the picker's plain copy
+  /// behind it goes.
+  Future<void> _largeSendStored(String fileId) async {
+    try {
+      final info = await storage_api.getFileMetadata(fileId: fileId);
+      final mid = info?.messageId;
+      final transfers = ref.read(fileTransferProvider.notifier);
+      if (info == null ||
+          mid == null ||
+          !(PickedCopies.readsForLargeSend(mid) ||
+              transfers.isPreparing(mid))) {
+        return;
+      }
+      if (!await ref.read(chatProvider.notifier).loadHistory(info.contextId)) {
+        return;
+      }
+      transfers.forgetSend(mid);
+      await PickedCopies.largeSendOver(mid);
+    } catch (e) {
+      debugPrint('[HOLLOW] Failed to settle a stored large send: $e');
+    }
+  }
+
+  /// [_reloadChatForFile] for a batch, each conversation once.
+  Future<void> _reloadChatsForFiles(List<String> fileIds) async {
+    final seen = <String>{};
+    for (final fileId in fileIds) {
+      try {
+        final info = await storage_api.getFileMetadata(fileId: fileId);
+        if (info == null || !seen.add('${info.contextType}|${info.contextId}')) continue;
+        await _reloadChatForFile(fileId);
+      } catch (e) {
+        debugPrint('[HOLLOW] Failed to reload chat for file $fileId: $e');
+      }
+    }
   }
 
   Future<void> _reloadChatForFile(String fileId) async {
@@ -2262,12 +2517,13 @@ class EventStreamNotifier extends Notifier<bool> {
       ? !ref.read(appLifecycleProvider).isBackground
       : ref.read(windowFocusedProvider);
 
-  bool _isViewingDm(String dmMaster) =>
+  /// [inSight]: what came in is on screen where the person reads, at the bottom or not.
+  bool _isViewingDm(String dmMaster, {bool inSight = false}) =>
       ref.read(windowVisibleProvider) &&
       _appActive &&
       ref.read(selectedPeerProvider) == dmMaster &&
       ref.read(selectedServerProvider) == null &&
-      ref.read(chatAtBottomProvider);
+      (inSight || ref.read(chatAtBottomProvider));
 
   /// Per person, the words of the newest DM banner still being read.
   final _dmBannerWords = <String, Future<String>>{};
@@ -2294,6 +2550,7 @@ class EventStreamNotifier extends Notifier<bool> {
           text: body,
           replyToMid: replyToMid,
           messageId: messageId,
+          outOfSight: !shown,
         );
   }
 
@@ -2428,3 +2685,19 @@ class EventStreamNotifier extends Notifier<bool> {
 
 final eventStreamProvider =
     NotifierProvider<EventStreamNotifier, bool>(EventStreamNotifier.new);
+
+/// Whether the DM sync sweep may pull a missing file: the sweep is the
+/// auto-download, so it takes a file the setting takes (at most [thresholdMb]
+/// MiB; nothing when it is 0) or a genuine voice note. The sender picks the
+/// name, so name, extension and size must all agree for the voice exemption.
+bool dmSweepKeeps({
+  required String name,
+  required String ext,
+  required int sizeBytes,
+  required int thresholdMb,
+}) {
+  if (isGenuineVoiceNote(voice: true, name: name, ext: ext, sizeBytes: sizeBytes)) {
+    return true;
+  }
+  return thresholdMb > 0 && sizeBytes <= thresholdMb * 1024 * 1024;
+}

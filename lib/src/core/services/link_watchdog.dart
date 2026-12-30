@@ -4,6 +4,7 @@ import 'package:flutter_webrtc/flutter_webrtc.dart';
 
 import '../providers/link_health_provider.dart';
 import 'call_delay.dart';
+import 'call_load_report.dart';
 import 'camera_lane.dart';
 import 'camera_quality.dart';
 import 'ice_route_probe.dart';
@@ -146,6 +147,7 @@ class LinkWatchdog {
     _stopped = true;
     _timer?.cancel();
     _timer = null;
+    CallLoadReport.instance.forget(this);
     _resilience.reset();
     _probe.reset();
     _video.restore();
@@ -255,6 +257,7 @@ class LinkWatchdog {
       _publishCurrent();
       return;
     }
+    CallLoadReport.instance.note(this, sample);
 
     _resilience.setQualityDegraded(sample.isDegraded);
     // A reading with no selected pair (mid-lapse) keeps the last route: the

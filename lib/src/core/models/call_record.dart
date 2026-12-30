@@ -62,9 +62,15 @@ CallOutcome classifyCallEnd({
   return local ? CallOutcome.cancelled : CallOutcome.failed;
 }
 
+/// Something the DM timeline places between messages by its time, never a
+/// message itself: a call line, a Hollow note.
+abstract interface class DmTimelineMark {
+  DateTime get placedAt;
+}
+
 /// One ended DM call. Local to this device: it never rides the wire and it is
 /// not a message, so it is never counted as unread, synced or exported.
-class DmCallRecord {
+class DmCallRecord implements DmTimelineMark {
   final String callId;
 
   /// The conversation's MASTER id.
@@ -88,6 +94,9 @@ class DmCallRecord {
     required this.connectedAt,
     required this.endedAt,
   });
+
+  @override
+  DateTime get placedAt => startedAt;
 
   /// How long it was connected; null for a call that never connected.
   Duration? get talked {
@@ -122,22 +131,23 @@ String callLengthWords(Duration d) {
   return minutes == 0 ? hours : '$hours ${unit(minutes, 'minute')}';
 }
 
-/// The calls a chat row carries: [before] sit above it (after the previous
-/// row, up to this one), [after] below it, only on the newest row. Calls older
-/// than the oldest loaded row show only when [historyComplete], or they would
-/// pile up above a window that starts mid-conversation.
-({List<DmCallRecord> before, List<DmCallRecord> after}) callRecordsAround({
-  required List<DmCallRecord> records,
+/// The calls (and other timeline marks) a chat row carries: [before] sit above
+/// it (after the previous row, up to this one), [after] below it, only on the
+/// newest row. Marks older than the oldest loaded row show only when
+/// [historyComplete], or they would pile up above a window that starts
+/// mid-conversation.
+({List<T> before, List<T> after}) callRecordsAround<T extends DmTimelineMark>({
+  required List<T> records,
   required DateTime? previous,
   required DateTime current,
   required bool isNewest,
   required bool historyComplete,
 }) {
-  if (records.isEmpty) return (before: const [], after: const []);
-  final before = <DmCallRecord>[];
-  final after = <DmCallRecord>[];
+  if (records.isEmpty) return (before: <T>[], after: <T>[]);
+  final before = <T>[];
+  final after = <T>[];
   for (final r in records) {
-    final t = r.startedAt;
+    final t = r.placedAt;
     if (t.isAfter(current)) {
       if (isNewest) after.add(r);
       continue;

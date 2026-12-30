@@ -32,9 +32,9 @@ released on 2026-12-13, 0.15.2 (2026-12-14 to 2026-12-17) and 0.15.3 (2026-12-18
 
 ### Headline numbers
 
-This edition reports 298 advisories, numbered between HOL-SEC-001 and HOL-SEC-330. Each
+This edition reports 300 advisories, numbered between HOL-SEC-001 and HOL-SEC-330. Each
 one was in a version of Hollow that people could install, or in the official relay while
-it ran the flawed code. The numbers 166 to 169 were never used, 298 and 299
+it ran the flawed code. The numbers 166 to 169 were never used, 331 to 333
 are reserved, and 26 numbers went to flaws the reviews caught before a release (see
 section 3.10).
 Every advisory reported here is fixed. What a fix did not remove is recorded as a residual
@@ -50,9 +50,9 @@ so the tables below leave them out, and the review records in
 | Critical | 8 |
 | High | 35 |
 | Medium | 118 |
-| Low | 133 |
+| Low | 135 |
 | Info | 4 |
-| Total | 298 |
+| Total | 300 |
 
 Every advisory also has a class, so that the totals do not read as if every bug were a
 break of confidentiality:
@@ -69,9 +69,9 @@ break of confidentiality:
 | Critical | 7 | 1 | 0 | 0 | 8 |
 | High | 29 | 6 | 0 | 0 | 35 |
 | Medium | 62 | 41 | 14 | 1 | 118 |
-| Low | 75 | 40 | 17 | 1 | 133 |
+| Low | 76 | 40 | 18 | 1 | 135 |
 | Info | 2 | 0 | 2 | 0 | 4 |
-| Total | 175 | 88 | 33 | 2 | 298 |
+| Total | 176 | 88 | 34 | 2 | 300 |
 
 Where the fixes shipped:
 
@@ -89,7 +89,8 @@ Where the fixes shipped:
 | 0.15.1 | 3 | 0 | 0 | 0 | 3 | 0 |
 | 0.15.2 | 5 | 0 | 0 | 3 | 2 | 0 |
 | 0.15.3 | 20 | 0 | 2 | 10 | 8 | 0 |
-| Total | 298 | 8 | 35 | 118 | 133 | 4 |
+| 0.16.0 (with relay 0.16.0) | 2 | 0 | 0 | 0 | 2 | 0 |
+| Total | 300 | 8 | 35 | 118 | 135 | 4 |
 
 ### Verdict
 
@@ -208,6 +209,11 @@ a decoder before the person tapped it (HOL-SEC-330). A member who sent a vault m
 could block another member's file (HOL-SEC-328). On Windows and Linux a connected peer could
 crash the app through the WebRTC library (HOL-SEC-329).
 
+0.16.0 adds two advisories, both Low, one class C and one class P. The relay refused a
+login from a lost device on 0.12.0 before handing it the destroy order waiting for it
+(HOL-SEC-298). An M4A, M4B or 3GA recording still carried the time it was made
+(HOL-SEC-299).
+
 We believe Hollow 0.15.3 keeps the promises in `audit/claims.md` as far as
 tests can show, with the residuals listed per finding and in section 6. This belief rests
 on an internal review, and the limits below are real.
@@ -231,6 +237,12 @@ on an internal review, and the limits below are real.
 - **The authorisation matrix is agent-built.** Its citations were checked mechanically
   (1,737 citations, none wrong) and the open rows and a sample of fixed rows were re-read
   by hand; the other rows are agent-verified, and the matrix says so.
+
+### What changed since the 0.15.3 edition
+
+- **Two new advisories**, both Low and fixed in 0.16.0. The work on the relay's client floor
+  found HOL-SEC-298. A run of the 0.16 work on several devices and the review that followed
+  found HOL-SEC-299, which also closes a residual of HOL-SEC-283.
 
 ### What changed since the 0.15.2 edition
 
@@ -372,10 +384,12 @@ on an internal review, and the limits below are real.
 
 ### Published advisories
 
-These 298 findings were in a version of Hollow that people could install, or in the official relay while it ran the flawed code. Each one is an advisory, because anyone on an affected version was exposed until they updated. A flaw in the official relay counts as an advisory even when no released client used the feature it sits in, because the relay ran the flawed code. They are listed newest first, by the release that fixed them. The "Affected releases" column gives the released versions that had the flaw, as in the finding's file and its section 5 entry.
+These 300 findings were in a version of Hollow that people could install, or in the official relay while it ran the flawed code. Each one is an advisory, because anyone on an affected version was exposed until they updated. A flaw in the official relay counts as an advisory even when no released client used the feature it sits in, because the relay ran the flawed code. They are listed newest first, by the release that fixed them. The "Affected releases" column gives the released versions that had the flaw, as in the finding's file and its section 5 entry.
 
 | ID | Title | Severity | Affected releases | Fixed in |
 |-------------|--------------------------------|--------|----------------------|--------|
+| HOL-SEC-299 | A sound recording left with the time it was made | Low | 0.15.0 to 0.15.2 | 0.16.0 |
+| HOL-SEC-298 | The relay turned away a lost device on 0.12.0 before telling it to destroy itself | Low | the official relay and relay builds 0.15.0 to 0.15.2 | 0.16.0 |
 | HOL-SEC-330 | Opening an imported archive could decode a video from someone else before a tap | Low | Windows and Linux 0.12.0 to 0.15.2; macOS and iPhone 0.14.1 to 0.15.2 | 0.15.3 |
 | HOL-SEC-329 | On Windows and Linux a connected peer could crash the app through the WebRTC library | Medium | Windows and Linux, 0.3.1 to 0.15.2 | 0.15.3 |
 | HOL-SEC-328 | A member's vault manifest, sent first, could block another member's file | Low | 0.12.0 to 0.15.2 | 0.15.3 |
@@ -924,8 +938,9 @@ counter hands out the lowest free number, so new findings fill the free numbers 
 The findings of 0.14.4 took HOL-SEC-233 to 239 and 270 to 278. Those of 0.15.0 took 279 to
 289, and 0.15.0 also ships 310 and every number reserved at 0.14.4 (209, 210, 240 to 243,
 245 to 247, 250 to 266 and 300). Those of 0.15.1 took 290 to 292, those of
-0.15.2 took 293 to 297 and those of 0.15.3 took 311 to 330, all flaws in released code.
-At this edition 298 and 299 are reserved. A number taken by a finding
+0.15.2 took 293 to 297 and those of 0.15.3 took 311 to 330 and
+those of 0.16.0 took 298 and 299, all flaws in released code. At this edition 331 to 333 are
+reserved. A number taken by a finding
 whose fix has not shipped is listed as reserved, with no detail. Its finding is added to
 this report, and its file published, with the release that fixes it.
 
@@ -949,7 +964,7 @@ GHSA-rp8v-8rcw-gj6x, GHSA-3jhj-9w4q-rqjw) and two await CVE numbers. The eight C
 findings of this review are covered by seven draft advisories (HOL-SEC-001 and 006 share
 one). 0.13.0 shipped the fixes on 2026-10-30; the advisories publish once their CVE numbers
 are assigned. 0.14 ships the fixes for HOL-SEC-187 to 206, and their advisories publish
-with it. For the findings fixed in 0.14.1 to 0.15.3, this report and their finding files
+with it. For the findings fixed in 0.14.1 to 0.16.0, this report and their finding files
 serve as the advisories, and the same holds for later patch releases. The `image-webp` panic behind HOL-SEC-173 was
 reported upstream independently (image-rs/image-webp#182) and a fix waits in an open pull
 request; Hollow keeps decoding inside its panic guard until a fixed release ships. An external audit is planned, and
@@ -959,8 +974,7 @@ this folder is written so that outside reviewers can start from it.
 
 The table lists every number from HOL-SEC-001 to HOL-SEC-330 in order. Status is Fixed for
 every finding reported here; a number whose fix has not shipped reads Reserved and carries
-no detail, and numbers never handed out read Not used, or Not used yet where a future
-finding may take them (section 3.10). The 26 numbers given to flaws caught before a
+no detail, and numbers never handed out read Not used (section 3.10). The 26 numbers given to flaws caught before a
 release read Not an advisory and name their review record. "Fixed in" names the first release that carries the
 fix, or the date a relay-only fix was deployed to the official relay, or for the relay
 setup the date its fix reached `main`, from where self-hosters install; where the finding
@@ -1264,7 +1278,8 @@ the client release.
 | HOL-SEC-295 | A push notification could show a post from a restricted channel the person may not see | Medium | C | Fixed | 0.15.2 (5e84f9bd) |
 | HOL-SEC-296 | On Windows and Linux a connected peer could corrupt memory by opening data channels or streams | Medium | A | Fixed | 0.15.2 (8d2d7f0f) |
 | HOL-SEC-297 | On a computer, a file saved from a server's vault could open its save dialog over the app lock | Low | C | Fixed | 0.15.2 (f904ec3c) |
-| HOL-SEC-298 to 299 | Reserved | | | | |
+| HOL-SEC-298 | The relay turned away a lost device on 0.12.0 before telling it to destroy itself | Low | C | Fixed | 0.16.0 (47c416cb) |
+| HOL-SEC-299 | A sound recording left with the time it was made | Low | P | Fixed | 0.16.0 (cf79310f, caabfbda) |
 | HOL-SEC-300 | A message id named no author, so a member could take a post's place | Medium | C | Fixed | 0.15.0 (8891c359, 2c8dffd6) |
 | HOL-SEC-301 | A WebP of many EXIF chunks made the metadata strip run for hours | Low | A | Fixed | 0.14.3 (d2cd7ae4) |
 | HOL-SEC-302 | The metadata strip held about 24 bytes for every sample of a GPS track | Low | A | Fixed | 0.14.3 (d2cd7ae4, 73f9d9e0) |
@@ -4611,7 +4626,7 @@ One section per finding, condensed from its file in `reports/shipped/security/au
 
 **Fix.** A file is judged by its bytes. `content_of` reads the signature and enough of the header after it to be that format, so a text that merely starts like a photo is not taken for one. Each format is cleaned by its strip whatever the file is called, and a file whose header claims a format that then does not parse is refused. Bytes no format claims keep their old answer by name. A movie of sound keeps its tags and loses only where, when and on what it was recorded. A Motion JPEG stream keeps every frame, each cleaned, a Photoshop large document is cleaned like a PSD, a GIF that does not parse is refused rather than cut, and a file ending in Insta360's trailer is refused under any name. Over 288,844 synthetic inputs, 1,302 real files and a sweep of text and source files, only the intended answers changed.
 
-**Residual.** Audio outside an ISO movie (MP3, Ogg, WAV, AIFF) keeps its chunks, and MPEG-TS and AVCHD, ASF and WMV, FLV and JPEG 2000 leave unchanged under any name, as since HOL-SEC-150. An SVG is never changed, so a photo embedded in it keeps its Exif. A real Insta360 video is refused, not cleaned. TIFF-based scientific files lose the private tags their readers need, or are refused. A sound recording keeps its movie header's recording times.
+**Residual.** Audio outside an ISO movie (MP3, Ogg, WAV, AIFF) keeps its chunks, and MPEG-TS and AVCHD, ASF and WMV, FLV and JPEG 2000 leave unchanged under any name, as since HOL-SEC-150. An SVG is never changed, so a photo embedded in it keeps its Exif. A real Insta360 video is refused, not cleaned. TIFF-based scientific files lose the private tags their readers need, or are refused. In 0.15 a sound recording keeps its movie header's recording times and any recording date in its user data, key list or XMP packet. 0.16 removes them (HOL-SEC-299), except a date an app writes into the iTunes year tag.
 
 **Test.** `media_strip::tests::a_photo_or_video_is_cleaned_by_its_bytes_under_any_name`, `a_damaged_photo_or_video_is_refused_under_any_name`, `a_file_that_holds_no_photo_or_video_keeps_its_bytes`, `a_camera_raw_under_another_name_is_cleaned_or_refused`, `a_forwarded_photo_under_another_name_is_cleaned`, `a_text_that_starts_like_a_photo_keeps_its_bytes`, `a_gif_that_does_not_parse_is_refused_not_cut`, `a_movie_of_sound_keeps_its_tags`, `a_motion_jpeg_keeps_every_picture`, `a_photoshop_large_document_is_cleaned`, `an_insta360_trailer_refuses_the_file`, `file_handler::tests::only_converted_photos_skip_the_send_reads_clean`; harness `fms283_media_under_any_name_leaves_without_its_location`.
 
@@ -4782,6 +4797,34 @@ One section per finding, condensed from its file in `reports/shipped/security/au
 **Residual.** In 0.15.2 a backup, a sticker pack or a server template still opened its dialog without this check, and a phone backup takes long enough to prepare that its sheet could open over the cover. That is HOL-SEC-326, fixed in 0.15.3.
 
 **Test.** `test/attachment_download_test.dart` ("no sheet and no plain copy over the lock cover" and the per-platform cases with no plain copy left), with a mutation of each check.
+
+### HOL-SEC-298: The relay turned away a lost device on 0.12.0 before telling it to destroy itself
+
+**Severity:** Low (Impact M, Exploitability L). **Class:** C. **Fixed in:** 0.16.0 (47c416cb). **Affected:** the official relay and relay builds 0.15.0 to 0.15.2.
+
+**Impact.** A lost device still on 0.12.0 kept the identity and messages its owner had ordered erased. 0.12.1 replaced that version after eleven days, and no other version could miss the order.
+
+**Description.** A destroy order for a lost device is signed with the recovery phrase and waits at the relay until the device connects. Since 0.15.0 the relay refuses apps older than 0.14, and one sign of an old app is a full login that asks for no session. The relay refused such a login on the spot, before the step that hands out destroy orders, so the device never heard that one was waiting. Apps before 0.12.0 know no destroy order. An app from 0.12.1 to 0.13 logs in with a session and is refused only at its first join, when it already has its order.
+
+**Fix.** A login the relay would refuse as old goes through when a proven order waits for that device, one whose phrase signature and consent the relay checked at deposit. The device gets the order, is still recorded as running an old app, and is closed at its first join. Once it confirms the order, its logins are refused again. A deposit the relay cannot verify opens nothing.
+
+**Residual.** A 0.12.0 app that turns the order down reconnects about once a second while the order waits, within the limit for its address. The operator's denylist, a missing license, a cooldown and a full address still come before the order.
+
+**Test.** Relay `test_old_clients` and the live checks `old_clients_kill_*` (login, delivered, fetch, join refused, before the close, acked).
+
+### HOL-SEC-299: A sound recording left with the time it was made
+
+**Severity:** Low (Impact L, Exploitability M). **Class:** P. **Fixed in:** 0.16.0 (cf79310f, caabfbda). **Affected:** 0.15.0 to 0.15.2. Earlier releases cleaned no sound file (HOL-SEC-283).
+
+**Impact.** Whoever received an M4A, M4B or 3GA recording could read when it was made, usually to the second. The relay could not, since the file is end-to-end encrypted.
+
+**Description.** 0.15.0 removed the location, the device's make and model and Apple's creation date from a sound file, and left every other date. Ordinary recordings carry the time in the movie, track and media headers. Apple's AVFoundation also writes a `date` box into user data when an app exports a recording with a creation date, and ffmpeg can write one in four more places. An XMP packet and a `prft` box stayed too. The header times were listed as a residual of HOL-SEC-283, but the whitepaper said a sound recording loses its dates. A video kept a `prft` box, and nothing else of these.
+
+**Fix.** The strip zeroes the header times and removes the date boxes in user data, every date in the key list, an XMP packet and a `prft` box, in the clean that streams files over 34 MB as well. A large file whose cleaned copy still holds any of them is refused. The iTunes tags stay, a song's year included.
+
+**Residual.** A full recording time that an app writes into the iTunes year tag stays, because songs keep their release date there. A song tagged the QuickTime, 3GPP or key-list way loses its year.
+
+**Test.** `media_strip::sound_dates::a_real_recording_loses_the_dates_in_its_user_data`, `a_recording_loses_every_date_box_and_nothing_else`, `a_songs_tags_and_year_stay_byte_for_byte`; `strip_stream::tests::rewalk_refuses_a_recording_with_a_date_left`, `the_sound_walker_frees_every_date_box_across_window_edges`.
 
 ### HOL-SEC-300: A message id named no author, so a member could take a post's place
 
@@ -5652,6 +5695,8 @@ step, or a residual already stated in a finding or an accepted risk.
   before the update stays in that backup (HOL-SEC-325). What the other fixes of 0.15.3 close stays open on every
   device that still runs 0.15.2 or older. The microphone flaws (HOL-SEC-312, 315) are the
   reason to update first.
+- **From 0.16.0.** A recording time an app writes into a sound file's iTunes year tag still
+  leaves with it (HOL-SEC-299).
 - **Assurance.** An external audit, a formal model of at least one protocol, and property
   tests for the Dart link parsers.
 
@@ -6461,10 +6506,12 @@ the full suites.
 | Archive viewer | Where an imported archive's files are unpacked and for how long, what reaches a decoder | HOL-SEC-327, 330 | R-AR-19 |
 | WebRTC library, Windows and Linux | What the library's callbacks change while the plugin reads it | HOL-SEC-329 | R-ME-18 |
 
-#### The release after 0.15.3
+#### 0.16.0
 
 | Work | Examined | Found | Source |
 |---|---|---|---|
+| Relay client floor | What a refused old app still has to hear | HOL-SEC-298 | R-RS-24 |
+| Metadata strip | Recording dates in sound files, and the clean that streams large files | HOL-SEC-299 | R-AR-11 |
 | Camera in calls and rooms | Every path that puts our camera on a connection, and whether its frames are sealed first | HOL-SEC-331 | R-ME-13 |
 | Microphone in calls and rooms | Every path that puts our microphone on a connection, before the key too, and what follows a failed seal | HOL-SEC-332 | R-ME-28 |
 | Mute and push-to-talk while the microphone is switched | Which audio tracks a mute reaches during a switch, in a call and in a room | HOL-SEC-333 | R-ME-28 |

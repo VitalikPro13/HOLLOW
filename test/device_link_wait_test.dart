@@ -127,6 +127,19 @@ void main() {
     notifier.reset();
   });
 
+  testWidgets('a snapshot with files or vault pieces gets longer to arrive', (tester) async {
+    final c = container(OverallConnection.connected);
+    final notifier = c.read(deviceLinkSyncProvider.notifier);
+    for (final (vault, files) in [(true, false), (false, true)]) {
+      await notifier.acceptPush('their-device', includeVault: vault, includeFiles: files);
+      await tester.pump(kLinkSendingFilesTimeout - const Duration(seconds: 1));
+      expect(c.read(deviceLinkSyncProvider).phase, LinkPhase.sending);
+      await tester.pump(const Duration(seconds: 1));
+      expect(c.read(deviceLinkSyncProvider).phase, LinkPhase.failed);
+      notifier.reset();
+    }
+  });
+
   testWidgets('a confirmed snapshot is not failed by the timeout', (tester) async {
     final c = container(OverallConnection.connected);
     final notifier = c.read(deviceLinkSyncProvider.notifier);

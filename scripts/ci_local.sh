@@ -75,7 +75,7 @@ step() { # <name> <command...>: run, log, record PASS/FAIL
 supply_deny() {
     cargo deny --manifest-path rust/hollow_core/Cargo.toml --config rust/deny.toml --locked check || return 1
     local crate
-    for crate in hollow_voice hollow_dpdf hollow_blur hollow_art hollow_manifest; do
+    for crate in hollow_voice hollow_dpdf hollow_blur hollow_art hollow_manifest hollow_blobd; do
         cargo deny --manifest-path "rust/$crate/Cargo.toml" --config rust/deny.toml --locked check \
             --allow advisory-not-detected --allow unmatched-source || return 1
     done
@@ -91,6 +91,7 @@ supply_osv() {
         -L rust/hollow_blur/Cargo.lock \
         -L rust/hollow_art/Cargo.lock \
         -L rust/hollow_manifest/Cargo.lock \
+        -L rust/hollow_blobd/Cargo.lock \
         -L rust/hollow_core/fuzz/Cargo.lock
     osv-scanner scan source --config osv-scanner-vendored.toml \
         -L packages/super_native_extensions/rust/Cargo.lock \

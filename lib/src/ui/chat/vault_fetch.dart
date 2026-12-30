@@ -83,6 +83,9 @@ Future<VaultFetch> fetchFromVault(
     );
     if (cached.isNotEmpty) return (path: cached, error: null);
   }
+  // The media budget and "Clear cached server files" say nothing when they take
+  // a rebuild, so its old path would pass for the answer.
+  container.read(fileTransferProvider.notifier).forgetGoneRebuild(contentId);
   onWaiting?.call();
   const beat = Duration(milliseconds: 500);
   var last = before;

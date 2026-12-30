@@ -7,6 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:visibility_detector/visibility_detector.dart';
 
+import 'package:hollow/src/core/byte_size_format.dart';
 import 'package:hollow/src/core/models/file_attachment.dart';
 import 'package:hollow/src/core/providers/audio_playback_provider.dart';
 import 'package:hollow/src/core/providers/file_transfer_provider.dart';
@@ -203,8 +204,9 @@ class _AudioMessageBubbleState extends ConsumerState<AudioMessageBubble> {
       if (mounted) {
         HollowToast.show(
           context,
-          'Could not open this audio file',
+          _cannotPlay(path),
           type: HollowToastType.error,
+          duration: _kCannotPlayFor,
         );
       }
       return;
@@ -212,6 +214,15 @@ class _AudioMessageBubbleState extends ConsumerState<AudioMessageBubble> {
 
     await _initPlayer(playable);
   }
+
+  /// Long enough to read both sentences.
+  static const _kCannotPlayFor = Duration(seconds: 6);
+
+  /// Past the send limit neither the converter nor the player's fallback reads
+  /// a file (both take it whole), so only another app can play it.
+  String _cannotPlay(String path) => AtRest.fitsRead(path)
+      ? 'Could not open this audio file'
+      : 'This file is too big to play here. Save it to play it in another app.';
 
   /// Hands the player a loopback URL, falling back to the decrypted bytes when
   /// a platform backend refuses one.
@@ -258,6 +269,10 @@ class _AudioMessageBubbleState extends ConsumerState<AudioMessageBubble> {
     } catch (e) {
       _log('[AudioBubble] play failed file=$_playKey: $e');
       _disposePlayer();
+      if (mounted) {
+        HollowToast.show(context, _cannotPlay(audioPath),
+            type: HollowToastType.error, duration: _kCannotPlayFor);
+      }
     }
   }
 
@@ -473,7 +488,8 @@ class _AudioMessageBubbleState extends ConsumerState<AudioMessageBubble> {
                     child: Text(
                       caption ??
                           (isDownloading && bytesReceived > 0
-                                  ? '${_formatBytes(bytesReceived)} / ${widget.attachment.formattedSize}'
+                                  ? formatByteProgress(bytesReceived,
+                                      widget.attachment.sizeBytes)
                                   : isDownloading
                                       ? 'Downloading... ${widget.attachment.formattedSize}'
                                       : widget.attachment.formattedSize),
@@ -579,12 +595,6 @@ class _AudioMessageBubbleState extends ConsumerState<AudioMessageBubble> {
     final m = totalSec ~/ 60;
     final s = totalSec % 60;
     return '$m:${s.toString().padLeft(2, '0')}';
-  }
-
-  static String _formatBytes(int b) {
-    if (b < 1024) return '$b B';
-    if (b < 1024 * 1024) return '${(b / 1024).toStringAsFixed(1)} KB';
-    return '${(b / (1024 * 1024)).toStringAsFixed(1)} MB';
   }
 }
 

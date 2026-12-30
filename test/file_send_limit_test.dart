@@ -50,4 +50,30 @@ void main() {
     expect(c.read(fileTransferProvider), isEmpty,
         reason: 'a refused file leaves no sending row behind');
   });
+
+  // Only a DM the staging routes sent to our storage node passes the
+  // backstop; a channel file never does, whatever it is marked.
+  test('a channel file over the limit is refused even marked for the node',
+      () async {
+    final c = ProviderContainer();
+    addTearDown(c.dispose);
+    final big = _fileOf(dir, 'clip.bin', kMaxFileSendBytes + 1);
+    await expectLater(
+      c.read(fileTransferProvider.notifier).sendFile(
+            serverId: 's1',
+            channelId: 'c1',
+            filePath: big.path,
+            messageId: 'm2',
+            viaNode: true,
+          ),
+      throwsA(isA<FriendlyException>().having(
+          (e) => e.message, 'message', fileTooLargeNotice('clip.bin'))),
+    );
+  });
+
+  // The at-rest writer names a full disk in its own words (fix round 2, F1).
+  test('a full disk in the writer\'s words reads as a full disk', () {
+    expect(friendlyError('Failed to write chunk: the disk is full'),
+        'Your disk is full. Free some space and try again.');
+  });
 }

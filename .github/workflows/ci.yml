@@ -524,7 +524,7 @@ jobs:
       - name: cargo deny
         run: |
           cargo deny --manifest-path rust/hollow_core/Cargo.toml --config rust/deny.toml --locked check
-          for crate in hollow_voice hollow_dpdf hollow_blur hollow_art hollow_manifest; do
+          for crate in hollow_voice hollow_dpdf hollow_blur hollow_art hollow_manifest hollow_blobd; do
             cargo deny --manifest-path "rust/$crate/Cargo.toml" --config rust/deny.toml --locked check \
               --allow advisory-not-detected --allow unmatched-source
           done
@@ -544,6 +544,7 @@ jobs:
           -L rust/hollow_blur/Cargo.lock
           -L rust/hollow_art/Cargo.lock
           -L rust/hollow_manifest/Cargo.lock
+          -L rust/hollow_blobd/Cargo.lock
           -L rust/hollow_core/fuzz/Cargo.lock
 
       # The locks vendored with super_clipboard's native halves

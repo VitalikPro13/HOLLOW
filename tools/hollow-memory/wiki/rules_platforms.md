@@ -514,7 +514,7 @@ release pipeline is the `release` skill.
   process. Guards: `EngineExitTest`, `test/android_engine_exit_guard_test.dart`,
   `test/earlier_engine_test.dart`, `test/engine_gone_hang_up_test.dart`, Rust `boot_gate_tests`,
   `node_stop_tests`, `engine_gone::tests`.
-- Pure Kotlin rules live in plain files with no Android imports (`AudioEndpointMapping.kt`,
+- Pure Kotlin rules live in plain files with no Android imports (`AudioEndpointMapping.kt`, `StorageKeepAliveRules.kt`,
   `OsCallRules.kt`, `EngineExit.kt`) and are pinned by JVM tests in `android/app/src/test/kotlin/`:
   `cd android && ./gradlew :app:testDebugUnitTest --tests 'com.anonlisten.hollow.*'` (needs a
   JDK 17+ as `JAVA_HOME`, e.g. Homebrew openjdk@21 on the mini; results under

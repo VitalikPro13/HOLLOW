@@ -397,96 +397,114 @@ pub fn read_range(path: &Path, offset: u64, len: usize) -> Result<Vec<u8>, Strin
     Ok(out)
 }
 
-/// A content file read in place, one decrypted chunk in memory at a time, so a
-/// long sealed file (a phone's kept ringtone) is never held whole. A legacy
-/// plaintext file reads as it is.
+/// A content file opened once and read anywhere through that one handle, at most
+/// [`CHUNKS_HELD`] chunks in memory: a pass that plans from a file and then streams
+/// it reads the same file both times, whatever replaces the path meanwhile.
 pub struct Reader {
-    inner: ReaderInner,
-    plain_len: u64,
-}
-
-enum ReaderInner {
-    Plain(File),
-    Sealed(Box<SealedReader>),
-}
-
-struct SealedReader {
     file: File,
+    /// None for a legacy plaintext file.
+    sealed: Option<SealedFile>,
+    len: u64,
+    pos: u64,
+}
+
+struct SealedFile {
     header: Header,
     file_len: u64,
     key: FileKey,
     chunks: u32,
-    pos: u64,
-    chunk: Option<(u32, Vec<u8>)>,
+    /// Decrypted chunks, the most recently used last.
+    held: Vec<(u32, Vec<u8>)>,
+    sealed_buf: Vec<u8>,
 }
 
-/// `path` opened for [`Reader`], judged by the header in the handle it reads.
-pub fn open_reader(path: &Path) -> Result<Reader, String> {
-    match open_for_read(path)? {
-        Opened::Plain(file) => {
-            let plain_len = file.metadata().map_err(|e| format!("Failed to stat file: {e}"))?.len();
-            Ok(Reader { inner: ReaderInner::Plain(file), plain_len })
-        }
-        Opened::Sealed { file, header, len, key } => {
-            let chunks = chunk_count_from_len(len, header.chunk_size);
-            let plain_len = plain_len_from(len, header.chunk_size);
-            let sealed = SealedReader { file, header, file_len: len, key, chunks, pos: 0, chunk: None };
-            Ok(Reader { inner: ReaderInner::Sealed(Box::new(sealed)), plain_len })
-        }
-    }
+#[cfg(test)]
+thread_local! {
+    /// Chunks this thread's readers decrypted.
+    pub(crate) static READER_CHUNKS_OPENED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
+
+/// Chunks a [`Reader`] keeps decrypted: a walk that takes turns between a
+/// track's three sample tables decrypts each chunk about once.
+const CHUNKS_HELD: usize = 3;
 
 impl Reader {
-    /// The plaintext length.
+    pub fn open(path: &Path) -> Result<Reader, String> {
+        Ok(match open_for_read(path)? {
+            Opened::Plain(file) => {
+                let len = file.metadata().map_err(|e| format!("Failed to stat file: {e}"))?.len();
+                Reader { file, sealed: None, len, pos: 0 }
+            }
+            Opened::Sealed { file, header, len, key } => {
+                let plain = plain_len_from(len, header.chunk_size);
+                let chunks = chunk_count_from_len(len, header.chunk_size);
+                let sealed = SealedFile { header, file_len: len, key, chunks, held: Vec::new(), sealed_buf: Vec::new() };
+                Reader { file, sealed: Some(sealed), len: plain, pos: 0 }
+            }
+        })
+    }
+
+    /// Plaintext length when opened.
     pub fn plain_len(&self) -> u64 {
-        self.plain_len
+        self.len
     }
 }
 
 impl Read for Reader {
-    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
-        let total = self.plain_len;
-        let s = match &mut self.inner {
-            ReaderInner::Plain(f) => return f.read(out),
-            ReaderInner::Sealed(s) => s,
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let Some(s) = self.sealed.as_mut() else {
+            let n = self.file.read(buf)?;
+            self.pos += n as u64;
+            return Ok(n);
         };
-        if s.pos >= total || out.is_empty() {
+        if buf.is_empty() || self.pos >= self.len {
             return Ok(0);
         }
         let cs = s.header.chunk_size as u64;
-        let idx = (s.pos / cs) as u32;
-        if s.chunk.as_ref().map(|(i, _)| *i) != Some(idx) {
+        let idx = (self.pos / cs) as u32;
+        if let Some(p) = s.held.iter().position(|h| h.0 == idx) {
+            let hit = s.held.remove(p);
+            s.held.push(hit);
+        } else {
+            if s.held.len() >= CHUNKS_HELD {
+                s.held.remove(0);
+            }
             let at = HEADER_LEN + idx as u64 * (cs + TAG_LEN);
-            let take = s.file_len.saturating_sub(at).min(cs + TAG_LEN) as usize;
-            s.file.seek(SeekFrom::Start(at))?;
-            let mut buf = vec![0u8; take];
-            s.file.read_exact(&mut buf)?;
-            let pt = open_chunk(&s.key, &s.header.uid, idx, idx + 1 == s.chunks, &buf).map_err(std::io::Error::other)?;
-            s.chunk = Some((idx, pt));
+            let take = (s.file_len - at).min(cs + TAG_LEN) as usize;
+            self.file.seek(SeekFrom::Start(at))?;
+            s.sealed_buf.resize(take, 0);
+            self.file.read_exact(&mut s.sealed_buf)?;
+            let pt = open_chunk(&s.key, &s.header.uid, idx, idx + 1 == s.chunks, &s.sealed_buf)
+                .map_err(std::io::Error::other)?;
+            #[cfg(test)]
+            READER_CHUNKS_OPENED.with(|n| n.set(n.get() + 1));
+            s.held.push((idx, pt));
         }
-        let Some((_, pt)) = s.chunk.as_ref() else { return Ok(0) };
-        let lo = (s.pos - idx as u64 * cs) as usize;
-        let n = pt.len().saturating_sub(lo).min(out.len());
-        out[..n].copy_from_slice(&pt[lo..lo + n]);
-        s.pos += n as u64;
+        let Some((_, pt)) = s.held.last() else { return Ok(0) };
+        let off = (self.pos - idx as u64 * cs) as usize;
+        let n = buf.len().min(pt.len().saturating_sub(off));
+        if n == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        buf[..n].copy_from_slice(&pt[off..off + n]);
+        self.pos += n as u64;
         Ok(n)
     }
 }
 
 impl Seek for Reader {
     fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
-        let total = self.plain_len;
-        let s = match &mut self.inner {
-            ReaderInner::Plain(f) => return f.seek(to),
-            ReaderInner::Sealed(s) => s,
-        };
-        let next = match to {
+        let at = match to {
             SeekFrom::Start(n) => Some(n),
-            SeekFrom::End(d) => total.checked_add_signed(d),
-            SeekFrom::Current(d) => s.pos.checked_add_signed(d),
-        };
-        s.pos = next.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "Seek before the start"))?;
-        Ok(s.pos)
+            SeekFrom::End(d) => self.len.checked_add_signed(d),
+            SeekFrom::Current(d) => self.pos.checked_add_signed(d),
+        }
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "seek before the start"))?;
+        if self.sealed.is_none() {
+            self.file.seek(SeekFrom::Start(at))?;
+        }
+        self.pos = at;
+        Ok(at)
     }
 }
 
@@ -707,6 +725,23 @@ fn write_sealed(
     f.flush().map_err(|e| format!("Failed to flush file: {e}"))
 }
 
+/// How a failed write reads: a full disk (ENOSPC, Windows' disk-full codes) says so in
+/// words [`is_disk_full`] knows, so a caller can name it instead of the OS text.
+pub(crate) fn write_error(what: &str, e: std::io::Error) -> String {
+    if e.kind() == std::io::ErrorKind::StorageFull {
+        format!("{what}: {DISK_FULL}")
+    } else {
+        format!("{what}: {e}")
+    }
+}
+
+const DISK_FULL: &str = "the disk is full";
+
+/// Whether a [`Writer`] error came from a full disk.
+pub(crate) fn is_disk_full(error: &str) -> bool {
+    error.ends_with(DISK_FULL)
+}
+
 /// Random-order chunk writer, so a transfer chunk maps 1:1 onto one ciphertext
 /// chunk and never needs the neighbours it has not downloaded yet. No caller since
 /// Hollow Share went; kept for the chunked fills of Storage Nodes.
@@ -752,12 +787,22 @@ impl Writer {
             if let Some(old) = old_uid {
                 forget_key(&old);
             }
-            file.write_all(&build_header(chunk_size, &uid))
-                .map_err(|e| format!("Failed to write header: {e}"))?;
+            #[cfg(not(test))]
+            let wrote = file.write_all(&build_header(chunk_size, &uid));
+            #[cfg(test)]
+            let wrote = match header_failure_for_test() {
+                Some(kind) => Err(std::io::Error::from(kind)),
+                None => file.write_all(&build_header(chunk_size, &uid)),
+            };
+            // A torn header names no uid, so nothing that removes the file could forget its row.
+            if let Err(e) = wrote {
+                forget_key(&uid);
+                return Err(write_error("Failed to write header", e));
+            }
             file
         };
         file.set_len(cipher_len_for(total_len, chunk_size))
-            .map_err(|e| format!("Failed to size file: {e}"))?;
+            .map_err(|e| write_error("Failed to size file", e))?;
         Ok(Writer {
             file,
             uid,
@@ -765,6 +810,28 @@ impl Writer {
             chunk_size,
             total_len,
             chunk_count: total_len.div_ceil(chunk_size as u64) as u32,
+        })
+    }
+
+    /// Reopen a partial written by an earlier run, taking its chunk size from
+    /// the header (a storage-node fill resuming, S6).
+    pub fn open_existing(path: &Path, total_len: u64) -> Result<Writer, String> {
+        let (h, _) = read_header(path)?.ok_or("File is not at-rest encrypted")?;
+        let fk = lookup_key(&h.uid).ok_or("File key missing")?;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .map_err(|e| format!("Failed to open file: {e}"))?;
+        file.set_len(cipher_len_for(total_len, h.chunk_size))
+            .map_err(|e| format!("Failed to size file: {e}"))?;
+        Ok(Writer {
+            file,
+            uid: h.uid,
+            fk,
+            chunk_size: h.chunk_size,
+            total_len,
+            chunk_count: total_len.div_ceil(h.chunk_size as u64) as u32,
         })
     }
 
@@ -795,8 +862,25 @@ impl Writer {
         }
         let ct = seal(&self.fk, &self.uid, index, index + 1 == self.chunk_count, plaintext)?;
         self.file.seek(SeekFrom::Start(at)).map_err(|e| format!("Failed to seek: {e}"))?;
-        self.file.write_all(&ct).map_err(|e| format!("Failed to write chunk: {e}"))?;
-        self.file.flush().map_err(|e| format!("Failed to flush file: {e}"))
+        self.file.write_all(&ct).map_err(|e| write_error("Failed to write chunk", e))?;
+        self.file.flush().map_err(|e| write_error("Failed to flush file", e))
+    }
+
+    /// Which chunk slots hold a chunk that opens under this file's key. A slot torn by a
+    /// crash fails to open and reads as absent, so it is written again with the same bytes.
+    pub fn present_chunks(&mut self) -> Result<Vec<bool>, String> {
+        let cs = self.chunk_size as u64;
+        let mut out = Vec::with_capacity(self.chunk_count as usize);
+        for i in 0..self.chunk_count {
+            let len = if i + 1 == self.chunk_count {
+                (self.total_len - i as u64 * cs) as usize
+            } else {
+                cs as usize
+            };
+            let at = HEADER_LEN + i as u64 * (cs + TAG_LEN);
+            out.push(self.sealed_chunk(i, at, len)?.is_some());
+        }
+        Ok(out)
     }
 
     /// The plaintext already sealed at `index`, or `None` for an untouched slot.
@@ -838,6 +922,23 @@ pub fn remove(path: &Path) -> Result<(), String> {
         forget_key(&uid);
     }
     Ok(())
+}
+
+/// [`remove`], only while `path` still holds the sealed file `uid` names: a file written
+/// there since the caller judged it (a re-download landing) is left alone. `Ok(false)` =
+/// nothing removed.
+pub(crate) fn remove_if_uid(path: &Path, uid: &[u8; 16]) -> Result<bool, String> {
+    let _swap = swap_lock();
+    if read_header(path).ok().flatten().map(|(h, _)| h.uid) != Some(*uid) {
+        return Ok(false);
+    }
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("Failed to delete file: {e}")),
+    }
+    forget_key(uid);
+    Ok(true)
 }
 
 /// Move a file. The uid lives in the header, so a rename costs nothing; a sealed file
@@ -1620,7 +1721,6 @@ pub fn forget_stores() {
 }
 
 /// The uid in a file's header, or `None` for a legacy plaintext file.
-#[cfg(test)]
 pub(crate) fn uid_of(path: &Path) -> Option<[u8; 16]> {
     read_header(path).ok().flatten().map(|(h, _)| h.uid)
 }
@@ -1641,6 +1741,23 @@ pub(crate) fn key_row_exists_for_test(uid: &[u8; 16]) -> bool {
 #[cfg(test)]
 pub(crate) fn key_in_ring_for_test(uid: &[u8; 16]) -> bool {
     ring_key(uid).is_some()
+}
+
+/// Test seam: [`Writer::create`]'s header write fails as `kind` would (a full disk).
+#[cfg(test)]
+pub(crate) fn fail_header_write_for_test(kind: Option<std::io::ErrorKind>) {
+    *header_failure().lock().unwrap_or_else(|p| p.into_inner()) = kind;
+}
+
+#[cfg(test)]
+fn header_failure() -> &'static std::sync::Mutex<Option<std::io::ErrorKind>> {
+    static F: std::sync::OnceLock<std::sync::Mutex<Option<std::io::ErrorKind>>> = std::sync::OnceLock::new();
+    F.get_or_init(Default::default)
+}
+
+#[cfg(test)]
+fn header_failure_for_test() -> Option<std::io::ErrorKind> {
+    *header_failure().lock().unwrap_or_else(|p| p.into_inner())
 }
 
 #[cfg(test)]
@@ -2899,6 +3016,41 @@ mod tests {
         assert!(noted_for_test(&f).is_empty(), "a junction stayed noted");
     }
 
+    /// One open handle reads any range of a sealed or a plain file, and a
+    /// changed chunk fails the read rather than yielding other bytes.
+    #[test]
+    fn at_rest_reader_reads_any_range_through_one_handle() {
+        let _g = guard();
+        let f = fixture();
+        let data = body(2 * DEFAULT_CHUNK_SIZE as usize + 777);
+        let sealed = f.root.join("sealed.bin");
+        write_all(&sealed, &data).unwrap();
+        let plain = f.root.join("plain.bin");
+        std::fs::write(&plain, &data).unwrap();
+        for path in [&sealed, &plain] {
+            let mut r = Reader::open(path).unwrap();
+            assert_eq!(r.plain_len(), data.len() as u64);
+            for (at, n) in [(0u64, 10usize), (DEFAULT_CHUNK_SIZE as u64 - 3, 9), (5, 3 << 20), (data.len() as u64 - 2, 2)] {
+                r.seek(SeekFrom::Start(at)).unwrap();
+                let want = &data[at as usize..(at as usize + n).min(data.len())];
+                let mut got = vec![0u8; want.len()];
+                r.read_exact(&mut got).unwrap();
+                assert_eq!(got, want, "{path:?} at {at}");
+            }
+            assert_eq!(r.seek(SeekFrom::End(-1)).unwrap(), data.len() as u64 - 1);
+            let mut tail = Vec::new();
+            r.read_to_end(&mut tail).unwrap();
+            assert_eq!(tail, &data[data.len() - 1..]);
+            assert!(r.seek(SeekFrom::Current(-(data.len() as i64) - 1)).is_err());
+        }
+        let mut raw = std::fs::read(&sealed).unwrap();
+        raw[HEADER_LEN as usize + DEFAULT_CHUNK_SIZE as usize + 40] ^= 1;
+        std::fs::write(&sealed, &raw).unwrap();
+        let mut r = Reader::open(&sealed).unwrap();
+        r.seek(SeekFrom::Start(DEFAULT_CHUNK_SIZE as u64 + 5)).unwrap();
+        assert!(r.read(&mut [0u8; 4]).is_err(), "a changed chunk fails");
+    }
+
     // x1-r6: a long sealed file read in place
     /// Review rr4 F6: a sealed file reads through [`Reader`] piece by piece and by
     /// seeks, a chunk at a time, as `read_all` would whole; a legacy plain file too.
@@ -2909,7 +3061,7 @@ mod tests {
         let data = body(3 * 1024 * 1024 + 17);
         let p = f.root.join("kept").join("ringtone").join("1_0").join("long.wav");
         write_all(&p, &data).expect("write");
-        let mut r = open_reader(&p).expect("open");
+        let mut r = Reader::open(&p).expect("open");
         assert_eq!(r.plain_len(), data.len() as u64);
         let mut got = Vec::new();
         let mut piece = vec![0u8; 70_001];
@@ -2934,15 +3086,15 @@ mod tests {
             assert_eq!(&six[..n], &data[at..at + n], "after a seek to {at}");
         }
         assert!(r.seek(SeekFrom::End(-(data.len() as i64) - 1)).is_err(), "a seek before the start");
-        let ReaderInner::Sealed(s) = &r.inner else { panic!("a sealed file read as plain") };
+        let sealed = r.sealed.as_ref().expect("a sealed file read as plain");
         assert!(
-            s.chunk.as_ref().is_some_and(|(_, c)| c.len() <= DEFAULT_CHUNK_SIZE as usize),
-            "more than one chunk in memory"
+            sealed.held.len() <= CHUNKS_HELD && sealed.held.iter().all(|(_, c)| c.len() <= DEFAULT_CHUNK_SIZE as usize),
+            "more than {CHUNKS_HELD} chunks in memory"
         );
 
         let legacy = f.root.join("plain.wav");
         std::fs::write(&legacy, &data[..1000]).unwrap();
-        let mut r = open_reader(&legacy).expect("open plain");
+        let mut r = Reader::open(&legacy).expect("open plain");
         let mut all = Vec::new();
         r.read_to_end(&mut all).unwrap();
         assert_eq!(all, &data[..1000]);

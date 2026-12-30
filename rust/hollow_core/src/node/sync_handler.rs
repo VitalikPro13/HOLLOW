@@ -542,15 +542,25 @@ pub(crate) fn our_caught_up_device(
     local_master: &str,
     local_device: &str,
 ) -> bool {
-    if super::ws_client::backgrounded() || pending_server_joins.contains_key(server_id) || crdt_resync.whole_log_due(server_id) {
-        return false;
-    }
     let lower_sibling = ws_room_peers.get(server_id).is_some_and(|peers| {
         peers.iter().any(|d| {
             d.as_str() < local_device && super::resolver::is_device_of(d, local_master) && !super::resolver::is_revoked(d)
         })
     });
-    if lower_sibling {
+    !lower_sibling && caught_up_on_screen(server_id, join_hold, pending_server_joins, crdt_resync, server_states, ws_room_peers, local_device)
+}
+
+/// Whether this app is on screen and caught up in `server_id`.
+pub(crate) fn caught_up_on_screen(
+    server_id: &str,
+    join_hold: &super::join_hold::JoinHold,
+    pending_server_joins: &HashMap<String, PendingJoin>,
+    crdt_resync: &super::crdt_resync::CrdtResync,
+    server_states: &ServerStates,
+    ws_room_peers: &WsRoomPeers,
+    local_device: &str,
+) -> bool {
+    if super::ws_client::backgrounded() || pending_server_joins.contains_key(server_id) || crdt_resync.whole_log_due(server_id) {
         return false;
     }
     let others: Vec<String> = super::join_hold::visible_members(server_id, server_states, ws_room_peers)
@@ -1083,6 +1093,17 @@ pub(crate) fn dm_sync_items(
     messages: &[crate::storage::messages::StoredMessage],
     local_master: &str,
 ) -> SyncPage<DmSyncItem> {
+    dm_sync_items_for(store, messages, local_master, None)
+}
+
+/// [`dm_sync_items`] for one requesting device: a card carries its blob ref only where
+/// `blob_ref::serve_for` admits that device.
+pub(crate) fn dm_sync_items_for(
+    store: &crate::storage::MessageStore,
+    messages: &[crate::storage::messages::StoredMessage],
+    local_master: &str,
+    to_device: Option<&str>,
+) -> SyncPage<DmSyncItem> {
     let messages: Vec<&crate::storage::messages::StoredMessage> = messages
         .iter()
         .filter(|m| m.message_id.as_deref().is_none_or(|mid| !store.channel_message_exists(mid)))
@@ -1126,7 +1147,11 @@ pub(crate) fn dm_sync_items(
             file_meta_map
                 .get(fid.as_str())
                 .filter(|f| f.context_type == "dm" && f.context_id == m.peer_id && f.message_id.is_some() && f.message_id == m.message_id)
-                .map(|f| SyncFileMetaItem::from_stored(f, f.sender_id.clone()))
+                .map(|f| {
+                    let mut card = SyncFileMetaItem::from_stored(f, f.sender_id.clone());
+                    card.blob = to_device.and_then(|d| super::blob_ref::serve_for(store, local_master, f, m, d));
+                    card
+                })
         });
         // Deletion proof rides with the hidden flag (REJECT-ABSENT on apply).
         let (hidden_at, hidden_sig, hidden_pk) = super::message_ops::deletion_proof_fields(
@@ -1518,6 +1543,8 @@ pub(crate) fn should_ask_dm_back(
     true
 }
 
+/// `channel_sync_sent` key prefix of a DM page we asked for.
+const DM_PAGE_ASKED: &str = "dm_page:";
 /// How long a page we asked for counts as asked: two overlapping asks bring the same
 /// page twice, and one conversation must not page twice side by side.
 const DM_PAGE_REPEAT_WINDOW: Duration = Duration::from_secs(10);
@@ -1530,12 +1557,25 @@ pub(crate) fn dm_page_asked(
     convo: &str,
     since: i64,
 ) -> bool {
-    let key = format!("dm_page:{peer}:{convo}:{since}");
+    let key = format!("{DM_PAGE_ASKED}{peer}:{convo}:{since}");
     if asked.get(&key).is_some_and(|at| at.elapsed() < DM_PAGE_REPEAT_WINDOW) {
         return true;
     }
     asked.insert(key, std::time::Instant::now());
     false
+}
+
+/// No page `peer` was asked for counts as asked any more: our rate limit dropped frames of
+/// its, those answers perhaps among them, and the repair's first page ends where such an
+/// ask began.
+pub(crate) fn forget_dm_pages_asked(asked: &mut HashMap<String, std::time::Instant>, peer: &str) {
+    let of_peer = format!("{DM_PAGE_ASKED}{peer}:");
+    asked.retain(|key, _| !key.starts_with(&of_peer));
+}
+
+/// The same for every device: answers under way on a lost relay session never come.
+pub(crate) fn forget_all_dm_pages_asked(asked: &mut HashMap<String, std::time::Instant>) {
+    asked.retain(|key, _| !key.starts_with(DM_PAGE_ASKED));
 }
 
 /// What a sibling backfill names a conversation it wants nothing more of: no row is
@@ -1564,6 +1604,7 @@ pub(crate) fn sibling_next_page_request_from(held: &[String], convo: &str, since
     HavenMessage::DmSiblingSyncRequest {
         per_convo_since, gaps: HashMap::new(), changes: HashMap::new(), changes_after: HashMap::new(), gap_after: HashMap::new(), ask: None,
         tails: false, limit: None, desc: HashMap::new(),
+        refs: Vec::new(),
     }
 }
 
@@ -2328,7 +2369,7 @@ pub(crate) async fn repair_after_gap(
     dm_peers.dedup();
 
     ask_peers_to_fill(
-        ws_cmd_tx, server_states, crdt_resync, &server_peers, &dm_peers, join_hold.ask(), sync_coordinator, budget, mls,
+        ws_cmd_tx, server_states, crdt_resync, &server_peers, &dm_peers, join_hold.ask(), Some(sync_coordinator), budget, mls,
         local_peer, db_path, db_passphrase,
     )
     .await;
@@ -2339,8 +2380,8 @@ pub(crate) async fn repair_after_gap(
 }
 
 /// A peer our inbound rate limit dropped frames from, back inside its bucket: ask it
-/// again for what those frames may have carried, as [`repair_after_gap`] asks every
-/// peer. A stranger shares no DM room or server with us and is asked nothing. Returns
+/// again for what those frames may have carried, its channels aside (`drop_repair`
+/// asks for those in turn). A stranger shares no DM room or server with us and is asked nothing. Returns
 /// (servers asked about, whether its DM history was).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn repair_after_drops(
@@ -2350,7 +2391,6 @@ pub(crate) async fn repair_after_drops(
     ws_room_peers: &WsRoomPeers,
     join_hold: &super::join_hold::JoinHold,
     crdt_resync: &mut super::crdt_resync::CrdtResync,
-    sync_coordinator: &mut SyncCoordinator,
     budget: &mut super::frame_budget::FrameBudget,
     mls: Option<&MlsManager>,
     local_peer: &str,
@@ -2370,9 +2410,7 @@ pub(crate) async fn repair_after_drops(
     // No server counts a device whose roster we never got, and that roster may be what
     // the bucket dropped: a device sitting in a room of a server we hold is asked for
     // its profile, which carries it. Once placed, the asks below reach it next time.
-    let unplaced = super::resolver::resolve(peer) == peer
-        && !super::resolver::is_known_master(peer)
-        && !super::resolver::is_revoked(peer);
+    let unplaced = super::drop_repair::unplaced(peer);
     let held_room = server_states
         .iter()
         .find(|(sid, state)| !state.is_deleted() && state.is_member(local_peer) && in_room(sid))
@@ -2382,7 +2420,7 @@ pub(crate) async fn repair_after_drops(
         super::olm_lane::carry(ws_cmd_tx, peer, Some(&room), &HavenMessage::ProfileRequest, super::olm_lane::NoSession::Queue);
     }
     ask_peers_to_fill(
-        ws_cmd_tx, server_states, crdt_resync, &server_peers, &dm_peers, join_hold.ask(), sync_coordinator, budget, mls,
+        ws_cmd_tx, server_states, crdt_resync, &server_peers, &dm_peers, join_hold.ask(), None, budget, mls,
         local_peer, db_path, db_passphrase,
     )
     .await;
@@ -2391,7 +2429,8 @@ pub(crate) async fn repair_after_drops(
 
 /// Ask each `(server, member device)` for a server sync and its channels, and each
 /// friend device for a DM sync behind a gap digest: what fell out comes back from the
-/// peers that hold it. The server asks are paced: one per server we share.
+/// peers that hold it. The server asks are paced: one per server we share. `rounds` =
+/// who asks for the channels (`None` when the caller does).
 #[allow(clippy::too_many_arguments)]
 async fn ask_peers_to_fill(
     ws_cmd_tx: &WsCmdTx,
@@ -2400,7 +2439,7 @@ async fn ask_peers_to_fill(
     server_peers: &[(String, String)],
     dm_peers: &[String],
     nonce: u64,
-    sync_coordinator: &mut SyncCoordinator,
+    mut rounds: Option<&mut SyncCoordinator>,
     budget: &mut super::frame_budget::FrameBudget,
     mls: Option<&MlsManager>,
     local_peer: &str,
@@ -2450,7 +2489,9 @@ async fn ask_peers_to_fill(
         let Some(state) = server_states.get(sid) else { continue };
         let ask = crdt_resync.sync_ask(state, device, Some(nonce), mls.and_then(|m| m.epoch(sid).ok()));
         super::frame_budget::pace_carried(budget, ws_cmd_tx, local_peer, device, &ask);
-        sync_coordinator.register_peer(sid, device, channel_ts.get(sid).cloned().unwrap_or_default());
+        if let Some(rounds) = rounds.as_deref_mut() {
+            rounds.register_owed(sid, device, channel_ts.get(sid).cloned().unwrap_or_default());
+        }
     }
     for (device, ask) in anchors {
         super::olm_lane::carry(ws_cmd_tx, &device, None, &ask, super::olm_lane::NoSession::Drop);
@@ -5803,12 +5844,28 @@ pub(crate) fn catch_up_wanted(store: &crate::storage::MessageStore, asks: &super
 pub(crate) fn send_catch_up(
     asks: &mut super::channel_asks::ChannelAsks,
     store: &crate::storage::MessageStore,
+    ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
+    via: &mut Via,
+    server_id: &str,
+    channel_id: &str,
+    device: &str,
+    slot: super::channel_asks::Slot,
+) -> bool {
+    send_catch_up_for(asks, store, ws_cmd_tx, via, server_id, channel_id, device, slot, None)
+}
+
+/// [`send_catch_up`], for the rows of `lost` only when there is one.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn send_catch_up_for(
+    asks: &mut super::channel_asks::ChannelAsks,
+    store: &crate::storage::MessageStore,
     _ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
     via: &mut Via,
     server_id: &str,
     channel_id: &str,
     device: &str,
     slot: super::channel_asks::Slot,
+    lost: Option<super::channel_asks::LostRows>,
 ) -> bool {
     use super::channel_asks::{DeferredAsk, Shape, Slot};
     if !catch_up_wanted(store, asks, server_id, channel_id) || asks.compare.deferred_full() {
@@ -5838,6 +5895,7 @@ pub(crate) fn send_catch_up(
         cont: None,
         changes,
         paced: via.is_paced(),
+        lost,
     };
     if asks.compare.defer(deferred).is_err() {
         asks.abandon(nonce);
@@ -6179,8 +6237,11 @@ pub(crate) fn build_deferred_with(store: &crate::storage::MessageStore, d: &supe
 }
 
 fn build_deferred_once(store: &crate::storage::MessageStore, d: &super::channel_asks::DeferredAsk) -> Option<BuiltAsk> {
-    let with_gap = d.cont.as_ref().is_none_or(|c| c.gap_cursor.is_some());
+    let with_gap = d.cont.as_ref().is_none_or(|c| c.gap_cursor.is_some()) && d.lost.as_ref().is_none_or(|l| l.gap);
     let mut request = with_ask(channel_sync_request(store, &d.sid, &d.cid, with_gap), d.nonce);
+    if let Some(lost) = &d.lost {
+        only_lost_rows(store, &d.sid, &d.cid, lost, &mut request);
+    }
     let HavenMessage::ChannelSyncRequest { from_row, gap, gap_after, .. } = &mut request else { return None };
     let digest = if d.changes { change_digest_of(store, &d.sid, &d.cid, *from_row) } else { None };
     if let Some(c) = &d.cont {
@@ -6193,6 +6254,33 @@ fn build_deferred_once(store: &crate::storage::MessageStore, d: &super::channel_
     let held = if d.cont.is_none() { held_in_ask(store, &request) } else { None };
     let reask = if d.cont.is_none() { store.take_mid_reask("ch", &d.sid, &d.cid, &d.device, super::types::now_ms()).unwrap_or_default() } else { Vec::new() };
     Some(BuiltAsk { request, digest, held, reask })
+}
+
+/// Rows dated this close before the oldest lost frame's seal are asked for again though held:
+/// in a burst seals run `SEAL_LEAD_MS` ahead of the clock and a post waits to be sealed, so
+/// one of them may be later than the first lost post.
+const LOST_SLACK_MS: i64 = 1_000;
+/// With no row from before the lost frames: how long before its seal the first may be dated.
+const LOST_FIRST_MS: i64 = 120_000;
+
+/// Cut a first catch-up's marks down to what `lost` names: what one person lost is one
+/// stretch (`frame_hold`), so it starts at the newest row held from before it. Everybody
+/// else is asked from their newest row we hold: a whole server repairing one sender's burst
+/// would else be served everyone's last half hour with it, once per member.
+fn only_lost_rows(store: &crate::storage::MessageStore, sid: &str, cid: &str, lost: &super::channel_asks::LostRows, request: &mut HavenMessage) {
+    let HavenMessage::ChannelSyncRequest { sender_timestamps, .. } = request else { return };
+    // With nothing of the author held, only the usual ask reaches down to its first post.
+    let Some(newest) = store.newest_per_sender(sid, cid).ok().filter(|n| n.keys().any(|s| super::resolver::same_identity(s, &lost.author))) else { return };
+    for (sender, mark) in sender_timestamps.iter_mut() {
+        let Some(last) = newest.get(sender) else { continue };
+        if !super::resolver::same_identity(sender, &lost.author) {
+            // A mark is the first row served.
+            *mark = last.saturating_add(1);
+        } else if let Some(sealed) = lost.sealed_ms {
+            let before = store.newest_channel_row_by(sid, cid, sender, sealed.saturating_sub(LOST_SLACK_MS));
+            *mark = before.unwrap_or(sealed.saturating_sub(LOST_FIRST_MS)).max(0);
+        }
+    }
 }
 
 /// The catch-up asks waiting for their build (HOL-SEC-245), never built on the event
@@ -6262,7 +6350,9 @@ pub(crate) fn finish_change_digests(
         }
         if let Some(digest) = digest {
             let cont = d.cont.is_some();
-            let check = finish_changes(asks, server_id, channel_id, &d.device, *from_row, gap.as_ref(), digest, changes, cont, now);
+            // A repair compares one sender's rows: it never vouches for the channel.
+            let compared = gap.as_ref().filter(|_| d.lost.is_none());
+            let check = finish_changes(asks, server_id, channel_id, &d.device, *from_row, compared, digest, changes, cont, now);
             asks.set_check(d.nonce, check);
             if let Some(c) = &d.cont {
                 *changes_after = c.change_cursor.clone().map(Box::new);
@@ -6339,7 +6429,7 @@ fn continuation_ask(
     });
     hollow_log!("[HOLLOW-SYNC] Asking {device} to continue its compare of {cid} in {sid}");
     let cont = ContParts { gap_cursor, change_cursor: change_cursor.filter(|_| changes) };
-    let deferred = DeferredAsk { nonce, device: device.to_string(), sid: sid.to_string(), cid: cid.to_string(), from_row, cont: Some(cont), changes, paced: false };
+    let deferred = DeferredAsk { nonce, device: device.to_string(), sid: sid.to_string(), cid: cid.to_string(), from_row, cont: Some(cont), changes, paced: false, lost: None };
     if asks.compare.defer(deferred).is_err() {
         asks.abandon(nonce);
     }
@@ -8655,6 +8745,22 @@ mod tests {
     }
 
     #[test]
+    fn a_repair_forgets_the_dm_pages_asked_of_that_device_alone() {
+        let mut asked = HashMap::new();
+        for (peer, convo) in [("dev", "convo"), ("dev", "other"), ("dev2", "convo")] {
+            assert!(!dm_page_asked(&mut asked, peer, convo, 7));
+        }
+        assert!(should_ask_dm_back(&mut asked, "dev", 7, false, None));
+        forget_dm_pages_asked(&mut asked, "dev");
+        assert!(!dm_page_asked(&mut asked, "dev", "convo", 7) && !dm_page_asked(&mut asked, "dev", "other", 7), "its pages may be asked again");
+        assert!(dm_page_asked(&mut asked, "dev2", "convo", 7), "another device's stay asked");
+        assert!(!should_ask_dm_back(&mut asked, "dev", 7, false, None), "the bound on asks back stands");
+        forget_all_dm_pages_asked(&mut asked);
+        assert!(!dm_page_asked(&mut asked, "dev2", "convo", 7), "a lost session forgets every device's");
+        assert!(!should_ask_dm_back(&mut asked, "dev", 7, false, None), "and leaves that bound too");
+    }
+
+    #[test]
     fn a_sibling_page_names_every_other_conversation_past_its_end() {
         let store = store();
         for convo in ["a", "b", "c"] {
@@ -9912,13 +10018,24 @@ mod t1 {
     #[test]
     fn the_swarm_arms_cut_every_page() {
         let swarm = include_str!("swarm.rs").replace("\r\n", "\n");
-        // Every DM page (since, gap, change; friend and sibling) is packed by `dm_sync_items`.
+        // Every DM page (since, gap, change; friend and sibling) is packed by `dm_sync_items_for`
+        // for the asking device, so a card carries its blob ref only where `serve_for` admits it.
         let dm = include_str!("dm_sync.rs");
-        // Six: the four of 0.15 and the two newest-first pages (0.15.1), packed by
-        // `dm_history::desc_page`.
-        assert_eq!(dm.matches("MessageEnvelope::DmSyncBatch {").count() + dm.matches("MessageEnvelope::DmSiblingSyncBatch {").count(), 6, "a DM page built outside the packers");
-        assert!(include_str!("dm_history.rs").contains("super::sync_handler::dm_sync_items(store, &read.rows, local_master)"), "a newest-first DM page skips the wire cut");
-        assert!(dm.matches("super::sync_handler::dm_sync_items(store, ").count() >= 3, "a DM page skips the wire cut");
+        // Seven: the four of 0.15, the two newest-first pages (0.15.1), packed by
+        // `dm_history::desc_page`, and a sibling's storage-node ref page (0.16).
+        assert_eq!(dm.matches("MessageEnvelope::DmSyncBatch {").count() + dm.matches("MessageEnvelope::DmSiblingSyncBatch {").count(), 7, "a DM page built outside the packers");
+        assert!(dm.matches("super::sync_handler::dm_sync_items_for(store, ").count() >= 3, "a DM page skips the wire cut");
+        assert!(!dm.contains("super::sync_handler::dm_sync_items(store, "), "a DM page packed without its asker");
+        // Every packer names the asking device, so `serve_for` judges each page's refs for it.
+        assert_eq!(
+            dm.matches("super::sync_handler::dm_sync_items_for(store, ").count(),
+            dm.matches("local_master, Some(asker));").count(),
+            "a DM page packed for no device",
+        );
+        assert!(
+            include_str!("dm_history.rs").contains("super::sync_handler::dm_sync_items_for(store, &read.rows, local_master, Some(asker))"),
+            "a newest-first DM page skips the wire cut or is packed for no device",
+        );
         assert!(!swarm.contains("MessageEnvelope::DmSyncBatch { messages:"), "swarm.rs builds a DM page itself");
         assert!(swarm.contains("let shape = super::sync_handler::PageShape { newest_first, limit, from_row, until_mid, after_mid, ask, gap_after: gap_after.map(|c| *c), changes: changes.map(|c| *c), changes_after: changes_after.map(|c| *c), changes_refused: false, mids };"), "the cursor id never reaches the responder");
     }

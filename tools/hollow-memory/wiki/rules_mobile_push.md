@@ -60,6 +60,17 @@ device, device targeting, channel push fan-out, the NSE) stay in CLAUDE.md; wiki
   push wake) closes again 10 s later; a session going live while away nudges `call`. No
   battery-exemption prompt, no `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`, no Wi-Fi lock (guard:
   `test/relay_triggers_native_test.dart`).
+- On Android the suspend also waits for an UNSENT POST (`unsentPostHoldsRelayProvider`,
+  `KeepAliveController.hasUnsentPost`; S9, Dec 22): a large file's message is signed only after
+  its pass, so closing the socket at 10 s left the post on the phone until Hollow was opened
+  again, with its file already on the node. It is not a call: the phone was told away and stays
+  hidden, and every "on screen" gate in Rust reads that flag (`ws_client::backgrounded`), never
+  the socket (`an_away_device_takes_no_mls_turn_until_its_session_is_back_and_read`). Only the
+  pass and its post hold it, never the upload after them. Stored = the usual 10 s to leave;
+  refused or stopped = closed at once; a wipe leaves it to the look every 15 s (its receipt
+  must get out). Never on an iPhone,
+  whose app freezes: a large file left there before it is prepared goes out when Hollow opens
+  again, and is lost if Hollow is closed first (the card does not say so yet).
 - Anything that must act while the phone is AWAY listens to SOURCE providers (Notifier
   state, a `ValueNotifier`), never a derived `Provider` that watches others: under the
   app's `ProviderScope` a derived provider recomputes only on a frame, and a phone behind
@@ -132,6 +143,53 @@ device, device targeting, channel push fan-out, the NSE) stay in CLAUDE.md; wiki
   `serverAgeHiddenProvider`; a push isolate uses `server_age_hidden` (fails closed on a
   phone); banners name no hidden server, nor does the Android voice room notification (title
   and server picture, blanked for good if the server is hidden mid-room). Wiki `security_write_gates` §68, §71.
+
+- Storage node uploads (S7, D15, A-S7-9): on Android a node-only upload (a DM file over 34 MB
+  that reaches its friend only through our node) or a large pass holds the process through
+  `StorageKeepAlive.kt` (channel `hollow/storage_keep_alive`, registered only from
+  `MainActivity.configureFlutterEngine`): a user-initiated data transfer job on API 34+
+  (`StorageKeepAliveJob`, `RUN_USER_INITIATED_JOBS`, any network so mobile data too, sized by
+  `setEstimatedNetworkBytes` with the hold's bytes still to send, and reporting
+  `updateTransferredNetworkBytes`/`updateEstimatedNetworkBytes` as it runs, since the system may
+  size the job's run time by the expected transfer) and a `dataSync` foreground service below
+  (`StorageKeepAliveService`). An ask refused in the background (every user-initiated job, any
+  service on 12+) is asked again only on the next start, when the activity resumes, or on a
+  progress update while Hollow is on screen (a cold start can be refused while still coming up),
+  never per update from the background; a stop ends the service from outside only once it called `startForeground`
+  (else Android kills the app), one still starting ends itself. The rules live in
+  `StorageKeepAliveRules.kt`. Dart: `KeepAliveController` (fed by `FilePlacement`/`LargePass`
+  events) drives `AndroidKeepAlive` (`storage_keep_alive.dart`), put in place by
+  `storageKeepAliveProvider`, which `relayTriggersProvider` watches; the notification "Copying to
+  your storage node" ("Preparing to send" while a large send's own pass runs, before any byte goes
+  to the node), "{file}, {percent}%" follows the OLDEST running upload (never flips between
+  two); while `osContentAllowedProvider` says no (App Lock, unknown protection) its title is a
+  plain "Hollow" and it shows the percent only (HOL-SEC-155); the lock screen never shows the
+  name. Ends: the last upload's end; per-key ends are NOT trusted alone (a lost one held the
+  process for its life): Rust sends every end with a bounded wait (`blob_place` `emit_end`, an
+  upload the app was told of always ends with a terminal state, `dropped` when a hide, kill or
+  prune took its row) and Dart checks its holds against Rust's queue (`storage_node_placements`)
+  on new keys, ends, progress at most every 5 s and a 60 s timer, and lets go of any key silent
+  for 10 minutes. The hold NEVER lets go between two steps of a send, since Android refuses a new
+  one from the background and the app then freezes: a finished pass keeps it until its file is
+  stored (`onFileStored`, on `FileCompleted`) and Rust has it queued, the file then keeps it
+  however late its upload starts, and an upload that ends passes it on to a file known to be
+  queued. A refused send (`onLargeSendFailed`), a node that puts the upload off (`waiting`), the
+  person's stop and the wipe let go at once; a pass nothing follows after 15 s. The wipe (`clearLocalSecretsAfterDestroy` calls `stopAll()` first, no network
+  wait) LATCHES: Dart's controller and Kotlin's `wipe` refuse every later start in the process,
+  so a queued upload event never re-holds or names a file after a duress code or a remote
+  destroy. Disposal of the providers uses `release()` (no latch). A Task Manager stop is told to
+  Dart (`stoppedByUser`): the uploads it held stay off, a new one holds. The engine going ends
+  it too (`onEngineWillDestroy` cancels the job; EngineExit then ends the process); a job the
+  system restarts in a fresh process finds nothing held and ends. Without the notification
+  permission (33+) the job or service still runs and shows only in the Task Manager. Android
+  ships as a direct APK for now; IF Hollow is ever distributed on Google Play, the `dataSync`
+  type needs the Console's foreground service declaration (video of a person starting the
+  transfer); no form exists for user-initiated jobs, their use is held to the policy
+  (user-initiated network transfers only). Small files and own-only copies get none; iOS and
+  desktops hold nothing (`NoKeepAlive`): iOS uploads only while Hollow is open plus the OS grace
+  (a background URLSession cannot stream the re-seal source), and the card says keep Hollow
+  open. Guards: `test/storage_keep_alive_test.dart`, `test/keep_alive_controller_test.dart`,
+  `StorageKeepAliveRulesTest`, `blob_place_tests` `e16ka_*`.
 
 ## Notifications
 

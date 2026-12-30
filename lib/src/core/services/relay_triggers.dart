@@ -11,8 +11,10 @@ import '../providers/conference_provider.dart';
 import '../providers/connection_status_provider.dart';
 import '../providers/device_link_sync_provider.dart';
 import '../providers/member_panel_provider.dart';
+import 'keep_alive_controller.dart';
 import 'link_keep_alive.dart';
 import 'realtime_session_flag.dart';
+import 'storage_keep_alive.dart';
 
 /// A window back in focus probes only after this long away: a shorter absence
 /// sits inside one heartbeat cycle (15 s beat, 10 s deadline, plan 9.5).
@@ -25,6 +27,10 @@ const kNudgeSettle = Duration(seconds: 1);
 /// A phone closes its relay socket this long after it leaves the screen (plan
 /// 9.9, Telegram's keep time); the relay holds the session meanwhile.
 const kSuspendAfterBackground = Duration(seconds: 10);
+
+/// How often a suspend that waits for an unsent post looks again, in case the
+/// word that it is settled was lost.
+const kUnsentPostRecheck = Duration(seconds: 15);
 
 /// iOS: the suspend starts at least this long before the background task runs
 /// out, since it may take the client's whole 5 s bound (`SUSPEND_MAX`).
@@ -161,6 +167,7 @@ class RelayTriggers with WidgetsBindingObserver {
     RelayBackgroundTask? backgroundTask,
     DateTime Function()? now,
     bool Function()? inCall,
+    bool Function()? unsentPost,
     void Function(String line)? log,
   })  : _nudge = nudge ?? _ffiNudge,
         _setBackground = setBackground ?? _ffiSetBackground,
@@ -171,6 +178,7 @@ class RelayTriggers with WidgetsBindingObserver {
                 : const NoRelayBackgroundTask()),
         _now = now ?? DateTime.now,
         _inCall = inCall ?? (() => RealtimeSessionFlag.isActive),
+        _unsentPost = unsentPost ?? (() => false),
         _log = log ?? _ffiLog;
 
   static const channelName = 'hollow/relay_triggers';
@@ -190,6 +198,11 @@ class RelayTriggers with WidgetsBindingObserver {
   /// A real-time session needs the socket: no suspend, and native events still
   /// nudge while away.
   final bool Function() _inCall;
+
+  /// A large file is still being prepared, so its message has not left yet:
+  /// the socket waits for it, or the post would sit here until the app is
+  /// opened again. The phone stays hidden meanwhile (it was told away).
+  final bool Function() _unsentPost;
   final void Function(String line) _log;
   final _channel = const MethodChannel(channelName);
   final _bursts = <String, _Burst>{};
@@ -203,6 +216,9 @@ class RelayTriggers with WidgetsBindingObserver {
   /// The relay was told `relay_set_background(true)` since the phone left the screen.
   bool _toldAway = false;
   Timer? _suspendTimer;
+
+  /// The suspend was due and waits for an unsent post.
+  bool _waitsForPost = false;
   bool _taskHeld = false;
 
   void start() {
@@ -267,6 +283,20 @@ class RelayTriggers with WidgetsBindingObserver {
   void onRelayConnected() {
     if (!phone || !_started || !_away) return;
     _armSuspend();
+  }
+
+  /// The last unsent post is settled. One that is on its way out gets the usual
+  /// time to leave; when nothing follows, a suspend that waited goes now.
+  void onPostsSettled(bool sent) {
+    if (!phone || !_started || !_away || !_waitsForPost) return;
+    _waitsForPost = false;
+    _suspendTimer?.cancel();
+    _suspendTimer = null;
+    if (sent) {
+      _armSuspend();
+    } else {
+      _suspendNow();
+    }
   }
 
   /// The window gained (true) or lost (false) OS focus. Desktop only.
@@ -336,6 +366,15 @@ class RelayTriggers with WidgetsBindingObserver {
       _releaseTask();
       return;
     }
+    if (_unsentPost()) {
+      if (!_waitsForPost) {
+        _log('[HOLLOW-RELAY-LIFE] suspend waits for a post');
+      }
+      _waitsForPost = true;
+      _suspendTimer = Timer(kUnsentPostRecheck, _suspendNow);
+      return;
+    }
+    _waitsForPost = false;
     _log('[HOLLOW-RELAY-LIFE] suspend');
     try {
       await _suspend();
@@ -354,6 +393,7 @@ class RelayTriggers with WidgetsBindingObserver {
   }
 
   void _cancelSuspend() {
+    _waitsForPost = false;
     _suspendTimer?.cancel();
     _suspendTimer = null;
     _releaseTask();
@@ -375,9 +415,9 @@ class RelayTriggers with WidgetsBindingObserver {
     final reason = call.method;
     if (!_nativeReasons.contains(reason)) return;
     if (reason == 'network') networkChanges.value++;
-    // A backgrounded phone keeps its socket only for a call; otherwise the
-    // foreground probes on return.
-    if (phone && _isAway && !_inCall()) return;
+    // A backgrounded phone keeps its socket only for a call or an unsent
+    // post; otherwise the foreground probes on return.
+    if (phone && _isAway && !_inCall() && !_unsentPost()) return;
     _fire(reason);
   }
 
@@ -449,15 +489,26 @@ class _Burst {
   bool repeated = false;
 }
 
+/// Whether an unsent post holds the relay socket now. Only on Android, which
+/// keeps the process running for the file: an iPhone freezes, and its socket
+/// must be closed before that.
+final unsentPostHoldsRelayProvider = Provider<bool Function()>((ref) {
+  final android = ref.watch(storageKeepAliveSupportedProvider);
+  return () => android && KeepAliveController.instance.hasUnsentPost;
+});
+
 /// The app's one [RelayTriggers], started by the shell.
 final relayTriggersProvider = Provider<RelayTriggers>((ref) {
   // Lives as long as the triggers: Android's half of keeping a presenter reachable.
   ref.watch(linkKeepAliveProvider);
+  // And of holding the process for storage node uploads.
+  ref.watch(storageKeepAliveProvider);
   return wireRelayTriggers(
       ref,
       RelayTriggers(
         phone: Platform.isAndroid || Platform.isIOS,
         inCall: () => ref.read(relayRealtimeProvider),
+        unsentPost: ref.read(unsentPostHoldsRelayProvider),
       ));
 });
 
@@ -471,7 +522,11 @@ RelayTriggers wireRelayTriggers(Ref ref, RelayTriggers triggers) {
       connectionStatusProvider.select((s) => s.relayStatus), (_, status) {
     if (status == RelayConnectionStatus.connected) triggers.onRelayConnected();
   });
-  ref.onDispose(triggers.dispose);
+  KeepAliveController.instance.onPostsSettled = triggers.onPostsSettled;
+  ref.onDispose(() {
+    KeepAliveController.instance.onPostsSettled = null;
+    triggers.dispose();
+  });
   return triggers..start();
 }
 
