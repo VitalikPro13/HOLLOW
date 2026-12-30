@@ -71,11 +71,27 @@ pub(crate) struct PendingFileAsk {
 }
 
 impl PendingFileAsk {
+    /// Whether `device` is ours and this is another member's channel file. Our own devices are
+    /// asked for one after every member: they neither use up [`MAX_FILE_ASK_CANDIDATES`] nor
+    /// say, by having no copy, that the file is gone.
+    fn last_resort(&self, device: &str, local_master: &str) -> bool {
+        use super::resolver::same_identity;
+        matches!(self.context, FileAskContext::Channel { .. })
+            && same_identity(device, local_master)
+            && !same_identity(&self.sender, local_master)
+    }
+
+    /// Whether as many holders were asked as one connection allows.
+    fn budget_spent(&self, local_master: &str) -> bool {
+        self.asked.iter().filter(|dev| !self.last_resort(dev, local_master)).count() >= MAX_FILE_ASK_CANDIDATES
+    }
+
     /// The state to report when the walk has nobody left to ask: a walk that
     /// heard at least one "I do not have it" is a dead end (`gone`); one that
     /// simply found nobody reachable is still waiting.
-    fn dead_end(&self) -> (&'static str, String) {
-        if self.negatives.is_empty() {
+    fn dead_end(&self, local_master: &str) -> (&'static str, String) {
+        let negatives: Vec<_> = self.negatives.iter().filter(|(dev, _)| !self.last_resort(dev, local_master)).collect();
+        if negatives.is_empty() {
             return match &self.context {
                 FileAskContext::Dm { peer } => ("waiting", super::resolver::resolve(peer)),
                 FileAskContext::Channel { .. } => ("waiting", String::new()),
@@ -83,14 +99,13 @@ impl PendingFileAsk {
         }
         // Name the SENDER when one of its devices answered (that is the name
         // the card wants), otherwise the peer that answered most recently.
-        let from_sender = self
-            .negatives
+        let from_sender = negatives
             .iter()
             .any(|(dev, _)| super::resolver::resolve(dev) == self.sender);
         let who = if from_sender {
             self.sender.clone()
         } else {
-            self.negatives
+            negatives
                 .last()
                 .map(|(dev, _)| super::resolver::resolve(dev))
                 .unwrap_or_default()
@@ -136,22 +151,17 @@ fn ask_candidates(
             server_id,
             channel_id,
         } => {
+            let of_identity = |identity: &str| {
+                let mut devices = online_devices_for(ws_room_peers, identity);
+                devices.sort();
+                devices.into_iter().filter_map(|dev| {
+                    let in_server_room = ws_room_peers.get(server_id).is_some_and(|peers| peers.contains(&dev));
+                    let room = if in_server_room { Some(server_id.clone()) } else { ws_room_for_peer(ws_room_peers, &dev) };
+                    room.map(|room| (dev, room))
+                })
+            };
             // The sender first: the one holder we know had the bytes.
-            let mut devices = online_devices_for(ws_room_peers, &ask.sender);
-            devices.sort();
-            for dev in devices {
-                let in_server_room = ws_room_peers
-                    .get(server_id)
-                    .is_some_and(|peers| peers.contains(&dev));
-                let room = if in_server_room {
-                    Some(server_id.clone())
-                } else {
-                    ws_room_for_peer(ws_room_peers, &dev)
-                };
-                if let Some(room) = room {
-                    out.push((dev, room));
-                }
-            }
+            out.extend(of_identity(&ask.sender));
             // Then every other member that may LEGITIMATELY hold the bytes: full
             // replication put a copy on everyone the channel ladder allows.
             if let Some(state) = server_states.get(server_id) {
@@ -164,6 +174,8 @@ fn ask_candidates(
                     out.push((dev, server_id.clone()));
                 }
             }
+            // Our own last: once the post is deleted, no member gives its file to another.
+            out.extend(of_identity(local_master));
         }
     }
     let mut seen: HashSet<String> = HashSet::new();
@@ -267,17 +279,15 @@ async fn advance(
         let Some(ask) = pending.get(file_id) else {
             return;
         };
-        let picked = if ask.asked.len() >= MAX_FILE_ASK_CANDIDATES {
-            None
-        } else {
-            let candidates =
-                ask_candidates(ask, ws_room_peers, server_states, local_master, local_device);
-            prefer
-                .and_then(|p| candidates.iter().find(|(dev, _)| dev == p))
-                .or_else(|| candidates.first())
-                .cloned()
-        };
-        let dead_end = ask.dead_end();
+        let mut candidates = ask_candidates(ask, ws_room_peers, server_states, local_master, local_device);
+        if ask.budget_spent(local_master) {
+            candidates.retain(|(dev, _)| ask.last_resort(dev, local_master));
+        }
+        let picked = prefer
+            .and_then(|p| candidates.iter().find(|(dev, _)| dev == p))
+            .or_else(|| candidates.first())
+            .cloned();
+        let dead_end = ask.dead_end(local_master);
         (picked, dead_end)
     };
     match picked {
@@ -533,7 +543,7 @@ pub(crate) async fn retry_asks_for_peer(
         .iter()
         .filter(|(_, a)| {
             a.in_flight.is_none()
-                && a.asked.len() < MAX_FILE_ASK_CANDIDATES
+                && (!a.budget_spent(local_master) || a.last_resort(peer_id, local_master))
                 && !a.asked.contains(peer_id)
         })
         .filter(|(_, a)| match &a.context {
@@ -589,7 +599,7 @@ pub(crate) async fn retry_asks_in_room(
     }
     let ids: Vec<String> = pending
         .iter()
-        .filter(|(_, a)| a.in_flight.is_none() && a.asked.len() < MAX_FILE_ASK_CANDIDATES)
+        .filter(|(_, a)| a.in_flight.is_none() && !a.budget_spent(local_master))
         .filter(|(_, a)| match &a.context {
             FileAskContext::Dm { .. } => true,
             FileAskContext::Channel { server_id, .. } => server_id == room,
@@ -749,5 +759,77 @@ mod tests {
         dispatch_one(&ws_cmd_tx, &event_tx, &mut pending, &mut receipts, &mut declined, "fid", "alice-dev", "room").await;
         assert!(!declined.contains("fid") && receipts.contains_key("fid"), "the retry left the push declined");
         assert!(declined.take_lifted("fid", "alice-dev").is_some(), "the retry forgot that the declined push's bytes were still owed");
+    }
+
+    /// Our own other devices come after every member for another member's channel file, stand
+    /// outside the four asks of one connection, and their having no copy proves nothing.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // the resolver is process-global
+    async fn our_own_devices_are_asked_last_and_outside_the_budget() {
+        let _g = super::super::resolver::test_lock();
+        let keys = crate::crdt::testkeys::keys;
+        let (me, author) = (keys(1).1, keys(2).1);
+        let (mut state, _) = crate::crdt::testkeys::owned_state("srv", "S", 1);
+        let members: Vec<String> = (2..=7).map(|n| keys(n).1).collect();
+        for id in &members {
+            let op = state.create_op(crate::crdt::operations::CrdtPayload::MemberAdded { peer_id: id.clone(), display_name: "m".into(), follow: None, ask: None });
+            state.apply_op(&op).unwrap();
+        }
+        // Sorts before every member's id, so only the order of the walk puts it last.
+        super::super::resolver::update("0-second", &me);
+        let mut there: HashSet<String> = members.iter().cloned().collect();
+        there.insert("0-second".into());
+        let rooms = HashMap::from([("srv".to_string(), there)]);
+        let states = HashMap::from([("srv".to_string(), state)]);
+        let ask = |context: FileAskContext, sender: &str| PendingFileAsk {
+            context, sender: sender.to_string(), asked: HashSet::new(), in_flight: None, negatives: Vec::new(),
+            first_asked_at: Instant::now(), last_asked_at: Since::At(Instant::now()),
+        };
+        let channel = || FileAskContext::Channel { server_id: "srv".into(), channel_id: "srv-general".into() };
+        let walk = |a: &PendingFileAsk| -> Vec<String> { ask_candidates(a, &rooms, &states, &me, "first").into_iter().map(|(dev, _)| dev).collect() };
+
+        let mut a = ask(channel(), &author);
+        let all = walk(&a);
+        assert_eq!((all.len(), all.first(), all.last().map(String::as_str)), (7, Some(&author), Some("0-second")));
+        a.asked.insert("0-second".into());
+        a.negatives.push(("0-second".into(), "gone".into()));
+        assert_eq!(a.dead_end(&me).0, "waiting", "our own device's miss ended the wait for the members");
+        a.asked.extend(members[..3].iter().cloned());
+        assert!(!a.budget_spent(&me), "our own device took a member's place");
+        a.asked.insert(members[3].clone());
+        assert!(a.budget_spent(&me));
+        a.negatives.insert(0, (members[3].clone(), "gone".into()));
+        assert_eq!(a.dead_end(&me), ("gone", members[3].clone()), "the member who has none is named");
+
+        // Four members were asked and have none. Whatever moves the ask, no fifth is asked;
+        // our own device is, unless only a member list came.
+        let (ws_tx, _ws_rx) = mpsc::unbounded_channel();
+        let (event_tx, _events) = mpsc::channel(32);
+        let spent = || {
+            let mut a = ask(channel(), &author);
+            a.asked = members[..4].iter().cloned().collect();
+            a.negatives = members[..4].iter().map(|m| (m.clone(), "gone".to_string())).collect();
+            HashMap::from([("fid".to_string(), a)])
+        };
+        let now_with = |p: &HashMap<String, PendingFileAsk>| p["fid"].in_flight.as_ref().map(|(dev, _)| dev.clone());
+        let (mut receipts, mut declined) = (HashMap::new(), super::super::file_handler::DeclinedFiles::default());
+        let mut p = spent();
+        advance(&ws_tx, &rooms, &states, &event_tx, &mut p, &mut receipts, &mut declined, "fid", None, &me, "first", true).await;
+        assert_eq!(now_with(&p).as_deref(), Some("0-second"));
+        for (joined, asked) in [("0-second", Some("0-second")), (members[5].as_str(), None)] {
+            let mut p = spent();
+            retry_asks_for_peer(&ws_tx, &rooms, &states, &event_tx, &mut p, &mut receipts, &mut declined, "srv", joined, &me, "first").await;
+            assert_eq!(now_with(&p).as_deref(), asked, "{joined} came into the room");
+        }
+        let mut p = spent();
+        retry_asks_in_room(&ws_tx, &rooms, &states, &event_tx, &mut p, &mut receipts, &mut declined, "srv", &me, "first").await;
+        assert_eq!(now_with(&p), None);
+
+        // Our own file: our other device is its sender, as before.
+        let mut ours = ask(channel(), &me);
+        ours.negatives.push(("0-second".into(), "gone".into()));
+        assert_eq!((walk(&ours).first().map(String::as_str), ours.dead_end(&me)), (Some("0-second"), ("gone", me.clone())));
+        let dm = ask(FileAskContext::Dm { peer: author.clone() }, &author);
+        assert!(!dm.last_resort("0-second", &me), "a DM's walk changed");
     }
 }

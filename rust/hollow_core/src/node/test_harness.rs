@@ -28005,7 +28005,11 @@ fn harness_fixed_sleep_budget_does_not_grow() {
     // 2026-12-24 (album-files): one absence proof that a vaulted file is asked of nobody (3.0 s).
     // 2026-12-25 (album-files): two proofs that a short outage brings no second copy (5.8 s),
     // and one sender that stays silent (0.7 s).
-    const BUDGET_MS: u64 = 1_511_400;
+    // 2026-12-26 (sr-t0): one spawn stagger of two devices, and one absence proof that a
+    // refused ask is not sent again (4.0 s).
+    // Fix round: two spawn staggers of three devices (3.0 s), and a settle after a refused
+    // repeat (0.3 s).
+    const BUDGET_MS: u64 = 1_518_700;
 
     let src = include_str!("test_harness.rs");
     // Built from pieces so this scan does not count its own source text.
@@ -71218,11 +71222,11 @@ async fn dmc_a_deleted_dms_file_reaches_the_other_party_and_never_a_third() {
 
 /// Channel, 17.2 (a): the author and a member present keep a deleted post's text and
 /// file next to the signed deletion; a non-member asking for the file gets silence; a
-/// newcomer's join sync carries the deleted rows with their text, and `FileRequest`
-/// serves the newcomer the deleted post's file.
+/// newcomer's join sync carries the deleted rows with their text, but nobody gives the
+/// newcomer the deleted post's file.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
-async fn dmc_a_deleted_channel_post_stays_with_members_and_reaches_a_newcomer() {
+async fn dmc_a_deleted_channel_post_stays_with_members_and_only_its_words_reach_a_newcomer() {
     let _g = test_guard();
     let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
     unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
@@ -71288,11 +71292,22 @@ async fn dmc_a_deleted_channel_post_stays_with_members_and_reaches_a_newcomer() 
     dmc_expect_kept(&n, "channel_messages", "dmc-ch-text", text, "the newcomer");
     dmc_expect_kept(&n, "channel_messages", "dmc-ch-file", &file_text, "the newcomer");
     assert!(n.file_meta(&fid).is_some(), "the newcomer holds no card for the deleted post's file");
+    // The file stays with who holds it: the card says so and the newcomer gets no bytes.
+    drain_events(&mut n);
     dmc_request_file(&n, &fid, &o.device_id).await;
-    assert!(
-        wait_until(20, async || dmc_bytes(&n, &fid).as_deref() == Some(contents)).await,
-        "no member served the deleted post's file to the newcomer",
-    );
+    let mut ended = None;
+    wait_event(&mut n, std::time::Duration::from_secs(20), |ev| {
+        if let NetworkEvent::FileAvailability { file_id, state, .. } = ev
+            && *file_id == fid
+            && state != "requesting"
+        {
+            ended = Some(state.clone());
+        }
+        ended.is_some()
+    })
+    .await;
+    assert_eq!(ended.as_deref(), Some("gone"), "the newcomer's card");
+    assert!(dmc_bytes(&n, &fid).is_none(), "a member served the deleted post's file to a newcomer");
 }
 
 /// Channel, 17.2 (b): the author and a member present for two edits keep both earlier
@@ -90152,7 +90167,26 @@ async fn x2hs_a_migrated_vault_shard_lands_on_the_new_holder() {
     let (cid, moves) = place(b"a file placed while the server was small", general_channel_of(&server_id));
     let (unread, unread_moves) = place(b"a file of a channel members cannot read", "x2hs-unreadable".into());
     let unread_moves: Vec<(u16, String)> = unread_moves.into_iter().filter(|(_, m)| *m != nodes[0].master_id).collect();
-    assert!(!moves.is_empty() && !unread_moves.is_empty(), "precondition: six members take shards off the coordinator");
+    // And one whose post was deleted: it may be read in #general, but goes to nobody new.
+    let (gone, gone_moves) = place(b"a file whose post was deleted", general_channel_of(&server_id));
+    {
+        let (general, posts, me) = (general_channel_of(&server_id), nodes[c].store(), &nodes[c].master_id);
+        posts
+            .insert_file_metadata(
+                &"d".repeat(64), "moves.txt", "txt", "text/plain", 29, 0, false, None, None, Some("x2hs-gone"),
+                "channel", &format!("{server_id}:{general}"), me, true, 1, None, None, None,
+            )
+            .unwrap();
+        posts.set_file_content_id("x2hs-gone", &gone).unwrap();
+        posts
+            .insert_channel_message(&server_id, &general, me, "", true, 1, None, None, Some("x2hs-gone"), None, None, None, None, crate::storage::messages::RowV4::NONE)
+            .unwrap();
+        posts.set_channel_message_hidden("x2hs-gone", 2).unwrap();
+    }
+    assert!(
+        !moves.is_empty() && !unread_moves.is_empty() && !gone_moves.is_empty(),
+        "precondition: six members take shards off the coordinator",
+    );
 
     // A presence change in the server room is what starts a rebalance.
     let bounce = nodes.iter().position(|n| n.master_id != nodes[c].master_id && moves.iter().all(|(_, m)| *m != n.master_id)).unwrap_or((c + 1) % 6);
@@ -90175,6 +90209,11 @@ async fn x2hs_a_migrated_vault_shard_lands_on_the_new_holder() {
         let holder = nodes.iter().find(|n| n.master_id == *master).expect("a member");
         let key = crate::vault::content_store::shard_key(&unread, *si);
         assert!(!vault_store_of(holder).has_shard(&key).unwrap_or(true), "shard {si} of a file {master} may not read was migrated to it");
+    }
+    for (si, master) in &gone_moves {
+        let holder = nodes.iter().find(|n| n.master_id == *master).expect("a member");
+        let key = crate::vault::content_store::shard_key(&gone, *si);
+        assert!(!vault_store_of(holder).has_shard(&key).unwrap_or(true), "shard {si} of a deleted post's file was migrated to {master}");
     }
     drop((nodes, relay, global_tmp));
 }
@@ -95867,4 +95906,525 @@ async fn twitch_gate_owner_verify_a_phone_back_later_gets_the_server_its_compute
     let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
     unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
     twitch_gate_opened_by_the_computer(PhoneMeets::Away, true).await;
+}
+
+// sr-t0
+
+/// `author` deletes its post `mid` in #general, and every one of `nodes` hears it.
+async fn sr0_delete(author: &TestNode, nodes: &[&TestNode], sid: &str, mid: &str) {
+    for n in nodes {
+        assert!(wait_until(20, async || n.store().channel_message_exists(mid)).await, "SETUP {} holds the post {mid}", n.device_id);
+    }
+    author
+        .cmd_tx
+        .send(NodeCommand::DeleteChannelMessage {
+            server_id: sid.to_string(),
+            channel_id: general_channel_of(sid),
+            message_id: mid.to_string(),
+        })
+        .await
+        .unwrap();
+    for n in nodes {
+        assert!(
+            wait_until(20, async || n.store().get_channel_message_hidden_at(mid).is_some()).await,
+            "SETUP {} hears that {mid} is deleted", n.device_id
+        );
+    }
+}
+
+/// How many shards of `cid` `from` began to stream to `to`.
+fn sr0_shards_sent(relay: &MockRelay, from: &TestNode, to: &TestNode, cid: &str) -> usize {
+    let opened = relay.stream_opens(&from.device_id, &to.device_id);
+    (0..5u16).filter(|si| opened.contains(&super::vault_ops::shard_stream_id(cid, *si, &from.device_id, &to.device_id))).count()
+}
+
+/// Every shard of `cid` on `holder`'s disk, as the vault placed it there.
+fn sr0_hold_shards(holder: &TestNode, sid: &str, cid: &str) {
+    for si in 0..5u16 {
+        vault_store_of(holder)
+            .store_shard(sid, cid, si, 3, 2, 300, crate::vault::content_store::StorageTier::Standard, &[si as u8 + 1; 100])
+            .unwrap();
+    }
+}
+
+/// The rows `holder` answers `asker`'s whole-channel ask of #general with, once they hold
+/// `mids`. Asked again: a holder still filling its own history answers a page with none.
+async fn sr0_page(relay: &MockRelay, asker: &TestNode, holder: &TestNode, sid: &str, mids: &[&str]) -> Vec<super::types::SyncMessageItem> {
+    for _ in 0..8 {
+        carry_as(asker, holder, super::types::HavenMessage::ChannelSyncRequest {
+            server_id: sid.to_string(),
+            channel_id: general_channel_of(sid),
+            since_timestamp: 0,
+            sender_timestamps: HashMap::new(),
+            gap: None,
+            partial_ok: false, until: None, newest_first: false, limit: None, from_row: None, until_mid: None, after_mid: None, ask: None, gap_after: None, changes: None, changes_after: None, mids: None,
+        }).await;
+        // The same ask within 2 s is answered once.
+        let has_all = |rows: &[super::types::SyncMessageItem]| mids.iter().all(|mid| rows.iter().any(|r| r.mid.as_deref() == Some(*mid)));
+        if wait_until(3, async || has_all(&channel_batch_rows_sent(relay, holder, asker))).await {
+            return channel_batch_rows_sent(relay, holder, asker);
+        }
+    }
+    panic!("{} never answered with the rows {mids:?}", holder.device_id);
+}
+
+/// The vault manifest the row `mid` of `rows` was handed with, for a row that kept its card.
+fn sr0_manifest_of<'a>(rows: &'a [super::types::SyncMessageItem], mid: &str) -> Option<&'a str> {
+    let row = rows.iter().find(|r| r.mid.as_deref() == Some(mid)).expect("the row");
+    let card = row.file_meta.as_ref().unwrap_or_else(|| panic!("{mid} came without its card"));
+    card.vm.as_deref().map(String::as_str)
+}
+
+/// A member asks for the file of a deleted post: neither its author nor another holder
+/// gives it, both say so, and the asker's card ends there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn sr0_a_deleted_posts_file_goes_to_no_other_member() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (mut o, mut m, x, sid) = three_member_server(&relay, 141, 142, 143).await;
+    expect_mls_group(&[&o, &m, &x], &sid, 30).await;
+    let src = global_tmp.path().join("sr0.txt");
+    std::fs::write(&src, b"a file its author takes back").unwrap();
+    let fid = post_channel_file(&mut o, &sid, &general_channel_of(&sid), &src, "sr0-file").await;
+    let holds = |n: &TestNode| n.file_meta(&fid).is_some_and(|f| f.completed_at.is_some());
+    assert!(wait_until(20, async || holds(&m) && holds(&x)).await, "SETUP both members have the file");
+    let m_dev = m.device_id.clone();
+    let opened = || relay.stream_opens(&o.device_id, &m_dev).len() + relay.stream_opens(&x.device_id, &m_dev).len();
+    let landed = |ev: &NetworkEvent| matches!(ev, NetworkEvent::FileCompleted { file_id, .. } if *file_id == fid);
+
+    // While the post stands, a member without the bytes gets them from either.
+    m.store().null_disk_path_all().unwrap();
+    drain_events(&mut m);
+    fns_ask(&m, &fid, &x.device_id).await;
+    assert!(wait_event(&mut m, std::time::Duration::from_secs(20), landed).await, "SETUP a member serves a live post's file");
+
+    sr0_delete(&o, &[&o, &m, &x], &sid, "sr0-file").await;
+    m.store().null_disk_path_all().unwrap();
+    drain_events(&mut m);
+    let before = opened();
+    fns_ask(&m, &fid, &x.device_id).await;
+    let (mut ended, mut came) = (None, false);
+    wait_event(&mut m, std::time::Duration::from_secs(20), |ev| {
+        came |= landed(ev);
+        if let NetworkEvent::FileAvailability { file_id, state, .. } = ev
+            && *file_id == fid
+            && state != "requesting"
+        {
+            ended = Some(state.clone());
+        }
+        came || ended.is_some()
+    })
+    .await;
+    assert!(!came, "a member was served the file of a deleted post");
+    assert_eq!(ended.as_deref(), Some("gone"), "the card's end");
+    // ABSENCE: an ask left open is sent again by the 1 s sweep (BUDGET_MS).
+    sleep_ms(2_500).await;
+    assert_eq!(opened(), before, "the bytes of a deleted post's file left for a member");
+    for holder in [&x, &o] {
+        let asks = m
+            .carried_to(&holder.device_id)
+            .await
+            .iter()
+            .filter(|c| matches!(c, super::types::HavenMessage::FileRequest { file_id, .. } if *file_id == fid))
+            .count();
+        // X was asked once more while the post stood.
+        assert_eq!(asks, if holder.device_id == x.device_id { 2 } else { 1 }, "asks sent to {}", holder.device_id);
+    }
+    assert!(holds(&o) && holds(&x), "a holder's own copy went");
+    drop((o, m, x, relay, global_tmp));
+}
+
+/// Another device of the identity still gets a deleted post's file every way it could:
+/// whole, as shards made again from the kept copy, and as the manifest on a sync page.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn sr0_a_deleted_posts_file_still_reaches_our_own_sibling() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    super::resolver::seed_self(&tag_kp(144).peer_id(), &[tag_kp(145).peer_id(), tag_kp(146).peer_id()]);
+    let mut o = spawn_node_on(&relay, 144, 145).await;
+    // Spawn stagger against the symmetric KeyBundle glare (counted in BUDGET_MS).
+    sleep_ms(1500).await;
+    let mut o2 = spawn_node_on(&relay, 144, 146).await;
+    expect_siblings_ready(&relay, &o, &o2, 15).await;
+    let sid = create_server_and_wait(&mut o, "Two devices").await;
+    assert!(wait_until(40, async || o2.live_server_state(&sid).await.is_some()).await, "SETUP the second device has the server");
+    expect_mls_leaf(&o, &sid, &o2.device_id, 30).await;
+    let cid = vk_lost_file(&o, &mut [&mut o2], &sid, global_tmp.path(), "sr0-ours", &vec![8u8; 30_000]).await;
+    let fid = o.store().get_files_for_message("sr0-ours").unwrap().remove(0).file_id;
+    assert!(wait_until(20, async || o2.file_meta(&fid).is_some_and(|f| f.completed_at.is_some())).await, "SETUP the push landed");
+    sr0_delete(&o, &[&o, &o2], &sid, "sr0-ours").await;
+
+    o2.store().null_disk_path_all().unwrap();
+    drain_events(&mut o2);
+    fns_ask(&o2, &fid, &o.device_id).await;
+    let came = wait_event(&mut o2, std::time::Duration::from_secs(20), |ev| {
+        matches!(ev, NetworkEvent::FileCompleted { file_id, .. } if *file_id == fid)
+    })
+    .await;
+    assert!(came, "our own device was refused the file");
+
+    vk_ask_all(&o2, &o, &sid, std::slice::from_ref(&cid)).await;
+    assert!(wait_until(20, async || sr0_shards_sent(&relay, &o, &o2, &cid) == 5).await, "our own device was refused shards");
+
+    relay.start_wiretap();
+    let rows = sr0_page(&relay, &o2, &o, &sid, &["sr0-ours"]).await;
+    assert!(sr0_manifest_of(&rows, "sr0-ours").is_some(), "our own device was refused the manifest");
+    drop((o, o2, relay, global_tmp));
+}
+
+/// Who may not read the channel hears nothing of a deleted post's file: that it is gone
+/// would tell a stranger the post exists.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn sr0_a_non_member_asking_for_a_deleted_file_still_hears_nothing() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let mut o = spawn_node_with_friends(&relay, 147, 147, &[&tag_kp(148).peer_id()]).await;
+    let mut g = spawn_node_with_friends(&relay, 148, 148, &[&tag_kp(147).peer_id()]).await; // a friend, never a member
+    expect_dm_pair_ready(&relay, &o, &g, 20).await;
+    let (_, _, fids) = channel_with_a_deleted_post(&mut o, Some(global_tmp.path())).await;
+    let deleted = fids[1].clone();
+    carry_as(&g, &o, super::types::HavenMessage::FileRequest { file_id: deleted.clone(), chunks: Vec::new(), offset: 0 }).await;
+    dmc_expect_silence(&relay, &mut o, &mut g, &deleted, "a non-member").await;
+    drop((o, g, relay, global_tmp));
+}
+
+/// The vault pieces of a deleted post's file stay where they lie, at the author and at any
+/// other holder, while a live post's still leave.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn sr0_a_held_piece_of_a_deleted_post_is_not_served() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, mut m, mut x, sid) = three_member_server(&relay, 149, 150, 151).await;
+    // An ask sent into their crossing key exchange is lost, and these are sent once.
+    expect_dm_pair_ready(&relay, &m, &x, 15).await;
+    expect_mls_group(&[&o, &m, &x], &sid, 30).await;
+    let gone = vk_lost_file(&o, &mut [&mut m, &mut x], &sid, global_tmp.path(), "sr0-gone", &vec![5u8; 30_000]).await;
+    let live = vk_lost_file(&o, &mut [&mut m, &mut x], &sid, global_tmp.path(), "sr0-live", &vec![6u8; 30_000]).await;
+    for holder in [&o, &x] {
+        sr0_hold_shards(holder, &sid, &gone);
+        sr0_hold_shards(holder, &sid, &live);
+    }
+    sr0_delete(&o, &[&o, &m, &x], &sid, "sr0-gone").await;
+    for holder in [&o, &x] {
+        // Asks are answered in the order they came, so the live file's answers mark the end.
+        vk_ask_all(&m, holder, &sid, &[gone.clone(), live.clone()]).await;
+        assert!(
+            wait_until(20, async || sr0_shards_sent(&relay, holder, &m, &live) == 5).await,
+            "{} sent {} shards of a live post's file", holder.device_id, sr0_shards_sent(&relay, holder, &m, &live)
+        );
+        assert_eq!(sr0_shards_sent(&relay, holder, &m, &gone), 0, "{} served shards of a deleted post's file", holder.device_id);
+    }
+    drop((o, m, x, relay, global_tmp));
+}
+
+/// The same vaulted file posted twice stays reachable while one of the posts stands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn sr0_a_second_live_post_of_the_content_still_serves_it() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, mut m, mut x, sid) = three_member_server(&relay, 152, 153, 154).await;
+    // An ask sent into their crossing key exchange is lost, and these are sent once.
+    expect_dm_pair_ready(&relay, &m, &x, 15).await;
+    expect_mls_group(&[&o, &m, &x], &sid, 30).await;
+    let cid = vk_lost_file(&o, &mut [&mut m, &mut x], &sid, global_tmp.path(), "sr0-first", &vec![7u8; 30_000]).await;
+    let general = general_channel_of(&sid);
+    let src = global_tmp.path().join("sr0-first.pdf");
+    assert_eq!(fns_send(&o, Err((&sid, &general)), &src, "sr0-second").await, Ok(true), "SETUP the second post goes out");
+    for n in [&o, &m, &x] {
+        assert!(wait_until(20, async || !n.store().get_files_for_message("sr0-second").unwrap().is_empty()).await, "SETUP {} holds its card", n.device_id);
+    }
+    // No app posts one upload twice (each has its own key). The author's own link is what its
+    // upload writes; a member gets the second post's manifest beside the first one's, so it
+    // keeps it as a candidate of the second card and links nothing.
+    let mut again = vault_store_of(&o).load_manifest(&cid).unwrap().expect("the first post's manifest");
+    again.message_id = "sr0-second".into();
+    o.store().set_file_content_id("sr0-second", &cid).unwrap();
+    olm_envelope_as(&o, &x, super::types::MessageEnvelope::VaultManifestBroadcast {
+        sid: sid.clone(), cid: cid.clone(), chid: general.clone(), manifest: serde_json::to_string(&again).unwrap(),
+    }).await;
+    let second = x.store().get_files_for_message("sr0-second").unwrap().remove(0).file_id;
+    assert!(wait_until(20, async || vault_store_of(&x).cards_heard_for(&cid).unwrap().contains(&second)).await, "SETUP the member hears the second manifest");
+    assert_eq!(x.store().get_content_id_for_file(&second).unwrap(), None, "SETUP and links nothing");
+    for holder in [&o, &x] {
+        sr0_hold_shards(holder, &sid, &cid);
+    }
+    sr0_delete(&o, &[&o, &m, &x], &sid, "sr0-first").await;
+    for holder in [&o, &x] {
+        vk_ask_all(&m, holder, &sid, std::slice::from_ref(&cid)).await;
+        assert!(
+            wait_until(20, async || sr0_shards_sent(&relay, holder, &m, &cid) == 5).await,
+            "{} withheld a file one post still shows", holder.device_id
+        );
+    }
+    drop((o, m, x, relay, global_tmp));
+}
+
+/// A piece the author holds is judged by every post of the content, not by the author's own:
+/// with that one deleted, or its card expired, another member's live post still opens it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn sr0_another_members_live_post_still_opens_the_authors_held_piece() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, mut m, mut x, sid) = three_member_server(&relay, 158, 159, 160).await;
+    expect_mls_group(&[&o, &m, &x], &sid, 30).await;
+    let general = general_channel_of(&sid);
+    for (mine, theirs, byte) in [("sr0-taken-back", "sr0-theirs", 9u8), ("sr0-expired", "sr0-theirs-too", 10)] {
+        let cid = vk_lost_file(&o, &mut [&mut m, &mut x], &sid, global_tmp.path(), mine, &vec![byte; 30_000]).await;
+        let src = global_tmp.path().join(format!("{mine}.pdf"));
+        assert_eq!(fns_send(&m, Err((&sid, &general)), &src, theirs).await, Ok(true), "SETUP {theirs} goes out");
+        assert!(wait_until(20, async || o.store().channel_message_exists(theirs) && !o.store().get_files_for_message(theirs).unwrap().is_empty()).await, "SETUP the author holds {theirs}");
+        // By hand: the link a rebuild writes once it proved the other member's manifest.
+        o.store().set_file_content_id(theirs, &cid).unwrap();
+        sr0_hold_shards(&o, &sid, &cid);
+        if mine == "sr0-expired" {
+            let card = o.store().get_files_for_message(mine).unwrap().remove(0).file_id;
+            assert!(vault_store_of(&o).mark_file_expired(&card, 1).unwrap(), "SETUP the author's card expires");
+        } else {
+            sr0_delete(&o, &[&o, &m, &x], &sid, mine).await;
+        }
+        vk_ask_all(&x, &o, &sid, std::slice::from_ref(&cid)).await;
+        assert!(
+            wait_until(20, async || sr0_shards_sent(&relay, &o, &x, &cid) == 5).await,
+            "{mine}: the author withheld a file {theirs} still shows"
+        );
+    }
+    drop((o, m, x, relay, global_tmp));
+}
+
+/// A sync page keeps a deleted post's row and card, but never the manifest: it is the
+/// file's key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn sr0_no_manifest_is_handed_for_a_deleted_post() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, mut m, mut x, sid) = three_member_server(&relay, 155, 156, 157).await;
+    expect_mls_group(&[&o, &m, &x], &sid, 30).await;
+    for mid in ["sr0-gone", "sr0-live"] {
+        vk_lost_file(&o, &mut [&mut m, &mut x], &sid, global_tmp.path(), mid, mid.as_bytes()).await;
+    }
+    sr0_delete(&o, &[&o, &m, &x], &sid, "sr0-gone").await;
+    relay.start_wiretap();
+    for holder in [&x, &o] {
+        let rows = sr0_page(&relay, &m, holder, &sid, &["sr0-gone", "sr0-live"]).await;
+        assert!(sr0_manifest_of(&rows, "sr0-live").is_some(), "{} kept a live post's manifest back", holder.device_id);
+        assert_eq!(sr0_manifest_of(&rows, "sr0-gone"), None, "{} handed over a deleted post's file key", holder.device_id);
+        let row = rows.iter().find(|r| r.mid.as_deref() == Some("sr0-gone")).unwrap();
+        assert!(row.hidden_at.is_some() && row.t == "caption of sr0-gone", "the page changed a deleted post's row");
+    }
+    drop((o, m, x, relay, global_tmp));
+}
+
+/// The author deletes a post while its vault upload is still being cut: neither the key nor
+/// a piece leaves, and nothing of the upload stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn sr0_a_post_deleted_during_its_upload_hands_nobody_the_key() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, m, x, sid) = three_member_server(&relay, 141, 142, 143).await;
+    expect_mls_group(&[&o, &m, &x], &sid, 30).await;
+    let general = general_channel_of(&sid);
+    // Big enough that the cut outlasts the deletion right behind it.
+    let bytes: Vec<u8> = (0..6_000_000u32).map(|i| (i % 251) as u8).collect();
+    let src = global_tmp.path().join("oops.pdf");
+    std::fs::write(&src, &bytes).unwrap();
+    assert_eq!(fns_send(&o, Err((&sid, &general)), &src, "sr0-oops").await, Ok(true));
+    for n in [&o, &m, &x] {
+        assert!(wait_until(20, async || n.store().channel_message_exists("sr0-oops")).await, "SETUP {} holds the post", n.device_id);
+    }
+    let (upload, answer) = fns_sealed_upload(&sid, &general, "sr0-oops", &bytes);
+    let cid = upload.content_id.clone();
+    o.cmd_tx.send(NodeCommand::VaultUploadFile(Box::new(upload))).await.unwrap();
+    sr0_delete(&o, &[&o, &m, &x], &sid, "sr0-oops").await;
+    assert_eq!(answer.await.expect("the call is answered"), Err("The message was deleted".into()));
+    let opened = |n: &TestNode| relay.stream_opens(&o.device_id, &n.device_id).iter().filter(|id| (0..5).any(|si| **id == super::vault_ops::shard_stream_id(&cid, si, &o.device_id, &n.device_id))).count();
+    let held = |n: &TestNode| {
+        let cs = vault_store_of(n);
+        let shards = (0..5u16).filter(|si| cs.has_shard(&crate::vault::content_store::shard_key(&cid, *si)).unwrap()).count();
+        (cs.load_manifest(&cid).unwrap().is_some(), shards)
+    };
+    // What the author sent before this post reached them, so a manifest would have too.
+    post_channel(&o, &sid, &general, "after it").await;
+    for n in [&m, &x] {
+        assert!(wait_until(20, async || n.channel_messages(&sid, &general).iter().any(|r| r.text == "after it")).await, "SETUP {} hears the next post", n.device_id);
+        assert_eq!((held(n), opened(n)), ((false, 0), 0), "{} got the key or pieces of a deleted post", n.device_id);
+    }
+    assert_eq!(held(&o), (false, 0), "the author kept an upload that never left");
+    assert_eq!(o.store().get_files_for_message("sr0-oops").unwrap().len(), 1, "the author's own card went");
+    drop((o, m, x, relay, global_tmp));
+}
+
+/// A member's second device asks its first for a deleted post's file once everybody else
+/// said no: nobody but us may give it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn sr0_a_members_second_device_gets_a_deleted_posts_file_from_its_first() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (me, author) = (tag_kp(175).peer_id(), tag_kp(178).peer_id());
+    super::resolver::seed_self(&me, &[tag_kp(176).peer_id(), tag_kp(177).peer_id()]);
+    let mut v = spawn_node_with_friends(&relay, 178, 178, &[&me]).await;
+    // Spawn staggers against the symmetric KeyBundle glare (counted in BUDGET_MS).
+    sleep_ms(1500).await;
+    let mut b = spawn_node_with_friends(&relay, 175, 176, &[&author]).await;
+    sleep_ms(1500).await;
+    let mut c = spawn_node_with_friends(&relay, 175, 177, &[&author]).await;
+    expect_dm_pair_ready(&relay, &v, &b, 15).await;
+    expect_dm_pair_ready(&relay, &v, &c, 15).await;
+    expect_siblings_ready(&relay, &b, &c, 15).await;
+    let sid = create_server_and_wait(&mut b, "Mine").await;
+    expect_mls_leaf(&b, &sid, &c.device_id, 30).await;
+    v.cmd_tx
+        .send(NodeCommand::JoinServer { server_id: sid.clone(), twitch_proof_json: None, nsfw_confirmed: false, owner_pin: None, join_key: invite_key(&sid) })
+        .await
+        .unwrap();
+    assert!(wait_event(&mut v, std::time::Duration::from_secs(20), |ev| matches!(ev, NetworkEvent::ServerJoined { server_id, .. } if *server_id == sid)).await, "SETUP V joins");
+    expect_mls_leaf(&v, &sid, &v.device_id, 20).await;
+    let src = global_tmp.path().join("mine.txt");
+    std::fs::write(&src, b"a file its author takes back").unwrap();
+    let fid = post_channel_file(&mut v, &sid, &general_channel_of(&sid), &src, "sr0-mine").await;
+    let holds = |n: &TestNode| n.file_meta(&fid).is_some_and(|f| f.completed_at.is_some());
+    assert!(wait_until(20, async || holds(&b) && holds(&c)).await, "SETUP both devices have the file");
+    let came = async |c: &mut TestNode| {
+        wait_event(c, std::time::Duration::from_secs(20), |ev| matches!(ev, NetworkEvent::FileCompleted { file_id, .. } if *file_id == fid)).await
+    };
+
+    // While the post stands its author is asked, and gives it: our own device is not needed.
+    c.store().null_disk_path_all().unwrap();
+    drain_events(&mut c);
+    fns_ask(&c, &fid, &v.master_id).await;
+    let before = came(&mut c).await;
+    assert!(before, "SETUP the author serves a live post's file");
+
+    sr0_delete(&v, &[&v, &b, &c], &sid, "sr0-mine").await;
+    c.store().null_disk_path_all().unwrap();
+    drain_events(&mut c);
+    fns_ask(&c, &fid, &v.master_id).await;
+    let after = came(&mut c).await;
+    assert!(after, "our own first device holds the file and was never asked");
+    let asked = async |of: &TestNode| c.carried_to(&of.device_id).await.iter().filter(|q| matches!(q, super::types::HavenMessage::FileRequest { file_id, .. } if *file_id == fid)).count();
+    assert_eq!((asked(&v).await, asked(&b).await), (2, 1), "asks sent to the author, to our own device");
+    drop((v, b, c, relay, global_tmp));
+}
+
+/// Sends that sat on a data channel when their post was deleted, or their server refused by
+/// the relay, are not repeated over the relay when the channel dies; a live post's are.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn sr0_a_send_whose_channel_died_is_judged_again() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (mut o, mut m, mut x, sid) = three_member_server(&relay, 161, 162, 163).await;
+    expect_mls_group(&[&o, &m, &x], &sid, 30).await;
+    let mut files = Vec::new();
+    for (mid, byte) in [("sr0-gone", 5u8), ("sr0-live", 6), ("sr0-refused", 7)] {
+        let cid = vk_lost_file(&o, &mut [&mut m, &mut x], &sid, global_tmp.path(), mid, &vec![byte; 30_000]).await;
+        sr0_hold_shards(&o, &sid, &cid);
+        let fid = o.store().get_files_for_message(mid).unwrap().remove(0).file_id;
+        assert!(wait_until(20, async || m.file_meta(&fid).is_some_and(|f| f.completed_at.is_some())).await, "SETUP the push of {mid} landed");
+        files.push((fid, cid));
+    }
+    m.store().null_disk_path_all().unwrap();
+    o.cmd_tx.send(NodeCommand::WebRtcPeerConnected { peer_id: m.device_id.clone() }).await.unwrap();
+    drain_events(&mut o);
+    let relayed = |file: &(String, String)| {
+        let whole = super::file_handler::file_stream_id(&file.0, &o.device_id, &m.device_id);
+        (relay.stream_opens(&o.device_id, &m.device_id).iter().filter(|id| **id == whole).count(), sr0_shards_sent(&relay, &o, &m, &file.1))
+    };
+    let pushed: Vec<usize> = files.iter().map(|f| relayed(f).0).collect();
+    for (fid, cid) in &files {
+        carry_as(&m, &o, super::types::HavenMessage::FileRequest { file_id: fid.clone(), chunks: Vec::new(), offset: 0 }).await;
+        olm_envelope_as(&m, &o, super::types::MessageEnvelope::ShardRequest {
+            sid: sid.clone(), cid: cid.clone(), si: 1, sk: crate::vault::content_store::shard_key(cid, 1), target: None,
+        }).await;
+    }
+    let (o_dev, m_dev) = (o.device_id.clone(), m.device_id.clone());
+    let ids = |file: &(String, String)| [super::file_handler::file_stream_id(&file.0, &o_dev, &m_dev), super::vault_ops::shard_stream_id(&file.1, 1, &o_dev, &m_dev)];
+    let mut staged = HashSet::new();
+    wait_event(&mut o, std::time::Duration::from_secs(20), |ev| {
+        if let NetworkEvent::WebRtcSendFile { transfer_id, .. } = ev {
+            staged.insert(transfer_id.clone());
+        }
+        staged.len() == 6
+    })
+    .await;
+    assert!(files.iter().all(|f| ids(f).iter().all(|id| staged.contains(id))), "SETUP every answer is on the data channel");
+
+    let relayed = |file: &(String, String)| {
+        let opened = relay.stream_opens(&o_dev, &m_dev);
+        ids(file).map(|id| opened.iter().filter(|o| **o == id).count())
+    };
+    let dies = async |file: &(String, String)| {
+        for transfer_id in ids(file) {
+            o.cmd_tx.send(NodeCommand::WebRtcTransferFailed { transfer_id, peer_id: m_dev.clone(), error: "data channel closed".into() }).await.unwrap();
+        }
+    };
+    sr0_delete(&o, &[&o, &m, &x], &sid, "sr0-gone").await;
+    dies(&files[0]).await;
+    dies(&files[1]).await;
+    assert!(wait_until(20, async || relayed(&files[1]) == [pushed[1] + 1, 1]).await, "a live post's sends were not repeated: {:?}", relayed(&files[1]));
+    assert_eq!(relayed(&files[0]), [pushed[0], 0], "a deleted post's file, shard were sent again");
+
+    // The two still share their DM room.
+    relay.deny_room(&sid);
+    assert!(wait_until(10, async || relay.confirmed_refusal(&o_dev, &sid)).await, "SETUP the refusal is heard");
+    assert!(relay.room_devices(&super::types::dm_room_code(&o.master_id, &m.master_id)).contains(&m_dev), "SETUP a room they still share");
+    dies(&files[2]).await;
+    assert!(wait_until(10, async || fac_staged() == 0).await, "SETUP both failures are handled");
+    // ABSENCE: a repeat opens its relay stream right after its temp goes (BUDGET_MS).
+    sleep_ms(300).await;
+    assert_eq!(relayed(&files[2]), [pushed[2], 0], "a refused server's file, shard left through another room");
+    drop((o, m, x, relay, global_tmp));
+}
+
+/// The relay refuses the server while an upload to it is cut: no shard leaves through a DM
+/// room its members share, and the upload says that it failed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn sr0_an_upload_to_a_refused_server_sends_no_piece() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, m, x, sid) = three_member_server(&relay, 164, 165, 166).await;
+    expect_mls_group(&[&o, &m, &x], &sid, 30).await;
+    let general = general_channel_of(&sid);
+    let bytes: Vec<u8> = (0..60_000u32).map(|i| (i % 251) as u8).collect();
+    relay.deny_room(&sid);
+    assert!(wait_until(10, async || relay.confirmed_refusal(&o.device_id, &sid)).await, "SETUP the refusal is heard");
+    let (upload, answer) = fns_sealed_upload(&sid, &general, "sr0-refused-upload", &bytes);
+    let cid = upload.content_id.clone();
+    o.cmd_tx.send(NodeCommand::VaultUploadFile(Box::new(upload))).await.unwrap();
+    let ended = answer.await.expect("the call is answered");
+    let left = [&m, &x].map(|n| sr0_shards_sent(&relay, &o, n, &cid));
+    assert_eq!((left, ended), ([0, 0], Err("This server isn't available on this relay".into())), "shards that left, how the upload ended");
+    assert!(vault_store_of(&o).load_manifest(&cid).unwrap().is_none(), "the author kept an upload that never left");
+    drop((o, m, x, relay, global_tmp));
 }

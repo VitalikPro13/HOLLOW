@@ -290,8 +290,20 @@ pub(crate) fn stream_let_in(held: Option<&PendingFileStream>) -> bool {
     held.is_some_and(|p| !p.stopped)
 }
 
-fn message_deleted(store: &crate::storage::MessageStore, meta: &crate::storage::messages::StoredFile) -> bool {
-    meta.message_id.as_ref().is_some_and(|mid| !store.deleted_message_ids(std::slice::from_ref(mid)).is_ok_and(|gone| gone.is_empty()))
+/// Whether the post or DM `mid` is deleted here; one that cannot be read counts as deleted.
+pub(super) fn post_deleted(store: &crate::storage::MessageStore, mid: &str) -> bool {
+    !store.deleted_message_ids(&[mid.to_string()]).is_ok_and(|gone| gone.is_empty())
+}
+
+/// [`post_deleted`] of the post or DM a card belongs to; a card naming none is not deleted.
+pub(super) fn message_deleted(store: &crate::storage::MessageStore, meta: &crate::storage::messages::StoredFile) -> bool {
+    meta.message_id.as_deref().is_some_and(|mid| post_deleted(store, mid))
+}
+
+/// Whether the file of `meta` stays here although `peer` may read its channel: its post was
+/// deleted, and `peer` is no device of our identity `us`.
+pub(super) fn withheld_from(store: &crate::storage::MessageStore, meta: &crate::storage::messages::StoredFile, peer: &str, us: &str) -> bool {
+    meta.context_type == "channel" && !super::resolver::same_identity(peer, us) && message_deleted(store, meta)
 }
 
 /// Why a file whose stream was lost is not asked for again although its row is incomplete:
@@ -2886,20 +2898,36 @@ pub(crate) async fn handle_webrtc_transfer_failed(
     ws_room_peers: &HashMap<String, std::collections::HashSet<String>>,
     event_tx: &mpsc::Sender<NetworkEvent>,
     waiting: &mut super::file_serves::WaitingFileAsks,
+    server_states: &HashMap<String, ServerState>,
+    local_peer: &str,
+    db_path: &str,
+    db_passphrase: &str,
 ) {
     hollow_log!("[HOLLOW-WEBRTC] Transfer failed: {transfer_id} to/from {peer_id}: {error}");
     webrtc_peers.remove(&peer_id);
     // Sender-side retry: the same transfer over the relay, from its own temp.
-    if let Some(WebrtcSend { target, kind, path, total_size, rank, asked_file, .. }) = pending_webrtc_sends.remove(&transfer_id) {
+    if let Some(WebrtcSend { target, kind, path, total_size, rank, asked_file, shard_of, .. }) = pending_webrtc_sends.remove(&transfer_id) {
         webrtc_peers.remove(&target);
+        // Judged when it began, maybe an hour ago. A stream names no server, so nothing after
+        // this keeps one of a refused server from the relay.
+        let refused = match (&asked_file, &shard_of) {
+            (Some(file_id), _) => crate::storage::MessageStore::lease(db_path, db_passphrase)
+                .and_then(|store| store.get_file_metadata(file_id).map(|card| (store, card)))
+                .map_or(true, |(store, card)| card.is_some_and(|card| {
+                    (card.context_type == "channel" && card.context_id.split(':').next().is_some_and(super::relay_denial::denied))
+                        || withheld_from(&store, &card, &target, local_peer)
+                })),
+            (None, Some((sid, cid))) => super::vault_ops::shard_repeat_refused(server_states, &target, local_peer, sid, cid, db_path, db_passphrase),
+            (None, None) => false,
+        };
         // A channel dies with every file on it, more than the relay takes at once, and often
         // with its peer's relay session. The asker holds this one's header and turns to nobody
         // else, so its ask waits here for a fresh answer when it cannot go on now.
-        let goes = asked_file.as_ref().is_none_or(|file_id| {
+        let goes = !refused && asked_file.as_ref().is_none_or(|file_id| {
             let here = super::crypto_handler::send_room_for_peer(ws_room_peers, &target).is_some();
             waiting.dropped(us, &target, file_id, &transfer_id, total_size, here, webrtc_peers, pending_webrtc_sends)
         });
-        hollow_log!("[HOLLOW-WEBRTC] Sender fallback: {transfer_id} {} via WSS relay", if goes { "goes on" } else { "waits" });
+        hollow_log!("[HOLLOW-WEBRTC] Sender fallback: {transfer_id} {} via WSS relay", if goes { "goes on" } else if refused { "is refused" } else { "waits" });
         if goes {
             stream_to_peer(
                 ws_cmd_tx, us, ws_room_peers,
@@ -3944,6 +3972,8 @@ pub(crate) struct WebrtcSend {
     pub(crate) since: std::time::Instant,
     /// The file its target asked us for (`FileRequest`), `None` for a shard or our own send.
     pub(crate) asked_file: Option<String>,
+    /// The server and vault content a shard is of, `None` for a file.
+    pub(crate) shard_of: Option<(String, String)>,
 }
 
 impl WebrtcSend {
@@ -4027,7 +4057,7 @@ pub(crate) async fn stream_to_peer(
         };
         pending_webrtc_sends.insert(id.to_string(), WebrtcSend {
             target: peer_str.to_string(), kind: kind.clone(), path: staged.clone(), total_size, rank,
-            since: std::time::Instant::now(), asked_file: asked.map(str::to_string),
+            since: std::time::Instant::now(), asked_file: asked.map(str::to_string), shard_of: None,
         });
         let _ = event_tx.send(NetworkEvent::WebRtcSendFile {
             peer_id: peer_str.to_string(),
@@ -4050,7 +4080,8 @@ pub(crate) async fn stream_to_peer(
     }
 }
 
-/// Stream shard bytes held in memory from `us` to a peer under the transfer's stream id.
+/// Stream the bytes of a shard of `shard_of` (server, content id), held in memory, from `us`
+/// to a peer under the transfer's stream id.
 /// Prefers WebRTC (writes a temp file for Dart), falls back to WS binary frames via
 /// relay, credited and capped as `stream_to_peer`'s are.
 #[allow(clippy::too_many_arguments)]
@@ -4064,6 +4095,7 @@ pub(crate) async fn stream_to_peer_bytes(
     peer_str: &str,
     kind: &ws_stream_transfer::StreamKind,
     id: &str,
+    shard_of: (&str, &str),
     data: &[u8],
     rank: ws_stream_transfer::RelayRank,
 ) {
@@ -4087,7 +4119,7 @@ pub(crate) async fn stream_to_peer_bytes(
         };
         pending_webrtc_sends.insert(id.to_string(), WebrtcSend {
             target: peer_str.to_string(), kind: kind.clone(), path: temp_path.to_path_buf(), total_size, rank,
-            since: std::time::Instant::now(), asked_file: None,
+            since: std::time::Instant::now(), asked_file: None, shard_of: Some((shard_of.0.to_string(), shard_of.1.to_string())),
         });
         let _ = event_tx.send(NetworkEvent::WebRtcSendFile {
             peer_id: peer_str.to_string(),
@@ -4712,7 +4744,7 @@ mod tests {
             let (event_tx, _event_rx) = mpsc::channel(8);
             handle_webrtc_transfer_failed(
                 file_stream_id("f1", from, "us"), from.into(), "closed".into(), "us", &mut std::collections::HashSet::new(), &mut WebrtcSends::new(),
-                &mut pending, &mut EarlyStreams::default(), &ws_tx, &HashMap::new(), &event_tx, &mut Default::default(),
+                &mut pending, &mut EarlyStreams::default(), &ws_tx, &HashMap::new(), &event_tx, &mut Default::default(), &HashMap::new(), "", "", "",
             ).await;
             assert!(ws_rx.try_recv().is_err(), "asked past the repair's rules");
             let due = super::super::push_repair::PushRepair::default().due(
@@ -4865,7 +4897,7 @@ mod tests {
             let mut pending = HashMap::from([("f1".to_string(), PendingFileStream { stopped, reasks, ..pending_header("bob", 10) })]);
             handle_webrtc_transfer_failed(
                 file_stream_id("f1", "bob", "us"), "bob".into(), "closed".into(), "us", &mut std::collections::HashSet::new(), &mut WebrtcSends::new(),
-                &mut pending, &mut EarlyStreams::default(), &ws_tx, &HashMap::new(), &event_tx, &mut Default::default(),
+                &mut pending, &mut EarlyStreams::default(), &ws_tx, &HashMap::new(), &event_tx, &mut Default::default(), &HashMap::new(), "", "", "",
             ).await;
             assert_eq!(told(), cut, "a dead channel, stopped {stopped}, {reasks} re-asks");
         }
@@ -5456,7 +5488,7 @@ mod tests {
             assert!(sends.contains_key(&id), "the send never went to the data channel");
             handle_webrtc_transfer_failed(
                 id.clone(), "bob".to_string(), "closed".to_string(), us, &mut webrtc, &mut sends,
-                &mut HashMap::new(), &mut EarlyStreams::default(), &ws_tx, &rooms, &event_tx, &mut Default::default(),
+                &mut HashMap::new(), &mut EarlyStreams::default(), &ws_tx, &rooms, &event_tx, &mut Default::default(), &HashMap::new(), "", "", "",
             ).await;
             assert_eq!(ws_stream_transfer::relay_stream_rank(us, &id), Some(rank), "the fallback changed the send's rank");
             ws_stream_transfer::end_relay_streams_to(us, "bob");

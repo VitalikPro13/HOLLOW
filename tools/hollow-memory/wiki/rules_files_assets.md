@@ -210,7 +210,7 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
   (catch-up off, ring expired or evicted, the MLS epoch moved, a push-fetched later post) gets
   it from channel sync, which hands the creator's manifest over with each card it serves
   (0.15.3, `vault_ops::attach_handed_manifests`, never for a restricted channel, inside the
-  page budget). The receiver keeps it only as a CANDIDATE of the card it came with
+  page budget, never for a deleted post except to our own devices). The receiver keeps it only as a CANDIDATE of the card it came with
   (`vault_heard_manifests`, one per giving member, 4 per card), judged against the card WE
   STORED (`handed_manifest_refused`), with the card's name and type; it writes NOTHING to
   `files`, and `press_vault_card` names LINKED content only. ONE press on such a card (that
@@ -229,6 +229,14 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
   manifest: a contradicted copy is set aside and the asked answer staged beside it
   (`vault/.staged/`); `settle_proven` then replaces copies that are not the content's shards.
   Never delete stored data on a peer's unverified word (round-4 pins finding). Wiki `rust_vault`.
+- A deleted channel post's file leaves only for other devices of the identity that holds it
+  (sr-t0): whole (`FileRequest` arm, `gone`, after the access gate), as shards
+  (held: `shard_serve_refused`; made again: `own_copy_for`) and as the manifest (`attach_handed_manifests`). A new
+  way a channel file, a shard or its key leaves asks `file_handler::withheld_from` (or
+  `only_deleted_posts`) too, and so does a send that is repeated later (`WebrtcSend` carries
+  `asked_file` or `shard_of` for that). Our own other devices are the LAST holders asked, outside
+  the four asks of a connection, and their "gone" never ends a card. Wiki
+  `security_write_gates` §60.
 - A vault download asks ONE holder per shard at a time (a shard whose bytes stream counts as
   asked until the stream lands or is refused: `settle_streams` after EVERY shard completion on
   both lanes, before any repull); a holder silent for `SHARD_SILENT_AFTER` (8 s), answering
@@ -239,7 +247,8 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
   The person's next press asks everyone again. Never fan out a shard ask: two answers for one
   slot race the one-copy rule.
 - A vault upload asks `channel_uses_subgroup` twice: when it starts and in
-  `handle_vault_upload_prepared`, because the encode runs off the loop. Refused there, nothing
+  `handle_vault_upload_prepared`, because the encode runs off the loop; there it also asks whether
+  the post was deleted and whether the relay refuses the server. Refused there, nothing
   leaves and the local shards go. FFI `vault_upload_file` answers only once the upload left this
   device or failed (`VaultUploadFilePayload.ended`, 60 s), so a video, whose post names the
   upload, is refused BEFORE its post and its card says it wasn't sent.

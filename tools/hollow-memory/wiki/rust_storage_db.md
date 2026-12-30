@@ -444,6 +444,7 @@ CREATE TABLE IF NOT EXISTS files (
 Indexes:
 - `idx_files_message ON files (message_id)`
 - `idx_files_context ON files (context_type, context_id)`
+- `idx_files_content ON files (content_id)`, linked cards only, and `idx_files_video_content ON files (json_extract(video_thumb_json, '$.cid'))`, only where the value is JSON (0.16, sr-t0): the cards of a vault content are looked up for every shard ask. The queries use the constants `LINKED_TO_CONTENT` and `POSTER_OF_CONTENT`: a partial index answers only a query that repeats its condition.
 
 ### File Operations
 

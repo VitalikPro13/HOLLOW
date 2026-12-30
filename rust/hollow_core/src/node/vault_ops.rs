@@ -772,6 +772,25 @@ pub(crate) async fn handle_vault_upload_prepared(
         let error = restricted_upload_error(&message_id, &plan.manifest.mime_type, db_path, db_passphrase).into();
         return upload_failed(event_tx, ended, server_id, content_id, error).await;
     }
+    // The post may be gone, or its server refused by the relay, since the encode began. The
+    // shards are asked about here and not by the sealing stage: a stream names no server, so
+    // it would leave through any other room we share with a holder.
+    let stopped = if super::relay_denial::denied(&server_id) {
+        Some("This server isn't available on this relay")
+    } else if !message_id.is_empty()
+        && crate::storage::MessageStore::lease(db_path, db_passphrase).map_or(true, |ms| super::file_handler::post_deleted(&ms, &message_id))
+    {
+        Some("The message was deleted")
+    } else {
+        None
+    };
+    if let Some(error) = stopped {
+        let vault_dir = crate::identity::data_dir().unwrap_or_default().join("vault");
+        if let Ok(cs) = crate::vault::content_store::ContentStore::open(db_path, db_passphrase, &vault_dir) {
+            forget_upload(&cs, &server_id, &content_id, &plan.manifest.file_name);
+        }
+        return upload_failed(event_tx, ended, server_id, content_id, error.into()).await;
+    }
     // A share too small to rebuild from is a file nobody can ever open, and whole copies
     // left with the members online (`fallback_info`) are found by nobody else: a reader
     // works the holders out over all members. While the sender still holds one whole, it
@@ -831,7 +850,7 @@ pub(crate) async fn handle_vault_upload_prepared(
                                 stream_shard(
                                     ws_cmd_tx, ws_room_peers,
                                     webrtc_peers, pending_webrtc_sends, event_tx,
-                                    device_peer_id, &dev, &content_id, placement.shard_index, shard_data,
+                                    device_peer_id, &dev, (&server_id, &content_id), placement.shard_index, shard_data,
                                     super::ws_stream_transfer::RelayRank::Own,
                                 ).await;
                                 hollow_log!("[HOLLOW-VAULT] Streaming shard si={} ({} bytes) to {} (device {})", placement.shard_index, shard_data.len(), placement.target_peer, dev);
@@ -1096,7 +1115,7 @@ pub(crate) async fn handle_store_shard_on_peer(
                 stream_shard(
                     ws_cmd_tx, ws_room_peers,
                     webrtc_peers, pending_webrtc_sends, event_tx,
-                    device_peer_id, &dev, &content_id, shard_index, &data,
+                    device_peer_id, &dev, (&server_id, &content_id), shard_index, &data,
                     super::ws_stream_transfer::RelayRank::Own,
                 ).await;
                 hollow_log!("[HOLLOW-VAULT] Streaming shard si={shard_index} ({} bytes) to {target_peer} (device {dev})", data.len());
@@ -2116,8 +2135,8 @@ pub(crate) fn shard_stream_id(cid: &str, si: u16, from: &str, to: &str) -> Strin
     hex::encode(h.finalize())
 }
 
-/// Stream shard `si` of `cid` from our device `us` to device `to`, under its own stream
-/// id, ranked among our relay streams as `rank`.
+/// Stream shard `si` of `of` (server, content id) from our device `us` to device `to`, under
+/// its own stream id, ranked among our relay streams as `rank`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn stream_shard(
     ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
@@ -2127,7 +2146,7 @@ pub(crate) async fn stream_shard(
     event_tx: &mpsc::Sender<NetworkEvent>,
     us: &str,
     to: &str,
-    cid: &str,
+    of: (&str, &str),
     si: u16,
     bytes: &[u8],
     rank: super::ws_stream_transfer::RelayRank,
@@ -2135,28 +2154,67 @@ pub(crate) async fn stream_shard(
     super::file_handler::stream_to_peer_bytes(
         ws_cmd_tx, us, ws_room_peers, webrtc_peers, pending_webrtc_sends, event_tx,
         to, &super::ws_stream_transfer::StreamKind::Shard { shard_index: si },
-        &shard_stream_id(cid, si, us, to), bytes, rank,
+        &shard_stream_id(of.1, si, us, to), of, bytes, rank,
     ).await;
 }
 
+/// Whether we know posts of vault content `cid` in `sid` and every one is deleted: the posts
+/// of the cards linked to it, of its video posters and of the cards a candidate names it for,
+/// and the post its manifest names (a card stays unlinked when its manifest came first, or
+/// until a download proves its candidate). What cannot be read counts as deleted.
+fn only_deleted_posts(
+    store: &crate::storage::MessageStore,
+    cs: &crate::vault::content_store::ContentStore,
+    sid: &str,
+    cid: &str,
+) -> bool {
+    let known = || -> Result<(Vec<crate::storage::StoredFile>, Option<String>), String> {
+        let mut cards = store.files_with_content_id(cid)?;
+        cards.extend(store.posters_of_content(cid)?);
+        for fid in cs.cards_heard_for(cid)? {
+            cards.extend(store.get_file_metadata(&fid)?);
+        }
+        cards.retain(|card| card.context_type == "channel" && card.context_id.split_once(':').is_some_and(|(home, _)| home == sid));
+        Ok((cards, cs.load_manifest(cid)?.map(|m| m.message_id).filter(|mid| !mid.is_empty())))
+    };
+    let Ok((cards, named)) = known() else { return true };
+    (!cards.is_empty() || named.is_some())
+        && cards.iter().all(|card| super::file_handler::message_deleted(store, card))
+        && named.is_none_or(|mid| super::file_handler::post_deleted(store, &mid))
+}
+
 /// Why `requester` may not pull a shard of `cid` in `sid`, `None` when it may. When
-/// we hold the manifest, serving follows the channel the file was posted in.
+/// we hold the manifest, serving follows the channel the file was posted in. A file whose
+/// every post is deleted goes only to other devices of our identity `us`. A refused server is
+/// asked about here: a shard's stream names none, so the sealing stage would let it leave
+/// through another room we share.
 pub(crate) fn shard_serve_refused(
     server_states: &HashMap<String, ServerState>,
     cs: &crate::vault::content_store::ContentStore,
+    store: &crate::storage::MessageStore,
     requester: &str,
+    us: &str,
     sid: &str,
     cid: &str,
 ) -> Option<&'static str> {
     let Some(state) = server_states.get(sid).filter(|s| s.is_member(requester)) else {
         return Some("not a member of the server");
     };
+    if super::blocklist::is_blocked(requester) {
+        return Some("blocked");
+    }
+    if super::relay_denial::denied(sid) {
+        return Some("the relay does not carry its server");
+    }
     match cs.manifest_home(cid) {
         Ok(Some((home, _, _))) if home != sid => Some("the content belongs to another server"),
         Ok(Some((_, channel_id, _)))
             if !super::crypto_handler::channel_readable_by(state, requester, &channel_id) =>
         {
             Some("cannot read the channel the file was posted in")
+        }
+        _ if !super::resolver::same_identity(requester, us) && only_deleted_posts(store, cs, sid, cid) => {
+            Some("every post of it is deleted")
         }
         _ => None,
     }
@@ -2271,7 +2329,8 @@ pub(crate) fn own_whole_file(store: &crate::storage::MessageStore, cid: &str, us
 
 /// Whether `asker` may have shards made from our own copy of `cid`: the rules of a
 /// `FileRequest`, asked of the posts we made of it in `sid`. One post the asker may read is
-/// enough, and another it may not read never opens it.
+/// enough, and another it may not read never opens it. A deleted post counts only for our
+/// own devices.
 fn own_copy_for(
     server_states: &HashMap<String, ServerState>,
     cs: &crate::vault::content_store::ContentStore,
@@ -2295,6 +2354,7 @@ fn own_copy_for(
     if super::relay_denial::denied(sid) {
         return OwnCopy::Refused("the relay does not carry its server");
     }
+    let ours = super::resolver::same_identity(asker, us);
     let asker = super::resolver::resolve(asker);
     let Some(state) = server_states.get(sid).filter(|s| s.is_member(&asker)) else {
         return OwnCopy::Refused("not a member of the server");
@@ -2307,14 +2367,33 @@ fn own_copy_for(
             })
         })
         .filter(|card| card.expired_at.is_none() && card.hidden_at.is_none())
-        .filter(|card| {
-            card.message_id.clone().is_some_and(|mid| store.deleted_message_ids(&[mid]).is_ok_and(|gone| gone.is_empty()))
-        })
+        .filter(|card| ours || (card.message_id.is_some() && !super::file_handler::message_deleted(store, card)))
         .collect();
     if posts.is_empty() {
         return OwnCopy::Refused("no post of it this member may read");
     }
     posts.iter().find_map(|card| whole_file_of(store, card, cid)).map_or(OwnCopy::Gone, OwnCopy::Here)
+}
+
+/// Whether a shard of `cid` in `sid` that began to leave for `to` may not be sent again.
+pub(crate) fn shard_repeat_refused(
+    server_states: &HashMap<String, ServerState>,
+    to: &str,
+    us: &str,
+    sid: &str,
+    cid: &str,
+    db_path: &str,
+    db_passphrase: &str,
+) -> bool {
+    let vault_dir = crate::identity::data_dir().unwrap_or_default().join("vault");
+    let (Ok(cs), Ok(store)) = (
+        crate::vault::content_store::ContentStore::open(db_path, db_passphrase, &vault_dir),
+        crate::storage::MessageStore::lease(db_path, db_passphrase),
+    ) else {
+        return true;
+    };
+    !matches!(own_copy_for(server_states, &cs, &store, to, us, sid, cid), OwnCopy::Here(_) | OwnCopy::Gone)
+        && shard_serve_refused(server_states, &cs, &store, to, us, sid, cid).is_some()
 }
 
 /// The shards of `manifest`'s content, from the whole file at `path`.
@@ -2380,7 +2459,7 @@ pub(crate) async fn handle_shard_request(
         let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) else { return };
         let own = own_copy_for(server_states, &cs, &store, asker, local_peer, sid, cid);
         let allowed = matches!(own, OwnCopy::Here(_) | OwnCopy::Gone);
-        if let Some(reason) = shard_serve_refused(server_states, &cs, asker, sid, cid).filter(|_| !allowed) {
+        if let Some(reason) = shard_serve_refused(server_states, &cs, &store, asker, local_peer, sid, cid).filter(|_| !allowed) {
             hollow_log!("[HOLLOW-SECURITY] REJECTED ShardRequest for {cid} from {asker}: {reason}");
             return;
         }
@@ -2493,7 +2572,7 @@ async fn answer_shard(
     wanted: &ShardWanted,
     shard: Option<&[u8]>,
 ) {
-    let ShardWanted { asker, cid, si, .. } = wanted;
+    let ShardWanted { asker, sid, cid, si } = wanted;
     let admit = shard.map(|bytes| shard_admits(us, wanted, Some(bytes.len() as u64), webrtc_peers, pending_webrtc_sends));
     if admit == Some(ShardAdmit::Later) {
         hollow_log!("[HOLLOW-VAULT] ShardRequest for {cid} si={si} from {asker} left for a later ask");
@@ -2503,7 +2582,7 @@ async fn answer_shard(
     if let Some(bytes) = shard.filter(|_| admit == Some(ShardAdmit::Start)) {
         stream_shard(
             ws_cmd_tx, ws_room_peers, webrtc_peers, pending_webrtc_sends, event_tx,
-            us, asker, cid, *si, bytes, super::ws_stream_transfer::RelayRank::Member,
+            us, asker, (sid, cid), *si, bytes, super::ws_stream_transfer::RelayRank::Member,
         ).await;
         hollow_log!("[HOLLOW-VAULT] Streaming shard response si={si} ({} bytes) to {asker}", bytes.len());
     }
@@ -2910,8 +2989,10 @@ pub(crate) fn ingest_vault_manifest(
             let linked = ms.get_content_id_for_file(&card.file_id).ok().flatten().filter(|c| !c.is_empty());
             let why = channel_refuses_handover(state, &local, chid)
                 .or_else(|| handed_manifest_refused(sid, chid, card, linked.as_deref(), &manifest));
+            // The write lock first: it reads before it writes, which fails at once when another
+            // connection wrote in between, and nobody sends this manifest again.
             if why.is_none()
-                && cs.hear_manifest(&card.file_id, &creator, &creator, sid, chid, &as_the_card_says(manifest.clone(), card), now).unwrap_or(false)
+                && cs.batch(|cs| cs.hear_manifest(&card.file_id, &creator, &creator, sid, chid, &as_the_card_says(manifest.clone(), card), now)).unwrap_or(false)
             {
                 kept += 1;
             }
@@ -3068,7 +3149,9 @@ pub(crate) fn hands_manifests_in(state: Option<&ServerState>, chid: &str) -> boo
 /// Give each card of a channel answer the manifest we may hand over with it (A1/A2: a
 /// member away at the post gets the card by sync, and the manifest only with it), while
 /// they fit `room` more bytes of the page; the rest stay for a card's own ask. The
-/// caller judged that the asker may read the channel and that it has no subgroup.
+/// caller judged that the asker may read the channel and that it has no subgroup. The
+/// manifest is the file's key, so a deleted post's goes only to an asker that `is_ours`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn attach_handed_manifests(
     store: &crate::storage::MessageStore,
     db_path: &str,
@@ -3077,6 +3160,7 @@ pub(crate) fn attach_handed_manifests(
     chid: &str,
     items: &mut [SyncMessageItem],
     mut room: usize,
+    is_ours: bool,
 ) {
     if !items.iter().any(|i| i.file_meta.is_some()) {
         return;
@@ -3085,6 +3169,9 @@ pub(crate) fn attach_handed_manifests(
     let Ok(cs) = crate::vault::content_store::ContentStore::open(db_path, db_passphrase, &vault_dir) else { return };
     for fm in items.iter_mut().filter_map(|i| i.file_meta.as_mut()) {
         let Ok(Some(card)) = store.get_file_metadata(&fm.fid) else { continue };
+        if !is_ours && super::file_handler::message_deleted(store, &card) {
+            continue;
+        }
         let Some(json) = manifest_to_hand(store, &cs, sid, chid, &card) else { continue };
         // `,"vm":` and the string's quotes and escapes.
         let cost = super::sync_handler::json_len(&json) + 6;
@@ -3427,8 +3514,8 @@ pub(crate) fn promote_heard(
 }
 
 /// Drop the handed manifests the retention sweep would have taken with the creator's:
-/// of a server we no longer hold, of a card gone, expired or whose post was deleted, or
-/// of a card older than its server's retention.
+/// of a server we no longer hold, of a card gone or expired, or of a card older than its
+/// server's retention. A deleted post's loses the manifest and goes on naming its content.
 pub(crate) fn sweep_heard_manifests(
     cs: &crate::vault::content_store::ContentStore,
     server_states: &HashMap<String, ServerState>,
@@ -3440,11 +3527,15 @@ pub(crate) fn sweep_heard_manifests(
         crate::vault::adaptive::parse_retention_days(&policy).map(|days| now_secs - days as i64 * 86400)
     };
     let mut dropped = 0;
-    for (fid, sid, posted) in cs.heard_cards().unwrap_or_default() {
-        let dead = !server_states.contains_key(&sid)
-            || posted.is_none_or(|at| cutoff(&sid).is_some_and(|cut| at < cut));
-        if dead && cs.forget_heard_card(&fid).is_ok() {
+    for (fid, sid, posted, held) in cs.heard_cards().unwrap_or_default() {
+        let gone = !server_states.contains_key(&sid)
+            || posted.map_or(!held, |at| cutoff(&sid).is_some_and(|cut| at < cut));
+        // Counted once: a card already stripped goes in silence.
+        if (posted.is_none() || gone) && cs.strip_heard_card(&fid).unwrap_or(false) {
             dropped += 1;
+        }
+        if gone {
+            let _ = cs.forget_heard_card(&fid);
         }
     }
     if dropped > 0 {
@@ -4388,6 +4479,18 @@ mod tests {
         let request = body("async fn handle_shard_request(");
         let judged = request.find("shard_serve_refused(").expect("a shard leaves ungated");
         assert!(judged < request.find("read_shard_unchecked(").expect("the held shard") && request.contains("own_copy_for("));
+        assert!(body("fn shard_serve_refused(").contains("only_deleted_posts("), "a deleted post's held shard leaves");
+        // The migration of a held shard is judged by the same gate.
+        let moved = &swarm[swarm.find("for migration in &migrations {").expect("the migration")..];
+        assert!(moved.find("vault_ops::shard_serve_refused(").expect("its gate") < moved.find("read_shard_unchecked(").expect("its shard"));
+        let attached = body("fn attach_handed_manifests(");
+        let judged = attached.find("message_deleted(").expect("a deleted post's manifest is handed over");
+        assert!(judged < attached.find("manifest_to_hand(").expect("the manifest"));
+        // A deleted post is told apart only for an asker the access gate let through.
+        let whole = &swarm[swarm.find("HavenMessage::FileRequest { file_id, chunks, offset: _ } => {").expect("the whole-file arm")..];
+        let entitled = whole.find("if !requester_is_member {").expect("the access gate");
+        let withheld = whole.find("file_handler::withheld_from(").expect("a deleted post's file leaves whole");
+        assert!(entitled < withheld && withheld < whole.find("servable_file_bytes(").expect("the read"));
         let answer = body("async fn answer_shard(");
         assert!(answer.contains("stream_shard("), "V5-2: a shard rides a stream named from the member's id");
         // "It comes" without the bytes would have the asker wait two minutes for them.
@@ -4942,10 +5045,25 @@ mod tests {
 
         // Files are kept 365 days unless the server says otherwise.
         assert_eq!(sweep_heard_manifests(&cs, &states, now), 4, "the sweep left a dead handed manifest");
+        // A deleted post's candidate loses the file's key and goes on naming its content.
+        let kept = |fid: &str| {
+            let conn = store.conn_for_test();
+            conn.query_row("SELECT manifest_json FROM vault_heard_manifests WHERE file_id = ?1", [fid], |r| r.get::<_, String>(0)).ok()
+        };
+        for fid in [&hidden, &synced] {
+            assert_eq!(kept(fid).as_deref(), Some(""), "a deleted post's candidate: its key, its content");
+            assert_eq!(cs.cards_heard_for(&fid.replace('0', "a")).unwrap(), std::slice::from_ref(fid));
+        }
+        assert_eq!((kept(&expired), kept(&old)), (None, None), "a candidate outlived its file");
+        assert_eq!(sweep_heard_manifests(&cs, &states, now), 0, "a second sweep");
+        store.conn_for_test().execute_batch("UPDATE channel_messages SET hidden_at = NULL; DELETE FROM message_deletions").unwrap();
+        assert!(cs.card_candidate(&synced, &bob).unwrap().is_none(), "a candidate without its manifest was handed out");
+        store.conn_for_test().execute_batch("UPDATE channel_messages SET hidden_at = 3").unwrap();
         assert!(cs.heard_content_of_card(&live).unwrap().is_some(), "the sweep took a live one");
         assert_eq!(cs.heard_content_of_card(&old).unwrap(), None, "a card past retention kept its handed manifest");
         states.clear();
         assert_eq!(sweep_heard_manifests(&cs, &states, now), 1, "a server we left kept its handed manifests");
+        assert!([&live, &hidden, &synced].iter().all(|fid| kept(fid).is_none()), "a server we left kept its handed cards");
     }
 
     /// F6: handed manifests ride inside the page budget: the ones that do not fit stay
@@ -4972,12 +5090,12 @@ mod tests {
         }
         let one = super::super::sync_handler::json_len(&manifest_to_hand(&store, &cs, "srv", "srv-general", &store.get_file_metadata(&items[0].file_meta.as_ref().unwrap().fid).unwrap().unwrap()).unwrap()) + 6;
         let before = super::super::sync_handler::json_len(&items);
-        attach_handed_manifests(&store, &db, &pass, "srv", "srv-general", &mut items, 2 * one + 1);
+        attach_handed_manifests(&store, &db, &pass, "srv", "srv-general", &mut items, 2 * one + 1, false);
         assert_eq!(items.iter().filter(|i| i.file_meta.as_ref().unwrap().vm.is_some()).count(), 2, "manifests past the page's room rode");
         assert!(super::super::sync_handler::json_len(&items) - before <= 2 * one + 1, "the page grew past its room");
         let sync = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/node/sync_handler.rs")).unwrap();
         let room = sync.find("let room = SYNC_PAGE_WIRE_BYTES.saturating_sub(json_len(&envelope));").expect("the page's room is what its budget leaves");
-        assert!(room < sync.find("attach_handed_manifests(&store, &path, &pass, &sid, &cid, messages, room);").expect("handed inside it"));
+        assert!(room < sync.find("attach_handed_manifests(&store, &path, &pass, &sid, &cid, messages, room, asker_is_ours);").expect("handed inside it"));
     }
 
     /// A handed manifest is kept as ours only with what a rebuild proves: erasure shard
