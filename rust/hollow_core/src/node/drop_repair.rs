@@ -683,7 +683,9 @@ fn sender_of(
     if !state.is_member(&super::resolver::resolve(device)) {
         return if unplaced(device) { Sender::Unplaced } else { Sender::Refused };
     }
-    if super::crypto_handler::send_room_for_peer(ws_room_peers, device).is_some() { Sender::Here } else { Sender::Away }
+    // Not by the way back kept to a peer the relay hides (`send_room_for_peer`): that one
+    // outlives its leaving, and the repair would ask nobody else.
+    if super::crypto_handler::ws_room_for_peer(ws_room_peers, device).is_some() { Sender::Here } else { Sender::Away }
 }
 
 /// The readable channels of a server: on screen first, then the newest activity.
@@ -1373,6 +1375,24 @@ mod tests {
         for d in [&dev, &gone, &second] {
             resolver::forget(d);
         }
+    }
+
+    /// The way back to a device that let us in outlives its presence.
+    #[tokio::test]
+    async fn a_sender_known_only_by_its_way_back_counts_as_away() {
+        use crate::identity::native_identity::NativeKeypair;
+        let id = |n: u8| NativeKeypair::from_secret_bytes(&[n; 32]).peer_id();
+        let (me, m, dev) = (id(61), id(62), id(63));
+        let states = HashMap::from([("srv-wb".to_string(), super::super::message_ops::test_members_state("srv-wb", &["c1"], &[&me, &m]))]);
+        resolver::update_many(&m, [dev.as_str()]);
+        let nobody = HashMap::from([("srv-wb".to_string(), HashSet::new())]);
+        let stands = super::super::door_room::with_heard_routes(async {
+            super::super::door_room::note_heard(&dev, "srv-wb");
+            sender_of("srv-wb", &dev, &states, &nobody, &me)
+        })
+        .await;
+        resolver::forget(&dev);
+        assert_eq!(stands, Sender::Away, "a sender no room shows is asked, and nobody else");
     }
 
     /// A device one identity removed and another's roster still counts: the link stands, the

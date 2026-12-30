@@ -873,3 +873,36 @@ async fn bulk_files_whose_bytes_come_before_their_headers_all_arrive() {
     let landed = look(&mut b);
     assert!(whole, "{} of {FILES} files never arrived", fids.iter().filter(|fid| !landed.contains(*fid)).count());
 }
+
+/// The sender let us in this session, so we keep a way back to it from while its room was
+/// hidden from us. Once it left, that way back must not count as its presence: another
+/// member that holds its posts is asked at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn bulk_drop_of_a_sender_that_let_us_in_and_left_is_asked_of_another_at_once() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let _hold = hold_at_most(SMALL_HOLD);
+    let (mut o, mut a, mut b, sid) = fanout_trio(&relay, [(91, 92), (93, 94), (95, 96)]).await;
+    // Else a catch-up of the join, open while the session pauses, may bring the posts.
+    assert!(bulk_rounds_over(&relay, &mut b, &mut a).await, "SETUP the join's catch-ups never ended");
+    relay.suspend(&b.device_id);
+    let burst = bulk_burst(&relay, &mut o, &mut b, &sid, "burst", BULK_POSTS).await;
+    assert_eq!(bulk_missing(&mut a, &mut [&mut o, &mut b], &sid, &burst, BULK_HEAL_SECS).await, 0, "SETUP the other member never got the posts");
+    let asks = [bulk_channel_asks(&b, &o.device_id).await, bulk_channel_asks(&b, &a.device_id).await];
+    relay.set_online(&o.device_id, false);
+    relay.resume(&b.device_id);
+    flush_frames(&relay, &mut b).await;
+    assert!(bulk_held(&b, &sid, "burst") < BULK_POSTS, "SETUP the burst fit the bucket");
+    assert!(!b.sees_peer(&o.device_id).await, "SETUP a room still shows the sender");
+    // A refill (5 s), the ask and its two pages.
+    let left = bulk_missing(&mut b, &mut [&mut o, &mut a], &sid, &burst, 40).await;
+    let held: HashSet<String> = b.channel_messages(&sid, &general_channel_of(&sid)).into_iter().map(|m| m.text).collect();
+    let lost: Vec<usize> = (0..BULK_POSTS).filter(|i| !held.contains(&format!("burst {i}"))).collect();
+    let gone = bulk_channel_asks(&b, &o.device_id).await - asks[0];
+    let other = bulk_channel_asks(&b, &a.device_id).await - asks[1];
+    assert_eq!(left, 0, "{left} posts never came (first {:?}, last {:?}): asked of the sender that left {gone} time(s), of the member that holds them {other} time(s)", lost.first(), lost.last());
+    assert_eq!(gone, 0, "the sender that left was asked");
+}
