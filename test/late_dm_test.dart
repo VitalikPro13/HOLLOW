@@ -208,14 +208,14 @@ class _Db with LargeSendRows implements RustLibApi {
 
   bool channel = false;
 
-  /// As Rust counts them: newer than the row the marker names.
+  /// As Rust counts them: newer than the row the marker names and than our own last.
   @override
   Future<int> crateApiStorageCountUnreadDm(
       {required String peerId, required String lastSeenMessageId}) async {
     final at = rows
-        .where((r) => r.messageId == lastSeenMessageId)
+        .where((r) => r.isMine || r.messageId == lastSeenMessageId)
         .map((r) => r.timestamp)
-        .firstOrNull;
+        .lastOrNull;
     final count = at == null
         ? 0
         : rows.where((r) => !r.isMine && r.timestamp > at).length;
@@ -224,14 +224,33 @@ class _Db with LargeSendRows implements RustLibApi {
   }
 
   @override
-  Future<void> crateApiStorageSaveSetting(
-      {required String key, required String value}) async {
-    if (key == 'seen:dm:$_peer') seen = value;
-  }
+  Future<int> crateApiStorageCountAllUnreadDm({required String peerId}) async =>
+      rows.where((r) => !r.isMine).length;
 
   @override
-  Future<String?> crateApiStorageLoadSetting({required String key}) async =>
-      null;
+  Future<void> crateApiStorageSaveSetting(
+      {required String key, required String value}) async {
+    if (key != 'seen:dm:$_peer') return;
+    final held = _at(seen), at = _at(value);
+    if (held == null || at == null || at >= held) seen = value;
+  }
+
+  int? _at(String? mid) =>
+      rows.where((r) => r.messageId == mid).firstOrNull?.timestamp;
+
+  /// Holds back the reads of a setting while set.
+  Completer<void>? settingGate;
+
+  /// `seen_ts:` answers how far this conversation is read, as Rust does.
+  @override
+  Future<String?> crateApiStorageLoadSetting({required String key}) async {
+    if (settingGate != null) await settingGate!.future;
+    return switch (key) {
+      'seen:dm:$_peer' => seen,
+      'seen_ts:dm:$_peer' => _at(seen)?.toString(),
+      _ => null,
+    };
+  }
 
   @override
   String crateApiNetworkMintDmMessageId({required String peerId}) => 'reply';
@@ -494,6 +513,7 @@ void main() {
       ..gate = null
       ..newestGate = null
       ..countGate = null
+      ..settingGate = null
       ..failures = 0
       ..onChannelPage = null
       ..channel = false;
@@ -764,6 +784,297 @@ void main() {
           fileId: 'f1', state: FileAvailabilityState.expired, peerId: _peer));
       await _settle(tester);
       expect(gone().isExpired, isTrue);
+    });
+
+    _test('one among the rows on screen takes no word back', (tester) async {
+      _db.fill(0, 100);
+      final c = await _open(tester);
+      await _arrives(tester, c, _db.row(96.5, 'late', file: 'f1'));
+      expect(_news(c), '0 []', reason: 'it landed in front of them');
+      expect(c.read(unreadProvider).dmLastSeen[_peer], 'm99');
+      // A sync's recount goes by the marker's time.
+      await c.read(unreadProvider.notifier).recomputeDmUnread(_peer);
+      expect(_unread(c), 0);
+      await _arrives(tester, c, _db.row(100, 'next'));
+      expect(_db.seen, 'next');
+    });
+
+    _test('one that crossed ours is live, whatever fills the screen',
+        (tester) async {
+      _db.fill(0, 100);
+      final now = (DateTime.now().millisecondsSinceEpoch - _t0) / 1000;
+      _db.put(_db.row(now, 'ours', mine: true));
+      final c = await _open(tester);
+      c
+          .read(chatProvider.notifier)
+          .paneOpened(_peer, () => false, shows: (_) => false);
+      await _arrives(tester, c, _db.row(now - 2, 'theirs'));
+      expect(_news(c), '0 []');
+      expect(_ids(c).last, 'theirs', reason: 'at the bottom, as it came');
+    });
+
+    _test('one of ours out of sight reads nothing of theirs', (tester) async {
+      _db.fill(0, 100);
+      final c = await _open(tester);
+      c
+          .read(chatProvider.notifier)
+          .paneOpened(_peer, () => false, shows: (_) => false);
+      c.read(windowFocusedProvider.notifier).state = false;
+      await _arrives(tester, c, _db.row(100, 'theirs'));
+      expect(_unread(c), 1, reason: 'premise');
+      await _arrives(tester, c, _db.row(20.5, 'ours', mine: true), own: true);
+      expect(_unread(c), 1);
+      expect(c.read(unreadProvider).dmLastSeen[_peer], 'm99');
+    });
+
+    _test('a recount counts one out of sight once', (tester) async {
+      _db.fill(0, 100);
+      final c = await _open(tester);
+      final unread = c.read(unreadProvider.notifier);
+      c
+          .read(chatProvider.notifier)
+          .paneOpened(_peer, () => false, shows: (_) => false);
+      // Written before what was read last: only we know of it.
+      await _arrives(tester, c, _db.row(20.5, 'late'));
+      await unread.recomputeDmUnread(_peer);
+      expect(_unread(c), 1);
+      // Among those that came while they were away, the count knows it too.
+      c.read(windowFocusedProvider.notifier).state = false;
+      _db.fill(100, 360);
+      c.read(eventStreamProvider.notifier).debugDispatch(
+          const NetworkEvent.dmSyncCompleted(
+              peerId: _peer, newMessageCount: 260));
+      await _settle(tester);
+      expect(_unread(c), 1 + 260);
+      expect(_ids(c), isNot(contains('m99')), reason: 'premise');
+      await _arrives(tester, c, _db.row(340.5, 'later'));
+      expect(_ids(c), contains('later'), reason: 'premise');
+      expect(_unread(c), 1 + 261);
+      await unread.recomputeDmUnread(_peer);
+      expect(_unread(c), 1 + 261);
+    });
+
+    _test('a recount knows of one above our own last word', (tester) async {
+      _db.fill(0, 100);
+      final c = await _open(tester);
+      c
+          .read(chatProvider.notifier)
+          .paneOpened(_peer, () => false, shows: (_) => false);
+      c.read(windowFocusedProvider.notifier).state = false;
+      _db
+        ..fill(100, 105)
+        ..put(_db.row(105, 'ours', mine: true))
+        ..fill(106, 110);
+      c.read(eventStreamProvider.notifier).debugDispatch(
+          const NetworkEvent.dmSyncCompleted(
+              peerId: _peer, newMessageCount: 10));
+      await _settle(tester);
+      expect(_unread(c), 4, reason: 'premise');
+      await _arrives(tester, c, _db.row(102.5, 'late'));
+      await c.read(unreadProvider.notifier).recomputeDmUnread(_peer);
+      expect(_unread(c), 5);
+    });
+
+    _test('nor twice in a chat never read', (tester) async {
+      _db.fill(0, 50);
+      final c = await _open(tester, load: false);
+      final chats = c.read(chatProvider.notifier);
+      await chats.loadHistory(_peer);
+      chats.paneOpened(_peer, () => false, shows: (_) => false);
+      await _arrives(tester, c, _db.row(20.5, 'late'));
+      await c.read(unreadProvider.notifier).recomputeDmUnread(_peer);
+      expect(_unread(c), 51);
+    });
+
+    _test('our own late post moves no marker back in a chat not opened yet',
+        (tester) async {
+      _db.fill(0, 100);
+      final c = await _open(tester, viewed: false, load: false);
+      await c.read(unreadProvider.notifier).markDmSeen(_peer, 'm99');
+      expect(_db.seen, 'm99', reason: 'premise');
+      await _arrives(tester, c, _db.row(20.5, 'ours', mine: true), own: true);
+      expect(_db.seen, 'm99', reason: 'the read marker never moves back');
+      await c.read(unreadProvider.notifier).recomputeDmUnread(_peer);
+      expect(_unread(c), 0);
+    });
+
+    _test('one that comes while the chat is closed outlives a recount',
+        (tester) async {
+      _db.fill(0, 100);
+      final c = await _open(tester);
+      // Read, then the person goes elsewhere.
+      c.read(selectedPeerProvider.notifier).state = null;
+      await _arrives(tester, c, _db.row(20.5, 'late'));
+      expect(_unread(c), 1, reason: 'premise');
+      expect(_alerts(c), hasLength(1), reason: 'premise');
+      await c.read(unreadProvider.notifier).recomputeDmUnread(_peer);
+      expect(_unread(c), 1, reason: 'nobody saw it');
+    });
+
+    _test('so does one that comes behind another window', (tester) async {
+      _db.fill(0, 100);
+      final c = await _open(tester);
+      c
+          .read(chatProvider.notifier)
+          .paneOpened(_peer, () => false, shows: (_) => true);
+      c.read(windowFocusedProvider.notifier).state = false;
+      await _arrives(tester, c, _db.row(96.5, 'late'));
+      expect(_unread(c), 1, reason: 'premise');
+      await c.read(unreadProvider.notifier).recomputeDmUnread(_peer);
+      expect(_unread(c), 1, reason: 'nobody saw it');
+    });
+
+    for (final (at, mine) in [(20.5, false), (20.5, true), (99.5, false), (99.5, true)]) {
+      _test('one in sight further up reads nothing below it, at $at, ours: $mine',
+          (tester) async {
+        _db.fill(0, 100);
+        final c = await _open(tester);
+        c.read(chatProvider.notifier).paneOpened(_peer, () => true,
+            shows: (at) => at.isBefore(_at(99.9)) ? true : null);
+        c.read(chatAtBottomProvider.notifier).state = false;
+        await _arrives(tester, c, _db.row(100, 'n1'));
+        await _arrives(tester, c, _db.row(101, 'n2'));
+        expect(_unread(c), 2, reason: 'premise');
+        final alerts = _alerts(c);
+        await _arrives(tester, c, _db.row(at, 'here', mine: mine), own: mine);
+        expect(_unread(c), 2);
+        expect(_alerts(c), alerts, reason: 'they saw it come');
+        expect(_db.seen, 'm99');
+      });
+    }
+
+    _test('Mark as read goes by time among texts written just now',
+        (tester) async {
+      _db.fill(0, 100);
+      final c = await _open(tester);
+      c.read(selectedPeerProvider.notifier).state = null;
+      final now = (DateTime.now().millisecondsSinceEpoch - _t0) / 1000;
+      await _arrives(tester, c, _db.row(now, 'n1'));
+      await _arrives(tester, c, _db.row(99.5, 'late'));
+      expect(c.read(unreadProvider).dmLatestId[_peer], 'n1');
+      await c.read(unreadProvider.notifier).markDmSeenLatest(_peer);
+      await c.read(unreadProvider.notifier).recomputeDmUnread(_peer);
+      expect(_unread(c), 0);
+    });
+
+    _test('Mark as read reads the texts below one that came last',
+        (tester) async {
+      _db.fill(0, 100);
+      final c = await _open(tester);
+      c.read(selectedPeerProvider.notifier).state = null;
+      await _arrives(tester, c, _db.row(100, 'n1'));
+      await _arrives(tester, c, _db.row(101, 'n2'));
+      await _arrives(tester, c, _db.row(99.5, 'late'));
+      expect(_unread(c), 3, reason: 'premise');
+      await c.read(unreadProvider.notifier).markDmSeenLatest(_peer);
+      expect(_unread(c), 0, reason: 'premise');
+      await c.read(unreadProvider.notifier).recomputeDmUnread(_peer);
+      expect(_unread(c), 0);
+    });
+
+    _test('Mark as read moves no marker back in a chat not opened yet',
+        (tester) async {
+      _db.fill(0, 100);
+      final c = await _open(tester, viewed: false, load: false);
+      await c.read(unreadProvider.notifier).markDmSeen(_peer, 'm99');
+      await _arrives(tester, c, _db.row(20.5, 'late'));
+      expect(_unread(c), 1, reason: 'premise');
+      await c.read(unreadProvider.notifier).markDmSeenLatest(_peer);
+      expect(_db.seen, 'm99', reason: 'the read marker never moves back');
+      await c.read(unreadProvider.notifier).recomputeDmUnread(_peer);
+      expect(_unread(c), 0);
+    });
+
+    _test('Mark as read reads what the app had not loaded either',
+        (tester) async {
+      _db.fill(0, 100);
+      final c = await _open(tester, viewed: false, load: false);
+      final unread = c.read(unreadProvider.notifier);
+      await unread.markDmSeen(_peer, 'm94');
+      await unread.recomputeDmUnread(_peer);
+      expect(_unread(c), 5, reason: 'premise');
+      await _arrives(tester, c, _db.row(20.5, 'late'));
+      expect(_unread(c), 6, reason: 'premise');
+      await unread.markDmSeenLatest(_peer);
+      expect(_db.seen, 'm99');
+      await unread.recomputeDmUnread(_peer);
+      expect(_unread(c), 0);
+    });
+
+    _test('our own late post reads nothing below it in a chat not opened yet',
+        (tester) async {
+      _db.fill(0, 100);
+      final c = await _open(tester, viewed: false, load: false);
+      final unread = c.read(unreadProvider.notifier);
+      await unread.markDmSeen(_peer, 'm94');
+      await unread.recomputeDmUnread(_peer);
+      await _arrives(tester, c, _db.row(20.5, 'ours', mine: true), own: true);
+      expect(_db.seen, 'm94');
+      expect(_unread(c), 5);
+    });
+
+    _test('one that came to a chat not opened yet is counted once',
+        (tester) async {
+      _db.fill(0, 100);
+      final c = await _open(tester, viewed: false, load: false);
+      final unread = c.read(unreadProvider.notifier);
+      await unread.markDmSeen(_peer, 'm94');
+      await unread.recomputeDmUnread(_peer);
+      // Above the marker, where the database counts nothing, and below it.
+      await _arrives(tester, c, _db.row(20.5, 'late'));
+      await _arrives(tester, c, _db.row(97.5, 'later'));
+      expect(_unread(c), 7);
+      await unread.recomputeDmUnread(_peer);
+      expect(_unread(c), 7);
+      // Our answer from another device reads all but the one far above it.
+      await _arrives(tester, c, _db.row(100, 'ours', mine: true), own: true);
+      expect(_unread(c), 1);
+      await unread.recomputeDmUnread(_peer);
+      expect(_unread(c), 1);
+      await unread.markDmSeen(_peer, 'ours');
+      await unread.recomputeDmUnread(_peer);
+      expect(_unread(c), 0);
+    });
+
+    _test('our own late post reads nothing below it with the chat closed',
+        (tester) async {
+      _db.fill(0, 100);
+      final c = await _open(tester);
+      c.read(selectedPeerProvider.notifier).state = null;
+      await _arrives(tester, c, _db.row(100, 'theirs'));
+      expect(_unread(c), 1, reason: 'premise');
+      await _arrives(tester, c, _db.row(20.5, 'ours', mine: true), own: true);
+      expect(_unread(c), 1);
+      expect(_db.seen, 'm99');
+    });
+
+    _test('one is still counted once what was read last is gone',
+        (tester) async {
+      _db.fill(0, 100);
+      final c = await _open(tester, viewed: false, load: false);
+      final unread = c.read(unreadProvider.notifier);
+      await unread.markDmSeen(_peer, 'm99');
+      _db.rows.removeWhere((r) => r.messageId == 'm99');
+      await _arrives(tester, c, _db.row(20.5, 'late'));
+      await unread.recomputeDmUnread(_peer);
+      expect(_unread(c), 1, reason: 'the database counts nothing then');
+    });
+
+    _test('one read before the app knew it was late stays read',
+        (tester) async {
+      _db.fill(0, 100);
+      final c = await _open(tester);
+      c.read(selectedPeerProvider.notifier).state = null;
+      _db.settingGate = Completer();
+      await _arrives(tester, c, _db.row(20.5, 'late'));
+      expect(_unread(c), 1, reason: 'premise');
+      final unread = c.read(unreadProvider.notifier);
+      unread.markDmSeen(_peer, 'm99').ignore();
+      _db.settingGate!.complete();
+      _db.settingGate = null;
+      await _settle(tester);
+      await unread.recomputeDmUnread(_peer);
+      expect(_unread(c), 0);
     });
 
     _test('edits, reactions and deletes reach it', (tester) async {

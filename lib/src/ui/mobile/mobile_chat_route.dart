@@ -533,7 +533,7 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
       final latestId = msgs != null && msgs.isNotEmpty ? msgs.last.messageId : null;
       ref
           .read(unreadProvider.notifier)
-          .markDmSeen(widget.peerId!, latestId, late: late);
+          .markDmSeen(widget.peerId!, latestId, late: late, inFront: true);
     } else {
       final latestId = ref
           .read(channelChatProvider.notifier)

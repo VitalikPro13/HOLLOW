@@ -946,9 +946,10 @@ class _ChatPaneState extends ConsumerState<ChatPane>
           : ref.read(windowFocusedProvider));
 
   /// Reads what stands at the bottom; a late post further up stays unread.
-  void _markSeenAtBottom(List<ChatMessage> rows) => ref
-      .read(unreadProvider.notifier)
-      .markDmSeen(widget.peerId, rows.last.messageId, late: false);
+  void _markSeenAtBottom(List<ChatMessage> rows) =>
+      ref.read(unreadProvider.notifier).markDmSeen(
+          widget.peerId, rows.last.messageId,
+          late: false, inFront: true);
 
   /// The header's line while this conversation's older history arrives.
   Widget? _olderLine() {

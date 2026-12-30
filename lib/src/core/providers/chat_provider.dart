@@ -15,6 +15,18 @@ import 'package:hollow/src/rust/api/network.dart' as network_api;
 import 'package:hollow/src/rust/api/storage.dart' as storage_api;
 import 'package:hollow/src/rust/api/storage_node.dart' as node_api;
 
+/// Where a message that came in stands for whoever has the conversation open.
+enum Arrival {
+  /// The end of the conversation, or close enough above it to be on screen there.
+  atEnd,
+
+  /// Among the rows a reader further up has on screen.
+  inSight,
+
+  /// Further up than the screen shows, in memory or not: they have to be told.
+  outOfSight,
+}
+
 class ChatNotifier extends Notifier<Map<String, List<ChatMessage>>> {
   @override
   Map<String, List<ChatMessage>> build() {
@@ -61,10 +73,10 @@ class ChatNotifier extends Notifier<Map<String, List<ChatMessage>>> {
 
   /// Receive a message from a peer; Rust persists it with the sender's timestamp.
   ///
-  /// False for a late one older than every row in memory with rows between them on
-  /// disk: it is stored and scrolling up reads it in its place. Here it would stand
-  /// as the oldest row, and that is where scrolling up goes on from.
-  bool receiveMessage(String fromPeer, String text, int timestamp,
+  /// A late one older than every row in memory with rows between them on disk is
+  /// kept out: it is stored and scrolling up reads it in its place. Here it would
+  /// stand as the oldest row, and that is where scrolling up goes on from.
+  Arrival receiveMessage(String fromPeer, String text, int timestamp,
       String messageId, String replyToMid,
       {network_api.LinkPreviewRef? linkPreview,
       String? signature,
@@ -91,21 +103,49 @@ class ChatNotifier extends Notifier<Map<String, List<ChatMessage>>> {
     // copy is authoritative, since it reflects any edit already applied.
     if (msg.messageId != null) {
       final current = state[fromPeer];
+      // Its file's header may have brought it from the database first.
       if (current != null &&
           current.any((m) => m.messageId == msg.messageId)) {
-        return true;
+        return _arrivalAt(fromPeer, ts);
       }
       if (_isAbove(fromPeer, ts)) {
         _toOldest[fromPeer] = false;
         _olderDone.remove(fromPeer);
         _loads[fromPeer]?.stale = true;
         _loadingOlder[fromPeer]?.stale = true;
-        return false;
+        return Arrival.outOfSight;
       }
     }
-    _addMessage(fromPeer, msg);
-    return true;
+    final arrival = _arrivalAt(fromPeer, ts);
+    _addMessage(fromPeer, msg, inPlace: arrival != Arrival.atEnd);
+    return arrival;
   }
+
+  /// A post this young is live, whatever stands below its place: two people who
+  /// write at once each get the other's a moment older than their own.
+  static const live = Duration(seconds: 10);
+
+  /// How a post of [at] arrives in the open panes of [peerId]. One that belongs
+  /// further up, where the reader at the bottom sees it, arrives as any other.
+  Arrival _arrivalAt(String peerId, DateTime at) {
+    var arrival = Arrival.atEnd;
+    if (DateTime.now().difference(at) < live) return arrival;
+    for (final MapEntry(key: isAway, value: shows)
+        in (_panes[peerId] ?? const {}).entries) {
+      switch (shows?.call(at)) {
+        case true:
+          return isAway() ? Arrival.inSight : Arrival.atEnd;
+        case false:
+          arrival = Arrival.outOfSight;
+        case null:
+      }
+    }
+    return arrival;
+  }
+
+  /// Whether the place of a post of [at] is on screen in an open pane of [peerId].
+  bool isShown(String peerId, DateTime at) =>
+      _panes[peerId]?.values.any((shows) => shows?.call(at) ?? false) ?? false;
 
   /// Hydrate signature, public key and (critically) timestamp on an existing
   /// in-memory message: the optimistic Dart `DateTime.now()` is replaced with
@@ -449,6 +489,30 @@ class ChatNotifier extends Notifier<Map<String, List<ChatMessage>>> {
     return oldest != null && at.isBefore(oldest.timestamp);
   }
 
+  /// Whether Rust's unread count takes a post of [at] for read, with the conversation read
+  /// up to [readTo] (null: the row its marker names, [seen], is gone, or it has none): it
+  /// counts from there or from our own newest post, whichever is later.
+  bool countsAsRead(String peerId, DateTime at,
+      {required bool seen, required DateTime? readTo}) {
+    var read = readTo;
+    for (final m in state[peerId] ?? const <ChatMessage>[]) {
+      if (!m.isMe || !_isPost(m)) continue;
+      if (read == null || m.timestamp.isAfter(read)) read = m.timestamp;
+    }
+    return read == null ? seen : !at.isAfter(read);
+  }
+
+  /// Whether the post [messageId] stands above the post [otherId]; null when memory does
+  /// not hold both, and only the store knows.
+  bool? isOlder(String peerId, String messageId, String otherId) {
+    DateTime? at(String id) => state[peerId]
+        ?.where((m) => m.messageId == id && _isPost(m))
+        .firstOrNull
+        ?.timestamp;
+    final one = at(messageId), other = at(otherId);
+    return one == null || other == null ? null : one.isBefore(other);
+  }
+
   /// The newest message of [peerId] in memory that was sent, which is what a
   /// read marker may name.
   String? newestSentId(String peerId) =>
@@ -615,7 +679,7 @@ class ChatNotifier extends Notifier<Map<String, List<ChatMessage>>> {
     final panes = _panes[peerId];
     return panes == null
         ? _paged.contains(peerId)
-        : panes.any((isAway) => isAway());
+        : panes.keys.any((isAway) => isAway());
   }
 
   /// Whether [rows], the newest ones on this device ([whole]: all there are), need
@@ -772,11 +836,13 @@ class ChatNotifier extends Notifier<Map<String, List<ChatMessage>>> {
   final _loads = <String, _Load>{};
 
   /// The open panes of a conversation: each says whether its reader is away from
-  /// the newest message.
-  final _panes = <String, List<bool Function()>>{};
+  /// the newest message, and whether the place of a post of some time is on screen.
+  final _panes = <String, Map<bool Function(), bool? Function(DateTime at)?>>{};
 
-  void paneOpened(String peerId, bool Function() isAway) =>
-      _panes.putIfAbsent(peerId, () => []).add(isAway);
+  /// [shows] answers null for a post that belongs below every row the pane shows.
+  void paneOpened(String peerId, bool Function() isAway,
+          {bool? Function(DateTime at)? shows}) =>
+      _panes.putIfAbsent(peerId, () => {})[isAway] = shows;
 
   /// Safe from `dispose`, where provider state may not change.
   void paneClosed(String peerId, bool Function() isAway) {
@@ -1139,7 +1205,9 @@ class ChatNotifier extends Notifier<Map<String, List<ChatMessage>>> {
   /// Max messages kept in memory per conversation.
   static const _maxMessages = 200;
 
-  void _addMessage(String peerId, ChatMessage message) {
+  /// [inPlace]: where its time puts it, for a late one whose place is not at the end.
+  void _addMessage(String peerId, ChatMessage message,
+      {bool inPlace = false}) {
     final current = state[peerId] ?? <ChatMessage>[];
     // Guard against duplicate inserts of the same identified message. Messages
     // without a messageId (system/failure notices) always append.
@@ -1157,10 +1225,12 @@ class ChatNotifier extends Notifier<Map<String, List<ChatMessage>>> {
       if (_toOldest.containsKey(peerId)) _toOldest[peerId] = false;
     }
     final updated = Map.of(state);
-    updated[peerId] = [
-      ...past > 0 ? _withoutOldest(current, past) : current,
-      message,
-    ];
+    final rows = [...past > 0 ? _withoutOldest(current, past) : current];
+    final below = inPlace
+        ? rows.indexWhere((m) => m.timestamp.isAfter(message.timestamp))
+        : -1;
+    rows.insert(below < 0 ? rows.length : below, message);
+    updated[peerId] = rows;
     state = updated;
   }
 

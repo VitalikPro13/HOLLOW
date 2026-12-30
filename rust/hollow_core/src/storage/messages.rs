@@ -11019,6 +11019,29 @@ impl MessageStore {
         Ok(Some(mid))
     }
 
+    /// A setting as the app saves it. A DM's read marker goes by time: one naming an older row
+    /// than the marker held changes nothing, for the app marks chats read that it has not
+    /// loaded and cannot tell which of the two is newer.
+    pub fn save_app_setting(&self, key: &str, value: &str) -> Result<(), String> {
+        if let Some(marker) = key.strip_prefix("seen:").filter(|k| k.starts_with("dm:")) {
+            let at = |mid: &str| self.read_marker_timestamp(marker, mid);
+            let held = self.load_setting(key)?.and_then(|mid| at(&mid));
+            if at(value).zip(held).is_some_and(|(new, held)| new < held) {
+                return Ok(());
+            }
+        }
+        self.save_setting(key, value)
+    }
+
+    /// A setting as the app reads it. `seen_ts:` answers how far the conversation is read
+    /// ([`Self::read_marker_floor`]), not only what a sibling reported.
+    pub fn load_app_setting(&self, key: &str) -> Result<Option<String>, String> {
+        match key.strip_prefix("seen_ts:") {
+            Some(marker) => Ok(self.read_marker_floor(marker).map(|ts| ts.to_string())),
+            None => self.load_setting(key),
+        }
+    }
+
     /// Run `body`'s setting reads and writes as one write no other connection cuts in
     /// between, kept whole or not at all.
     pub(crate) fn in_one_write<T>(&self, body: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
@@ -13654,6 +13677,46 @@ mod tests {
         assert_eq!(store.read_marker_timestamp(&key, "d1"), Some(1000));
         assert_eq!(store.read_marker_timestamp(&ch_key, "k2"), Some(200));
         assert_eq!(store.read_marker_timestamp(&key, "missing"), None);
+    }
+
+    /// The app marks a DM read by a row it may not be able to place (a chat it has not loaded
+    /// yet): the store keeps the newer one, and says how far the conversation is read.
+    #[test]
+    fn e16fix2_a_dms_read_marker_never_goes_back_to_an_older_row() {
+        let store = mem_store();
+        let peer = "friend_master";
+        for (mid, at) in [("d1", 1000), ("d2", 2000), ("d3", 3000)] {
+            store.insert(peer, "x", false, at, None, None, Some(mid), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
+        }
+        let key = format!("seen:dm:{peer}");
+        let floor = format!("seen_ts:dm:{peer}");
+        assert_eq!(store.load_app_setting(&floor).unwrap(), None);
+        for (mid, held, at) in [("d2", "d2", 2000), ("d1", "d2", 2000), ("d3", "d3", 3000), ("d3", "d3", 3000)] {
+            store.save_app_setting(&key, mid).unwrap();
+            assert_eq!(store.load_app_setting(&key).unwrap().as_deref(), Some(held), "after {mid}");
+            assert_eq!(store.load_app_setting(&floor).unwrap(), Some(at.to_string()), "after {mid}");
+        }
+        // A row not stored yet (a send on its way) is taken, and gives way to any row there is.
+        for mid in ["sending", "d1"] {
+            store.save_app_setting(&key, mid).unwrap();
+            assert_eq!(store.load_app_setting(&key).unwrap().as_deref(), Some(mid));
+        }
+        // What a sibling read counts for how far, and any other setting is only stored.
+        assert_eq!(store.apply_remote_read_marker(&format!("dm:{peer}"), 9000).unwrap(), Some("d3".into()));
+        assert_eq!(store.load_app_setting(&floor).unwrap().as_deref(), Some("9000"));
+        for v in ["b", "a"] {
+            store.save_app_setting("theme", v).unwrap();
+            assert_eq!(store.load_app_setting("theme").unwrap().as_deref(), Some(v));
+        }
+        // The app's own calls go this way.
+        use crate::api::storage as api;
+        let _lock = api::store_test_lock();
+        store.insert("other", "x", false, 500, None, None, Some("o1"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
+        api::set_test_store(store);
+        api::save_setting("seen:dm:other".into(), "o1".into()).unwrap();
+        assert_eq!(api::load_setting("seen_ts:dm:other".into()).unwrap().as_deref(), Some("500"));
+        api::save_setting(key.clone(), "d1".into()).unwrap();
+        assert_eq!(api::load_setting(key).unwrap().as_deref(), Some("d3"));
     }
 
     // ── Storage Manager ────────────────────────────────────────────────────

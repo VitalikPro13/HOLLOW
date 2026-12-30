@@ -624,8 +624,7 @@ class EventStreamNotifier extends Notifier<bool> {
         // on the MASTER identity. Belt-and-braces (the main receive path already
         // resolves), protecting the pill from a device-keyed entry markDmSeen misses.
         final dmMaster = ref.read(deviceLinkProvider).identityOf(fromPeer);
-        // False: a late one that only scrolling up finds, so nobody has seen it.
-        final shown = ref.read(chatProvider.notifier).receiveMessage(
+        final arrival = ref.read(chatProvider.notifier).receiveMessage(
               fromPeer, text, timestamp, messageId, replyToMid,
               linkPreview: linkPreview,
               signature: signature,
@@ -633,13 +632,15 @@ class EventStreamNotifier extends Notifier<bool> {
               albumId: albumId,
               isOwn: isOwn,
             );
+        // Not shown: a late one that only scrolling up finds, so nobody saw it.
+        final shown = arrival != Arrival.outOfSight;
         // A sibling echo of OUR OWN sent message: outgoing, so it must NOT mark the
         // conversation unread, notify, or read as the friend typing.
         if (isOwn) {
           // We just participated from another device, so clear typing and mark read.
           ref.read(typingProvider.notifier).clearTyping(dmMaster, dmMaster);
           // A late one says nothing of what lies below it.
-          if (shown) {
+          if (arrival == Arrival.atEnd) {
             ref.read(unreadProvider.notifier).markDmSeen(
                 dmMaster, messageId.isNotEmpty ? messageId : null,
                 late: false);
@@ -656,7 +657,8 @@ class EventStreamNotifier extends Notifier<bool> {
         // active check a backgrounded open chat suppressed its OS notification.
         final windowVisible = ref.read(windowVisibleProvider);
         final appActive = _appActive;
-        final isViewingDm = shown && _isViewingDm(dmMaster);
+        final isViewingDm = shown &&
+            _isViewingDm(dmMaster, inSight: arrival == Arrival.inSight);
         // Landed in front of the person (scrolled up or not): never "new".
         if (shown && windowVisible && appActive) {
           ref
@@ -666,10 +668,13 @@ class EventStreamNotifier extends Notifier<bool> {
         final isDmMuted = !ref
             .read(notificationSettingsProvider.notifier)
             .isDmEnabled(dmMaster);
-        if (!isDmMuted) {
+        // On screen further up it was seen as it came, but not what lies below it.
+        final seenAbove = isViewingDm && arrival == Arrival.inSight;
+        if (!isDmMuted && !seenAbove) {
           ref.read(unreadProvider.notifier).onDmMessage(
               dmMaster, messageId, isViewingDm,
-              above: !shown);
+              above: !shown,
+              at: DateTime.fromMillisecondsSinceEpoch(timestamp));
         }
         if (!isViewingDm && !isDmMuted) {
           _albumNotifications.offer(
@@ -2474,12 +2479,13 @@ class EventStreamNotifier extends Notifier<bool> {
       ? !ref.read(appLifecycleProvider).isBackground
       : ref.read(windowFocusedProvider);
 
-  bool _isViewingDm(String dmMaster) =>
+  /// [inSight]: what came in is on screen where the person reads, at the bottom or not.
+  bool _isViewingDm(String dmMaster, {bool inSight = false}) =>
       ref.read(windowVisibleProvider) &&
       _appActive &&
       ref.read(selectedPeerProvider) == dmMaster &&
       ref.read(selectedServerProvider) == null &&
-      ref.read(chatAtBottomProvider);
+      (inSight || ref.read(chatAtBottomProvider));
 
   /// Per person, the words of the newest DM banner still being read.
   final _dmBannerWords = <String, Future<String>>{};
@@ -2506,6 +2512,7 @@ class EventStreamNotifier extends Notifier<bool> {
           text: body,
           replyToMid: replyToMid,
           messageId: messageId,
+          outOfSight: !shown,
         );
   }
 

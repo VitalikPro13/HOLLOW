@@ -382,10 +382,10 @@ Signature: `fn get_banner(peer_id: String) -> Result<Option<Vec<u8>>, String>`. 
 ## App Settings KV Store (storage.rs)
 
 ### storage.rs:save_setting()
-Signature: `fn save_setting(key: String, value: String) -> Result<(), String>`. Saves a key-value setting to the local database. Delegates to `ms.save_setting()`. Used for app preferences, UI state, license key, etc.
+Signature: `fn save_setting(key: String, value: String) -> Result<(), String>`. Saves a key-value setting to the local database. Delegates to `ms.save_app_setting()`: a DM's read marker (`seen:dm:{peer}`) that names an older row than the one held is not saved. Used for app preferences, UI state, license key, etc.
 
 ### storage.rs:load_setting()
-Signature: `fn load_setting(key: String) -> Result<Option<String>, String>`. Loads a setting by key. Returns `None` if not set. Delegates to `ms.load_setting()`.
+Signature: `fn load_setting(key: String) -> Result<Option<String>, String>`. Loads a setting by key. Returns `None` if not set. Delegates to `ms.load_app_setting()`: `seen_ts:{dm|ch}:...` answers how far the conversation is read in ms (`read_marker_floor`: the marker's own row or a sibling's mark, the later one), not the bare setting.
 
 ### The recovery phrase is never stored (design ID-1)
 `save_mnemonic` and `get_mnemonic` are gone (HOL-SEC-076). A pre-0.12 identity's stored

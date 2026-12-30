@@ -711,7 +711,7 @@ pub fn save_setting(key: String, value: String) -> Result<(), String> {
     let store = get_store();
     let guard = store.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
     let ms = guard.as_ref().ok_or("Message store is not open")?;
-    ms.save_setting(&key, &value)
+    ms.save_app_setting(&key, &value)
 }
 
 /// Load a setting by key. Returns None if not set.
@@ -720,7 +720,7 @@ pub fn load_setting(key: String) -> Result<Option<String>, String> {
     let store = get_store();
     let guard = store.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
     let ms = guard.as_ref().ok_or("Message store is not open")?;
-    ms.load_setting(&key)
+    ms.load_app_setting(&key)
 }
 
 /// A single settings row for the batched prefix load.

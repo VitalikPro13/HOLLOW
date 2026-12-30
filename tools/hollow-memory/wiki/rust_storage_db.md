@@ -394,6 +394,7 @@ General-purpose KV store for app settings (license key, layout mode, last-seen m
 
 - `messages.rs:save_setting()` -- `INSERT ... ON CONFLICT(key) DO UPDATE SET value`.
 - `messages.rs:load_setting()` -- `SELECT value FROM app_settings WHERE key = ?1`. Returns `Option<String>`.
+- `messages.rs:save_app_setting()` / `load_app_setting()` -- what the FFI uses: the same, but a `seen:dm:` marker never goes back to an older row and `seen_ts:` answers `read_marker_floor`.
 
 ## Table: verified_peers (RAT Files Identity Verification)
 
