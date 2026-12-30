@@ -1543,6 +1543,8 @@ pub(crate) fn should_ask_dm_back(
     true
 }
 
+/// `channel_sync_sent` key prefix of a DM page we asked for.
+const DM_PAGE_ASKED: &str = "dm_page:";
 /// How long a page we asked for counts as asked: two overlapping asks bring the same
 /// page twice, and one conversation must not page twice side by side.
 const DM_PAGE_REPEAT_WINDOW: Duration = Duration::from_secs(10);
@@ -1555,12 +1557,25 @@ pub(crate) fn dm_page_asked(
     convo: &str,
     since: i64,
 ) -> bool {
-    let key = format!("dm_page:{peer}:{convo}:{since}");
+    let key = format!("{DM_PAGE_ASKED}{peer}:{convo}:{since}");
     if asked.get(&key).is_some_and(|at| at.elapsed() < DM_PAGE_REPEAT_WINDOW) {
         return true;
     }
     asked.insert(key, std::time::Instant::now());
     false
+}
+
+/// No page `peer` was asked for counts as asked any more: our rate limit dropped frames of
+/// its, those answers perhaps among them, and the repair's first page ends where such an
+/// ask began.
+pub(crate) fn forget_dm_pages_asked(asked: &mut HashMap<String, std::time::Instant>, peer: &str) {
+    let of_peer = format!("{DM_PAGE_ASKED}{peer}:");
+    asked.retain(|key, _| !key.starts_with(&of_peer));
+}
+
+/// The same for every device: answers under way on a lost relay session never come.
+pub(crate) fn forget_all_dm_pages_asked(asked: &mut HashMap<String, std::time::Instant>) {
+    asked.retain(|key, _| !key.starts_with(DM_PAGE_ASKED));
 }
 
 /// What a sibling backfill names a conversation it wants nothing more of: no row is
@@ -8692,6 +8707,22 @@ mod tests {
         assert!(dm_page_asked(&mut asked, "dev", "convo", 7), "the same page again");
         assert!(!dm_page_asked(&mut asked, "dev", "convo", 8), "the next page");
         assert!(!dm_page_asked(&mut asked, "dev", "other", 7), "another conversation");
+    }
+
+    #[test]
+    fn a_repair_forgets_the_dm_pages_asked_of_that_device_alone() {
+        let mut asked = HashMap::new();
+        for (peer, convo) in [("dev", "convo"), ("dev", "other"), ("dev2", "convo")] {
+            assert!(!dm_page_asked(&mut asked, peer, convo, 7));
+        }
+        assert!(should_ask_dm_back(&mut asked, "dev", 7, false, None));
+        forget_dm_pages_asked(&mut asked, "dev");
+        assert!(!dm_page_asked(&mut asked, "dev", "convo", 7) && !dm_page_asked(&mut asked, "dev", "other", 7), "its pages may be asked again");
+        assert!(dm_page_asked(&mut asked, "dev2", "convo", 7), "another device's stay asked");
+        assert!(!should_ask_dm_back(&mut asked, "dev", 7, false, None), "the bound on asks back stands");
+        forget_all_dm_pages_asked(&mut asked);
+        assert!(!dm_page_asked(&mut asked, "dev2", "convo", 7), "a lost session forgets every device's");
+        assert!(!should_ask_dm_back(&mut asked, "dev", 7, false, None), "and leaves that bound too");
     }
 
     #[test]

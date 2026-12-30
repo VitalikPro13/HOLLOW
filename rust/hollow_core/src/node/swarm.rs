@@ -4365,6 +4365,7 @@ async fn run_event_loop(
                         // (which keeps everything); both only forget, the asks go out later.
                         sync_coordinator.went_away();
                         channel_asks.went_away(std::time::Instant::now());
+                        sync_handler::forget_all_dm_pages_asked(&mut channel_sync_sent);
                         join_hold.went_away(&server_states);
                         crdt_resync.op_sync.went_away();
                         // A new socket means a fresh mailbox replay burst, so the
@@ -7402,6 +7403,9 @@ async fn run_event_loop(
                         &mut frame_budget, mls.as_ref(), &local_peer_str, &db_path, &db_passphrase,
                     ))
                     .await;
+                    if dm {
+                        sync_handler::forget_dm_pages_asked(&mut channel_sync_sent, &peer);
+                    }
                     hollow_log!("[HOLLOW-SYNC] Asked {peer} again after its dropped frames ({servers} server(s), DM history: {dm})");
                     frame_budget.send_now(&peer, Vec::new(), now);
                 }

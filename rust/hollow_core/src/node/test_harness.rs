@@ -15428,7 +15428,8 @@ async fn olm_key_request_crossing_a_prekey_is_answered_on_the_same_session() {
 // only when the node reached it, after direct frames queued behind it; past the 40
 // message keys a receiver keeps for a gap, the head of the burst could not be read.
 
-/// Send `count` DMs `{tag}-{i}` from `from` to `to`'s master.
+/// Send `count` DMs `{tag}-{i}` from `from` to `to`'s master. A long burst goes by
+/// [`send_dms`]: nobody reads `from`'s events here, and 256 unread ones stop its loop.
 async fn send_dm_burst(from: &TestNode, to: &TestNode, tag: &str, count: usize) {
     for i in 0..count {
         from.cmd_tx
@@ -101552,4 +101553,64 @@ async fn e16fix2_the_page_shows_the_space_an_upload_took_without_a_restart() {
         wait_event(&mut p.o, std::time::Duration::from_secs(5), |ev| matches!(ev, NetworkEvent::NodeLinkChanged { peer } if *peer == me)).await,
         "an open page is told",
     );
+}
+
+// e16-dm150
+
+/// 300 DMs wait for B at a friend whose app restarted since (no copies left to hand over).
+/// The first page of B's catch-up lands and the answer to its next ask falls to B's rate
+/// limit: the repair's page ends where that ask began, and it must be made again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a_dm_page_the_bucket_dropped_is_asked_for_again() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    relay.set_offline_cap(0);
+    let (mut a, mut b) = session_friend_pair(&relay, 246, 248).await;
+    let (a_master, b_master) = (a.master_id.clone(), b.master_id.clone());
+    let (a_dev, b_dev) = (a.device_id.clone(), b.device_id.clone());
+    let room = super::types::dm_room_code(&a_master, &b_master);
+    // A conversation B holds something of catches up oldest first.
+    let first = send_dms(&mut a, &b_master, "before", 1).await;
+    assert_eq!(expect_dms(&mut b, &a_master, &first, 20).await, 0, "SETUP");
+
+    relay.set_online(&b_dev, false);
+    assert!(wait_until(10, async || !a.sees_peer(&b_dev).await).await, "A sees B leave");
+    let ids = send_dms(&mut a, &b_master, "away", 300).await;
+    drain_and_settle(&relay, &mut a, "away").await;
+    let mut a = restart_node(&relay, a, 246, 247).await;
+
+    relay.hold_direct(&a_dev, &b_dev);
+    relay.set_online(&b_dev, true);
+    let one_page = wait_until(30, async || {
+        drain_events(&mut a);
+        drain_events(&mut b);
+        if dm_ids_missing(&b, &a_master, &ids) <= 101 {
+            return true;
+        }
+        relay.release_held(&a_dev, &b_dev);
+        relay.hold_direct(&a_dev, &b_dev);
+        false
+    })
+    .await;
+    assert!(one_page, "SETUP the first page lands");
+    settle_round_trip(&relay, &mut b, &mut a, "page").await;
+    let missing = dm_ids_missing(&b, &a_master, &ids);
+    assert_eq!(missing, 101, "SETUP the next page waits at the relay");
+
+    super::frame_budget::pause_refill(&a_dev, true);
+    let junk = serde_json::to_vec(&super::types::HavenMessage::ProfileRequest).unwrap();
+    for _ in 0..120 {
+        relay.inject_direct(&room, &a_dev, &b_dev, junk.clone());
+    }
+    relay.release_held(&a_dev, &b_dev);
+    flush_frames(&relay, &mut b).await;
+    let left = dm_ids_missing(&b, &a_master, &ids);
+    super::frame_budget::pause_refill(&a_dev, false);
+    assert_eq!(left, 101, "SETUP the rate limit drops the next page");
+
+    let missing = expect_dms(&mut b, &a_master, &ids, 25).await;
+    assert_eq!(missing, 0, "{missing} of {} DMs stay missing with both friends online", ids.len());
 }
