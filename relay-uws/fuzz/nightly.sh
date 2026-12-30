@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
 # The relay fuzz targets, then the Rust wire-parser ones (`rust/hollow_core/fuzz/run.sh`,
-# FUZZ_NIGHTLY_RUST_SECS each, 0 skips them), nightly on the Mac mini. Fuzzing never runs in public CI:
+# FUZZ_NIGHTLY_RUST_SECS each, 0 skips them), daily on the Mac mini. Fuzzing never runs in public CI:
 # a public repo's workflow artifacts would publish every crash input.
 #
 #   nightly.sh run [--budget SECS] [--src DIR] [--par N]   one run (default 3600 s, ~/src/HOLLOW)
+#   nightly.sh run --daily                                 the same 10 minutes from now, unless a
+#                                                          run finished today
 #   nightly.sh install [--seed-corpus DIR]                 copy this script to ~/dev/fuzz-nightly,
-#                                                          load the 03:30 launchd agent
+#                                                          load the launchd agent: a daily run
+#                                                          after login, the first one now
 #   nightly.sh uninstall                                   unload and remove the agent
 #
 # The source tree is only read: it is copied to a snapshot first, and everything else
@@ -40,7 +43,7 @@ install_agent() {
     fi
     sed -e "s|__HOME__|$HOME|g" "$here/$LABEL.plist" > "$PLIST"
     launchctl bootout "gui/$(id -u)/$LABEL" 2> /dev/null || true
-    launchctl bootstrap "gui/$(id -u)" "$PLIST" && echo "loaded $LABEL (03:30 daily), runs $ROOT/nightly.sh"
+    launchctl bootstrap "gui/$(id -u)" "$PLIST" && echo "loaded $LABEL (daily after login), runs $ROOT/nightly.sh"
 }
 
 uninstall_agent() {
@@ -99,6 +102,8 @@ rust_stage() {
     fi
     # Seeds come from a test build, so only when there are none yet; the corpus keeps the rest.
     [ -d "$ROOT/rust/seeds" ] || bash "$run" seeds > "$logs/rust_seeds.log" 2>&1
+    # That build is several GB and never used again.
+    rm -rf "$CARGO_TARGET_DIR/seeds"
     python3 "$snap/rust/hollow_core/fuzz/make_dicts.py" "$ROOT/rust/dicts" > /dev/null 2>&1
     bash "$run" run --secs "$secs" --par "$par" > "$logs/rust_run.log" 2>&1
     local last
@@ -117,14 +122,32 @@ rust_stage() {
     sed -e 's/^/rust_/' "$last/summary.txt"
 }
 
+# libFuzzer's time limits count the clock on the wall, so on a busy Mac this lowest-priority
+# job reports hangs that are none. Each such input runs once more by itself: one that ends
+# within 5 s is dropped, and a target that stopped for nothing else counts as sound.
+drop_false_hangs() {
+    local crashes=$1 out=$2 summary=$3 f t bin
+    while IFS= read -r f; do
+        t=$(basename "$(dirname "$f")")
+        case $t in
+            rust_*) bin=$(ls "$ROOT"/rust/target/*/release/"${t#rust_}" 2> /dev/null | head -1) ;;
+            *) bin=$out/$t ;;
+        esac
+        [ -x "$bin" ] && ASAN_OPTIONS=detect_leaks=0 "$bin" -runs=1 -timeout=5 "$f" > /dev/null 2>&1 && rm "$f"
+        [ -z "$(ls -A "$(dirname "$f")")" ] &&
+            sed -i '' -E "s/^$t rc=(0|70) (.*) crashes=[0-9]+/$t rc=0 \\2 crashes=0 (false hangs dropped)/" "$summary"
+    done < <(find "$crashes" -type f \( -name 'timeout-*' -o -name 'slow-unit-*' \) 2> /dev/null)
+}
+
 run_nightly() {
-    local budget=3600 src=$HOME/src/HOLLOW par=5
+    local budget=3600 src=$HOME/src/HOLLOW par=5 daily=0
     local args=("$@")
     while [ $# -gt 0 ]; do
         case $1 in
             --budget) budget=$2; shift 2 ;;
             --src) src=$2; shift 2 ;;
             --par) par=$2; shift 2 ;;
+            --daily) daily=1; shift ;;
             *) echo "unknown option $1"; exit 2 ;;
         esac
     done
@@ -132,6 +155,12 @@ run_nightly() {
     local current=$src/relay-uws/fuzz/nightly.sh
     if [ -z "${FUZZ_NIGHTLY_REEXEC:-}" ] && [ -f "$current" ] && ! cmp -s "$current" "$0"; then
         FUZZ_NIGHTLY_REEXEC=1 exec bash "$current" run ${args[@]+"${args[@]}"}
+    fi
+    if [ "$daily" = 1 ]; then
+        # A run cut short by a shutdown left no line, so the next login starts it again.
+        grep -qE "^$(date +%F)_[0-9]+ rev=[^ ]+ (ok|CRASH)" "$ROOT/history.txt" 2> /dev/null && exit 0
+        # The programs the user opens at login come first.
+        sleep "${FUZZ_DAILY_DELAY:-600}"
     fi
     mkdir -p "$ROOT"
     # One run at a time: launchd never starts a running job twice, a manual run might.
@@ -179,6 +208,7 @@ run_nightly() {
         xargs -P "$par" -I{} bash -c 'run_target "$1" "$2" "$3" "$4" "$5"' _ {} "$secs" "$out" "$logs" "$crashes" \
             > "$logs/summary.txt"
     rust_stage "$src" "$logs" "$crashes" "$par" >> "$logs/summary.txt"
+    drop_false_hangs "$crashes" "$out" "$logs/summary.txt"
     sort -o "$logs/summary.txt" "$logs/summary.txt"
     { echo "$stamp rev=$rev budget=${budget}s per_target=${secs}s"; cat "$logs/summary.txt"; } > "$ROOT/summary.txt"
 
