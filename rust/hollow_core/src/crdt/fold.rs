@@ -7,13 +7,13 @@
 //! its parent decides it, so a step to a rival base loses nothing. Design E plus
 //! checkpoint coverage, `reports/shipped/security/CHECKPOINT_COVERAGE_DESIGN.md`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::dominance::{Floors, Judge};
 use super::hlc::HlcTimestamp;
-use super::operations::{CrdtOp, CrdtPayload, OpReject};
+use super::operations::{CrdtOp, CrdtPayload, OpReject, MAX_DECIDED_DEVICES};
 use super::server_state::{fold_order, Anchor, MemberSpan, ServerState};
 use super::sync::payload_name;
 
@@ -128,6 +128,48 @@ struct Marks {
     pins: HashSet<[u8; 32]>,
     /// The greatest counted mark: its id, its parent, and the parent's lineage.
     line: Option<(String, [u8; 32], HashSet<String>)>,
+}
+
+/// One settling the base rests on, as its held marks sign it (`line_settlings`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LineSettling {
+    pub(super) id: String,
+    pub(super) devices: Vec<String>,
+    pub(super) t_ms: i64,
+    /// When its first held mark was signed.
+    pub(super) at_ms: i64,
+    /// The devices whose signatures the marks carry, each verified.
+    pub(super) signers: Vec<String>,
+}
+
+impl LineSettling {
+    pub(super) fn names(&self, device: &str) -> bool {
+        self.devices.iter().any(|d| d == device)
+    }
+}
+
+/// The settlings from `at` down: the mark of that id, the parent it pins, what that parent
+/// names (`parent_settled`), and so on. A missing mark or parent ends it.
+fn settlings_below<'a>(marks: impl Iterator<Item = &'a CrdtOp>, parent_settled: &dyn Fn(&str) -> Option<String>, mut at: Option<String>) -> Vec<LineSettling> {
+    let mut held: HashMap<String, (LineSettling, &str)> = HashMap::new();
+    for op in marks {
+        let CrdtPayload::SettleSign { stamp } = &op.payload else { continue };
+        let id = stamp.id();
+        let signed_ms = i64::try_from(op.hlc.physical_ms).unwrap_or(i64::MAX);
+        let (l, _) = held.entry(id.clone()).or_insert_with(|| {
+            (LineSettling { id, devices: stamp.devices.clone(), t_ms: stamp.t_ms, at_ms: signed_ms, signers: Vec::new() }, stamp.parent.as_str())
+        });
+        l.at_ms = l.at_ms.min(signed_ms);
+        l.signers.extend(stamp.sigs.iter().map(|s| s.device.clone()));
+    }
+    let mut out = Vec::new();
+    // Taken out as it is read: no line of marks repeats one.
+    while let Some((mut l, parent)) = at.and_then(|id| held.remove(&id)) {
+        l.signers.sort();
+        out.push(l);
+        at = parent_settled(parent);
+    }
+    out
 }
 
 /// Floor marks one author keeps, distinct checkpoints they may name, authors per server
@@ -337,6 +379,9 @@ pub struct Base {
     pub covers: HlcTimestamp,
     pub generation: u64,
     pub parent: Option<[u8; 32]>,
+    /// The device its op's proof names, which verified at the door (`strip_bad_proof`): kept
+    /// here because a checkpoint may be 16 MiB, too much to verify per entry read off it.
+    pub(crate) writer: Option<String>,
     pub state: Arc<ServerState>,
     /// Its own floors until the fold links it to its parent ([`Floors::over`]).
     pub floors: Floors,
@@ -365,6 +410,17 @@ impl Base {
 
     pub fn hash_hex(&self) -> String {
         hex::encode(self.hash)
+    }
+
+    /// The endorsements it carries but those about the device that wrote it: nobody signed
+    /// them, and no device retires itself, so a stolen one said that.
+    pub(super) fn endorsements(&self) -> impl Iterator<Item = &super::operations::Endorsement> {
+        self.state.cp_endorsed.iter().filter(|e| self.writer.as_ref() != Some(&e.device))
+    }
+
+    /// The post windows it carries, by the same rule.
+    pub(super) fn post_windows(&self) -> impl Iterator<Item = &super::operations::PostsUntil> {
+        self.state.cp_posts_until.iter().filter(|p| self.writer.as_ref() != Some(&p.device))
     }
 }
 
@@ -477,6 +533,7 @@ struct Plan {
     rosters: Vec<crate::identity::roster::Roster>,
     /// Counted settlings off the base's line naming devices it does not drop.
     rivals: Vec<super::operations::SettleStamp>,
+    line_settles: Vec<LineSettling>,
     /// Own rows first dominated in this plan, dated.
     own_new: Vec<(OwnKey, u64)>,
     /// The base before this plan is still eligible in it (section 8.8's trigger).
@@ -890,6 +947,7 @@ impl ServerState {
                     && self.base.as_ref().is_none_or(|b| now_ms.saturating_sub(b.hlc.physical_ms) > CHECKPOINT_MIN_GAP_MS))
                     || self.refold_due(now_ms)
                     || self.early_checkpoint_due(now_ms)
+                    || self.word_due(me, now_ms)
             }
         }
     }
@@ -911,18 +969,6 @@ impl ServerState {
             None => self.op_log.iter().any(|o| cadence_op(&o.payload)),
             Some(b) => now_ms.saturating_sub(b.hlc.physical_ms) > CHECKPOINT_MIN_GAP_MS && self.op_log.iter().any(|o| o.hlc > b.hlc && cadence_op(&o.payload)),
         }
-    }
-
-    /// A device of `me` that proved a held op of ours is uncounted and nothing decides it
-    /// (no counted retire of ours, no settling on the base's line drops it): our own
-    /// recovery still owes its settling here.
-    pub(crate) fn settle_owed(&self, me: &str) -> bool {
-        let all = || self.op_log.iter().chain(self.stored.iter().map(|(o, _)| o));
-        let deciders = Self::deciders(all());
-        let mut seen: HashSet<&str> = HashSet::new();
-        all().filter(|o| o.author == me).filter_map(|o| o.proven_device()).any(|d| {
-            d != me && seen.insert(d) && !self.device_decided(&deciders, self.base.as_deref(), Some(me), me, d)
-        })
     }
 
     /// Writer rule (F1 mitigation a, M1): the owner checkpoints only once completed digest
@@ -1039,6 +1085,7 @@ impl ServerState {
         base.owner_pin = None;
         base.checkpoint_hlc = None;
         base.retained_print = None;
+        base.owner_mark = Default::default();
         base.cp_stamped = true;
         match &self.base {
             Some(b) => {
@@ -1058,6 +1105,7 @@ impl ServerState {
         }
         (base.cp_retired, base.cp_endorsed) = self.carried_retires();
         base.cp_posts_until = self.carried_posts_until();
+        base.cp_decided = self.decided_words(me);
         base.cp_refolded = self.carried_refolded();
         self.write_refolds(&mut base, now_ms);
         // The owner is fixed: a co-owner an older client minted is an admin here.
@@ -1142,6 +1190,7 @@ impl ServerState {
         snap.cp_floor = None;
         snap.cp_elem_floor = None;
         snap.retained_print = None;
+        snap.owner_mark = Default::default();
         Ok(snap)
     }
 
@@ -1577,7 +1626,13 @@ impl ServerState {
         let known = [&self.base, &self.parent].into_iter().flatten().find(|b| b.hash == hash);
         let parsed = match known {
             Some(b) => b.state.clone(),
-            None => Arc::new(super::server_state::parse_state(state)?),
+            None => {
+                let mut parsed = super::server_state::parse_state(state)?;
+                // Only its writer kept this list to its bound, so every reader is held to it
+                // here. What lies past it is as if the writer had left it out.
+                parsed.cp_decided.truncate(MAX_DECIDED_DEVICES);
+                Arc::new(parsed)
+            }
         };
         let owners: Vec<&String> = parsed
             .roles
@@ -1598,7 +1653,7 @@ impl ServerState {
             Some(text) => Some(<[u8; 32]>::try_from(hex::decode(text).ok()?).ok()?),
         };
         let floors = Floors::of(&parsed);
-        Some(Base { hash, hlc: op.hlc.clone(), covers: covers.clone(), generation: parsed.cp_generation, parent, state: parsed, floors })
+        Some(Base { hash, hlc: op.hlc.clone(), covers: covers.clone(), generation: parsed.cp_generation, parent, writer: proof_device(op), state: parsed, floors })
     }
 
     /// An op the device clause refused at the tail: parked as a row when the rules admit it
@@ -1910,6 +1965,50 @@ impl ServerState {
         out
     }
 
+    /// The settlings `base` rests on, newest first: its own, then, through the parent each
+    /// held mark pins, the ones before it. A settling on a point from before an earlier
+    /// one does not reach that one.
+    fn line_settlings(&self, all: &[(CrdtOp, [u8; 32], Class, bool)], kept: &HashSet<usize>, bases: &[(usize, Base)], base: Option<&Base>) -> Vec<LineSettling> {
+        let parent_settled = |p: &str| bases.iter().find(|(_, b)| b.hash_hex() == p).and_then(|(_, b)| b.state.cp_settled.clone());
+        settlings_below(kept.iter().map(|&i| &all[i].0), &parent_settled, base.and_then(|b| b.state.cp_settled.clone()))
+    }
+
+    /// [`Self::line_settlings`] of a base the rows held here folded on before a restart.
+    /// Whose signatures count is not asked: it says only what stood below that fold.
+    fn settlings_under(&self, base: &Base) -> Vec<LineSettling> {
+        let rows = || self.op_log.iter().chain(self.stored.iter().map(|(o, _)| o));
+        let parent_settled = |p: &str| {
+            let op = rows().find(|o| matches!(o.payload, CrdtPayload::ServerCheckpoint { .. }) && hex::encode(self.content_of(o)) == p)?;
+            self.base_of_content(op)?.state.cp_settled.clone()
+        };
+        settlings_below(rows(), &parent_settled, base.state.cp_settled.clone())
+    }
+
+    /// The devices the settlings before the base's own dropped, one the view counted again
+    /// since aside; every one on the line where the base is an ordinary checkpoint.
+    pub(super) fn settled_before_base(&self, me: &str) -> BTreeSet<String> {
+        let own = self.base.as_ref().is_some_and(|b| b.state.cp_settles.is_some());
+        self.counted_settlings(me, usize::from(own)).flat_map(|l| l.devices.iter().filter(|d| !self.owner_mark.void(d, &l.id)).cloned()).collect()
+    }
+
+    /// The T of the settling our current recovery wrote, where no mark names it: the
+    /// earliest on the line signed after that recovery, else the newest.
+    pub(super) fn recovery_settling_t(&self, me: &str) -> Option<i64> {
+        let at = self.authority.entry(me).and_then(|e| e.auth.as_ref()).and_then(|a| a.base_at).unwrap_or(0);
+        let counted = || self.counted_settlings(me, 0);
+        counted().filter(|l| l.at_ms >= at).last().or_else(|| counted().next()).map(|l| l.t_ms)
+    }
+
+    pub(super) fn on_line(&self, settling: &str) -> bool {
+        self.line_settles.iter().any(|l| l.id == settling)
+    }
+
+    /// Only a settling a device we count now signed decides: neither a removed device's nor
+    /// the master key alone drops anybody, and no device settles its own loss.
+    pub(super) fn counted_settlings<'a>(&'a self, me: &'a str, skip: usize) -> impl Iterator<Item = &'a LineSettling> {
+        self.line_settles.iter().skip(skip).filter(move |l| l.signers.iter().any(|d| self.authority.counts(me, d) && !l.names(d)))
+    }
+
     fn eligible_bases(&self, all: &[(CrdtOp, [u8; 32], Class, bool)], bases: &[(usize, Base)], cut: bool, owner: Option<&str>) -> HashSet<[u8; 32]> {
         let parent_ok = |b: &Base| match b.parent {
             None => b.generation == 0,
@@ -1932,11 +2031,12 @@ impl ServerState {
         loop {
             let named: HashSet<&str> =
                 bases.iter().filter(|(_, b)| ok.contains(&b.hash)).flat_map(|(_, b)| b.state.cp_lineage.iter().map(String::as_str)).collect();
-            // Rule 2's carried half: an eligible checkpoint's endorsement by a counted signer.
+            // Rule 2's carried half: an eligible checkpoint's endorsement by a counted signer,
+            // none about its own writer (`base_endorsements`).
             let endorsed: Vec<&super::operations::Endorsement> = bases
                 .iter()
                 .filter(|(_, b)| ok.contains(&b.hash))
-                .flat_map(|(_, b)| b.state.cp_endorsed.iter())
+                .flat_map(|(_, b)| b.endorsements())
                 .filter(|e| owner == Some(e.author.as_str()) && self.authority.counts(&e.author, &e.by))
                 .collect();
             let carried = |i: usize, b: &Base| {
@@ -2098,6 +2198,7 @@ impl ServerState {
 
         let refold_pins = base.as_ref().map(|(_, b)| refold_pins(&b.state, now_ms)).unwrap_or_default();
         let rivals = self.rival_settlings(&all, &bases, base.as_ref().map(|(_, b)| b), owner.as_deref());
+        let line_settles = self.line_settlings(&all, &marks.kept, &bases, base.as_ref().map(|(_, b)| b));
         let me: Option<String> = self.hlc.as_ref().map(|h| h.actor().to_string());
         let founding: Vec<(String, HlcTimestamp)> =
             self.founding_kept(&all.iter().map(|e| &e.0).collect::<Vec<_>>()).into_iter().map(|o| (o.author.clone(), o.hlc.clone())).collect();
@@ -2215,6 +2316,7 @@ impl ServerState {
             cut,
             rosters,
             rivals,
+            line_settles,
             own_new,
             old_eligible,
             settled,
@@ -2399,7 +2501,7 @@ impl ServerState {
                 plan = self.plan(fresh, now_ms);
             }
         }
-        let candidates = if trigger.is_none() && self.may_keep() { on_big_stack(|| self.kept_candidates()) } else { None };
+        let candidates = if trigger.is_none() && self.may_keep() { on_big_stack(|| self.kept_candidates(&|_| true, self.base.as_deref(), &self.line_settles)) } else { None };
         // The view never changes inside a rebuild, so an op it refuses now stays refused
         // (dropped or parked) until a roster arrives.
         for (op, _, class, _) in &plan.ops {
@@ -2492,11 +2594,14 @@ impl ServerState {
     /// Fold a plan into this state: what `fold_all` and a restart that cannot trust its
     /// saved state run.
     fn install(&mut self, plan: Plan, now_ms: u64) -> Vec<(OwnKey, Option<u64>)> {
-        let Plan { mut ops, base, parent, quota, cut, rivals, own_new, floor_base, .. } = plan;
+        let Plan { mut ops, base, parent, quota, cut, rivals, line_settles, own_new, floor_base, .. } = plan;
         self.floor_base = floor_base;
         let own_changes = self.keep_own_since(&ops, own_new);
         if *self.rival_settles != rivals {
             self.rival_settles = Arc::new(rivals);
+        }
+        if *self.line_settles != line_settles {
+            self.line_settles = Arc::new(line_settles);
         }
         ops.sort_by(|a, b| fold_order(&a.0, &b.0).then(a.1.cmp(&b.1)));
         *self.quota = quota;
@@ -2543,6 +2648,7 @@ impl ServerState {
         self.cap_parked();
         let _ = self.cap_unfit();
         self.trim_held();
+        self.note_owner_devices();
         own_changes
     }
 
@@ -2768,8 +2874,9 @@ impl ServerState {
                 + &self.view_print(plan.ops.iter().filter(|e| folds(&e.2)).map(|e| e.0.author.as_str())),
         );
         if self.retained_print.as_deref() == Some(print.as_str()) && plan.base.is_some() == self.checkpoint_hlc.is_some() {
-            let Plan { mut ops, base, parent, quota, cut, rivals, .. } = plan;
+            let Plan { mut ops, base, parent, quota, cut, rivals, line_settles, .. } = plan;
             self.rival_settles = Arc::new(rivals);
+            self.line_settles = Arc::new(line_settles);
             *self.quota = quota;
             self.cut = cut;
             ops.sort_by(|a, b| fold_order(&a.0, &b.0).then(a.1.cmp(&b.1)));
@@ -2798,6 +2905,7 @@ impl ServerState {
                 }
             }
             self.cap_parked();
+            self.note_owner_devices();
             return false;
         }
         // HOL-SEC-232: a roster stored while the node was down (the push fetch keeps
@@ -2808,14 +2916,41 @@ impl ServerState {
             self.recovery = Some(Arc::new(r));
             return true;
         }
-        let candidates = self.kept_candidates();
+        let was = self.folded_on(&plan);
+        let genesis = super::anchor::is_genesis_id(&self.server_id);
+        let candidates = self.kept_candidates(&|o| match &o.payload {
+            CrdtPayload::ServerCreated { .. } | CrdtPayload::SettleSign { .. } | CrdtPayload::FloorMark { .. } => false,
+            CrdtPayload::ServerCheckpoint { .. } => was.as_ref().is_some_and(|b| b.hash == self.content_of(o)),
+            _ => was.as_ref().is_none_or(|b| !b.judge().dominates(o, genesis)),
+        }, was.as_ref(), &was.as_ref().map(|b| self.settlings_under(b)).unwrap_or_default());
         let _ = self.install(plan, now_ms);
         if let Some(r) = candidates.and_then(|c| self.kept_trigger(c)) {
             self.recovery = Some(Arc::new(r));
             let again = self.plan(Vec::new(), now_ms);
             let _ = self.install(again, now_ms);
         }
+        self.note_owner_devices();
         true
+    }
+
+    /// The base the saved state stood on: of the held checkpoints its `checkpoint_hlc`
+    /// names, the newest.
+    fn saved_base(&self) -> Option<Base> {
+        let covers = self.checkpoint_hlc.as_ref()?;
+        self.op_log
+            .iter()
+            .filter(|o| matches!(&o.payload, CrdtPayload::ServerCheckpoint { covers: c, .. } if c == covers))
+            .filter_map(|o| self.base_of_content(o))
+            .max_by(|a, b| a.hlc.cmp(&b.hlc))
+    }
+
+    /// The base the saved rows last folded on: the plan's when this replica folded it
+    /// before (dated in the rows' own transaction, so a state saved late is no matter),
+    /// else the saved state's. Rows it decides are stored unfolded without a mark, so only
+    /// what it does not decide was folded when the node stopped. What its parent decides
+    /// has no row.
+    fn folded_on(&self, plan: &Plan) -> Option<Base> {
+        plan.base.as_ref().filter(|b| self.first_folds.contains_key(&b.hash_hex())).cloned().or_else(|| self.saved_base())
     }
 
     /// The 8.8 trigger at a restart that refolds: the base the saved rows folded on
@@ -2825,13 +2960,7 @@ impl ServerState {
         if self.recovery.is_some() {
             return None;
         }
-        let covers = self.checkpoint_hlc.clone()?;
-        let old = self
-            .op_log
-            .iter()
-            .filter(|o| matches!(&o.payload, CrdtPayload::ServerCheckpoint { covers: c, .. } if *c == covers))
-            .filter_map(|o| self.base_of_content(o))
-            .max_by(|a, b| a.hlc.cmp(&b.hlc))?;
+        let old = self.saved_base()?;
         self.base = Some(Box::new(old));
         let judged = self.plan(Vec::new(), now_ms);
         let owner = self.fold_owner(&judged.ops);

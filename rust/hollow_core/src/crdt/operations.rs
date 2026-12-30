@@ -127,6 +127,8 @@ impl CrdtOp {
     /// under the key the id derives, and the clock sits in that device's lane.
     pub fn proven_device(&self) -> Option<&str> {
         let dev = self.dev.as_deref()?;
+        #[cfg(test)]
+        PROOF_CHECKS.set(PROOF_CHECKS.get() + 1);
         (dev_proof_verifies(dev, &self.hlc, &self.signing_payload())).then_some(dev.device.as_str())
     }
 
@@ -143,6 +145,12 @@ impl CrdtOp {
     pub fn verify_author(&self) -> Result<(), OpReject> {
         verify_signed(&self.author, &self.hlc, self.auth.as_deref(), &self.signing_payload())
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Device proofs this thread verified: a test bounds work by it, not by a clock.
+    pub(crate) static PROOF_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// `CrdtOp::signing_payload` over a payload's exact JSON, which an op this build cannot
@@ -945,6 +953,34 @@ pub struct PostsUntil {
     pub dr: String,
     #[serde(default)]
     pub by: String,
+}
+
+/// A device of the owner no longer counted that the checkpoint's writer says is decided for
+/// good, by the retire or settling `id` it holds or remembers (DEVICE_PROOF_DESIGN 8.2):
+/// the writer's own word, signed with the checkpoint, where windows and endorsements only
+/// ride along. `on` = every device that word rests on: who signed `id`, and each writer it
+/// was taken over from. It holds only while all of them and the writer count.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecidedDevice {
+    #[serde(default)]
+    pub device: String,
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub on: Vec<String>,
+}
+
+/// Decided devices a checkpoint names at most, what its writer remembers itself first, and
+/// the devices one word rests on at most (the checkpoint budget, HOL-SEC-260).
+pub(crate) const MAX_DECIDED_DEVICES: usize = 64;
+pub(crate) const MAX_DECIDED_ON: usize = 8;
+
+impl DecidedDevice {
+    /// Nothing but its writer's checkpoint bounds an entry, and the next one repeats it.
+    pub(crate) fn well_formed(&self) -> bool {
+        let hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+        self.device.len() <= 128 && self.id.len() == 64 && self.id.bytes().all(hex) && (1..=MAX_DECIDED_ON).contains(&self.on.len())
+    }
 }
 
 /// Post windows a checkpoint carries per author identity and in all (section 14).

@@ -6411,6 +6411,11 @@ async fn run_event_loop(
                     &mut server_states, &mut mls, &ws_cmd_tx, &ws_room_peers, &mut gossip_overlays, &event_tx,
                     &local_peer_str, &device_keypair, &crypto_store, &crdt_store, &db_path, &db_passphrase, &mut merged_settlings,
                 );
+                let tip = |sid: &str| lock_keeper.relay_tip(sid).map(|t| (t.n, t.door.clone()));
+                super::restore_flow::settle_gaps(
+                    &mut crdt_resync, &mut server_states, &mut mls, &mut gossip_overlays, &ws_cmd_tx, &ws_room_peers, &event_tx,
+                    &local_peer_str, &device_keypair, &crypto_store, &crdt_store, &join_hold, &pending_server_joins, &tip, &db_path, &db_passphrase,
+                );
                 // M2: a rebuild that refused our own admission asks to join again, no prompt.
                 silent_reask_refused(&mut silent_reasks, &server_states, &pending_server_joins, &local_peer_str, &cmd_tx);
                 sync_handler::ask_checkpoint_witnesses(

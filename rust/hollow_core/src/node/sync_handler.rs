@@ -532,7 +532,7 @@ fn sets_missing_join_key(
 /// there. Never while we are away: the relay hides us from our siblings too, so an
 /// on-screen higher one also thinks it is the lowest.
 #[allow(clippy::too_many_arguments)]
-fn our_caught_up_device(
+pub(crate) fn our_caught_up_device(
     server_id: &str,
     join_hold: &super::join_hold::JoinHold,
     pending_server_joins: &HashMap<String, PendingJoin>,

@@ -184,7 +184,7 @@ impl ServerState {
         // A floor-only base was written by the dropped device: its owner entries wait for
         // the settling (section 8.8 item 6).
         let owner = self.floor_base.then(|| self.anchor_owner()).flatten();
-        for e in base.state.cp_endorsed.iter().filter(|e| self.authority.counts(&e.author, &e.by) && owner.as_deref() != Some(e.author.as_str())) {
+        for e in base.endorsements().filter(|e| self.authority.counts(&e.author, &e.by) && owner.as_deref() != Some(e.author.as_str())) {
             for r in &e.refs {
                 endorsed.0.entry((e.author.clone(), r.ms, r.c)).or_default().push((e.device.clone(), r.h.clone()));
             }
@@ -213,8 +213,7 @@ impl ServerState {
             })
             .collect();
         // A checkpoint carries our compacted retires' windows in its base (HOL-SEC-280).
-        let carried = self.base.iter().flat_map(|b| b.state.cp_posts_until.iter());
-        let carried = carried.filter(|p| p.author == me && p.device == device && self.authority.counts(&p.author, &p.by)).map(|p| p.until_ms);
+        let carried = self.base.iter().flat_map(|b| b.post_windows()).filter(|p| p.author == me && p.device == device && self.authority.counts(&p.author, &p.by)).map(|p| p.until_ms);
         let window_held = ours.iter().filter_map(|(_, p)| *p).chain(carried).max();
         let named: HashSet<&OpRef> = ours.iter().flat_map(|(ops, _)| ops.iter()).collect();
         let mut refs: Vec<OpRef> = self
@@ -256,7 +255,7 @@ impl ServerState {
         };
         let mut out: Vec<Endorsement> = Vec::new();
         if let Some(base) = &self.base {
-            out.extend(base.state.cp_endorsed.iter().map(|e| Endorsement { refs: open(&e.refs), ..e.clone() }));
+            out.extend(base.endorsements().map(|e| Endorsement { refs: open(&e.refs), ..e.clone() }));
         }
         let held = self.op_log.iter().chain(self.stored.iter().map(|(o, _)| o)).chain(self.held.iter().map(|(o, _)| o));
         for op in held.filter(retire) {
@@ -421,7 +420,7 @@ impl ServerState {
     /// the authors lowest by standing going first.
     pub(crate) fn carried_posts_until(&self) -> Vec<super::operations::PostsUntil> {
         use super::operations::{PostsUntil, MAX_POSTS_UNTIL, MAX_POSTS_UNTIL_PER_AUTHOR};
-        let mut all: Vec<PostsUntil> = self.base.iter().flat_map(|b| b.state.cp_posts_until.iter().cloned()).collect();
+        let mut all: Vec<PostsUntil> = self.base.iter().flat_map(|b| b.post_windows()).cloned().collect();
         let held = self.op_log.iter().chain(self.stored.iter().map(|(o, _)| o)).chain(self.held.iter().map(|(o, _)| o));
         for op in held {
             let CrdtPayload::DeviceRetired { device, posts_until_ms: Some(until_ms), .. } = &op.payload else { continue };

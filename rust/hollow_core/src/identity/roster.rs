@@ -211,6 +211,10 @@ pub(crate) struct Authority {
     /// from this device's store raises it to the newest cut its own record holds. A join
     /// key set no later than it waits (HOL-SEC-235).
     pub cut_ms: Option<i64>,
+    /// When the current base's recovery was signed, nothing raising it.
+    pub base_at: Option<i64>,
+    /// The devices that recovery kept.
+    pub base_keep: BTreeSet<String>,
 }
 
 impl Authority {
@@ -955,7 +959,8 @@ impl Roster {
         let voids = Voids::of(walk.counted);
         let paths = valid_closure(&roots, &vouches, &voids);
         let counted = paths.keys().filter(|d| !removed.contains_key(*d)).cloned().collect();
-        let auth = Authority { key: self.r_pub.clone(), base, counted, removed, counted_removals, digest: self.digest(), cut_ms };
+        let base_keep = self.current_recovery().map(|c| c.keep).unwrap_or_default();
+        let auth = Authority { key: self.r_pub.clone(), base, counted, removed, counted_removals, digest: self.digest(), cut_ms, base_at: cut_ms, base_keep };
         AuthorityParts { auth, paths, roots, vouches, voids }
     }
 

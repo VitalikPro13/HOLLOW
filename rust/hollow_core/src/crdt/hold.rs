@@ -50,9 +50,25 @@ pub(crate) struct Recovery {
     /// counter) to content id: they keep counting here until the recovery decides them.
     pub(crate) kept: BTreeMap<(String, u64, u32), [u8; 32]>,
     /// HOL-SEC-235: when this replica learned the recovery cut one of the owner's devices
-    /// (`of_owner`): the trigger, or the moment a part A hold first grew by one. A removal
-    /// carries no time, so this is the cut a member can see for it.
+    /// (`of_owner`): the trigger, or the moment a part A hold last lost one more, or one
+    /// let back in again, since that device knows any key set before. A removal carries no time, so this is the cut a
+    /// member can see for it.
     pub(crate) owner_at: Option<u64>,
+    /// Per dropped device of the owner, what already stood below the fold that held its
+    /// ops (`Decision::id`): it dropped the device once before, and the owner let it back
+    /// in since. No entry in a hold a build up to 0.15.3 opened (`before_loss`).
+    pub(crate) known: BTreeMap<String, BTreeSet<String>>,
+}
+
+/// Something of the owner's that drops one of its devices: a settling on the base's line,
+/// or the word of the base's writer on a retire or settling (`word_on`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Decision {
+    /// The settling's id, or that of the retire or settling the writer names.
+    pub(crate) id: String,
+    /// When it was signed, for a hold with no record of its own (`before_loss`); the
+    /// newest settling always decided such a hold, so it reads as later than anything.
+    at_ms: i64,
 }
 
 /// The owner as the previous view judged it, while the round runs.
@@ -90,6 +106,8 @@ struct Row {
     kept: Vec<(String, u64, u32, String)>,
     #[serde(default)]
     owner_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    known: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl Recovery {
@@ -106,6 +124,7 @@ impl Recovery {
             dropped: self.dropped.clone(),
             kept: self.kept.iter().map(|((a, ms, c), h)| (a.clone(), *ms, *c, hex::encode(h))).collect(),
             owner_at: self.owner_at,
+            known: self.known.clone(),
         };
         // The row carries a whole state: serde's frames for it take a few hundred KB in a
         // Windows debug build, more than a node task has left (as `parse_state`).
@@ -133,6 +152,7 @@ impl Recovery {
             dropped: row.dropped,
             kept,
             owner_at: row.owner_at,
+            known: row.known,
         })
     }
 
@@ -180,6 +200,8 @@ pub(crate) struct KeptCandidates {
     ops: Vec<(OpKey, String, [u8; 32])>,
     pre: Arc<ServerState>,
     removals: BTreeSet<OpKey>,
+    /// [`Recovery::known`] of the owner's devices among them.
+    known: BTreeMap<String, BTreeSet<String>>,
 }
 
 /// The master a kick, ban or leave takes out.
@@ -509,7 +531,7 @@ impl ServerState {
             _ => false,
         });
         by_retire
-            || self.base.as_ref().is_some_and(|b| b.state.cp_endorsed.iter().any(|e| e.author == op.author && !round.recount.contains(&e.by) && names(&e.device, &e.refs)))
+            || self.base.as_ref().is_some_and(|b| b.endorsements().any(|e| e.author == op.author && !round.recount.contains(&e.by) && names(&e.device, &e.refs)))
     }
 
     /// HOL-SEC-286: whether the fold counts `us` without this recovery's hold: outside one,
@@ -593,6 +615,7 @@ impl ServerState {
             dropped: Vec::new(),
             kept: BTreeMap::new(),
             owner_at: Some(now_ms),
+            known: BTreeMap::new(),
         })
     }
 
@@ -608,8 +631,11 @@ impl ServerState {
             && self.op_log.iter().any(|o| o.author != me && o.dev.is_some() && self.verdict(o) == Verdict::Uncounted)
     }
 
+    /// `folded`: whether the fold held an op of the log; at a restart the log carries
+    /// every row stored without a park mark, the ones never folded too. `base`, `line`: what
+    /// that fold stood on.
     #[inline(never)]
-    pub(super) fn kept_candidates(&self) -> Option<KeptCandidates> {
+    pub(super) fn kept_candidates(&self, folded: &dyn Fn(&CrdtOp) -> bool, base: Option<&super::fold::Base>, line: &[super::fold::LineSettling]) -> Option<KeptCandidates> {
         if self.recovery.as_ref().is_some_and(|r| !r.keeps_fold()) {
             return None;
         }
@@ -622,7 +648,7 @@ impl ServerState {
             .iter()
             // The full verdict: an op a retire endorses or this hold keeps folds anyway, so
             // only a view change since the last fold makes one (and the snapshot) here.
-            .filter(|o| o.author != me && self.verdict(o) == Verdict::Uncounted)
+            .filter(|o| o.author != me && self.verdict(o) == Verdict::Uncounted && folded(o))
             .filter_map(|o| Some(((o.author.clone(), o.hlc.clone()), o.proven_device()?.to_string(), o.content_hash())))
             .collect();
         if ops.is_empty() {
@@ -635,7 +661,17 @@ impl ServerState {
             .filter(|o| removal_target(o).is_some())
             .map(|o| (o.author.clone(), o.hlc.clone()))
             .collect();
-        Some(KeptCandidates { ops, pre: Arc::new(self.lean_snapshot()), removals })
+        let owner = self.anchor_owner();
+        let known = ops
+            .iter()
+            .filter(|(k, _, _)| Some(&k.0) == owner.as_ref())
+            .map(|(_, d, _)| {
+                let word = base.iter().flat_map(|b| &b.state.cp_decided).find(|w| w.device == *d).map(|w| w.id.clone());
+                let own = base.iter().filter_map(|b| b.state.cp_settles.as_ref()).filter(|st| st.devices.contains(d)).map(|st| st.id());
+                (d.clone(), line.iter().filter(|l| l.names(d)).map(|l| l.id.clone()).chain(word).chain(own).collect())
+            })
+            .collect();
+        Some(KeptCandidates { ops, pre: Arc::new(self.lean_snapshot()), removals, known })
     }
 
     /// Part A's trigger, after the rebuild: the candidates it no longer folds, for
@@ -649,7 +685,7 @@ impl ServerState {
             .ops
             .into_iter()
             .filter(|(k, _, _)| !self.op_log.iter().any(|o| o.author == k.0 && o.hlc == k.1))
-            .filter(|(k, d, _)| !self.device_decided(&deciders, self.base.as_deref(), owner.as_deref(), &k.0, d))
+            .filter(|(k, d, _)| !self.device_decided(&deciders, self.base.as_deref(), owner.as_deref(), &k.0, d, &|x| c.known.get(d).is_some_and(|ids| ids.contains(&x.id))))
             .collect();
         if lost.is_empty() {
             return None;
@@ -669,9 +705,17 @@ impl ServerState {
                 dropped: Vec::new(),
                 kept: BTreeMap::new(),
                 owner_at: None,
+                known: BTreeMap::new(),
             },
         };
+        let mut cut = r.owner_at.is_none() && r.of_owner(owner.as_deref());
         for ((author, hlc), dev, h) in lost {
+            if Some(&author) == owner.as_ref() {
+                r.known.entry(dev.clone()).or_default().extend(c.known.get(&dev).into_iter().flatten().cloned());
+            }
+            // Also for one dropped before: it counted again meanwhile, so it may know a key
+            // set since.
+            cut |= Some(&author) == owner.as_ref();
             let pair = (author.clone(), dev);
             if !r.dropped.contains(&pair) {
                 r.dropped.push(pair);
@@ -679,8 +723,9 @@ impl ServerState {
             r.kept.insert((author, hlc.physical_ms, hlc.counter), h);
         }
         r.dropped.sort();
-        if r.owner_at.is_none() && r.of_owner(owner.as_deref()) {
-            r.owner_at = Some(super::hlc::wall_clock_ms().max(r.trigger_ms));
+        if cut {
+            // Never back: our clock may have been set back since the last loss.
+            r.owner_at = r.owner_at.max(Some(super::hlc::wall_clock_ms().max(r.trigger_ms)));
         }
         Some(r)
     }
@@ -692,9 +737,17 @@ impl ServerState {
 
     /// Whether `device` of `master` needs no hold: the view counts it again, a counted
     /// retire of `master` names it (it decides what the device's ops count for), or, for
-    /// the owner, a settling on `base`'s line drops it. Never a base alone: the settler's
-    /// first checkpoint names no device.
-    pub(super) fn device_decided(&self, deciders: &[&CrdtOp], base: Option<&super::fold::Base>, owner: Option<&str>, master: &str, device: &str) -> bool {
+    /// the owner, one of its decisions (`decisions`) drops it. `past` = one from before the
+    /// device was last lost: it decides that earlier loss only.
+    pub(super) fn device_decided(
+        &self,
+        deciders: &[&CrdtOp],
+        base: Option<&super::fold::Base>,
+        owner: Option<&str>,
+        master: &str,
+        device: &str,
+        past: &dyn Fn(&Decision) -> bool,
+    ) -> bool {
         if self.authority.counts(master, device) {
             return true;
         }
@@ -705,22 +758,39 @@ impl ServerState {
         }) {
             return true;
         }
-        if owner != Some(master) {
-            return false;
-        }
-        let Some(b) = base else { return false };
-        if b.state.cp_settles.as_ref().is_some_and(|st| st.devices.iter().any(|d| d == device)) {
-            return true;
-        }
-        let Some(id) = b.state.cp_settled.as_deref() else { return false };
-        deciders.iter().any(|o| {
-            o.author == master && matches!(&o.payload, CrdtPayload::SettleSign { stamp } if stamp.id() == id && stamp.devices.iter().any(|d| d == device))
-        })
+        owner == Some(master) && base.is_some_and(|b| self.decisions(b, master, device).iter().any(|d| !past(d)))
+    }
+
+    /// What `base` rests on that drops `device` of the owner `master`, each on the word of a
+    /// device the view counts and that is not itself dropped by it: the newest settling on
+    /// its line, by its mark or by the writer of the settling checkpoint; an earlier one,
+    /// which up to 0.15.3 a later one did not name again; or what the base's writer says of a
+    /// compacted retire (`word_on`), all a member back later can read of one. Post windows and
+    /// endorsements decide nothing: nobody signed them, and an honest checkpoint carries on
+    /// what a stolen device wrote into its parent.
+    fn decisions(&self, base: &super::fold::Base, master: &str, device: &str) -> Vec<Decision> {
+        let st = base.state.cp_settles.as_ref().filter(|st| st.devices.iter().any(|d| d == device));
+        let own = st.filter(|st| base.writer.as_ref().is_some_and(|w| self.authority.counts(master, w) && !st.devices.iter().any(|d| d == w)));
+        let mut out: Vec<Decision> = own.map(|st| Decision { id: st.id(), at_ms: i64::MAX }).into_iter().collect();
+        let newest = base.state.cp_settled.as_deref();
+        out.extend(self.counted_settlings(master, 0).filter(|l| l.names(device)).map(|l| Decision {
+            id: l.id.clone(),
+            at_ms: if newest == Some(l.id.as_str()) { i64::MAX } else { l.at_ms },
+        }));
+        out.extend(self.word_on(base, master, device).map(|(w, _)| Decision { id: w.id.clone(), at_ms: i64::try_from(base.hlc.physical_ms).unwrap_or(i64::MAX) }));
+        out
     }
 
     /// Whether `op` folds without part A's hold: counted by the view or a retire.
     fn counts_unheld(&self, op: &CrdtOp) -> bool {
         matches!(self.direct_verdict(op), Verdict::Counted) || self.is_endorsed(op)
+    }
+
+    /// Whether `x` is from before the loss of `device` a hold without `Recovery::known` was
+    /// opened for: the hold keeps an op of it dated later.
+    fn before_loss(&self, r: &Recovery, master: &str, device: &str, x: &Decision) -> bool {
+        let kept = |o: &&CrdtOp| o.author == master && o.proven_device() == Some(device) && r.keeps(o);
+        self.op_log.iter().chain(self.stored.iter().map(|(o, _)| o)).filter(kept).any(|o| i64::try_from(o.hlc.physical_ms).is_ok_and(|ms| ms > x.at_ms))
     }
 
     /// The end of a part A hold: every dropped device is decided (`device_decided`), or
@@ -747,7 +817,11 @@ impl ServerState {
             base_at.as_ref().is_some_and(|b| (k.1, k.2) < (b.physical_ms, b.counter)) && !folded.contains(&(k.0.as_str(), k.1, k.2)) && !parked(k)
         };
         r.dropped.iter().all(|(m, d)| {
-            if self.device_decided(&deciders, self.base.as_deref(), owner.as_deref(), m, d) {
+            let past = |x: &Decision| match r.known.get(d) {
+                Some(ids) => ids.contains(&x.id),
+                None => self.before_loss(r, m, d, x),
+            };
+            if self.device_decided(&deciders, self.base.as_deref(), owner.as_deref(), m, d, &past) {
                 return true;
             }
             owner.as_deref() != Some(m.as_str())
@@ -949,9 +1023,15 @@ pub(crate) mod tests {
         (before, after)
     }
 
+    /// A recovery in `owner` reads as later than any server a test founds: the statements
+    /// are dated long before the founding ops.
     pub(crate) fn view(owner: &Roster) -> Arc<AuthorityView> {
         let mut v = AuthorityView::judging();
-        v.insert(keys(OWNER).1, authority::judge(&keys(OWNER).1, &KeyRule::FirstHeld, &[owner]));
+        let mut entry = authority::judge(&keys(OWNER).1, &KeyRule::FirstHeld, &[owner]);
+        if let Some(auth) = entry.auth.as_mut().filter(|a| a.base_at.is_some_and(|at| at > 1_000)) {
+            auth.base_at = Some(9_000_000_000_000);
+        }
+        v.insert(keys(OWNER).1, entry);
         for (tag, phone, rec) in [(MEMBER, MEMBER_PHONE, MEMBER_RECOVERY), (MOD, MOD_PHONE, MOD_RECOVERY), (LATE, LATE_PHONE, LATE_RECOVERY)] {
             let r = Roster::genesis(&keys(tag).0, &keys(rec).0, &keys(phone).0, 1_000);
             v.insert(keys(tag).1, authority::judge(&keys(tag).1, &KeyRule::FirstHeld, &[&r]));
@@ -2042,7 +2122,7 @@ pub(crate) mod tests {
         crate::node::sealed_box::key_to_text(&crate::node::sealed_box::public_of(&[b; 32]))
     }
 
-    fn pass(ms: u64) {
+    pub(crate) fn pass(ms: u64) {
         while super::super::hlc::wall_clock_ms() <= ms {
             std::thread::yield_now();
         }
@@ -2635,6 +2715,29 @@ pub(crate) mod tests {
         }
     }
 
+    /// As above, with the phone's own checkpoint as the base too: it says there that the
+    /// laptop retired it and vouched for its newcomer. Nobody signed that.
+    #[test]
+    fn a_dropped_phones_word_for_itself_in_its_checkpoint_hands_out_no_secret_during_the_round() {
+        let mut w = world();
+        let by_phone = admit(&mut w.owner.clone(), NEWCOMER);
+        pass(by_phone.hlc.physical_ms);
+        let named = super::super::operations::OpRef::of(&by_phone);
+        let covers = w.owner.checkpoint_covers();
+        let mut st: ServerState = serde_json::from_str(&w.owner.checkpoint_json(&keys(OWNER).1, &[], super::super::hlc::wall_clock_ms()).unwrap()).unwrap();
+        st.cp_endorsed = vec![super::super::operations::Endorsement { dr: "ab".repeat(32), author: keys(OWNER).1, by: keys(LAPTOP).1, device: keys(PHONE).1, refs: vec![named.clone()] }];
+        let cp = w.owner.author_checkpoint(P::ServerCheckpoint { state: serde_json::to_string(&st).unwrap(), covers }).expect("the checkpoint becomes the base").0;
+        let retire = w.owner.create_op(P::DeviceRetired { device: keys(PHONE).1, ops: vec![named], posts_until_ms: None, restore: None });
+        let mut m = member_of(&w, MEMBER, MEMBER_PHONE, true);
+        m.ingest_remote(&[cp.clone(), by_phone, retire]);
+        hears_of_recovery_in_round(&mut m);
+        // As above: the phone's retire of itself endorses from the next refold on.
+        let _ = m.rebuild_now();
+        let newcomer = keys(NEWCOMER).1;
+        assert!(m.floor_round_open() && m.is_member(&newcomer) && m.base.as_ref().is_some_and(|b| b.hash == cp.content_hash()), "precondition: the round runs on the phone's checkpoint, the newcomer seated");
+        assert!(!m.takes_secrets(&newcomer), "the phone's word for itself hands its newcomer secrets");
+    }
+
     /// HOL-SEC-234: the NEW view during the round is the live one: an owner device a
     /// roster saved mid-round cuts stops handing out secrets at once, though the round
     /// opened while it still counted.
@@ -3084,5 +3187,525 @@ pub(crate) mod tests {
         assert!(m.in_recovery() && !m.floor_round_open(), "precondition: a trigger with no round");
         assert_eq!(named_by_marks(&m), vec![hex::encode(cp1)], "precondition: our mark names cp1");
         assert!(m.floor_holds() && base_of(&m) == Some(cp1), "our own mark holds the floor on cp1");
+    }
+
+    // Earlier settlings stay decided; a restart opens no hold for what never folded.
+
+    /// Owner devices beside the phone and the laptop, and one the master key made up.
+    const DESK: u8 = 97;
+    const TABLET: u8 = 98;
+    const MADE_UP: u8 = 99;
+
+    /// The owner's roster naming phone, laptop, desk and tablet, once its phrase kept only `keep`.
+    fn roster_keeping(keep: &[u8]) -> Roster {
+        let (master, m_id, _) = keys(OWNER);
+        let mut r = Roster::genesis(&master, &keys(RECOVERY).0, &keys(PHONE).0, 1_000);
+        for d in [LAPTOP, DESK, TABLET] {
+            r.add_vouch(sign_vouch(&keys(PHONE).0, &m_id, &r.base(), &keys(d).1));
+            r.add_consent(sign_consent(&keys(d).0, &m_id));
+        }
+        let kept: Vec<String> = keep.iter().map(|d| keys(*d).1).collect();
+        r.add_phrase_statement(&r_pub_of(&keys(RECOVERY).0), Some(sign_recovery(&master, &keys(RECOVERY).0, 2_000, &kept, false)), None).expect("the phrase statement");
+        r
+    }
+
+    fn view_keeping(keep: &[u8]) -> Arc<AuthorityView> {
+        view(&roster_keeping(keep))
+    }
+
+    fn judged(log: &[CrdtOp], tag: u8, device: u8, view: &Arc<AuthorityView>) -> ServerState {
+        let sid = &log.first().expect("a log").server_id;
+        let mut s = replica(sid, tag, device, true);
+        s.authority = view.clone();
+        s.ingest_remote(log);
+        s
+    }
+
+    /// `f`'s settling dropping `dropped` as of `t_ms`, written by `by`: the ops to publish.
+    fn settles(f: &mut ServerState, by: u8, dropped: &[u8], t_ms: u64, on: super::super::settle::SettleOn, roster: Roster) -> Vec<CrdtOp> {
+        let mut dropped: Vec<String> = dropped.iter().map(|d| keys(*d).1).collect();
+        dropped.sort();
+        let seen = Default::default();
+        let s = super::super::settle::Settling { before: f.authority.clone(), dropped: &dropped, t_ms, seen: &seen, roster, home: None, keys_after_ms: None };
+        f.author_settling_on(&keys(OWNER).1, &s, &keys(by).0, &on).expect("the settling").0
+    }
+
+    fn settling_of(ops: &[CrdtOp]) -> CrdtOp {
+        ops.iter().rev().find(|o| matches!(o.payload, P::ServerCheckpoint { .. })).cloned().expect("a settling checkpoint")
+    }
+
+    /// Every op of ours in `log`, as a record of it names them.
+    fn record_of(log: &[CrdtOp]) -> super::super::settle::SettleOn {
+        super::super::settle::SettleOn::Record(log.iter().filter(|o| o.author == keys(OWNER).1).map(CrdtOp::content_hash).collect())
+    }
+
+    fn held_devices(s: &ServerState) -> Vec<String> {
+        s.recovery.as_ref().map(|r| r.dropped.iter().map(|(_, d)| d.clone()).collect()).unwrap_or_default()
+    }
+
+    /// `s` started again from its saved rows (their classes are not saved) and `saved`, the
+    /// state written last; `new_rules` = under a release with other fold rules.
+    fn restarted(s: &ServerState, saved: &ServerState, device: (u8, u8), view: &Arc<AuthorityView>, new_rules: bool) -> (ServerState, bool) {
+        let rows: Vec<(CrdtOp, Option<u64>)> =
+            s.op_log.iter().map(|o| (o.clone(), None)).chain(s.stored.iter().map(|(o, k)| (o.clone(), k.parked_until()))).collect();
+        let mut json = serde_json::to_value(saved).unwrap();
+        if new_rules {
+            let print = json["retained_print"].as_str().expect("a saved print").replacen(&format!("r{}/", super::super::fold::FOLD_RULES), "r0/", 1);
+            json["retained_print"] = print.into();
+        }
+        let mut back: ServerState = serde_json::from_value(json).unwrap();
+        let (kp, id, pk) = keys(device.0);
+        back.set_hlc(super::super::hlc::Hlc::for_device(id, &keys(device.1).1));
+        back.set_signer(kp, pk);
+        back.set_device_signer(keys(device.1).0);
+        back.authority = view.clone();
+        back.first_folds = s.first_folds.clone();
+        back.recovery = s.recovery.as_ref().and_then(|r| r.to_json()).and_then(|j| Recovery::from_json(&j)).map(Arc::new);
+        let refolded = back.restore_op_log(rows).refolded;
+        (back, refolded)
+    }
+
+    fn saved(s: &ServerState) -> ServerState {
+        s.lean_snapshot()
+    }
+
+    /// The baseless world where the desk renamed the server too, the member and the
+    /// laptop's replica of it after the phrase kept only the laptop.
+    fn two_lost() -> (Vec<CrdtOp>, ServerState, ServerState) {
+        let (_, mut log) = baseless_world();
+        let mut desk = judged(&log, OWNER, DESK, &view_keeping(&[PHONE, LAPTOP, DESK]));
+        log.push(desk.author_checked(P::ServerRenamed { new_name: "desk".into() }).expect("the desk renames"));
+        let mut m = judged(&log, MEMBER, MEMBER_PHONE, &view_keeping(&[PHONE, LAPTOP, DESK]));
+        m.authority = view_keeping(&[LAPTOP]);
+        let _ = m.rebuild_now();
+        let (mut phone, mut desk) = (vec![keys(PHONE).1, keys(DESK).1], held_devices(&m));
+        phone.sort();
+        desk.sort();
+        assert_eq!(phone, desk, "precondition: the member holds for both");
+        let mut f = judged(&log, OWNER, LAPTOP, &view_keeping(&[LAPTOP]));
+        let _ = f.rebuild_now();
+        (log, m, f)
+    }
+
+    /// Two settlings, each for one lost device: the later names only its own, and what the
+    /// earlier decided stays decided, at the owner's device (checkpoints in between and
+    /// after, and a restart, change nothing) and at a member that hears both at once. Each
+    /// device's posts keep its own settling's date.
+    #[test]
+    fn a_later_settling_keeps_the_earlier_ones_devices_decided() {
+        use super::super::settle::SettleOn;
+        let (log, mut m, mut f) = two_lost();
+        let me = keys(OWNER).1;
+        let mut all = settles(&mut f, LAPTOP, &[PHONE], 1_000, record_of(&log), roster_keeping(&[LAPTOP]));
+        assert_eq!(f.unsettled_devices(&me), vec![keys(DESK).1], "precondition: the desk is still open");
+        f.author_checked(P::ServerRenamed { new_name: "between".into() }).expect("the laptop writes");
+        all.push(checkpoint(&mut f));
+        all.extend(settles(&mut f, LAPTOP, &[DESK], 2_000, SettleOn::OurBase, roster_keeping(&[LAPTOP])));
+        let stamp = f.base.as_ref().and_then(|b| b.state.cp_settles.clone()).expect("the later settling is the base");
+        assert_eq!((stamp.devices, stamp.t_ms), (vec![keys(DESK).1], 2_000), "it names what it drops, by its own date");
+        assert_eq!(f.unsettled_devices(&me), Vec::<String>::new(), "the later settling opens the phone again at the owner's device");
+        let windows = f.post_windows();
+        let until = |d: u8| windows.get(&(me.clone(), keys(d).1)).copied();
+        assert_eq!((until(PHONE), until(DESK)), (Some(1_000), Some(2_000)), "each device keeps its own date");
+        // Held by a build up to 0.15.3, whose hold names nothing it stood on.
+        let mut older = m.clone();
+        let mut r = (**older.recovery.as_ref().unwrap()).clone();
+        r.known.clear();
+        older.recovery = Some(Arc::new(r));
+        older.ingest_remote(&all);
+        assert!(!older.in_recovery(), "a hold an older build opened stays after the update");
+        m.ingest_remote(&all);
+        assert_eq!(held_devices(&m), Vec::<String>::new(), "the member still holds");
+        assert!(!m.in_recovery() && m.is_member(&keys(MEMBER).1), "and is a member of the settled state");
+        for new_rules in [false, true] {
+            let (back, refolded) = restarted(&f, &saved(&f), (OWNER, LAPTOP), &f.authority, new_rules);
+            assert!(refolded == new_rules && back.unsettled_devices(&me).is_empty(), "a restart opens the phone again (new rules: {new_rules})");
+        }
+        f.author_checked(P::ServerRenamed { new_name: "after".into() }).expect("the laptop writes");
+        checkpoint(&mut f);
+        assert_eq!(f.unsettled_devices(&me), Vec::<String>::new(), "an ordinary checkpoint after both opens the phone again");
+    }
+
+    /// A settling standing on a point from before an earlier one does not hold what that
+    /// one decided: its device stays open.
+    #[test]
+    fn a_settling_on_an_older_point_leaves_the_earlier_ones_device_open() {
+        use super::super::settle::SettleOn;
+        let (log, mut m, mut f) = two_lost();
+        let older = checkpoint(&mut f);
+        let mut g = f.clone();
+        let first = settles(&mut f, LAPTOP, &[PHONE], 1_000, record_of(&log), roster_keeping(&[LAPTOP]));
+        assert!(f.counted_settlings(&keys(OWNER).1, 0).any(|l| l.names(&keys(PHONE).1)), "control: the first settling decides the phone");
+        // The later one, on the older point and past the first in generation.
+        let on = SettleOn::Witnessed(Box::new(older.clone()));
+        let _ = checkpoint(&mut g);
+        let later = settles(&mut g, LAPTOP, &[DESK], 2_000, on, roster_keeping(&[LAPTOP]));
+        m.ingest_remote(std::slice::from_ref(&older));
+        m.ingest_remote(&later);
+        assert_eq!(held_devices(&m).len(), 2, "precondition: held for both");
+        assert!(m.device_decided(&[], m.base.as_deref(), Some(&keys(OWNER).1), &keys(OWNER).1, &keys(DESK).1, &|_| false), "precondition: the later settling is the member's base");
+        m.ingest_remote(&first);
+        let on_first = m.base.as_ref().is_some_and(|b| b.hash == settling_of(&first).content_hash());
+        let decided = |d: u8| m.device_decided(&[], m.base.as_deref(), Some(&keys(OWNER).1), &keys(OWNER).1, &keys(d).1, &|_| false);
+        assert_eq!((decided(PHONE), decided(DESK)), (on_first, !on_first), "only the line the member stands on decides");
+        assert!(m.in_recovery(), "one device is open either way: the hold stays");
+    }
+
+    /// The stolen phone settled the desk away while it still counted. Dropped since, its
+    /// signature decides nothing, on our own line too; a mark of a device we count does.
+    #[test]
+    fn a_settling_only_a_removed_device_signed_decides_nothing_under_a_later_one() {
+        use super::super::settle::SettleOn;
+        let (log, mut m, _) = two_lost();
+        let me = keys(OWNER).1;
+        let mut thief = judged(&log, OWNER, PHONE, &view_keeping(&[PHONE, LAPTOP]));
+        let _ = thief.rebuild_now();
+        let theirs = settles(&mut thief, PHONE, &[DESK], 1_000, record_of(&log), roster_keeping(&[PHONE, LAPTOP]));
+        let mut f = judged(&log, OWNER, LAPTOP, &view_keeping(&[PHONE, LAPTOP]));
+        f.ingest_remote(&theirs);
+        f.authority = view_keeping(&[LAPTOP]);
+        let ours = settles(&mut f, LAPTOP, &[PHONE], 2_000, SettleOn::Witnessed(Box::new(settling_of(&theirs))), roster_keeping(&[LAPTOP]));
+        m.ingest_remote(&[theirs, ours].concat());
+        assert_eq!(f.unsettled_devices(&me), vec![keys(DESK).1], "the owner's device takes the thief's word for the desk");
+        assert_eq!(held_devices(&m).len(), 2, "the member's hold ends on the thief's word");
+        let stamp = f.co_sign_stamps(&keys(PHONE).1, &keys(LAPTOP).1, None).pop().expect("the thief's mark is held");
+        let (sign, _) = f.author_settle_sign(&stamp, &keys(LAPTOP).0).expect("co-signed");
+        m.ingest_remote(std::slice::from_ref(&sign));
+        assert!(f.unsettled_devices(&me).is_empty() && !m.in_recovery(), "a mark a counted device signed decides the desk");
+    }
+
+    /// After the settling, an op of a device made up since, one the settled base already
+    /// decides, is stored unfolded. A restart that folds again reads it as such: no hold,
+    /// also when the state on disk is older than the rows.
+    #[test]
+    fn a_restart_opens_no_hold_for_a_device_that_never_folded() {
+        let (_, log) = baseless_world();
+        let mut m = baseless_replica(&log, MEMBER, MEMBER_PHONE, true);
+        m.authority = view_after(false);
+        let _ = m.rebuild_now();
+        let held = saved(&m);
+        let mut f = baseless_replica(&log, OWNER, LAPTOP, true);
+        f.authority = view_after(false);
+        let _ = f.rebuild_now();
+        let minted = baseless_replica(&log, OWNER, MADE_UP, true).create_op(join_key(9));
+        pass(minted.hlc.physical_ms);
+        let settling = settles(&mut f, LAPTOP, &[PHONE], 1_000, record_of(&log), owner_rosters().1);
+        m.ingest_remote(&settling);
+        m.ingest_remote(std::slice::from_ref(&minted));
+        assert!(!m.in_recovery() && m.is_member(&keys(MEMBER).1), "precondition: settled");
+        assert_eq!(m.stored.iter().find(|(o, _)| o.hlc == minted.hlc).map(|(_, k)| *k), Some(RowKind::Dormant), "precondition: stored, never folded");
+        for (what, state) in [("the state of the rows", saved(&m)), ("an older state", held)] {
+            let (back, refolded) = restarted(&m, &state, (MEMBER, MEMBER_PHONE), &m.authority, true);
+            assert!(refolded, "precondition: the start folds again");
+            assert_eq!(held_devices(&back), Vec::<String>::new(), "a made-up device opened a hold ({what})");
+        }
+        // The rows of a build that dated no first fold: the saved state names the base.
+        let mut undated = m.clone();
+        undated.first_folds = Default::default();
+        let (back, _) = restarted(&undated, &saved(&m), (MEMBER, MEMBER_PHONE), &m.authority, true);
+        assert_eq!(held_devices(&back), Vec::<String>::new(), "a made-up device opened a hold with no first fold dated");
+    }
+
+    /// A hold in force survives any restart unchanged, one under new fold rules too, and a
+    /// made-up device's stored row never grows it.
+    #[test]
+    fn a_hold_survives_a_restart_under_new_fold_rules_and_never_grows() {
+        let (log, _, _) = two_lost();
+        // The desk's checkpoint decides everything so far; the phone and the desk write on.
+        let all = view_keeping(&[PHONE, LAPTOP, DESK]);
+        let mut laptop = judged(&log, OWNER, LAPTOP, &all);
+        let minted = baseless_replica(&log, OWNER, MADE_UP, true).create_op(P::ServerRenamed { new_name: "minted".into() });
+        pass(minted.hlc.physical_ms);
+        let renamed = laptop.author_checked(P::ServerRenamed { new_name: "laptop".into() }).expect("the laptop renames");
+        let cp = checkpoint(&mut laptop);
+        let mut m = judged(&log, MEMBER, MEMBER_PHONE, &all);
+        m.ingest_remote(&[renamed, cp]);
+        let mut phone = m.clone();
+        let (kp, id, pk) = keys(OWNER);
+        phone.set_hlc(super::super::hlc::Hlc::for_device(id, &keys(PHONE).1));
+        phone.set_signer(kp, pk);
+        phone.set_device_signer(keys(PHONE).0);
+        let admitted = admit(&mut phone, 40);
+        m.ingest_remote(std::slice::from_ref(&admitted));
+        assert!(m.base.is_some() && m.is_member(&keys(40).1), "precondition: the phone's admission folds above the base");
+        let before = m.clone();
+        let after = view_keeping(&[LAPTOP]);
+        let mut rows = m.clone();
+        rows.ingest_remote(std::slice::from_ref(&minted));
+        assert_eq!(rows.stored.iter().find(|(o, _)| o.hlc == minted.hlc).map(|(_, k)| *k), Some(RowKind::Dormant), "precondition: stored, never folded");
+        // The recovery reached this device while it was stopped.
+        let (opened, _) = restarted(&rows, &saved(&before), (MEMBER, MEMBER_PHONE), &after, true);
+        assert_eq!(held_devices(&opened), vec![keys(PHONE).1], "held for the phone alone, whose op folded above the base");
+        assert!(opened.is_member(&keys(40).1), "whom it admitted keeps its place");
+        m = rows;
+        // Held live, then restarted.
+        m.authority = after.clone();
+        let _ = m.rebuild_now();
+        assert_eq!(held_devices(&m), vec![keys(PHONE).1], "precondition: held live");
+        let kept = m.recovery.as_ref().map(|r| (r.dropped.clone(), r.kept.clone()));
+        for new_rules in [false, true] {
+            let (back, refolded) = restarted(&m, &saved(&m), (MEMBER, MEMBER_PHONE), &after, new_rules);
+            assert_eq!(refolded, new_rules, "precondition");
+            assert_eq!(back.recovery.as_ref().map(|r| (r.dropped.clone(), r.kept.clone())), kept, "the hold changed (new rules: {new_rules})");
+            assert!(back.is_member(&keys(40).1), "whom the phone admitted keeps its place");
+        }
+    }
+
+    /// Rows that never fold (a member's floor mark, an owner device's settle signature)
+    /// open no hold for their writer at a restart.
+    #[test]
+    fn a_restart_opens_no_hold_for_the_writer_of_a_mark() {
+        // A floor mark of the moderator's phone, stored by the owner's laptop.
+        let w = world();
+        let mut marked = member_of(&w, MOD, MOD_PHONE, true);
+        hears_of_recovery(&mut marked);
+        let mark = marks_of(&marked).pop().cloned().expect("the moderator's mark");
+        let (_, after) = owner_rosters();
+        let mut laptop = member_of(&w, OWNER, LAPTOP, true);
+        laptop.authority = view(&after);
+        let _ = laptop.rebuild_now();
+        laptop.ingest_remote(std::slice::from_ref(&mark));
+        assert_eq!(marks_of(&laptop).len(), 1, "precondition: the mark is stored");
+        let mut dropped = (*view(&after)).clone();
+        dropped.insert(keys(MOD).1, view_mod_only().entry(&keys(MOD).1).cloned().unwrap());
+        let (back, _) = restarted(&laptop, &saved(&laptop), (OWNER, LAPTOP), &Arc::new(dropped), true);
+        assert_eq!(held_devices(&back), Vec::<String>::new(), "a floor mark opened a hold for its writer");
+        // The laptop's settle signature, the desk's checkpoint on that settling the base.
+        let (log, mut m, _) = two_lost();
+        let both = view_keeping(&[LAPTOP, DESK]);
+        let mut f = judged(&log, OWNER, LAPTOP, &both);
+        let _ = f.rebuild_now();
+        let settling = settles(&mut f, LAPTOP, &[PHONE], 1_000, record_of(&log), roster_keeping(&[LAPTOP, DESK]));
+        let mut desk = judged(&log, OWNER, DESK, &both);
+        desk.ingest_remote(&settling);
+        let next = checkpoint(&mut desk);
+        m.authority = both.clone();
+        let _ = m.rebuild_now();
+        m.ingest_remote(&settling);
+        m.ingest_remote(std::slice::from_ref(&next));
+        assert!(!m.in_recovery() && m.base.as_ref().is_some_and(|b| b.hash == next.content_hash()), "precondition: settled, on the desk's checkpoint");
+        m.op_log.retain(|o| !matches!(o.payload, P::JoinKeySet { .. }));
+        let (back, _) = restarted(&m, &saved(&m), (MEMBER, MEMBER_PHONE), &view_keeping(&[DESK]), true);
+        assert_eq!(held_devices(&back), Vec::<String>::new(), "a settle signature or an old checkpoint opened a hold for its writer");
+    }
+
+    // What a restore left out: the owner names it once more.
+
+    /// The laptop settles as 0.15.3 did, naming the phone and leaving the desk out: the
+    /// member holds on and the laptop owes. What a further settling names is exactly the
+    /// desk, and it ends both; nothing is missing before a settling, under another
+    /// recovery or once it is written.
+    #[test]
+    fn a_further_settling_names_the_device_a_restore_left_out() {
+        let (log, mut m, mut f) = two_lost();
+        let me = keys(OWNER).1;
+        let kept = roster_keeping(&[LAPTOP]);
+        assert_eq!(f.settling_gaps(&me, &kept.base(), false, &|_| None), None, "before any settling the restore names what it drops");
+        m.ingest_remote(&settles(&mut f, LAPTOP, &[PHONE], 1_000, record_of(&log), kept.clone()));
+        assert_eq!(held_devices(&m).len(), 2, "precondition: the member holds on, as with the shipped rule");
+        assert_eq!(f.settling_gaps(&me, "another recovery", false, &|_| None), None, "a settling of an earlier recovery is no word on this one's devices");
+        assert_eq!(f.settling_gaps(&me, "another recovery", true, &|_| None), Some((vec![keys(DESK).1], 1_000)), "unless this device wrote that one's settling itself");
+        assert_eq!(f.settling_gaps(&keys(MEMBER).1, &kept.base(), false, &|_| None), None, "a server we do not own");
+        // The desk's op in no row but in memory: a member may still have folded it.
+        let mut in_memory = f.clone();
+        let of_desk = |o: &CrdtOp| o.proven_device() == Some(keys(DESK).1.as_str());
+        let op = log.iter().find(|o| of_desk(o)).cloned().unwrap();
+        in_memory.stored.retain(|(o, _)| !of_desk(o));
+        in_memory.op_log.retain(|o| !of_desk(o));
+        assert_eq!(in_memory.settling_gaps(&me, &kept.base(), false, &|_| None), None, "control: nothing held proves the desk");
+        in_memory.held.push((op, std::time::Instant::now()));
+        assert!(!in_memory.settle_owed(&me), "precondition: held in memory only");
+        assert_eq!(in_memory.settling_gaps(&me, &kept.base(), false, &|_| None), Some((vec![keys(DESK).1], 1_000)), "an op held in memory names its device");
+        assert_eq!(f.settling_gaps(&me, &kept.base(), false, &|_| None), Some((vec![keys(DESK).1], 1_000)), "the desk alone, by the settling's own date");
+        let on = super::super::settle::SettleOn::OurBase;
+        let before = (f.name.read().clone(), f.members.len());
+        let further = settles(&mut f, LAPTOP, &[DESK], 1_000, on, kept.clone());
+        assert_eq!((f.name.read().clone(), f.members.len()), before, "the further settling changed the server");
+        let named = f.base.as_ref().and_then(|b| b.state.cp_settles.clone()).map(|s| s.devices);
+        assert_eq!(named, Some(vec![keys(DESK).1]), "the stamp names what this one drops");
+        assert_eq!(f.settling_gaps(&me, &kept.base(), false, &|_| None), None, "nothing is missing any more");
+        m.ingest_remote(&further);
+        assert!(!m.in_recovery() && !f.settle_owed(&me), "both ends are free");
+    }
+
+    /// A device the settling's own roster still counted was removed later: its removal
+    /// settles it, by the date the person gave, never a further settling.
+    #[test]
+    fn a_device_removed_after_the_settling_is_no_gap() {
+        let (log, _, _) = two_lost();
+        let me = keys(OWNER).1;
+        let mut r = roster_keeping(&[LAPTOP, DESK]);
+        let mut f = judged(&log, OWNER, LAPTOP, &view(&r));
+        settles(&mut f, LAPTOP, &[PHONE], 1_000, record_of(&log), r.clone());
+        let base = r.base();
+        r.add_removal(sign_removal(&keys(LAPTOP).0, &me, &base, &keys(DESK).1, &[]));
+        f.authority = view(&r);
+        let _ = f.rebuild_now();
+        assert!(f.settle_owed(&me), "the desk waits for its own settling");
+        for finished in [false, true] {
+            assert_eq!(f.settling_gaps(&me, &r.base(), finished, &|_| None), None, "a further settling took the place of the removal's own");
+        }
+    }
+
+    /// A device removed before the settling, which left it out all the same, is a gap once
+    /// our base decides all it did: until then its remover may still have a settling to write.
+    #[test]
+    fn a_device_removed_before_the_settling_and_left_out_is_a_gap() {
+        let (log, _, _) = two_lost();
+        let me = keys(OWNER).1;
+        let mut r = roster_keeping(&[LAPTOP, DESK]);
+        r.add_removal(sign_removal(&keys(LAPTOP).0, &me, &r.base(), &keys(DESK).1, &[]));
+        let mut f = judged(&log, OWNER, LAPTOP, &view(&r));
+        let mut open = f.clone();
+        settles(&mut f, LAPTOP, &[PHONE], 1_000, record_of(&log), r.clone());
+        assert_eq!(f.settling_gaps(&me, &r.base(), false, &|_| None), Some((vec![keys(DESK).1], 1_000)), "left out by the settling that should have named it");
+        let without = record_of(&log[..log.len() - 1]);
+        settles(&mut open, LAPTOP, &[PHONE], 1_000, without, r.clone());
+        assert!(open.held_ops().any(|o| o.proven_device() == Some(keys(DESK).1.as_str())), "precondition: the desk's rename is held, in no base");
+        assert_eq!(open.settling_gaps(&me, &r.base(), false, &|_| None), None, "work of the desk a member may keep would fall out");
+    }
+
+    /// Two of the owner's devices write the further settling at once: every replica ends
+    /// on one of them, nothing left to name or merge.
+    #[test]
+    fn two_further_settlings_at_once_end_in_one_state() {
+        let (_, mut log) = baseless_world();
+        let mut desk = judged(&log, OWNER, DESK, &view_keeping(&[PHONE, LAPTOP, DESK]));
+        log.push(desk.author_checked(P::ServerRenamed { new_name: "desk".into() }).expect("the desk renames"));
+        let me = keys(OWNER).1;
+        let (kept, after) = (roster_keeping(&[LAPTOP, TABLET]), view_keeping(&[LAPTOP, TABLET]));
+        let mut m = judged(&log, MEMBER, MEMBER_PHONE, &view_keeping(&[PHONE, LAPTOP, DESK]));
+        m.authority = after.clone();
+        let _ = m.rebuild_now();
+        let mut f = judged(&log, OWNER, LAPTOP, &after);
+        let first = settles(&mut f, LAPTOP, &[PHONE], 1_000, record_of(&log), kept.clone());
+        let mut g = judged(&log, OWNER, TABLET, &after);
+        g.ingest_remote(&first);
+        m.ingest_remote(&first);
+        let mut out = Vec::new();
+        for (s, by) in [(&mut f, LAPTOP), (&mut g, TABLET)] {
+            let (gaps, t) = s.settling_gaps(&me, &kept.base(), false, &|_| None).expect("the desk is missing");
+            assert_eq!(gaps, vec![keys(DESK).1]);
+            let on = super::super::settle::SettleOn::OurBase;
+            out.push(settles(s, by, &[DESK], t, on, kept.clone()));
+        }
+        assert_ne!(settling_of(&out[0]).content_hash(), settling_of(&out[1]).content_hash(), "precondition: two checkpoints");
+        g.ingest_remote(&out[0]);
+        f.ingest_remote(&out[1]);
+        m.ingest_remote(&[out[1].clone(), out[0].clone()].concat());
+        assert!(base_of(&f) == base_of(&g) && base_of(&g) == base_of(&m) && base_of(&f).is_some(), "one base");
+        for s in [&f, &g] {
+            assert!(!s.settle_owed(&me) && s.settling_gaps(&me, &kept.base(), false, &|_| None).is_none() && s.merged_settling().is_none(), "nothing left to write");
+        }
+        assert!(!m.in_recovery(), "the member's hold ends");
+    }
+
+    /// The phone that founded the server was retired the ordinary way. Two checkpoints on,
+    /// the retire leaves the log while the founding op stays: we owe nothing, since the
+    /// base's writer says it is decided. A removed device's word decides nothing.
+    #[test]
+    fn a_retired_device_whose_retire_was_compacted_owes_no_settling() {
+        let (_, log) = baseless_world();
+        let me = keys(OWNER).1;
+        let mut f = baseless_replica(&log, OWNER, LAPTOP, true);
+        for p in f.retire_payloads(&me, &keys(PHONE).1, Some(5_000)) {
+            f.author_checked(p).expect("the retire");
+        }
+        f.authority = view_removed();
+        let _ = f.rebuild_now();
+        assert!(!f.settle_owed(&me), "precondition: the retire is held");
+        for i in 0..2 {
+            f.author_checked(P::ServerRenamed { new_name: format!("n{i}") }).expect("the laptop writes");
+            checkpoint(&mut f);
+        }
+        let retire = |o: &CrdtOp| matches!(o.payload, P::DeviceRetired { .. });
+        assert!(f.stored.iter().any(|(o, k)| retire(o) && *k == RowKind::Own), "precondition: the retire is one of our own rows, kept 30 days");
+        f.stored.retain(|(o, _)| !retire(o));
+        assert!(f.op_log.iter().any(|o| o.proven_device() == Some(keys(PHONE).1.as_str())), "precondition: the phone's founding op stays");
+        assert!(!f.settle_owed(&me), "we owe a settling for a device we retired: no checkpoint and no leaf ever again");
+        // A device of ours that never saw the retire reads the base alone.
+        f.owner_mark = Default::default();
+        assert!(!f.settle_owed(&me), "a device linked since owes a settling for the retired phone");
+        let mut thief = f.clone();
+        let mut b = (**thief.base.as_ref().unwrap()).clone();
+        let mut st = (*b.state).clone();
+        assert!(!st.cp_posts_until.is_empty() && !st.cp_endorsed.is_empty(), "precondition: its window and endorsement ride on, unsigned");
+        st.cp_decided.iter_mut().for_each(|w| w.on = vec![keys(PHONE).1]);
+        b.state = Arc::new(st);
+        thief.base = Some(Box::new(b));
+        assert!(thief.settle_owed(&me), "a removed device's word for itself decides what we owe");
+    }
+
+    /// The founding op kept beside the one the fold founds on (another device of the owner
+    /// signed it) never folded: it opens no hold for its writer at a restart.
+    #[test]
+    fn a_restart_opens_no_hold_for_the_writer_of_a_spare_founding_op() {
+        let all = view_keeping(&[PHONE, LAPTOP, DESK]);
+        let r_pub = owner_rosters().0.r_pub;
+        let (master, m_id, pk) = keys(OWNER);
+        let (phone, phone_id, _) = keys(PHONE);
+        let (mut owner, _) = ServerState::found_on("s1".into(), m_id, Founder { device_peer_id: &phone_id, device: Some(&phone), r_pub: Some(&r_pub) }, master, pk);
+        owner.authority = all.clone();
+        let founding = owner.op_log[0].clone();
+        pass(founding.hlc.physical_ms);
+        let spare = replica(&owner.server_id, OWNER, DESK, true).create_op(founding.payload.clone());
+        pass(spare.hlc.physical_ms);
+        admit(&mut owner, MEMBER);
+        let mut m = judged(&owner.op_log, MEMBER, MEMBER_PHONE, &all);
+        m.ingest_remote(std::slice::from_ref(&spare));
+        let _ = m.rebuild_now();
+        assert_eq!(m.stored.iter().find(|(o, _)| o.hlc == spare.hlc).map(|(_, k)| *k), Some(RowKind::Dormant), "precondition: kept beside the one founded on");
+        let (back, _) = restarted(&m, &saved(&m), (MEMBER, MEMBER_PHONE), &view_keeping(&[PHONE, LAPTOP]), true);
+        assert_eq!(held_devices(&back), Vec::<String>::new(), "a founding op that never folded opened a hold");
+    }
+
+    /// Two settlings at once after an earlier one: the merge drops what the two name, by
+    /// their own earlier T. The phone, settled before both, is no part of it: what it did
+    /// after its own date never comes back.
+    #[test]
+    fn a_merge_of_two_settlings_takes_nothing_back_in_from_an_earlier_ones_device() {
+        use super::super::settle::SettleOn;
+        let me = keys(OWNER).1;
+        let (all, after_phone) = (view_keeping(&[PHONE, LAPTOP, DESK, TABLET]), view_keeping(&[LAPTOP, DESK, TABLET]));
+        let (_, mut log) = baseless_world();
+        let mut phone = judged(&log, OWNER, PHONE, &all);
+        let late = phone.author_checked(P::ServerRenamed { new_name: "thief".into() }).expect("the phone renames after its T");
+        log.push(late.clone());
+        let mut f = judged(&log, OWNER, LAPTOP, &all);
+        f.authority = after_phone.clone();
+        let _ = f.rebuild_now();
+        let honest: Vec<CrdtOp> = log.iter().filter(|o| o.hlc != late.hlc).cloned().collect();
+        let first = settles(&mut f, LAPTOP, &[PHONE], 1_000, record_of(&honest), roster_keeping(&[LAPTOP, DESK, TABLET]));
+        let mut g = judged(&log, OWNER, LAPTOP, &after_phone);
+        g.ingest_remote(&first);
+        let last = view_keeping(&[LAPTOP]);
+        for s in [&mut f, &mut g] {
+            s.authority = last.clone();
+            let _ = s.rebuild_now();
+        }
+        // Which of the two wins is their ids' order: take a pair where ours does.
+        let pair = |t: u64, theirs: u8| {
+            let (mut f, mut g) = (f.clone(), g.clone());
+            let ours = settles(&mut f, LAPTOP, &[DESK], 5_000, SettleOn::Rollback, roster_keeping(&[LAPTOP]));
+            f.ingest_remote(&settles(&mut g, LAPTOP, &[theirs], t, SettleOn::Rollback, roster_keeping(&[LAPTOP])));
+            (base_of(&f) == Some(settling_of(&ours).content_hash())).then_some(f)
+        };
+        let only_phone = (7_000..8_000).find_map(|t| pair(t, PHONE)).expect("a pair where ours wins");
+        assert!(!only_phone.rival_settles.is_empty(), "precondition: the rival drops the phone again");
+        assert_eq!(only_phone.merged_settling(), None, "a merge for a device an earlier settling dropped");
+        let mut f = (6_000..7_000).find_map(|t| pair(t, TABLET)).expect("a pair where ours wins");
+        assert!(!f.rival_settles.is_empty(), "precondition: the other is its rival");
+        let (devices, t) = f.merged_settling().expect("a merge is due");
+        let mut want = vec![keys(DESK).1, keys(TABLET).1];
+        want.sort();
+        assert_eq!((devices.clone(), t), (want, 5_000), "the two's own devices, by the earlier of their dates");
+        let mut again = f.clone();
+        again.authority = view_keeping(&[LAPTOP, DESK]);
+        assert_eq!(again.merged_settling().map(|(d, _)| d), Some(vec![keys(TABLET).1]), "a device we count again is merged away");
+        let seen: super::super::settle::SeenAt = f.held_ops().map(|o| ((o.author.clone(), o.hlc.physical_ms, o.hlc.counter), 500)).collect();
+        let s = super::super::settle::Settling { before: f.view_counting(&me, &devices), dropped: &devices, t_ms: t, seen: &seen, roster: roster_keeping(&[LAPTOP]), home: None, keys_after_ms: None };
+        f.author_settling_on(&me, &s, &keys(LAPTOP).0, &SettleOn::Rollback).expect("the merge");
+        assert_ne!(f.name.read(), "thief", "what the phone did after its date is back");
+        assert!(f.unsettled_devices(&me).is_empty() && f.merged_settling().is_none(), "one state, nothing left to merge");
     }
 }
