@@ -1758,6 +1758,10 @@ class ChannelChatNotifier
   /// again when the channel is next opened.
   final Map<String, Set<String>> _sweptFileIds = {};
 
+  /// Who was online whenever the sweep asked for a file, by its id. One that ended
+  /// "gone" is asked for again only once somebody else is there (#223).
+  final Map<String, Set<String>> _askedAmong = {};
+
   /// Most files one [requestVisibleFiles] asks for.
   static const maxFilesPerSweep = 64;
 
@@ -1842,11 +1846,18 @@ class ChannelChatNotifier
         ...others,
       ];
       if (candidates.isEmpty) continue; // no throttle — a later pass retries
+      final among = _askedAmong[att.fileId];
+      if (transfer?.availability?.state == FileAvailabilityState.gone &&
+          among != null &&
+          among.containsAll(candidates)) {
+        continue;
+      }
       if (asked == maxFilesPerSweep) return true;
       // Each ask is a wait, in which the person may have gone elsewhere.
       if (!onScreen()) return false;
       asked++;
       swept.add(att.fileId);
+      (_askedAmong[att.fileId] ??= {}).addAll(candidates);
       // A push declined off screen pinned the card: lift it so this pull's
       // progress shows, as every manual Download does.
       transfers.clearDeclined(att.fileId);
