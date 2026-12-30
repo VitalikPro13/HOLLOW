@@ -112,6 +112,7 @@ import 'probe_targets.dart';
 /// | `overlay_look` | `value` (`set`, `clear`), `images`, `effects` | our own look from fixture files |
 /// | `overlay_person` | `value` (`add`, `remove`), `master` | a person on our overlay |
 /// | `share_frames` | `advancing_ms` | frames decoded per watched room share; with a window, fails unless each moved |
+/// | `call_video` | `ms`, `grab` | the DM call's pictures: size, rate, the blur filter's reading; `grab` = a PNG of the received one |
 /// | `log` | `message` | a note in the results |
 /// | `quit` | | ends a live session |
 ///
@@ -423,6 +424,7 @@ class ProbeRunner {
         'look',
         'video_state',
         'share_frames',
+        'call_video',
         'display',
         'audio_state',
         'window_state',
@@ -1087,6 +1089,11 @@ class ProbeRunner {
         final c = container;
         if (c == null) throw _ProbeFailure('audio_device needs the provider container');
         return _audioOps.audioDevice(c, step);
+
+      case 'call_video':
+        final seen = container;
+        if (seen == null) throw _ProbeFailure('call_video needs the provider container');
+        return _audioOps.callVideo(seen, step);
 
       case 'call_volume':
         final cv = container;

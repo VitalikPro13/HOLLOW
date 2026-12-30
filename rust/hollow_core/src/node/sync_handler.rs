@@ -5089,6 +5089,38 @@ pub(crate) fn handle_set_channel_nsfw<'a>(
     })
 }
 
+/// Name the server's AFK voice room, or none (#109). Boxed as [`handle_set_channel_nsfw`] is.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn handle_set_server_afk_voice<'a>(
+    server_states: &'a mut ServerStates,
+    mls: &'a mut Option<MlsManager>,
+    event_tx: &'a EventTx,
+    ws_cmd_tx: &'a WsCmdTx,
+    ws_room_peers: &'a WsRoomPeers,
+    gossip_overlays: &'a mut GossipOverlays,
+    local_peer_str: &'a str,
+    server_id: String,
+    channel_id: String,
+    minutes: u32,
+    crypto_store: &'a CryptoStore,
+    crdt_store: &'a CrdtStore,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+    Box::pin(async move {
+        let log = format!("Setting the AFK voice room to {channel_id:?} after {minutes} minutes");
+        author_broadcast_op(
+            server_states, event_tx, ws_cmd_tx, ws_room_peers, gossip_overlays, local_peer_str,
+            &server_id,
+            OpGate::Perm(Permission::MANAGE_CHANNELS),
+            Some("Permission denied: cannot manage channels"),
+            CrdtPayload::VoiceAfkChanged { channel_id, minutes },
+            &log,
+            NetworkEvent::ServerUpdated { server_id: server_id.clone() },
+            OpBroadcast::MlsFirst { mls, crypto_store },
+            crdt_store,
+        ).await
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_set_channel_voice_chat(
     server_states: &mut ServerStates,
@@ -7726,6 +7758,7 @@ async fn emit_crdt_apply_event(
             | CrdtPayload::ChannelSlowModeChanged { .. }
             | CrdtPayload::ChannelMediaOnlyChanged { .. }
             | CrdtPayload::ChannelNsfwChanged { .. }
+            | CrdtPayload::VoiceAfkChanged { .. }
             | CrdtPayload::ChannelVoiceChatChanged { .. }
             | CrdtPayload::ChannelVisibilityLabelsChanged { .. }
             | CrdtPayload::ChannelPostingLabelsChanged { .. }
@@ -9301,6 +9334,33 @@ mod roster_ask_tests {
         // The other block, for the Olm twin and the catch-up, names the mark too.
         let swarm = include_str!("swarm.rs").replace("\r\n", "\n");
         let arm = &swarm[swarm.find("                CrdtPayload::ChannelNsfwChanged { .. } => {").expect("swarm.rs names the mark")..];
+        assert!(arm[..arm.find("\n                }\n").expect("the arm ends")].contains("NetworkEvent::ServerUpdated"));
+    }
+
+    /// The AFK voice room (#109) too, and it lands on the op's own word.
+    #[tokio::test]
+    async fn afkroom_a_live_word_over_mls_says_the_server_changed() {
+        let (kp, owner, pk) = crate::crdt::testkeys::keys(1);
+        let (mut theirs, _) = crate::crdt::server_state::ServerState::found("S".into(), owner.clone(), kp, pk);
+        let sid = theirs.server_id.clone();
+        let made = CrdtPayload::ChannelAdded { channel_id: "v1".into(), name: "v1".into(), category: None, channel_type: "voice".into() };
+        assert!(theirs.author_checked(made).is_some(), "precondition: the room is there");
+        let ours = theirs.clone();
+        let op = theirs.author_checked(CrdtPayload::VoiceAfkChanged { channel_id: "v1".into(), minutes: 5 }).unwrap();
+        let dir = crate::test_tmp::tempdir().expect("tmp");
+        let crdt_store = CrdtStore::open(dir.path().join("c.db").to_string_lossy().to_string(), "ab".repeat(32)).expect("store");
+        let mut states: ServerStates = HashMap::from([(sid.clone(), ours)]);
+        let mut resync = super::super::crdt_resync::CrdtResync::for_test();
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(64);
+        handle_envelope_crdt_op(
+            &mut states, &mut resync, &crate::crdt::testkeys::keys(40).0, &event_tx, sid.clone(), serde_json::to_string(&op).unwrap(),
+            &crdt_store, &owner, &HashMap::new(), "us",
+        )
+        .await;
+        assert_eq!(states[&sid].afk_voice(), Some(("v1".to_string(), 5)));
+        assert!(matches!(event_rx.try_recv(), Ok(NetworkEvent::ServerUpdated { server_id }) if server_id == sid));
+        let swarm = include_str!("swarm.rs").replace("\r\n", "\n");
+        let arm = &swarm[swarm.find("                CrdtPayload::VoiceAfkChanged { .. } => {").expect("swarm.rs names the AFK room")..];
         assert!(arm[..arm.find("\n                }\n").expect("the arm ends")].contains("NetworkEvent::ServerUpdated"));
     }
 

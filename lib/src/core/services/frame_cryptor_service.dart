@@ -220,8 +220,9 @@ class FrameCryptorService {
       return identical(_boundTo['tx:$key'], sender);
     }
 
+    FrameCryptor? cryptor;
     try {
-      final cryptor = await _factory.createFrameCryptorForRtpSender(
+      cryptor = await _factory.createFrameCryptorForRtpSender(
         participantId: peerId,
         sender: sender,
         algorithm: Algorithm.kAesGcm,
@@ -229,7 +230,8 @@ class FrameCryptorService {
       );
       cryptor.onFrameCryptorStateChanged = (pid, state) {
         _fcLog('[HOLLOW-SFRAME] Sender $pid ($kind) state: $state');
-        onCryptorStateChanged?.call(peerId, kind, false, state);
+        // Made before the key: nothing is wrong with the group's key yet.
+        if (_enabled) onCryptorStateChanged?.call(peerId, kind, false, state);
       };
       // A new cryptor starts on slot 0, which can hold an older epoch's key.
       await cryptor.setKeyIndex(currentKeyIndex);
@@ -237,11 +239,14 @@ class FrameCryptorService {
       _senderCryptors[key] = cryptor;
       _bound['tx:$key'] = sender.senderId;
       _boundTo['tx:$key'] = sender;
-      _enabled = true;
       _fcLog('[HOLLOW-SFRAME] Sender encryption enabled for $key');
       return true;
     } catch (e) {
       _fcLog('[HOLLOW-SFRAME] Failed to enable sender encryption for $key: $e');
+      // Else it stays attached natively, passing frames on as they are.
+      try {
+        await cryptor?.dispose();
+      } catch (_) {}
       return false;
     }
   }
@@ -292,10 +297,12 @@ class FrameCryptorService {
   }
 
   /// Rotates the encryption key, on an MLS epoch change. The slot it leaves
-  /// stops decrypting after [staleKeyGrace].
-  Future<void> rotateKey(int newIndex, Uint8List newKey) =>
+  /// stops decrypting after [staleKeyGrace]. Answers which sender cryptors
+  /// ("peerId:kind") would not move to it: nobody can open what they seal.
+  Future<Set<String>> rotateKey(int newIndex, Uint8List newKey) =>
       _serialize(() async {
-        if (_keyProvider == null) return;
+        final stuck = <String>{};
+        if (_keyProvider == null) return stuck;
         final previous = currentKeyIndex;
         currentKeyIndex = newIndex;
         try {
@@ -313,15 +320,16 @@ class FrameCryptorService {
         // a screen share flipped it on ONE side, and the first epoch change then
         // made that side encrypt while the other had no decryptor (issue #27).
         _enabled = true;
-        for (final cryptor in [
-          ..._senderCryptors.values,
-          ..._receiverCryptors.values,
+        for (final (key, cryptor) in [
+          for (final e in _senderCryptors.entries) (e.key, e.value),
+          for (final c in _receiverCryptors.values) (null, c),
         ]) {
           // One that will not move must not keep the others on the old key,
           // nor that key from retiring.
           try {
             await cryptor.setKeyIndex(newIndex);
           } catch (e) {
+            if (key != null) stuck.add(key);
             _fcLog('[HOLLOW-SFRAME] A cryptor stayed on its old key: $e');
           }
         }
@@ -334,6 +342,7 @@ class FrameCryptorService {
           _retireTimers.add(timer);
         }
         _fcLog('[HOLLOW-SFRAME] Key rotated to index $newIndex');
+        return stuck;
       });
 
   /// Overwrites [slot] with a random key unless the epochs came back to it. The
@@ -428,48 +437,19 @@ class FrameCryptorService {
     }
   }
 
-  /// Re-binds BOTH directions for one peer as a single atomic ladder, for a
-  /// transport rebuilt underneath us by an ICE restart: the cryptors are
-  /// idempotent per (peer, kind), so a plain re-enable is a no-op on a stale
-  /// binding and the old one has to be dropped first.
-  ///
-  /// One lock for the whole ladder, not one per step: taking it five times
-  /// would let the heal ping or a mic switch interleave between the drop and
-  /// the re-create, leaving a receiver with two competing cryptors or none.
-  Future<void> reassert({
-    required String peerId,
-    RTCRtpSender? sender,
-    RTCRtpReceiver? receiver,
-    String kind = 'audio',
-    int keyIndex = 0,
-  }) =>
-      _serialize(() async {
-        await _disableSenderUnlocked(peerId, kind: kind);
-        await _disableReceiverUnlocked(peerId, kind: kind);
-        if (sender != null) {
-          await _enableForSenderUnlocked(peerId, sender, kind: kind);
-        }
-        if (receiver != null) {
-          await _enableForReceiverUnlocked(peerId, receiver, kind: kind);
-        }
-        // A freshly created cryptor defaults to index 0. DM calls do use 0,
-        // but stating it is the rule everywhere else
-        // (`feedback_sframe_key_index`), and a silent MissingKey is the
-        // failure this whole method exists to stop.
-        await _setKeyIndexForPeerUnlocked(peerId, keyIndex);
-        _fcLog('[HOLLOW-SFRAME] Re-asserted $peerId:$kind '
-            '(sender=${sender != null} receiver=${receiver != null})');
-      });
-
   /// Moves the (peerId, kind) sender cryptor onto [sender], a track's NEW sender
   /// (every camera enable and device switch adds one), on the current slot. One
   /// ladder under one lock; nothing is created before a key exists. [fresh]: the
   /// caller just added [sender] (`addTrack`), so an equal id proves nothing and
   /// the cryptor is made again unless it was made on this very object.
+  /// [beforeKey]: made without a key too. Native drops every frame of a cryptor
+  /// with no key in its slot, so [sender] is silent until one lands.
   Future<SframeBind> rebindSender(String peerId, RTCRtpSender sender,
-          {required String kind, bool fresh = false}) =>
+          {required String kind,
+          bool fresh = false,
+          bool beforeKey = false}) =>
       _serialize(() async {
-        if (!_enabled) return SframeBind.unkeyed;
+        if (!_enabled && !beforeKey) return SframeBind.unkeyed;
         final key = '$peerId:$kind';
         final held = _senderCryptors.containsKey(key);
         if (held && identical(_boundTo['tx:$key'], sender)) {

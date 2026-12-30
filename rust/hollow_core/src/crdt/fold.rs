@@ -32,8 +32,9 @@ pub(super) const CHECKPOINT_MIN_GAP_MS: u64 = 3600 * 1000;
 /// 1 = HOL-SEC-258 (pins). 2 = a pin's post author (T5b F1). 3 = HOL-SEC-260..266 (caps,
 /// bounds, records, sanctions) and 0.14.4's rules (271 withdrawals, 272 openings, 275
 /// assignments), whose release line had no generation of its own. 4 = NSFW channel marks
-/// (#137), which also brings back a mark an older owner device trimmed.
-pub(crate) const FOLD_RULES: u32 = 4;
+/// (#137), which also brings back a mark an older owner device trimmed. 5 = the AFK voice
+/// room (#109).
+pub(crate) const FOLD_RULES: u32 = 5;
 
 fn rules_print(print: String) -> String {
     format!("r{FOLD_RULES}/{print}")
@@ -280,10 +281,31 @@ const DAY_MS: u64 = 86_400_000;
 
 /// The stored mark of a `RowKind::Unfit` row: no parked row is ever marked at epoch 0.
 pub(crate) const UNFIT_MARK: u64 = 0;
-/// Refused companions kept as rows, per server, and as many refused NSFW marks: the bound
+/// Refused companions kept as rows, per server, and as many of each [`UnfitPool`]: the bound
 /// an older build keeps the ops it cannot read within (`node::crdt_resync`).
 pub(crate) const UNFIT_OPS: usize = if cfg!(test) { 16 } else { crate::node::crdt_resync::KEPT_OPS };
 pub(crate) const UNFIT_BYTES: usize = crate::node::crdt_resync::KEPT_BYTES;
+
+/// Refused ops bounded apart, one pool per build that learned to read them: what an older
+/// build keeps unread is never more than the pools here hold together, each within its bound.
+#[derive(Clone, Copy, PartialEq)]
+enum UnfitPool {
+    Companion,
+    Nsfw,
+    Afk,
+}
+
+impl UnfitPool {
+    const ALL: [Self; 3] = [Self::Companion, Self::Nsfw, Self::Afk];
+
+    fn of(op: &CrdtOp) -> Self {
+        match op.payload {
+            CrdtPayload::ChannelNsfwChanged { .. } => Self::Nsfw,
+            CrdtPayload::VoiceAfkChanged { .. } => Self::Afk,
+            _ => Self::Companion,
+        }
+    }
+}
 
 /// Section 7: of the checkpoints a replica folded as its base, `(index, first_fold_ms)`,
 /// the newest and the oldest first folded in each window of age: the last day, 1 to 7
@@ -2985,12 +3007,12 @@ impl ServerState {
         })
     }
 
-    /// Whether a refused op is a member's companion, or its NSFW mark, kept as a
+    /// Whether a refused op is a member's companion, NSFW mark or AFK room, kept as a
     /// `RowKind::Unfit` row: one refused for what it names, not for who signed it, as a
-    /// build that cannot read it (0.14 the first, 0.15.2 the second) keeps it. Dropped here,
-    /// that build would hand it over again at every meeting.
+    /// build that cannot read it (0.14 the first, 0.15.2 the second, 0.15.3 the third) keeps
+    /// it. Dropped here, that build would hand it over again at every meeting.
     fn keeps_unfit(&self, op: &CrdtOp) -> bool {
-        matches!(op.payload, CrdtPayload::PinnedPostAuthor { .. } | CrdtPayload::ChannelNsfwChanged { .. })
+        matches!(op.payload, CrdtPayload::PinnedPostAuthor { .. } | CrdtPayload::ChannelNsfwChanged { .. } | CrdtPayload::VoiceAfkChanged { .. })
             && self.refused_for_its_payload(op)
             && op_size(op) <= crate::node::crdt_resync::KEPT_OP_BYTES
     }
@@ -3019,12 +3041,11 @@ impl ServerState {
 
     /// Keep the `RowKind::Unfit` rows within their bounds. The rows given up.
     ///
-    /// Companions and NSFW marks are bounded apart, as 0.15.2 bounds them (it reads a
-    /// companion and keeps a mark unread): under one bound such a replica would hold more
-    /// than this one and hand the rest over at every meeting.
+    /// The pools are bounded apart, as 0.15.2 bounds them (it reads a companion and keeps a
+    /// mark unread): under one bound such a replica would hold more than this one and hand
+    /// the rest over at every meeting.
     pub(super) fn cap_unfit(&mut self) -> Vec<CrdtOp> {
-        let mut gone = self.unfit_over(false);
-        gone.extend(self.unfit_over(true));
+        let gone: HashSet<usize> = UnfitPool::ALL.into_iter().flat_map(|pool| self.unfit_over(pool)).collect();
         if gone.is_empty() {
             return Vec::new();
         }
@@ -3040,16 +3061,15 @@ impl ServerState {
         out
     }
 
-    /// The refused marks (`marks`) or companions past `UNFIT_OPS` and `UNFIT_BYTES`, by their
-    /// place in `stored`: the author holding the most of what is over (ops or bytes) gives up
+    /// The refused ops of `pool` past `UNFIT_OPS` and `UNFIT_BYTES`, by their place in
+    /// `stored`: the author holding the most of what is over (ops or bytes) gives up
     /// its oldest first.
-    fn unfit_over(&self, marks: bool) -> HashSet<usize> {
-        let is_mark = |o: &CrdtOp| matches!(o.payload, CrdtPayload::ChannelNsfwChanged { .. });
+    fn unfit_over(&self, pool: UnfitPool) -> HashSet<usize> {
         let mut rows: Vec<(usize, usize)> = self
             .stored
             .iter()
             .enumerate()
-            .filter(|(_, (o, k))| *k == RowKind::Unfit && is_mark(o) == marks)
+            .filter(|(_, (o, k))| *k == RowKind::Unfit && UnfitPool::of(o) == pool)
             .map(|(i, (o, _))| (i, op_size(o)))
             .collect();
         let (mut count, mut bytes) = (rows.len(), rows.iter().map(|r| r.1).sum::<usize>());
@@ -5254,7 +5274,7 @@ mod tests {
         let c = chans[next(2) as usize].clone();
         let label = ["l1", "l2"][next(2) as usize].to_string();
         let roles = [MemberRole::Admin, MemberRole::Moderator, MemberRole::Member];
-        match next(37) {
+        match next(38) {
             0 => P::ServerRenamed { new_name: format!("n{}", next(4)) },
             1 => P::ServerSettingChanged { key: "is_private".into(), value: ["true", "false"][next(2) as usize].into() },
             2 => P::RolePermissionsChanged { role: "member".into(), permissions: crate::crdt::operations::Permission::MANAGE_CHANNELS * next(2) as u32 },
@@ -5275,7 +5295,7 @@ mod tests {
                 ask: Some(crate::crdt::operations::JoinAsk::sign(sid, at as i64 - next(3) as i64 * 5, &keys(target).0)),
             },
             14 => P::MemberRemoved { peer_id: id(target), seen: None },
-            15 => P::ChannelAdded { channel_id: chans[1].clone(), name: "c1".into(), category: None, channel_type: "text".into() },
+            15 => P::ChannelAdded { channel_id: chans[1].clone(), name: "c1".into(), category: None, channel_type: ["text", "voice"][next(2) as usize].into() },
             16 => P::ChannelRemoved { channel_id: c },
             17 => P::ChannelRenamed { channel_id: c, new_name: format!("r{}", next(4)) },
             18 => P::ChannelPostingChanged { channel_id: c, posting: ["moderator", "everyone"][next(2) as usize].into() },
@@ -5296,6 +5316,10 @@ mod tests {
             33 => P::EmojiAdded { name: format!("e{}", next(3)), hash: format!("{:064x}", next(3)), animated: false },
             34 => P::EmojiRemoved { name: format!("e{}", next(3)) },
             35 => P::ChannelNsfwChanged { channel_id: c, nsfw: next(2) == 0 },
+            36 => match next(3) {
+                0 => P::VoiceAfkChanged { channel_id: String::new(), minutes: 0 },
+                _ => P::VoiceAfkChanged { channel_id: chans[1].clone(), minutes: [5, 15][next(2) as usize] },
+            },
             _ => match next(9) {
                 8 => P::PinnedPostAuthor {
                     channel_id: c,
@@ -5671,7 +5695,7 @@ mod tests {
         let mut decided = 0;
         let mut kinds = HashSet::new();
         let mut bad = std::collections::BTreeSet::new();
-        for _case in 0..120 {
+        for _case in 0..180 {
             let (owner0, _, t) = staffed();
             let sid = owner0.server_id.clone();
             let ch = general(&owner0);
@@ -6630,6 +6654,7 @@ mod tests {
             P::ChannelSlowModeChanged { channel_id: "nope-c9".into(), seconds: 5 },
             P::ChannelMediaOnlyChanged { channel_id: "nope-c9".into(), media_only: true },
             P::ChannelNsfwChanged { channel_id: "nope-c9".into(), nsfw: true },
+            P::VoiceAfkChanged { channel_id: "nope-c9".into(), minutes: 5 },
             P::ChannelVisibilityChanged { channel_id: "nope-c9".into(), visibility: "moderator".into() },
             P::ChannelVisibilityLabelsChanged { channel_id: "nope-c9".into(), labels: vec![] },
             P::ChannelPostingLabelsChanged { channel_id: "nope-c9".into(), labels: vec![] },

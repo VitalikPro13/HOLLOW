@@ -14092,6 +14092,7 @@ async fn showcase_board_replicates_preserves_and_clears() {
         banner_anim: None,
         support_creds: None,
         name_color: None,
+        background: None,
     };
 
     // 1. A composes an ENRICHED game-block board plus a two-asset bundle (cover and
@@ -18428,6 +18429,7 @@ async fn avatar_frame_id_replicates_and_art_pulls_on_demand() {
         banner_anim: None,
         support_creds: None,
         name_color: None,
+        background: None,
     };
 
     // --- 1. A built-in frame is just a short string: it rides the announce
@@ -18604,6 +18606,7 @@ async fn animated_profile_media_hash_replicates_and_bytes_pull_on_demand() {
         banner_anim: None,
         support_creds: None,
         name_color: None,
+        background: None,
     };
 
     a.cmd_tx
@@ -22934,6 +22937,7 @@ async fn friend_request_carries_a_sealed_card() {
             banner_anim: None,
             support_creds: None,
             name_color: None,
+            background: None,
         })
         .await
         .unwrap();
@@ -23063,6 +23067,7 @@ async fn a_pending_request_shows_each_side_a_thumb_until_the_full_avatar() {
                 banner_anim: None,
                 support_creds: None,
                 name_color: None,
+                background: None,
             })
             .await
             .unwrap();
@@ -27041,6 +27046,7 @@ async fn channel_typing_and_profile_update_reach_a_member_without_a_leaf() {
             banner_anim: None,
             support_creds: None,
             name_color: None,
+            background: None,
         })
         .await
         .unwrap();
@@ -28009,7 +28015,9 @@ fn harness_fixed_sleep_budget_does_not_grow() {
     // refused ask is not sent again (4.0 s).
     // Fix round: two spawn staggers of three devices (3.0 s), and a settle after a refused
     // repeat (0.3 s).
-    const BUDGET_MS: u64 = 1_518_700;
+    // 2026-12-25 (#187): four spawn staggers of one person's two devices (5.1 s), and one
+    // absence proof that two devices holding the same picture stop answering each other (4.0 s).
+    const BUDGET_MS: u64 = 1_527_900;
 
     let src = include_str!("test_harness.rs");
     // Built from pieces so this scan does not count its own source text.
@@ -28167,6 +28175,7 @@ async fn twitch_owner_credential_replicates_and_stale_period_is_dropped() {
             banner_anim: None,
             support_creds: Some(announced),
             name_color: None,
+            background: None,
         })
         .await
         .unwrap();
@@ -28437,6 +28446,7 @@ async fn replayed_device_list_from_an_unlisted_device_does_not_bind() {
         banner_anim: None,
         support_creds: None,
         name_color: None,
+        background: None,
     };
 
     v.cmd_tx.send(profile("Victim", "the real one")).await.unwrap();
@@ -28543,6 +28553,7 @@ async fn friend_request_from_an_unlisted_device_does_not_bind() {
         banner_anim: None,
         support_creds: None,
         name_color: None,
+        background: None,
     };
 
     assert!(
@@ -28634,6 +28645,7 @@ fn crafted_announce(
         support_creds,
         support_creds_sig,
         name_color: None,
+        background: None,
         name_color_sig: None,
         profile_sig,
         profile_pk,
@@ -28691,6 +28703,7 @@ async fn stripped_support_creds_never_clears_a_pinned_mark() {
         banner_anim: None,
         support_creds: creds,
         name_color: None,
+        background: None,
     };
     let status_at = |node: &TestNode, master: &str| {
         node.store().load_profile(master).ok().flatten().map(|p| p.status).unwrap_or_default()
@@ -28832,6 +28845,7 @@ async fn support_credential_replicates_and_transplant_is_dropped() {
         banner_anim: None,
         support_creds: creds,
         name_color: None,
+        background: None,
     };
 
     a.cmd_tx.send(send("hi", Some(announced))).await.unwrap();
@@ -32957,6 +32971,7 @@ async fn join_lock_the_card_rides_inside_the_request() {
             banner_anim: None,
             support_creds: None,
             name_color: None,
+            background: None,
         })
         .await
         .unwrap();
@@ -34657,6 +34672,7 @@ async fn authz_a_full_profile_goes_only_to_someone_we_know() {
             banner_anim: None,
             support_creds: None,
             name_color: None,
+            background: None,
         })
         .await
         .unwrap();
@@ -34718,6 +34734,7 @@ fn profile_named(name: &str, status: &str) -> NodeCommand {
         banner_anim: None,
         support_creds: None,
         name_color: None,
+        background: None,
     }
 }
 
@@ -34793,6 +34810,7 @@ async fn authz_a_card_or_a_relayed_profile_speaks_only_for_its_owner() {
             profile_sig,
             profile_pk,
             name_color: None,
+            background: None,
             name_color_sig: None,
         }
     };
@@ -39343,6 +39361,7 @@ async fn an_owner_back_from_a_join_it_missed_learns_the_joiners_devices() {
             banner_anim: None,
             support_creds: None,
             name_color: None,
+            background: None,
         }
     };
 
@@ -40072,6 +40091,7 @@ async fn a_restored_device_matures_at_a_contact_after_seven_quiet_days() {
             banner_anim: None,
             support_creds: None,
             name_color: None,
+            background: None,
         })
         .await
         .unwrap();
@@ -45553,6 +45573,7 @@ async fn md_recovery_a_repaired_device_gets_friends_dms_and_profile_back_from_it
             banner_anim: None,
             support_creds: None,
             name_color: None,
+            background: None,
         })
         .await
         .unwrap();
@@ -45957,6 +45978,7 @@ fn md_profile(name: &str, avatar: Option<Vec<u8>>) -> NodeCommand {
         banner_anim: None,
         support_creds: None,
         name_color: None,
+        background: None,
     }
 }
 
@@ -55090,6 +55112,7 @@ async fn g13w3_no_event_loop_opens_the_store_itself() {
             banner_anim: None,
             support_creds: None,
             name_color: None,
+            background: None,
         })
         .await
         .unwrap();
@@ -67382,6 +67405,7 @@ async fn w4rc_a_first_sight_profile_lands_with_its_roster_without_a_second_fetch
         banner_anim: None,
         support_creds: None,
         name_color: None,
+        background: None,
     };
     x.cmd_tx.send(update("held with its roster")).await.unwrap();
     assert!(
@@ -68670,6 +68694,7 @@ async fn t17_name_color_reaches_a_friend_and_a_forged_field_is_refused() {
         banner_anim: None,
         support_creds: None,
         name_color: color.map(str::to_string),
+        background: None,
     };
     let color_at = |node: &TestNode, master: &str| {
         node.store().load_profile_light(master).ok().flatten().map(|p| p.name_color)
@@ -68770,6 +68795,7 @@ async fn t17_name_color_rides_a_profile_relay() {
             profile_sig,
             profile_pk,
             name_color: color.map(str::to_string),
+            background: None,
             name_color_sig: color_sig,
         }
     };
@@ -80298,6 +80324,7 @@ async fn a16_set_name(n: &TestNode, name: &str) {
             banner_anim: None,
             support_creds: None,
             name_color: None,
+            background: None,
         })
         .await
         .unwrap();
@@ -81927,7 +81954,7 @@ async fn t7_keyx_a_requesters_card_starts_no_key_exchange() {
         display_name: "Bea two".to_string(), status: String::new(), about_me: String::new(),
         avatar_bytes: None, banner_bytes: None, twitch_username: String::new(),
         showcase_board: None, showcase_assets: None, avatar_frame: None, avatar_anim: None,
-        banner_anim: None, support_creds: None, name_color: None,
+        banner_anim: None, support_creds: None, name_color: None, background: None,
     }).await.unwrap();
     assert!(wait_until(10, async || cards_to(&asker_dev).await > cards).await, "precondition: the edit hands the requester our card");
     flush_frames(&relay, &mut b).await;
@@ -89007,6 +89034,7 @@ fn b15p_named(name: &str) -> NodeCommand {
         banner_anim: None,
         support_creds: None,
         name_color: None,
+        background: None,
     }
 }
 
@@ -96427,4 +96455,630 @@ async fn sr0_an_upload_to_a_refused_server_sends_no_piece() {
     assert_eq!((left, ended), ([0, 0], Err("This server isn't available on this relay".into())), "shards that left, how the upload ended");
     assert!(vault_store_of(&o).load_manifest(&cid).unwrap().is_none(), "the author kept an upload that never left");
     drop((o, m, x, relay, global_tmp));
+}
+
+// c-109-move
+
+/// A voice room `name` made by `owner`, once everyone in `nodes` holds it.
+async fn vmove_room(owner: &TestNode, nodes: &[&TestNode], sid: &str, name: &str) -> String {
+    let cid = crate::node::new_channel_id(sid);
+    owner
+        .cmd_tx
+        .send(NodeCommand::CreateChannel { server_id: sid.into(), channel_id: cid.clone(), name: name.into(), category: None, channel_type: "voice".into() })
+        .await
+        .unwrap();
+    for n in nodes {
+        assert!(wait_until(15, async || n.live_server_state(sid).await.is_some_and(|s| s.channels.contains_key(&cid))).await, "{name} reached {}", n.device_id);
+    }
+    cid
+}
+
+async fn vmove_sit(node: &TestNode, sid: &str, cid: &str) {
+    node.cmd_tx.send(NodeCommand::VoiceChannelJoin { server_id: sid.into(), channel_id: cid.into() }).await.unwrap();
+}
+
+/// #109: a move is a question to the one device in the room. It reaches the app only from
+/// someone who may move it, changes no seat by itself, leaves no other device or the relay
+/// the wiser, and the join that follows ends the old seat even if the app forgot to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn vmove_a_move_asks_one_device_and_only_its_own_join_changes_its_seat() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (mut o, mut m, mut x, sid) = three_member_server(&relay, 91, 92, 97).await;
+    let ten = std::time::Duration::from_secs(10);
+    let v1 = vmove_room(&o, &[&o, &m, &x], &sid, "One").await;
+    let v2 = vmove_room(&o, &[&o, &m, &x], &sid, "Two").await;
+    let (mdev, xdev) = (m.device_id.clone(), x.device_id.clone());
+    for n in [&m, &x] {
+        vmove_sit(n, &sid, &v1).await;
+    }
+    // In either order: the two joins race.
+    let mut unseen = std::collections::HashSet::from([mdev.clone(), xdev.clone()]);
+    let both = wait_event(&mut o, ten, |ev| {
+        if let NetworkEvent::VoiceChannelJoined { peer_id, .. } = ev {
+            unseen.remove(peer_id);
+        }
+        unseen.is_empty()
+    })
+    .await;
+    assert!(both, "O never saw these seated: {unseen:?}");
+    drain_events(&mut m);
+    drain_events(&mut x);
+    relay.start_wiretap();
+
+    // A plain member asks, through a modified app that skips its own check, then the owner.
+    let bad = super::types::HavenMessage::VoiceMove { server_id: sid.clone(), from: v1.clone(), to: v2.clone() };
+    x.cmd_tx.send(NodeCommand::TestCarryIn { device: mdev.clone(), room: sid.clone(), msg: Box::new(bad) }).await.unwrap();
+    // What X says after it proves the ask arrived: one ratchet delivers in order.
+    x.cmd_tx
+        .send(NodeCommand::VoiceChannelSendSignal {
+            server_id: sid.clone(), channel_id: v1.clone(), peer_id: mdev.clone(), signal_type: "sdp_offer".into(), payload: r#"{"sdp":"after"}"#.into(),
+        })
+        .await
+        .unwrap();
+    let mut asked = Vec::new();
+    let heard = wait_event(&mut m, ten, |ev| {
+        if let NetworkEvent::VoiceMoveAsked { by, .. } = ev {
+            asked.push(by.clone());
+        }
+        matches!(ev, NetworkEvent::VoiceChannelSignal { signal_type, .. } if signal_type == "sdp_offer")
+    })
+    .await;
+    assert!(heard && asked.is_empty(), "a plain member's move reached the app: {asked:?}");
+
+    o.cmd_tx.send(NodeCommand::VoiceMoveMember { server_id: sid.clone(), from: v1.clone(), to: v2.clone(), device: mdev.clone() }).await.unwrap();
+    let (by, sid2, a, b) = (o.master_id.clone(), sid.clone(), v1.clone(), v2.clone());
+    assert!(
+        wait_event(&mut m, ten, |ev| matches!(ev, NetworkEvent::VoiceMoveAsked { server_id, from, to, by: who } if (server_id, from, to, who) == (&sid2, &a, &b, &by))).await,
+        "the owner's move reached the app",
+    );
+    // Nothing moved yet: the seat is M's to change, and M still speaks from the old room.
+    m.cmd_tx
+        .send(NodeCommand::VoiceChannelSendSignal {
+            server_id: sid.clone(), channel_id: v1.clone(), peer_id: xdev.clone(), signal_type: "sdp_offer".into(), payload: r#"{"sdp":"still here"}"#.into(),
+        })
+        .await
+        .unwrap();
+    let mut others = 0;
+    let still = wait_event(&mut x, ten, |ev| {
+        others += usize::from(matches!(ev, NetworkEvent::VoiceMoveAsked { .. } | NetworkEvent::VoiceChannelLeft { .. }));
+        matches!(ev, NetworkEvent::VoiceChannelSignal { signal_type, .. } if signal_type == "sdp_offer")
+    })
+    .await;
+    assert!(still && others == 0, "the move itself changed a seat or reached someone else");
+    assert!(!relay.wiretap().frames.iter().any(|f| String::from_utf8_lossy(&f.body).contains("vc_move")), "the relay could read the move");
+
+    // The app joins without having left: one seat all the same.
+    vmove_sit(&m, &sid, &v2).await;
+    let (mut left, mut joined) = (false, false);
+    wait_event(&mut o, ten, |ev| {
+        left |= matches!(ev, NetworkEvent::VoiceChannelLeft { channel_id, peer_id, .. } if *channel_id == v1 && *peer_id == mdev);
+        joined |= matches!(ev, NetworkEvent::VoiceChannelJoined { channel_id, peer_id, .. } if *channel_id == v2 && *peer_id == mdev);
+        left && joined
+    })
+    .await;
+    assert!(left && joined, "M sits in two rooms (left {left}, joined {joined})");
+    drop((o, m, x));
+}
+
+/// The AFK room reaches every member, live and by catch-up, and a plain member names none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn afkroom_the_setting_reaches_everyone_and_a_plain_member_sets_none() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, mut m, x, sid) = three_member_server(&relay, 98, 99, 101).await;
+    let ten = std::time::Duration::from_secs(10);
+    let v1 = vmove_room(&o, &[&o, &m, &x], &sid, "Away").await;
+    let room = async |n: &TestNode| n.live_server_state(&sid).await.and_then(|s| s.afk_voice());
+    let set = async |n: &TestNode, minutes: u32| {
+        n.cmd_tx.send(NodeCommand::SetServerAfkVoice { server_id: sid.clone(), channel_id: v1.clone(), minutes }).await.unwrap();
+    };
+    drain_events(&mut m);
+    set(&m, 5).await;
+    assert!(wait_event(&mut m, ten, |ev| matches!(ev, NetworkEvent::Error { message } if message.contains("Permission denied"))).await, "M is told no");
+    relay.set_online(&x.device_id, false);
+    drain_events(&mut m);
+    set(&o, 15).await;
+    assert!(wait_event(&mut m, ten, |ev| matches!(ev, NetworkEvent::ServerUpdated { server_id } if *server_id == sid)).await, "M's app reads the server again");
+    assert!(wait_until(10, async || room(&m).await == Some((v1.clone(), 15))).await);
+    relay.set_online(&x.device_id, true);
+    assert!(wait_until(40, async || room(&x).await == Some((v1.clone(), 15))).await, "it came with the catch-up");
+    drop((o, m, x));
+}
+
+// c-187-background
+
+/// A background made the way the app makes one: its value and its blobs, held by `node`.
+fn make_background(node: &TestNode, shade: u8, moving: bool) -> (String, Vec<String>) {
+    use image::{Rgba, RgbaImage};
+    let mut raw = Vec::new();
+    if moving {
+        let mut gif = image::codecs::gif::GifEncoder::new(&mut raw);
+        for step in 0..3u8 {
+            let img = RgbaImage::from_pixel(64, 40, Rgba([shade, step * 80, 90, 255]));
+            gif.encode_frame(image::Frame::from_parts(img, 0, 0, image::Delay::from_numer_denom_ms(100, 1))).unwrap();
+        }
+    } else {
+        RgbaImage::from_pixel(64, 40, Rgba([shade, 160, 90, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut raw), image::ImageFormat::Png)
+            .unwrap();
+    }
+    let (still, animation) = super::image_convert::process_profile_background(&raw).unwrap();
+    let mut hashes = Vec::new();
+    for (bytes, moves) in std::iter::once((still, false)).chain(animation.map(|a| (a, true))) {
+        let hash = super::image_gate::digest(&bytes);
+        node.store().save_asset_blob(&hash, &bytes, moves, "background").unwrap();
+        hashes.push(hash);
+    }
+    (super::profile_background::encode_v1(&hashes[0], hashes.get(1).map(String::as_str)), hashes)
+}
+
+fn profile_with_background(status: &str, value: Option<&str>) -> NodeCommand {
+    let mut cmd = profile_named("Anon", status);
+    if let NodeCommand::UpdateProfile { background, .. } = &mut cmd {
+        *background = value.map(str::to_string);
+    }
+    cmd
+}
+
+fn background_at(node: &TestNode, master: &str) -> Option<String> {
+    node.store().load_profile_light(master).ok().flatten().and_then(|p| p.background)
+}
+
+/// `node`'s app opens the card of `owner`, naming `servers` as shared.
+async fn open_card(node: &TestNode, owner: &str, servers: &[&str]) {
+    node.cmd_tx
+        .send(NodeCommand::RequestProfileBackground {
+            owner: owner.to_string(),
+            server_ids: servers.iter().map(|s| s.to_string()).collect(),
+        })
+        .await
+        .unwrap();
+}
+
+/// The hashes `from` asked `to` for on the asset rail.
+async fn pulls_from(from: &TestNode, to: &TestNode) -> Vec<String> {
+    from.carried_to(&to.device_id)
+        .await
+        .into_iter()
+        .filter_map(|m| match m {
+            super::types::HavenMessage::EmoteRequest { hashes } => Some(hashes),
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
+/// The backgrounds in the profiles `from` carried to `device`, `None` for a silent one.
+async fn announced_backgrounds(from: &TestNode, device: &str) -> Vec<Option<String>> {
+    from.carried_to(device)
+        .await
+        .into_iter()
+        .filter_map(|m| match m {
+            super::types::HavenMessage::ProfileUpdate { background, .. } => Some(background.map(|b| b.value)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn holds_all(node: &TestNode, hashes: &[String]) -> bool {
+    hashes.iter().all(|h| node.store().has_emote_blob(h).unwrap_or(false))
+}
+
+/// #187: a background set before a friend connects reaches it, and its bytes only once the
+/// friend opens the card; a change, an unrelated edit and a clear land; a field unsigned,
+/// forged, moved or stripped changes nothing; a restart keeps it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn c187_a_background_reaches_a_friend_and_a_bad_field_changes_nothing() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    relay.start_wiretap();
+    const A_MASTER: u8 = 211;
+    const A_DEV: u8 = 212;
+    const B_MASTER: u8 = 213;
+    let a_master = NativeKeypair::from_secret_bytes(&seed_bytes(A_MASTER)).peer_id();
+    let b_master = NativeKeypair::from_secret_bytes(&seed_bytes(B_MASTER)).peer_id();
+
+    let a = spawn_node_with_friends(&relay, A_MASTER, A_DEV, &[&b_master]).await;
+    let (first, first_blobs) = make_background(&a, 10, true);
+    a.cmd_tx.send(profile_with_background("first", Some(&first))).await.unwrap();
+    assert!(wait_until(10, async || background_at(&a, &a_master).as_deref() == Some(&first)).await, "A keeps its own");
+    assert_eq!(super::profile_background::pinned(&a.store()), first_blobs, "and its evictor spares both blobs");
+
+    let b = spawn_node_with_friends(&relay, B_MASTER, B_MASTER, &[&a_master]).await;
+    expect_dm_pair_ready(&relay, &a, &b, 20).await;
+    assert!(wait_until(15, async || background_at(&b, &a_master).as_deref() == Some(&first)).await, "B learns it");
+    assert!(pulls_from(&b, &a).await.is_empty(), "a profile alone fetches nothing");
+    open_card(&b, &a_master, &[]).await;
+    assert!(wait_until(20, async || holds_all(&b, &first_blobs)).await, "opening the card fetches both pictures");
+    assert_eq!(pulls_from(&b, &a).await[..2], first_blobs[..], "both of the owner, the still first");
+    for hash in &first_blobs {
+        let seen = relay.wiretap().readable(hash);
+        assert!(seen.is_empty(), "the relay read which picture A wears in {seen:?}");
+    }
+
+    let (second, second_blobs) = make_background(&a, 200, false);
+    a.cmd_tx.send(profile_with_background("second", Some(&second))).await.unwrap();
+    assert!(wait_until(10, async || background_at(&b, &a_master).as_deref() == Some(&second)).await, "a change lands live");
+    open_card(&b, &a_master, &[]).await;
+    assert!(wait_until(20, async || holds_all(&b, &second_blobs)).await, "with its picture");
+    a.cmd_tx.send(profile_with_background("third", None)).await.unwrap();
+    let status_at = |s: &str| b.store().load_profile_light(&a_master).ok().flatten().is_some_and(|p| p.status == s);
+    assert!(wait_until(10, async || status_at("third")).await);
+    assert_eq!(background_at(&b, &a_master).as_deref(), Some(second.as_str()), "an edit that leaves it alone keeps it");
+
+    // What a modified client can send in A's own session: the signed rest lands, the
+    // background never does.
+    let other = NativeKeypair::from_secret_bytes(&seed_bytes(B_MASTER));
+    let now = super::frame_auth::now_ms();
+    for (i, how) in ["unsigned", "forged", "moved", "stripped"].into_iter().enumerate() {
+        let at = now + i as i64;
+        let mut frame = crafted_announce(&a, at, how, None, None);
+        if let super::types::HavenMessage::ProfileUpdate { profile_sig, background, .. } = &mut frame {
+            let sign = |kp: &NativeKeypair, at: i64, v: &str| {
+                super::profile_background::own_field(kp, &a_master, at, profile_sig.as_deref(), v, at)
+            };
+            let bare = |v: &str| Some(Box::new(super::types::BackgroundField { value: v.into(), at, sig: String::new() }));
+            *background = match how {
+                "unsigned" => bare(&first),
+                "forged" => sign(&other, at, &first),
+                "moved" => sign(&a.master_kp, at - 60_000, &first),
+                _ => bare(""),
+            };
+        }
+        carry_as(&a, &b, frame).await;
+        assert!(wait_until(10, async || status_at(how)).await, "{how}: the signed half lands");
+        assert_eq!(background_at(&b, &a_master).as_deref(), Some(second.as_str()), "{how}: the background stays");
+    }
+
+    let b = restart_node(&relay, b, B_MASTER, B_MASTER).await;
+    assert_eq!(background_at(&b, &a_master).as_deref(), Some(second.as_str()), "a restart keeps it");
+    assert!(holds_all(&b, &second_blobs), "and its picture");
+    expect_dm_pair_ready(&relay, &a, &b, 20).await;
+    a.cmd_tx.send(profile_with_background("plain", Some(""))).await.unwrap();
+    assert!(wait_until(10, async || background_at(&b, &a_master).as_deref() == Some("")).await, "A's clear lands");
+}
+
+/// #187: our other device learns the background, fetches it and spares it from its own
+/// evictor, since the two of us may be its only holders.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn c187_a_sibling_holds_and_pins_our_background() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    const M_MASTER: u8 = 169;
+    const B_DEV: u8 = 189;
+    const C_DEV: u8 = 199;
+    let ids = [M_MASTER, B_DEV, C_DEV].map(|t| NativeKeypair::from_secret_bytes(&seed_bytes(t)).peer_id());
+    super::resolver::seed_self(&ids[0], &[ids[1].clone(), ids[2].clone()]);
+    let b = spawn_node_with_friends(&relay, M_MASTER, B_DEV, &[]).await;
+    sleep_ms(1500).await;
+    let c = spawn_node_with_friends(&relay, M_MASTER, C_DEV, &[]).await;
+    expect_siblings_ready(&relay, &b, &c, 15).await;
+    let (value, blobs) = make_background(&b, 60, true);
+    b.cmd_tx.send(profile_with_background("mine", Some(&value))).await.unwrap();
+    assert!(wait_until(15, async || background_at(&c, &ids[0]).as_deref() == Some(&value)).await, "the sibling learns it");
+    assert!(wait_until(20, async || holds_all(&c, &blobs)).await, "and fetches it");
+    assert!(wait_until(10, async || super::profile_background::pinned(&c.store()) == blobs).await, "and keeps it");
+}
+
+/// #187: someone whose friend request waits for our answer, and a stranger it becomes
+/// once declined, learn nothing of a background and fetch nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn c187_a_pending_friend_and_a_stranger_get_no_background() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    relay.start_wiretap();
+    let mut b = spawn_node_with_friends(&relay, 204, 204, &[]).await;
+    let (value, blobs) = make_background(&b, 30, false);
+    b.cmd_tx.send(profile_with_background("home", Some(&value))).await.unwrap();
+    assert!(wait_until(10, async || background_at(&b, &b.master_id).as_deref() == Some(&value)).await);
+    let mut s = spawn_node_with_friends(&relay, 205, 205, &[]).await;
+    s.cmd_tx.send(NodeCommand::SendFriendRequest { peer_id: b.master_id.clone() }).await.unwrap();
+    assert!(
+        wait_event(&mut b, std::time::Duration::from_secs(10), |ev| matches!(ev, NetworkEvent::FriendRequestReceived { .. })).await
+    );
+    assert!(
+        wait_until(10, async || s.store().load_profile(&b.master_id).ok().flatten().is_some_and(|p| p.display_name == "Anon")).await,
+        "S shows B's card"
+    );
+    assert_eq!(background_at(&s, &b.master_id), None, "a card carries no background");
+    b.cmd_tx.send(NodeCommand::RejectFriendRequest { peer_id: s.master_id.clone() }).await.unwrap();
+    assert!(wait_until(10, async || s.friend_status(&b.master_id).is_none()).await, "S hears the decline");
+    let (next, _) = make_background(&b, 31, false);
+    b.cmd_tx.send(profile_with_background("home", Some(&next))).await.unwrap();
+    flush_frames(&relay, &mut s).await;
+    open_card(&s, &b.master_id, &[]).await;
+    flush_frames(&relay, &mut s).await;
+    assert_eq!(background_at(&s, &b.master_id), None);
+    assert!(pulls_from(&s, &b).await.is_empty(), "with nothing to name, nothing is asked");
+    assert!(!holds_all(&s, &blobs), "nor its picture");
+    assert!(relay.wiretap().readable(&blobs[0]).is_empty(), "the relay never reads the hash");
+}
+
+/// P1-1: one of our devices sets a background while the other is still on a build from
+/// before them. Updated, that one announces the profile, then edits it, before it ever
+/// hears of the background: silence both times, so friends and the first device keep the
+/// picture. When the first returns, the second learns the picture and fetches it; a real
+/// Remove still reaches everybody.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn c187_an_updated_sibling_never_clears_our_background() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    const M_MASTER: u8 = 161;
+    const PC: u8 = 162;
+    const PHONE: u8 = 163;
+    const FRIEND: u8 = 164;
+    let ids = [M_MASTER, PC, PHONE, FRIEND].map(|t| tag_kp(t).peer_id());
+    super::resolver::seed_self(&ids[0], &[ids[1].clone(), ids[2].clone()]);
+    let pc = spawn_node_with_friends(&relay, M_MASTER, PC, &[&ids[3]]).await;
+    sleep_ms(1200).await;
+    let phone = spawn_node_with_friends(&relay, M_MASTER, PHONE, &[&ids[3]]).await;
+    let mut friend = spawn_node_with_friends(&relay, FRIEND, FRIEND, &[&ids[0]]).await;
+    expect_siblings_ready(&relay, &pc, &phone, 20).await;
+    expect_dm_pair_ready(&relay, &pc, &friend, 20).await;
+    expect_dm_pair_ready(&relay, &phone, &friend, 20).await;
+    let (value, blobs) = make_background(&pc, 60, true);
+    pc.cmd_tx.send(profile_with_background("from the pc", Some(&value))).await.unwrap();
+    for node in [&phone, &friend] {
+        assert!(wait_until(15, async || background_at(node, &ids[0]).as_deref() == Some(&value)).await);
+    }
+
+    // The phone's 0.15.2 stored everything but the background; now it is updated.
+    relay.set_online(&pc.device_id, false);
+    assert!(wait_until(10, async || !relay.online_devices().contains(&ids[1])).await);
+    let phone = restart_node_with(&relay, phone, M_MASTER, PHONE, |db, pass| {
+        crate::storage::MessageStore::open(db, pass).unwrap().forget_background_for_test(&ids[0]);
+    })
+    .await;
+    assert!(
+        wait_until(20, async || !announced_backgrounds(&phone, &ids[3]).await.is_empty()).await,
+        "the phone announces the profile it holds",
+    );
+    phone.cmd_tx.send(profile_with_background("from the phone", None)).await.unwrap();
+    let status_at = |n: &TestNode, s: &str| n.store().load_profile_light(&ids[0]).ok().flatten().is_some_and(|p| p.status == s);
+    assert!(wait_until(15, async || status_at(&friend, "from the phone")).await, "its edit lands");
+    let said = announced_backgrounds(&phone, &ids[3]).await;
+    assert!(said.iter().all(Option::is_none), "it spoke of a background it never heard of: {said:?}");
+    flush_frames(&relay, &mut friend).await;
+    assert_eq!(background_at(&friend, &ids[0]).as_deref(), Some(value.as_str()), "the friend keeps the picture");
+
+    relay.set_online(&pc.device_id, true);
+    assert!(wait_until(25, async || status_at(&pc, "from the phone")).await, "the pc takes the phone's edit");
+    assert_eq!(background_at(&pc, &ids[0]).as_deref(), Some(value.as_str()), "and keeps its own picture");
+    assert!(wait_until(25, async || background_at(&phone, &ids[0]).as_deref() == Some(&value)).await, "the phone learns it");
+    assert!(wait_until(20, async || holds_all(&phone, &blobs)).await, "and fetches it");
+    assert!(wait_until(10, async || super::profile_background::pinned(&phone.store()) == blobs).await, "and keeps it");
+    assert_eq!(background_at(&friend, &ids[0]).as_deref(), Some(value.as_str()));
+
+    phone.cmd_tx.send(profile_with_background("bare", Some(""))).await.unwrap();
+    for node in [&pc, &friend] {
+        assert!(wait_until(15, async || background_at(node, &ids[0]).as_deref() == Some("")).await, "a Remove is heard");
+    }
+}
+
+/// The pc removes the background while the phone is away; the phone, which holds the old
+/// picture, then edits its status and announces both before the two meet again. The friend
+/// never sees the picture return, and the phone learns of the Remove.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn c187_a_removed_background_stays_removed_on_every_device() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    const M_MASTER: u8 = 151;
+    const PC: u8 = 152;
+    const PHONE: u8 = 153;
+    const FRIEND: u8 = 154;
+    let ids = [M_MASTER, PC, PHONE, FRIEND].map(|t| tag_kp(t).peer_id());
+    super::resolver::seed_self(&ids[0], &[ids[1].clone(), ids[2].clone()]);
+    let pc = spawn_node_with_friends(&relay, M_MASTER, PC, &[&ids[3]]).await;
+    sleep_ms(1200).await;
+    let phone = spawn_node_with_friends(&relay, M_MASTER, PHONE, &[&ids[3]]).await;
+    let mut friend = spawn_node_with_friends(&relay, FRIEND, FRIEND, &[&ids[0]]).await;
+    expect_siblings_ready(&relay, &pc, &phone, 20).await;
+    expect_dm_pair_ready(&relay, &pc, &friend, 20).await;
+    expect_dm_pair_ready(&relay, &phone, &friend, 20).await;
+    let (value, blobs) = make_background(&pc, 60, false);
+    pc.cmd_tx.send(profile_with_background("from the pc", Some(&value))).await.unwrap();
+    for node in [&phone, &friend] {
+        assert!(wait_until(15, async || background_at(node, &ids[0]).as_deref() == Some(&value)).await);
+    }
+    assert!(wait_until(20, async || super::profile_background::pinned(&phone.store()) == blobs).await);
+
+    relay.set_online(&phone.device_id, false);
+    assert!(wait_until(10, async || !relay.online_devices().contains(&ids[2])).await);
+    pc.cmd_tx.send(profile_with_background("bare", Some(""))).await.unwrap();
+    assert!(wait_until(15, async || background_at(&friend, &ids[0]).as_deref() == Some("")).await, "the friend hears it");
+    relay.set_online(&pc.device_id, false);
+    assert!(wait_until(10, async || !relay.online_devices().contains(&ids[1])).await);
+
+    phone.cmd_tx.send(profile_with_background("from the phone", None)).await.unwrap();
+    relay.set_online(&phone.device_id, true);
+    let status_at = |n: &TestNode, s: &str| n.store().load_profile_light(&ids[0]).ok().flatten().is_some_and(|p| p.status == s);
+    assert!(wait_until(25, async || status_at(&friend, "from the phone")).await, "the phone's edit lands");
+    assert!(announced_backgrounds(&phone, &ids[3]).await.contains(&Some(value.clone())), "precondition: with the old picture");
+    flush_frames(&relay, &mut friend).await;
+    assert_eq!(background_at(&friend, &ids[0]).as_deref(), Some(""), "the removed picture is back at the friend's");
+
+    relay.set_online(&pc.device_id, true);
+    assert!(wait_until(25, async || status_at(&pc, "from the phone")).await, "the pc takes the phone's edit");
+    assert!(wait_until(25, async || background_at(&phone, &ids[0]).as_deref() == Some("")).await, "the phone learns of the Remove");
+    assert!(wait_until(10, async || super::profile_background::pinned(&phone.store()).is_empty()).await, "and lets the picture go");
+    for node in [&pc, &friend] {
+        assert_eq!(background_at(node, &ids[0]).as_deref(), Some(""));
+    }
+    // Both hold the same now: a new connection brings no answer after answer.
+    let before = announced_backgrounds(&pc, &ids[2]).await.len() + announced_backgrounds(&phone, &ids[1]).await.len();
+    sleep_ms(4000).await;
+    let after = announced_backgrounds(&pc, &ids[2]).await.len() + announced_backgrounds(&phone, &ids[1]).await.len();
+    assert!(after - before <= 2, "the two devices keep answering each other: {before} then {after}");
+}
+
+/// #187: the field reaches server members over MLS, and with its owner away a member who
+/// opened that card before hands the picture to one who opens it now, in the server only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn c187_a_member_hands_on_the_background_of_somebody_away() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, mut b, c, server_id) = g13_server_of_three(&relay, [165, 166, 167]).await;
+    expect_mls_group(&[&o, &b, &c], &server_id, 30).await;
+    let (value, blobs) = make_background(&c, 90, true);
+    c.cmd_tx.send(profile_with_background("wearing one", Some(&value))).await.unwrap();
+    for node in [&o, &b] {
+        assert!(wait_until(15, async || background_at(node, &c.master_id).as_deref() == Some(&value)).await, "a member hears it");
+    }
+    let carried = announced_backgrounds(&c, &b.device_id).await;
+    assert!(!carried.contains(&Some(value.clone())), "precondition: B heard it over MLS alone, got {carried:?}");
+
+    open_card(&o, &c.master_id, &[&server_id]).await;
+    assert!(wait_until(20, async || holds_all(&o, &blobs)).await, "O opened the card while C was here");
+    relay.set_online(&c.device_id, false);
+    assert!(wait_until(10, async || !relay.sees_room(&server_id, &c.device_id)).await);
+    let gone = c.device_id.clone();
+    assert!(wait_event(&mut b, std::time::Duration::from_secs(10), |ev| {
+        matches!(ev, NetworkEvent::PeerDisconnected { peer_id } if *peer_id == gone)
+    }).await, "B sees C go");
+
+    open_card(&b, &c.master_id, &[]).await;
+    flush_frames(&relay, &mut b).await;
+    assert!(pulls_from(&b, &o).await.is_empty(), "no member is asked outside a server the card was opened in");
+    open_card(&b, &c.master_id, &[&server_id]).await;
+    assert!(wait_until(20, async || holds_all(&b, &blobs)).await, "a member handed it on");
+    assert_eq!(pulls_from(&b, &o).await[..2], blobs[..], "one member for both pictures");
+    let kind = b.store().asset_blob_kind(&blobs[0]).unwrap();
+    assert_eq!(kind.as_deref(), Some("background"));
+}
+
+/// #187: people admitted to a meeting see each other's card and no background, and a
+/// meeting is no server to look for one in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn c187_a_meeting_peer_gets_no_background() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let mut host = spawn_node_on(&relay, 226, 226).await;
+    let mut guest = spawn_node_on(&relay, 227, 227).await;
+    expect_on_relay(&relay, &[&host, &guest]).await;
+    let (value, blobs) = make_background(&host, 120, false);
+    host.cmd_tx.send(profile_with_background("host private", Some(&value))).await.unwrap();
+    assert!(wait_until(10, async || background_at(&host, &host.master_id).as_deref() == Some(&value)).await);
+    // A host answers a guest's card with its own, and a guest without a name has none.
+    guest.cmd_tx.send(profile_named("Gee", "")).await.unwrap();
+    assert!(wait_until(10, async || guest.store().load_profile(&guest.master_id).ok().flatten().is_some()).await);
+    let conf_id = start_pinned_meeting(&relay, &mut host, "c187-meeting", None).await;
+    admit_to_meeting(&mut host, &mut guest, &conf_id, "Gee").await;
+    assert!(
+        wait_until(10, async || guest.store().load_profile(&host.master_id).ok().flatten().is_some_and(|p| p.display_name == "Anon")).await,
+        "the guest shows the host's card",
+    );
+    host.cmd_tx.send(profile_with_background("still private", None)).await.unwrap();
+    assert!(
+        wait_until(10, async || host.store().load_profile_light(&host.master_id).ok().flatten().is_some_and(|p| p.status == "still private")).await,
+        "the host's edit went out during the meeting",
+    );
+    flush_frames(&relay, &mut host).await;
+    open_card(&guest, &host.master_id, &[&super::conference::conf_server_id(&conf_id)]).await;
+    flush_frames(&relay, &mut guest).await;
+    assert_eq!(background_at(&guest, &host.master_id), None);
+    assert!(pulls_from(&guest, &host).await.is_empty() && !holds_all(&guest, &blobs));
+    let told = announced_backgrounds(&host, &guest.device_id).await;
+    assert!(told.is_empty(), "a meeting peer was sent the whole profile: {told:?}");
+}
+
+/// #187: a device its owner removed hears nothing of a friend's new background.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn c187_a_removed_device_gets_no_background() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (d1, s, f) = ar29_cast(&relay, [156, 157, 158, 159]).await;
+    let (first, _) = make_background(&f, 140, false);
+    f.cmd_tx.send(profile_with_background("before", Some(&first))).await.unwrap();
+    for node in [&d1, &s] {
+        assert!(wait_until(15, async || background_at(node, &f.master_id).as_deref() == Some(&first)).await, "CONTROL: both devices hear it");
+    }
+    d1.cmd_tx.send(NodeCommand::RevokeDevice { device_peer_id: s.device_id.clone(), mode: super::roster_book::RemoveMode::Retire, with_dependents: false }).await.unwrap();
+    assert!(wait_until(20, async || f.revoked_devices(&d1.master_id).contains(&s.device_id)).await, "F learns the removal");
+    let (second, _) = make_background(&f, 150, false);
+    f.cmd_tx.send(profile_with_background("after", Some(&second))).await.unwrap();
+    assert!(wait_until(15, async || background_at(&d1, &f.master_id).as_deref() == Some(&second)).await, "the device that stays hears it");
+    let told = announced_backgrounds(&f, &s.device_id).await;
+    assert!(!told.contains(&Some(second)), "the removed device was told: {told:?}");
+}
+
+/// Two devices with one copied row (a link or a restore) whose background was chosen
+/// while the clock ran ahead, then edited after it was right again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn at187_two_devices_never_answer_each_other_forever() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    const M_MASTER: u8 = 151;
+    const PC: u8 = 152;
+    const PHONE: u8 = 153;
+    let ids = [M_MASTER, PC, PHONE].map(|t| tag_kp(t).peer_id());
+    super::resolver::seed_self(&ids[0], &[ids[1].clone(), ids[2].clone()]);
+    let pc = spawn_node_with_friends(&relay, M_MASTER, PC, &[]).await;
+    sleep_ms(1200).await;
+    let phone = spawn_node_with_friends(&relay, M_MASTER, PHONE, &[]).await;
+    expect_siblings_ready(&relay, &pc, &phone, 20).await;
+    let now = super::frame_auth::now_ms();
+    let me = ids[0].clone();
+    let stage = move |db: &str, pass: &str| {
+        let st = crate::storage::MessageStore::open(db, pass).unwrap();
+        // An earlier edit heard from a sibling: its signature stays on the row and sorts high.
+        let old = crate::storage::ProfileProof { sig: "zzzz", pk: "pk", avatar_hash: "", banner_hash: "", assets_hash: "" };
+        assert!(st.save_profile(&me, "Anon", "old", "", now - 50_000, None, None, "", None, None, Some(old), None, None, None, None).unwrap());
+        let ahead = now + 7_200_000;
+        assert!(st.save_profile(&me, "Anon", "ahead", "", ahead, None, None, "", None, None, None, None, None, None, None).unwrap());
+        assert!(st.set_background(&me, &format!("1:{}", "ab".repeat(32)), None, ahead).unwrap());
+        assert!(st.save_profile(&me, "Anon", "right again", "", now, None, None, "", None, None, None, None, None, None, None).unwrap());
+    };
+    let mut pc = restart_node_with(&relay, pc, M_MASTER, PC, stage.clone()).await;
+    let mut phone = restart_node_with(&relay, phone, M_MASTER, PHONE, stage).await;
+    expect_siblings_ready(&relay, &pc, &phone, 20).await;
+    let profiles = async |n: &TestNode, to: &str| n.debug_snapshot().await.map(|s| {
+        s.carried.iter().filter(|(d, j)| d == to && j.contains("profile_update")).count()
+    });
+    let mut seen = Vec::new();
+    for _ in 0..8 {
+        // The app reads its events; unread, a full channel would stop the node.
+        let until = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while tokio::time::Instant::now() < until {
+            while pc.event_rx.try_recv().is_ok() {}
+            while phone.event_rx.try_recv().is_ok() {}
+            sleep_ms(5).await;
+        }
+        seen.push((profiles(&pc, &ids[2]).await, profiles(&phone, &ids[1]).await));
+    }
+    let last = seen.last().unwrap();
+    assert!(last.0.unwrap() + last.1.unwrap() < 12, "two idle devices keep answering each other: {seen:?}");
 }

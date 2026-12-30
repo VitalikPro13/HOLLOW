@@ -314,6 +314,7 @@ class _MockProfileNotifier extends ProfileNotifier {
           bannerAnim: '',
           supportCreds: '',
           nameColor: '',
+          background: '',
         ),
       };
 }
@@ -338,6 +339,7 @@ class _TwoCredsProfileNotifier extends ProfileNotifier {
               '[{"t":1,"item":"${'a' * 64}","parts":["${'b' * 64}"],"badge":true},'
               '{"t":1,"item":"${'c' * 64}","parts":["${'d' * 64}","${'e' * 64}"],"badge":true}]',
           nameColor: '',
+          background: '',
         ),
       };
 }

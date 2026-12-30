@@ -353,6 +353,117 @@ jobs:
         working-directory: rust/hollow_voice
         run: cargo clippy --locked --all-targets -- -D warnings
 
+  # The camera background blur is its own workspace too. Its tests hold the
+  # promise that a filtered picture never shows the room, so they run on every push.
+  hollow-blur:
+    name: Background blur tests (rust/hollow_blur)
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install "$HOLLOW_RUST_TOOLCHAIN" --profile minimal --component clippy --no-self-update
+          rustup default "$HOLLOW_RUST_TOOLCHAIN"
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust/hollow_blur -> target
+          key: hollow-blur
+          save-if: ${{ github.event_name != 'pull_request' }}
+
+      - name: Background blur tests
+        working-directory: rust/hollow_blur
+        run: cargo test --locked
+
+      - name: Clippy on the background blur
+        working-directory: rust/hollow_blur
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+  # The camera's blur gate in the forked flutter_webrtc (R-ME-27: with blur on, nothing
+  # leaves the camera that did not go through the filter). Each port has a gate of its own,
+  # and an upstream merge could take one away without any other test noticing.
+  webrtc-fork:
+    name: WebRTC fork tests (C++ and Android)
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends clang libglib2.0-dev pkg-config
+
+      - name: The camera's blur gate, Windows and Linux
+        env:
+          HOLLOW_NATIVE_REQUIRE_ALL: "1"
+        run: bash packages/flutter_webrtc/linux/test/run_native_tests.sh camera-blur
+
+      - name: Cache Flutter
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/flutter
+          key: flutter-${{ runner.os }}-${{ hashFiles('scripts/ci_install_flutter.sh') }}
+
+      - name: Install Flutter
+        run: bash scripts/ci_install_flutter.sh
+
+      # gradlew and local.properties are not in the repository: Flutter writes both.
+      - name: Android project files
+        run: flutter build apk --config-only
+
+      - name: Android tests of the fork
+        working-directory: android
+        run: |
+          export JAVA_HOME="$JAVA_HOME_21_X64"
+          ./gradlew :flutter_webrtc:testDebugUnitTest --console=plain
+
+  webrtc-fork-apple:
+    name: WebRTC fork tests (Apple)
+    runs-on: macos-26
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The Flutter release-apple.yml builds with, checked the same way.
+      - name: Install Flutter
+        run: |
+          set -euo pipefail
+          pin() { sed -n "s/^  $1: \"\{0,1\}\([0-9a-f.]*\)\"\{0,1\}$/\1/p" .github/workflows/release-apple.yml; }
+          version="$(pin FLUTTER_VERSION)"
+          git clone --quiet --depth 1 --branch "$version" https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          [ "$(git -C "$RUNNER_TEMP/flutter" rev-parse HEAD)" = "$(pin FLUTTER_COMMIT)" ] || { echo "::error::Flutter $version is not the pinned commit"; exit 1; }
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/flutter/bin/flutter" --disable-analytics
+          "$RUNNER_TEMP/flutter/bin/flutter" precache --macos
+
+      # The very archive the app links, by the checksum its Swift package names.
+      - name: Fetch WebRTC
+        run: |
+          set -euo pipefail
+          package=packages/flutter_webrtc/macos/flutter_webrtc/Package.swift
+          url="$(sed -n 's/^ *url: "\(.*WebRTC.*\)",$/\1/p' "$package")"
+          sum="$(sed -n 's/^ *checksum: "\([0-9a-f]*\)"$/\1/p' "$package")"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/webrtc.zip" "$url"
+          echo "$sum  $RUNNER_TEMP/webrtc.zip" | shasum -a 256 -c -
+          unzip -q "$RUNNER_TEMP/webrtc.zip" 'WebRTC.xcframework/macos*' -d "$RUNNER_TEMP"
+
+      - name: The camera's blur gate, Apple
+        env:
+          HOLLOW_NATIVE_REQUIRE_ALL: "1"
+        run: |
+          export WEBRTC_FW="$(ls -d "$RUNNER_TEMP"/WebRTC.xcframework/macos*)"
+          bash packages/flutter_webrtc/linux/test/run_native_tests.sh camera-filter-darwin
+
   commit-headers:
     # Every new commit's subject is a Conventional Commits header in the form
     # the comrules skill asks for (scripts/check_commit_headers.sh). Commits
@@ -413,7 +524,7 @@ jobs:
       - name: cargo deny
         run: |
           cargo deny --manifest-path rust/hollow_core/Cargo.toml --config rust/deny.toml --locked check
-          for crate in hollow_voice hollow_dpdf hollow_art hollow_manifest; do
+          for crate in hollow_voice hollow_dpdf hollow_blur hollow_art hollow_manifest; do
             cargo deny --manifest-path "rust/$crate/Cargo.toml" --config rust/deny.toml --locked check \
               --allow advisory-not-detected --allow unmatched-source
           done
@@ -430,6 +541,7 @@ jobs:
           -L rust/hollow_core/Cargo.lock
           -L rust/hollow_voice/Cargo.lock
           -L rust/hollow_dpdf/Cargo.lock
+          -L rust/hollow_blur/Cargo.lock
           -L rust/hollow_art/Cargo.lock
           -L rust/hollow_manifest/Cargo.lock
           -L rust/hollow_core/fuzz/Cargo.lock

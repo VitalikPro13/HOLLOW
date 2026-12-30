@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:hollow/src/ui/shell/voice_move.dart';
 import 'package:hollow/src/core/models/channel_info.dart';
 import 'package:hollow/src/core/providers/blocked_users_provider.dart';
 import 'package:hollow/src/core/providers/call_provider.dart';
@@ -284,6 +285,16 @@ List<HollowMenuEntry> userMenuEntries({
           peerId: master,
           name: name);
       if (tick != null) entries.add(tick);
+      if (serverId != null) {
+        final move = moveToMenuItem(
+            menuRef: menuRef,
+            ref: ref,
+            serverId: serverId,
+            device: routablePeerId ?? peerId,
+            master: master,
+            name: name);
+        if (move != null) entries.add(move);
+      }
     }
 
     entries.addAll(_moderationEntries(

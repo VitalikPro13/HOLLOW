@@ -45,6 +45,7 @@ storage_api.UserProfile _profile(String peerId, String nameColor) =>
       bannerAnim: '',
       supportCreds: '',
       nameColor: nameColor,
+      background: '',
     );
 
 class _Profiles extends ProfileNotifier {
@@ -72,6 +73,7 @@ class _Profiles extends ProfileNotifier {
     String? bannerAnim,
     String? supportCreds,
     String? nameColor,
+    String? background,
   }) async {
     sentNameColors.add(nameColor);
   }

@@ -20,6 +20,7 @@ import 'package:hollow/src/ui/components/hollow_avatar.dart';
 import 'package:hollow/src/ui/components/hollow_button.dart';
 import 'package:hollow/src/ui/components/hollow_spinner.dart';
 import 'package:hollow/src/ui/components/hollow_toast.dart';
+import 'package:hollow/src/ui/components/profile_backdrop.dart';
 import 'package:hollow/src/ui/dialogs/twitch_device_code_dialog.dart';
 import 'package:hollow/src/ui/settings/settings_kit.dart';
 
@@ -50,23 +51,43 @@ class ProfilePreviewCard extends ConsumerWidget {
   static const double width = 220;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  Widget build(BuildContext context, WidgetRef ref) => ProfileBackdropScope(
+    peerId: peerId,
+    value: ref.watch(
+      profileDraftProvider.select((d) => d.effectiveBackground),
+    ),
+    child: Consumer(builder: (context, ref, _) => _card(context, ref)),
+  );
+
+  Widget _card(BuildContext context, WidgetRef ref) {
     final hollow = HollowTheme.of(context);
     final draft = ref.watch(profileDraftProvider);
     final notifier = ref.read(profileDraftProvider.notifier);
     final saved = ref.watch(profileProvider.select((p) => p[peerId]));
 
-    return Container(
-      decoration: BoxDecoration(
-        color: hollow.elevated,
-        borderRadius: BorderRadius.circular(hollow.radiusLg),
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: Column(
+    final framed = ProfileBackdrop.on(context);
+    final edge = framed ? HollowSpacing.sm : 0.0;
+    final hasBanner = watchDraftBanner(ref, peerId)?.isNotEmpty ?? false;
+    final bannerHeight = (width - edge * 2) / 2.5;
+    final banner = _PreviewBanner(
+      peerId: peerId,
+      busy: draft.bannerBusy,
+      height: bannerHeight,
+    );
+    final radius = Radius.circular(hollow.radiusMd);
+    final content = Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          _PreviewBanner(peerId: peerId, busy: draft.bannerBusy),
+          if (!framed)
+            banner
+          else if (hasBanner)
+            ClipRRect(
+              borderRadius: BorderRadius.vertical(top: radius),
+              child: banner,
+            )
+          else
+            SizedBox(height: bannerHeight),
           Transform.translate(
             offset: const Offset(0, -HollowSpacing.xl),
             child: Padding(
@@ -147,6 +168,37 @@ class ProfilePreviewCard extends ConsumerWidget {
             ),
           ),
         ],
+      );
+    return Container(
+      decoration: BoxDecoration(
+        color: hollow.elevated,
+        borderRadius: BorderRadius.circular(hollow.radiusLg),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: ProfileBackdropFill(
+        child: !framed
+            ? content
+            : Stack(
+                children: [
+                  Positioned(
+                    left: edge,
+                    right: edge,
+                    top: edge + (hasBanner ? 0 : bannerHeight),
+                    bottom: edge,
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        color: hollow.elevated,
+                        border: Border.all(color: hollow.border),
+                        borderRadius: BorderRadius.all(radius),
+                      ),
+                    ),
+                  ),
+                  Padding(
+                    padding: EdgeInsets.only(left: edge, top: edge, right: edge),
+                    child: content,
+                  ),
+                ],
+              ),
       ),
     );
   }
@@ -155,17 +207,18 @@ class ProfilePreviewCard extends ConsumerWidget {
 class _PreviewBanner extends ConsumerWidget {
   final String peerId;
   final bool busy;
+  final double height;
 
-  const _PreviewBanner({required this.peerId, required this.busy});
+  const _PreviewBanner(
+      {required this.peerId, required this.busy, required this.height});
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     // The card's width over 2.5, the ratio every user banner surface, the
     // cropper and Rust's 1200x480 storage share.
-    const height = ProfilePreviewCard.width / 2.5;
     final fallback = ColoredBox(
       color: profileBannerColorFor(peerId),
-      child: const SizedBox(height: height, width: double.infinity),
+      child: SizedBox(height: height, width: double.infinity),
     );
     final bytes = watchDraftBanner(ref, peerId);
     Widget banner = fallback;

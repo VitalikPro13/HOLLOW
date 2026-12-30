@@ -271,7 +271,11 @@ class _GameCardDialog extends StatelessWidget {
         maxWidth: width,
         maxHeight: maxHeight,
         padded: false,
-        child: SingleChildScrollView(child: content),
+        // No scrollbar: the gutter kept for one would cut a strip off the key art.
+        child: ScrollConfiguration(
+          behavior: ScrollConfiguration.of(context).copyWith(scrollbars: false),
+          child: SingleChildScrollView(child: content),
+        ),
       ),
     );
   }

@@ -279,7 +279,10 @@ void main() {
     factory.levelsWithoutDecryptor.clear();
     for (final remake in [
       bind,
-      () => fc.reassert(peerId: 'p', receiver: leg.receiver),
+      () async {
+        await fc.disableReceiver('p');
+        await fc.enableForReceiver('p', leg.receiver);
+      },
     ]) {
       await remake();
       expect(factory.levelsWithoutDecryptor, everyElement(0.0));

@@ -51,11 +51,29 @@ class FakeJsepPc implements RTCPeerConnection {
   @override
   Function(RTCIceCandidate candidate)? onIceCandidate;
 
+  @override
+  Function(RTCPeerConnectionState state)? onConnectionState;
+
   final List<FakeJsepTransceiver> all = [];
   RTCSignalingState _state = RTCSignalingState.RTCSignalingStateStable;
   Map<String, _Section>? _remoteOffer;
   int remoteApplied = 0;
   bool closed = false;
+
+  /// Runs before a close answers (a test holds one there).
+  Future<void> Function()? beforeClosed;
+
+  /// removeTrack fails, as on a connection native already gave up.
+  bool removeTrackFails = false;
+
+  /// This many addTrack calls fail.
+  int addTrackFails = 0;
+
+  /// Runs before getSenders answers; throwing fails it.
+  void Function()? beforeSenders;
+
+  /// removeTrack answers no, and the sender keeps its track.
+  bool removeTrackRefused = false;
 
   /// While set, createOffer never answers: the #176 Windows soak froze
   /// inside a re-offer after a stop.
@@ -94,6 +112,7 @@ class FakeJsepPc implements RTCPeerConnection {
   @override
   Future<List<RTCRtpSender>> getSenders() async {
     await _hop();
+    beforeSenders?.call();
     return [for (final t in live) t.sender];
   }
 
@@ -132,6 +151,10 @@ class FakeJsepPc implements RTCPeerConnection {
   Future<RTCRtpSender> addTrack(MediaStreamTrack track,
       [MediaStream? stream]) async {
     await _hop();
+    if (addTrackFails > 0) {
+      addTrackFails--;
+      throw StateError('$name: addTrack');
+    }
     final kind = track.kind ?? 'audio';
     for (final t in live) {
       final s = t.sender;
@@ -177,6 +200,8 @@ class FakeJsepPc implements RTCPeerConnection {
   @override
   Future<bool> removeTrack(RTCRtpSender sender) async {
     await _hop();
+    if (removeTrackFails) throw StateError('$name: removeTrack');
+    if (removeTrackRefused) return false;
     for (final t in live) {
       if (!identical(t.sender, sender)) continue;
       t.sender.track = null;
@@ -374,7 +399,10 @@ class FakeJsepPc implements RTCPeerConnection {
   }
 
   @override
-  Future<void> close() async => closed = true;
+  Future<void> close() async {
+    closed = true;
+    await beforeClosed?.call();
+  }
 
   @override
   Future<void> dispose() async {}
@@ -468,8 +496,19 @@ class FakeJsepSender implements RTCRtpSender {
   @override
   RTCRtpParameters parameters = RTCRtpParameters(encodings: [RTCRtpEncoding()]);
 
+  /// The rate the sender was last held to once it could be held: native drops
+  /// what is set before its section is negotiated, and still says yes.
+  int? heldBps;
+  double? heldScale;
+
   @override
-  Future<bool> setParameters(RTCRtpParameters parameters) async => true;
+  Future<bool> setParameters(RTCRtpParameters parameters) async {
+    if (!everSent) return true;
+    final e = parameters.encodings!.first;
+    heldBps = e.active ? e.maxBitrate : 0;
+    heldScale = e.scaleResolutionDownBy;
+    return true;
+  }
 
   @override
   Future<void> replaceTrack(MediaStreamTrack? track) async =>

@@ -2,16 +2,21 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:audioplayers/audioplayers.dart';
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart' as webrtc;
+import 'package:hollow/src/core/providers/afk_room_provider.dart';
+import 'package:hollow/src/core/services/system_idle.dart';
 import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/providers/audio_route_provider.dart';
 import 'package:hollow/src/core/providers/call_provider.dart';
+import 'package:hollow/src/core/providers/camera_quality_provider.dart';
 import 'package:hollow/src/core/providers/settings_place_provider.dart';
 import 'package:hollow/src/core/providers/settings_provider.dart';
 import 'package:hollow/src/core/providers/voice_channel_provider.dart';
+import 'package:hollow/src/core/services/camera_quality.dart';
 import 'package:hollow/src/core/services/sound_service.dart';
 import 'package:hollow/src/theme/hollow_spacing.dart';
 import 'package:hollow/src/theme/hollow_theme.dart';
@@ -24,6 +29,7 @@ import 'package:hollow/src/ui/components/hollow_toast.dart';
 import 'package:hollow/src/ui/components/hollow_toggle.dart';
 import 'package:hollow/src/ui/call/call_ringtone.dart';
 import 'package:hollow/src/ui/dialogs/ringtone_clip_editor_dialog.dart';
+import 'package:hollow/src/ui/settings/camera_blur_rows.dart';
 import 'package:hollow/src/ui/settings/input_threshold_rows.dart';
 import 'package:hollow/src/ui/settings/keybind_capture_field.dart';
 import 'package:hollow/src/ui/settings/settings_kit.dart';
@@ -65,6 +71,51 @@ class VoiceSwitchPromptRow extends ConsumerWidget {
   }
 }
 
+/// Whether this computer goes to a server's AFK room by itself (#109). Not on a phone; a
+/// computer that cannot tell that someone is away moves nobody, and says why.
+class AfkMoveRow extends ConsumerWidget {
+  const AfkMoveRow({super.key});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final support = ref.watch(idleSupportProvider);
+    if (support == IdleSupport.phone) return const SizedBox.shrink();
+    final works = support == IdleSupport.works;
+    final stored = ref.watch(afkMoveEnabledProvider);
+    return SettingsSwitchRow(
+      title: "Move me to the AFK room when I'm away",
+      subtitle: switch (support) {
+        IdleSupport.wayland =>
+          'Not available on Wayland, which does not tell apps when you are away.',
+        IdleSupport.missing =>
+          'Not available here. This computer does not tell apps when you are '
+              'away.',
+        _ => 'People in your voice room can tell that this computer was not in '
+            'use.',
+      },
+      info: "A server can name one of its voice rooms as the AFK room. You go "
+          'there after this computer had no input for the time the server set, '
+          'if you did not speak, share or watch a screen either. A game '
+          'controller may not count as input. How long you were away is never '
+          'sent.',
+      value: works && (stored.valueOrNull ?? true),
+      onChanged: !works || !stored.hasValue
+          ? null
+          : (v) => ref
+                  .read(afkMoveEnabledProvider.notifier)
+                  .setEnabled(v)
+                  .catchError((Object e) {
+                if (!context.mounted) return;
+                HollowToast.show(
+                    context,
+                    friendlyError(e,
+                        fallback: "Couldn't save that setting. Try again."),
+                    type: HollowToastType.error);
+              }),
+    );
+  }
+}
+
 /// Only where calls can start on an earpiece (#154): not a desktop or tablet.
 class StartCallsOnSpeakerRow extends ConsumerStatefulWidget {
   const StartCallsOnSpeakerRow({super.key});
@@ -94,7 +145,7 @@ class _StartCallsOnSpeakerRowState
     return SettingsSwitchRow(
       title: 'Start calls on the speaker',
       subtitle: 'Off, voice calls start on the earpiece.',
-      info: 'Video calls and voice rooms use the speaker either way, and a '
+      info: 'Video calls and voice rooms start on the speaker either way, and a '
           'connected headset always comes first.',
       value: stored.valueOrNull ?? kStartCallsOnSpeakerDefault,
       onChanged: !stored.hasValue ? null : (v) => ref
@@ -111,6 +162,109 @@ class _StartCallsOnSpeakerRowState
     );
   }
 }
+
+/// What our camera is asked for: "Camera resolution" and "Camera frame rate".
+/// Fixed choices, since a camera's own list cannot be read everywhere.
+class CameraQualityRows extends ConsumerStatefulWidget {
+  const CameraQualityRows({super.key});
+
+  @override
+  ConsumerState<CameraQualityRows> createState() => _CameraQualityRowsState();
+}
+
+class _CameraQualityRowsState extends ConsumerState<CameraQualityRows> {
+  @override
+  void initState() {
+    super.initState();
+    // As in StartCallsOnSpeakerRow: a read made before the message store
+    // opened failed and would stick for the process.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      if (ref.read(cameraResolutionProvider).hasError) {
+        ref.invalidate(cameraResolutionProvider);
+      }
+      if (ref.read(cameraFrameRateProvider).hasError) {
+        ref.invalidate(cameraFrameRateProvider);
+      }
+    });
+  }
+
+  void _save(Future<void> saving) {
+    saving.catchError((Object e) {
+      if (!mounted) return;
+      HollowToast.show(
+          context,
+          friendlyError(e,
+              fallback: "Couldn't save that setting. Try again."),
+          type: HollowToastType.error);
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final resolution = ref.watch(cameraResolutionProvider);
+    final frameRate = ref.watch(cameraFrameRateProvider);
+    final size = resolution.valueOrNull ?? cameraResolutionDefault;
+    final rate = frameRate.valueOrNull ?? kCameraFrameRateDefault;
+    // Linux opens a camera once per call ([CameraLane.deviceStaysOpen]).
+    final waits = defaultTargetPlatform == TargetPlatform.linux;
+    final inCall = waits &&
+        (ref.watch(callProvider.select((c) => c.status != CallStatus.idle)) ||
+            ref.watch(voiceChannelProvider.select((v) => v.isInVoiceChannel)));
+    const sizeWaits =
+        'Once your camera has been on, a bigger size waits for your next call.';
+    const rateWaits =
+        'Once your camera has been on, 60 fps waits for your next call.';
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        SettingsChoiceRow<CameraResolution>(
+          title: 'Camera resolution',
+          subtitle: inCall ? sizeWaits : _resolutionLine(size),
+          info: 'With two or three people watching, each of them gets 720p at '
+              'most. With four or more, each gets 480p, because every viewer '
+              "is a separate upload. If your camera doesn't have the size you "
+              'pick, Hollow uses the nearest one it has.'
+              '${waits ? ' $sizeWaits' : ''}',
+          value: size,
+          options: [for (final r in CameraResolution.values) (r, r.label)],
+          onChanged: !resolution.hasValue
+              ? null
+              : (r) => _save(
+                  ref.read(cameraResolutionProvider.notifier).choose(r)),
+        ),
+        SettingsChoiceRow<CameraFrameRate>(
+          title: 'Camera frame rate',
+          subtitle: inCall ? rateWaits : _frameRateLine(rate),
+          info: 'The picture goes back to 30 in a room with several people or '
+              'when your upload is slow. Many cameras only reach 60 at a '
+              'smaller size, and some never do.'
+              '${waits ? ' $rateWaits' : ''}',
+          value: rate,
+          options: [for (final f in CameraFrameRate.values) (f, f.label)],
+          onChanged: !frameRate.hasValue
+              ? null
+              : (f) =>
+                  _save(ref.read(cameraFrameRateProvider.notifier).choose(f)),
+        ),
+      ],
+    );
+  }
+}
+
+String _resolutionLine(CameraResolution r) => switch (r) {
+      CameraResolution.p480 => 'The smallest picture, light on data.',
+      CameraResolution.p720 =>
+        'Clear on a big screen, at about twice the data of 480p.',
+      CameraResolution.p1080 => 'The sharpest picture. Uses the most data.',
+    };
+
+String _frameRateLine(CameraFrameRate f) => switch (f) {
+      CameraFrameRate.fps30 => 'Enough for talking.',
+      CameraFrameRate.fps60 =>
+        'Smoother when you move. Uses more data and works this device harder.',
+    };
 
 class AudioVideoSettingsView extends ConsumerStatefulWidget {
   const AudioVideoSettingsView({super.key});
@@ -130,7 +284,12 @@ const double _kCompactReadoutWidth = 40;
 
 /// Hotkeys need a keyboard, so push to talk is desktop only; mobile transmits
 /// on voice activity (issue #38).
-bool get _isDesktop => !Platform.isAndroid && !Platform.isIOS;
+bool get _isDesktop =>
+    !(debugAudioVideoOnPhone ?? (Platform.isAndroid || Platform.isIOS));
+
+/// Draws the phone's page in a test, which runs on a computer.
+@visibleForTesting
+bool? debugAudioVideoOnPhone;
 
 const String _kListFailed = "Couldn't list your devices";
 
@@ -144,6 +303,9 @@ class _AudioVideoSettingsViewState
   /// An enumerator threw: "No microphone found" would then be a guess.
   bool _audioListFailed = false;
   bool _cameraListFailed = false;
+
+  /// The last look found no camera, so its choices would do nothing.
+  bool _noCamera = false;
   AudioPlayer? _ringtonePreview;
   late final MicTestController _micTest = MicTestController(
     inCall: () =>
@@ -376,6 +538,7 @@ class _AudioVideoSettingsViewState
         _cameras = cameras;
         _audioListFailed = audioFailed;
         _cameraListFailed = cameraFailed;
+        _noCamera = !cameraFailed && cameras.isEmpty;
         _loading = false;
       });
 
@@ -385,6 +548,7 @@ class _AudioVideoSettingsViewState
       setState(() {
         _audioListFailed = true;
         _cameraListFailed = true;
+        _noCamera = false;
         _loading = false;
       });
     }
@@ -499,6 +663,11 @@ class _AudioVideoSettingsViewState
           children: [
             if (_isDesktop) _buildSpeakerRow(touch),
             if (_isDesktop) _buildCameraRow(touch),
+            if (!_noCamera) ...const [
+              CameraQualityRows(),
+              CameraBlurRow(),
+              CameraCheckRow(),
+            ],
             if (ref.watch(hasEarpieceProvider).valueOrNull ?? false)
               const StartCallsOnSpeakerRow(),
             SettingsChoiceRow<AudioQualityPreset>(
@@ -518,7 +687,7 @@ class _AudioVideoSettingsViewState
         if (_isDesktop) _buildTalkingSection(isPtt),
         const SettingsSection(
           title: 'Voice rooms',
-          children: [VoiceSwitchPromptRow()],
+          children: [VoiceSwitchPromptRow(), AfkMoveRow()],
         ),
         SettingsSection(
           title: 'Sounds',

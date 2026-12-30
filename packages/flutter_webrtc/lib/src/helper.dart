@@ -154,6 +154,26 @@ class Helper {
     });
   }
 
+  /// Hollow fork (#31): switches the background blur of the camera behind
+  /// [trackId], opened with the `backgroundBlur` constraint. Answers what is in
+  /// force, after which no picture of the other kind leaves the camera; null
+  /// when native gave no answer. Throws `blur_unavailable` where the filter
+  /// cannot follow; the camera then sends nothing.
+  static Future<bool?> cameraBlurSet(String trackId, {required bool on}) async {
+    final answer = await WebRTC.invokeMethod('cameraBlurSet',
+        <String, dynamic>{'trackId': trackId, 'on': on});
+    final now = answer is Map ? answer['on'] : null;
+    return now is bool ? now : null;
+  }
+
+  /// Hollow fork (#31): how the blur of the camera behind [trackId] is doing:
+  /// `on`, `level`, `trouble`, `wants30`, `width`, `height`, `msAverage`,
+  /// `sent`, `held` and `msSinceSent`. Throws `blur_unavailable` for a track
+  /// that is no camera.
+  static Future<Object?> cameraBlurStats(String trackId) =>
+      WebRTC.invokeMethod(
+          'cameraBlurStats', <String, dynamic>{'trackId': trackId});
+
   /// Hollow, Android only: whether a VP8 track of this size and rate is
   /// encoded in HARDWARE, judged on the encoder libwebrtc itself would take.
   /// False below Android 10.

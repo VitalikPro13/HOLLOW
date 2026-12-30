@@ -103,35 +103,50 @@ class SettingsSearchEntry {
   /// A row the F-Droid build may lack (#56).
   final OnlineRow? onlineRow;
 
+  /// A row no phone shows: only a computer is asked how long it sat idle (#109).
+  final bool computerOnly;
+
   const SettingsSearchEntry(this.label, this.category, [this.keywords = ''])
       : nsfwRow = null,
         phoneOnly = false,
         onlineRow = null,
-        fixedThemeOnly = false;
+        fixedThemeOnly = false,
+        computerOnly = false;
 
   const SettingsSearchEntry.nsfw(NsfwRow row, this.label, this.category, [this.keywords = ''])
       : nsfwRow = row,
         phoneOnly = false,
         onlineRow = null,
-        fixedThemeOnly = false;
+        fixedThemeOnly = false,
+        computerOnly = false;
 
   const SettingsSearchEntry.phone(this.label, this.category, [this.keywords = ''])
       : nsfwRow = null,
         phoneOnly = true,
         onlineRow = null,
-        fixedThemeOnly = false;
+        fixedThemeOnly = false,
+        computerOnly = false;
+
+  const SettingsSearchEntry.computer(this.label, this.category, [this.keywords = ''])
+      : nsfwRow = null,
+        phoneOnly = false,
+        onlineRow = null,
+        fixedThemeOnly = false,
+        computerOnly = true;
 
   const SettingsSearchEntry.fixedTheme(this.label, this.category, [this.keywords = ''])
       : nsfwRow = null,
         phoneOnly = false,
         onlineRow = null,
-        fixedThemeOnly = true;
+        fixedThemeOnly = true,
+        computerOnly = false;
 
   const SettingsSearchEntry.online(OnlineRow row, this.label, this.category, [this.keywords = ''])
       : nsfwRow = null,
         phoneOnly = false,
         onlineRow = row,
-        fixedThemeOnly = false;
+        fixedThemeOnly = false,
+        computerOnly = false;
 
   bool matches(String query) {
     final q = query.toLowerCase();
@@ -206,11 +221,16 @@ const List<SettingsSearchEntry> kSettingsSearchIndex = [
   SettingsSearchEntry('Voice processing', SettingsCategory.audio, 'customize preset natural broadcast eq high-pass de-esser compressor limiter'),
   SettingsSearchEntry('Speaker', SettingsCategory.audio, 'output headphones'),
   SettingsSearchEntry('Camera', SettingsCategory.audio, 'webcam video'),
+  SettingsSearchEntry('Camera resolution', SettingsCategory.audio, 'webcam video quality hd 480p 720p 1080p sharp size'),
+  SettingsSearchEntry('Camera frame rate', SettingsCategory.audio, 'webcam video quality fps 30 60 smooth'),
+  SettingsSearchEntry('Blur background', SettingsCategory.audio, 'webcam video camera blurred room privacy virtual hide'),
+  SettingsSearchEntry('Check your camera', SettingsCategory.audio, 'webcam video test preview see myself picture'),
   SettingsSearchEntry.phone('Start calls on the speaker', SettingsCategory.audio, 'speakerphone loudspeaker earpiece hands-free call video headset'),
   SettingsSearchEntry('Call quality', SettingsCategory.audio, 'bitrate music hi-fi stereo'),
   SettingsSearchEntry('Send my voice', SettingsCategory.audio, 'push to talk ptt voice activity'),
   SettingsSearchEntry('Push-to-talk key', SettingsCategory.audio, 'ptt hotkey keybind'),
   SettingsSearchEntry('Ask before switching voice rooms', SettingsCategory.audio, 'switch voice room prompt confirm leave meeting'),
+  SettingsSearchEntry.computer("Move me to the AFK room when I'm away", SettingsCategory.audio, 'afk idle inactive voice room move'),
   SettingsSearchEntry('Ringtone', SettingsCategory.audio, 'call sound'),
   SettingsSearchEntry('Sound effects', SettingsCategory.audio, 'sounds volume'),
   SettingsSearchEntry('Let others show me on their stream overlay', SettingsCategory.streamOverlay, 'stream overlay obs privacy streamer delete'),

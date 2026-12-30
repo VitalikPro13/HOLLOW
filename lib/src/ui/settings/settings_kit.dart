@@ -488,6 +488,9 @@ class SettingsSwitchRow extends StatelessWidget {
   /// As on [SettingsRow].
   final String? info;
 
+  /// As on [SettingsRow].
+  final bool stackWhenNarrow;
+
   const SettingsSwitchRow({
     super.key,
     required this.title,
@@ -497,6 +500,7 @@ class SettingsSwitchRow extends StatelessWidget {
     required this.onChanged,
     this.titleTrailing,
     this.trailingTop = false,
+    this.stackWhenNarrow = false,
   });
 
   @override
@@ -508,6 +512,7 @@ class SettingsSwitchRow extends StatelessWidget {
       enabled: onChanged != null,
       titleTrailing: titleTrailing,
       trailingTop: trailingTop,
+      stackWhenNarrow: stackWhenNarrow,
       trailing: HollowToggle(
         value: value,
         onChanged: onChanged,

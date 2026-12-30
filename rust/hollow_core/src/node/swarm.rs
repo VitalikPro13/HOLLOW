@@ -874,8 +874,7 @@ async fn run_event_loop(
     // says), plus where to ask and who has been asked. The table SURVIVES a
     // disconnect (only the per-connection `asked` sets clear), so a holder offline
     // when the token first rendered still gets asked when it appears.
-    let mut pending_asset_asks: std::collections::HashMap<String, emotes::PendingAsk> =
-        std::collections::HashMap::new();
+    let mut pending_asset_asks = emotes::AssetAsks::default();
 
     // Outstanding FILE pulls, keyed by file_id (node/file_asks.rs). Survives a
     // disconnect like the asset table, so a holder that was offline when the user
@@ -1488,6 +1487,11 @@ async fn run_event_loop(
     let mut asset_retry_timer =
         tokio::time::interval(Duration::from_secs(emotes::ASSET_RETRY_SECS));
     asset_retry_timer.tick().await; // consume immediate first tick
+
+    // A holder of somebody's background that says nothing is passed over in seconds: a card
+    // is open. Polled only while one is being waited for.
+    let mut background_timer = tokio::time::interval(super::background_asks::TICK);
+    background_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     // Stream overlay asks: in-memory unless a field or the people list changed.
     let mut overlay_timer = tokio::time::interval(Duration::from_millis(if cfg!(test) { 300 } else { 2000 }));
@@ -2455,10 +2459,19 @@ async fn run_event_loop(
 
                     NodeCommand::RequestEmotes { hashes, kind, server_id, peer_hint } => {
                         emotes::handle_request_emotes(
-                            &ws_cmd_tx, &ws_room_peers, &mut pending_asset_asks,
+                            &ws_cmd_tx, &ws_room_peers, &mut pending_asset_asks.rail,
                             hashes, kind, server_id, peer_hint, &local_peer_str,
                             &db_path, &db_passphrase,
                         );
+                    }
+
+                    NodeCommand::RequestProfileBackground { owner, server_ids } => {
+                        let ctx = super::background_asks::Ctx {
+                            ws_cmd_tx: &ws_cmd_tx, ws_room_peers: &ws_room_peers, server_states: &server_states,
+                            local_master: &local_peer_str, local_device: &device_peer_id, db_path: &db_path, db_passphrase: &db_passphrase,
+                            has_session: &|d: &str| olm.has_session(d),
+                        };
+                        pending_asset_asks.backgrounds.request(ctx, &owner, server_ids);
                     }
 
                     NodeCommand::ImagesRechecked { hashes } => {
@@ -2624,6 +2637,15 @@ async fn run_event_loop(
                         ).await { continue; }
                     }
 
+                    NodeCommand::SetServerAfkVoice { server_id, channel_id, minutes } => {
+                        if sync_handler::handle_set_server_afk_voice(
+                            &mut server_states, &mut mls, &event_tx, &ws_cmd_tx,
+                            &ws_room_peers, &mut gossip_overlays, &local_peer_str,
+                            server_id, channel_id, minutes,
+                            &crypto_store, &crdt_store,
+                        ).await { continue; }
+                    }
+
                     NodeCommand::SetChannelVoiceChat { server_id, channel_id, mode } => {
                         if sync_handler::handle_set_channel_voice_chat(
                             &mut server_states, &mut mls, &event_tx, &ws_cmd_tx,
@@ -2700,7 +2722,7 @@ async fn run_event_loop(
                             &db_path, &db_passphrase,
                         ).await { continue; }
                     }
-                    NodeCommand::UpdateProfile { display_name, status, about_me, avatar_bytes, banner_bytes, twitch_username, showcase_board, showcase_assets, avatar_frame, avatar_anim, banner_anim, support_creds, name_color } => {
+                    NodeCommand::UpdateProfile { display_name, status, about_me, avatar_bytes, banner_bytes, twitch_username, showcase_board, showcase_assets, avatar_frame, avatar_anim, banner_anim, support_creds, name_color, background } => {
                         social::handle_update_profile(
                             &event_tx, &ws_cmd_tx, &ws_room_peers,
                             &mut mls, &server_states,
@@ -2708,7 +2730,7 @@ async fn run_event_loop(
                             display_name, status, about_me,
                             avatar_bytes, banner_bytes, is_invisible, twitch_username,
                             showcase_board, showcase_assets, avatar_frame,
-                            avatar_anim, banner_anim, support_creds, name_color,
+                            avatar_anim, banner_anim, support_creds, name_color, background,
                             &db_path, &db_passphrase,
                         ).await;
                     }
@@ -3389,6 +3411,16 @@ async fn run_event_loop(
 
                     // -- Voice channel commands --
                     NodeCommand::VoiceChannelJoin { server_id, channel_id } => {
+                        for (room, cid) in super::voice_move::other_seats(&voice_channel_participants, &local_peer_str, &device_peer_id, &server_id, &channel_id) {
+                            let step: BoxedStep<'_> = Box::pin(voice_handler::handle_voice_channel_leave(
+                                room, cid,
+                                &mut mls, &ws_cmd_tx, &ws_room_peers,
+                                &server_states, &bundle_keypair, &crypto_store,
+                                &mut voice_channel_participants, &mut voice_channel_gossip_mode,
+                                &gossip_overlays, &local_peer_str, &device_peer_id, &event_tx,
+                            ));
+                            step.await;
+                        }
                         // Who sits there is settled before the room hears of us: their first
                         // offers follow our join, and one from a device not seated yet is lost.
                         let step: BoxedStep<'_> = super::voice_seats::sweep_step(super::voice_seats::Seats {
@@ -3408,6 +3440,15 @@ async fn run_event_loop(
                         seat_book.on_announced(
                             &voice_channel_participants, &server_states, &ws_room_peers, &server_id, &channel_id, &device_peer_id,
                         );
+                        seat_book.moves.on_seated(super::frame_auth::now_ms());
+                    }
+
+                    NodeCommand::VoiceMoveMember { server_id, from, to, device } => {
+                        super::voice_move::send(&ws_cmd_tx, &server_states, &voice_channel_participants, &local_peer_str, server_id, from, to, &device);
+                    }
+
+                    NodeCommand::VoiceRefuseMover { mover } => {
+                        seat_book.moves.refuse(&mover, std::time::Instant::now());
                     }
 
                     NodeCommand::VoiceChannelLeave { server_id, channel_id } => {
@@ -4216,7 +4257,8 @@ async fn run_event_loop(
                         // Asset pulls OUTLIVE the socket — only the record of
                         // who was asked over the dead connection is dropped,
                         // because a new socket means a fresh set of holders.
-                        emotes::reset_asked_on_disconnect(&mut pending_asset_asks);
+                        emotes::reset_asked_on_disconnect(&mut pending_asset_asks.rail);
+                        pending_asset_asks.backgrounds.on_disconnect();
                         overlay_book.reset_on_disconnect();
                         // File pulls outlive the socket for the same reason:
                         // the queued Download waits for its holder, and only
@@ -4328,9 +4370,15 @@ async fn run_event_loop(
                         // A holder we could not reach earlier just turned up:
                         // ask it for anything still pending on the asset rail.
                         emotes::retry_asks_for_peer(
-                            &ws_cmd_tx, &ws_room_peers, &mut pending_asset_asks,
+                            &ws_cmd_tx, &ws_room_peers, &mut pending_asset_asks.rail,
                             &room, &peer_id, &local_peer_str,
                         );
+                        let ctx = super::background_asks::Ctx {
+                            ws_cmd_tx: &ws_cmd_tx, ws_room_peers: &ws_room_peers, server_states: &server_states,
+                            local_master: &local_peer_str, local_device: &device_peer_id, db_path: &db_path, db_passphrase: &db_passphrase,
+                            has_session: &|d: &str| olm.has_session(d),
+                        };
+                        pending_asset_asks.backgrounds.on_arrival(ctx, &room, &peer_id);
                         // A holder for a queued file download may have just
                         // arrived: ask it, and let the card say so.
                         file_asks::retry_asks_for_peer(
@@ -4987,9 +5035,15 @@ async fn run_event_loop(
                         // anyone is known to be reachable, and the relay's offline ring replays
                         // messages before it arrives, so an ask made then finally gets someone.
                         emotes::retry_asks_in_room(
-                            &ws_cmd_tx, &ws_room_peers, &mut pending_asset_asks,
+                            &ws_cmd_tx, &ws_room_peers, &mut pending_asset_asks.rail,
                             &room, &local_peer_str,
                         );
+                        let ctx = super::background_asks::Ctx {
+                            ws_cmd_tx: &ws_cmd_tx, ws_room_peers: &ws_room_peers, server_states: &server_states,
+                            local_master: &local_peer_str, local_device: &device_peer_id, db_path: &db_path, db_passphrase: &db_passphrase,
+                            has_session: &|d: &str| olm.has_session(d),
+                        };
+                        pending_asset_asks.backgrounds.on_room_listed(ctx, &room);
                         // Same for file pulls: after a reconnect the ask table is full of holders
                         // that were unreachable on the old socket, and this roster is the first
                         // moment anybody is known to be reachable again.
@@ -7775,12 +7829,28 @@ async fn run_event_loop(
                 }).await;
             }
 
+            _ = background_timer.tick(), if pending_asset_asks.backgrounds.waits_on_a_holder() => {
+                arm_started = Some(("timer", "background_asks", std::time::Instant::now()));
+                let ctx = super::background_asks::Ctx {
+                    ws_cmd_tx: &ws_cmd_tx, ws_room_peers: &ws_room_peers, server_states: &server_states,
+                    local_master: &local_peer_str, local_device: &device_peer_id, db_path: &db_path, db_passphrase: &db_passphrase,
+                    has_session: &|d: &str| olm.has_session(d),
+                };
+                pending_asset_asks.backgrounds.on_tick(ctx);
+            }
+
             _ = asset_retry_timer.tick() => {
                 arm_started = Some(("timer", "asset_retry", std::time::Instant::now()));
                 emotes::retry_stale_asks(
-                    &ws_cmd_tx, &ws_room_peers, &mut pending_asset_asks,
+                    &ws_cmd_tx, &ws_room_peers, &mut pending_asset_asks.rail,
                     &local_peer_str, &db_path, &db_passphrase,
                 );
+                let ctx = super::background_asks::Ctx {
+                    ws_cmd_tx: &ws_cmd_tx, ws_room_peers: &ws_room_peers, server_states: &server_states,
+                    local_master: &local_peer_str, local_device: &device_peer_id, db_path: &db_path, db_passphrase: &db_passphrase,
+                    has_session: &|d: &str| olm.has_session(d),
+                };
+                pending_asset_asks.backgrounds.on_tick(ctx);
                 // The file-ask twin: a holder that never answered (an old
                 // client, a dropped frame) is a silent miss, so rotate it and,
                 // when nobody is left, say which dead end it is.
@@ -9141,6 +9211,9 @@ async fn apply_remote_crdt_op_inner(
                 CrdtPayload::PinnedPostAuthor { .. } => {
                     let _ = event_tx.send(NetworkEvent::ServerUpdated { server_id: server_id.clone() }).await;
                 }
+                CrdtPayload::VoiceAfkChanged { .. } => {
+                    let _ = event_tx.send(NetworkEvent::ServerUpdated { server_id: server_id.clone() }).await;
+                }
                 CrdtPayload::ChannelNsfwChanged { .. } => {
                     let _ = event_tx.send(NetworkEvent::ServerUpdated { server_id: server_id.clone() }).await;
                 }
@@ -9716,7 +9789,7 @@ fn handle_incoming_request(
     pending_friend_requests: &mut HashMap<String, i64>,
     pending_friend_removals: &mut std::collections::HashSet<String>,
     answer_resent: &mut super::social::AnswerResent,
-    pending_asset_asks: &mut HashMap<String, emotes::PendingAsk>,
+    pending_asset_asks: &mut emotes::AssetAsks,
     overlay_book: &mut super::overlay::OverlayBook,
     pending_file_asks: &mut HashMap<String, file_asks::PendingFileAsk>,
     requested_file_receipts: &mut HashMap<String, std::time::Instant>,
@@ -11042,7 +11115,7 @@ async fn handle_incoming_request_inner(
     pending_friend_requests: &mut HashMap<String, i64>,
     pending_friend_removals: &mut std::collections::HashSet<String>,
     answer_resent: &mut super::social::AnswerResent,
-    pending_asset_asks: &mut HashMap<String, emotes::PendingAsk>,
+    pending_asset_asks: &mut emotes::AssetAsks,
     overlay_book: &mut super::overlay::OverlayBook,
     pending_file_asks: &mut HashMap<String, file_asks::PendingFileAsk>,
     requested_file_receipts: &mut HashMap<String, std::time::Instant>,
@@ -14089,7 +14162,7 @@ async fn handle_incoming_request_inner(
                                 }
                             }
 
-                            MessageEnvelope::ProfileUpdate { display_name, status, about_me, updated_at, avatar_b64, banner_b64, is_invisible: peer_invisible, twitch_username, device_list, avatar_hash, banner_hash, showcase_board, showcase_assets_b64, showcase_assets_hash, avatar_frame, avatar_anim, banner_anim, support_creds, support_creds_sig, name_color, name_color_sig, profile_sig, profile_pk, card, stream_overlay } => {
+                            MessageEnvelope::ProfileUpdate { display_name, status, about_me, updated_at, avatar_b64, banner_b64, is_invisible: peer_invisible, twitch_username, device_list, avatar_hash, banner_hash, showcase_board, showcase_assets_b64, showcase_assets_hash, avatar_frame, avatar_anim, banner_anim, support_creds, support_creds_sig, name_color, name_color_sig, background, profile_sig, profile_pk, card, stream_overlay } => {
                                 if super::conference::refuses_profile_update(&server_id, &sender_peer_id) {
                                     return;
                                 }
@@ -14107,7 +14180,7 @@ async fn handle_incoming_request_inner(
                                     device_list, avatar_hash, banner_hash, showcase_board,
                                     showcase_assets_b64, showcase_assets_hash, avatar_frame,
                                     avatar_anim, banner_anim, support_creds,
-                                    support_creds_sig, name_color, name_color_sig, profile_sig, profile_pk, stream_overlay,
+                                    support_creds_sig, name_color, name_color_sig, background, profile_sig, profile_pk, stream_overlay,
                                     super::frame_auth::stamp_ceiling(frame_ts_ms), (card.as_deref(), frame_ts_ms),
                                     db_path, db_passphrase,
                                 ).await else {
@@ -15721,7 +15794,7 @@ async fn handle_incoming_request_inner(
                 // Hint OUR OWN master: the rail turns it into our online sibling
                 // devices, and its retry re-asks when the next one reconnects.
                 emotes::handle_request_emotes(
-                    ws_cmd_tx, ws_room_peers, pending_asset_asks,
+                    ws_cmd_tx, ws_room_peers, &mut pending_asset_asks.rail,
                     missing, super::assets::AssetKind::Emote,
                     None, Some(local_peer_str.to_string()),
                     local_peer_str, db_path, db_passphrase,
@@ -15949,7 +16022,7 @@ async fn handle_incoming_request_inner(
             peer_auto_dl.insert(peer_str.to_string(), mb);
         }
 
-        HavenMessage::ProfileUpdate { display_name, status, about_me, updated_at, avatar_b64, banner_b64, is_invisible: peer_invisible, twitch_username, device_list, avatar_hash, banner_hash, showcase_board, showcase_assets_b64, showcase_assets_hash, avatar_frame, avatar_anim, banner_anim, support_creds, support_creds_sig, name_color, name_color_sig, profile_sig, profile_pk, card, stream_overlay } => {
+        HavenMessage::ProfileUpdate { display_name, status, about_me, updated_at, avatar_b64, banner_b64, is_invisible: peer_invisible, twitch_username, device_list, avatar_hash, banner_hash, showcase_board, showcase_assets_b64, showcase_assets_hash, avatar_frame, avatar_anim, banner_anim, support_creds, support_creds_sig, name_color, name_color_sig, background, profile_sig, profile_pk, card, stream_overlay } => {
             // If the profile carries an invisible flag, emit PeerStatusChanged so the
             // UI treats this peer as offline from the very first event.
             if peer_invisible {
@@ -15976,7 +16049,7 @@ async fn handle_incoming_request_inner(
                 showcase_assets_b64: showcase_assets_b64.clone(), showcase_assets_hash: showcase_assets_hash.clone(),
                 avatar_frame: avatar_frame.clone(), avatar_anim: avatar_anim.clone(), banner_anim: banner_anim.clone(),
                 support_creds: support_creds.clone(), support_creds_sig: support_creds_sig.clone(),
-                name_color: name_color.clone(), name_color_sig: name_color_sig.clone(),
+                name_color: name_color.clone(), name_color_sig: name_color_sig.clone(), background: background.clone(),
                 profile_sig: profile_sig.clone(), profile_pk: profile_pk.clone(), card: card.clone(),
                 stream_overlay: stream_overlay.clone(),
             };
@@ -16157,10 +16230,24 @@ async fn handle_incoming_request_inner(
                 support_creds.as_deref(),
                 support_creds_sig.as_deref(),
                 (name_color.as_deref(), name_color_sig.as_deref()),
+                background.as_deref(),
                 stream_overlay.as_deref(),
                 super::frame_auth::stamp_ceiling(frame_ts_ms),
                 db_path, db_passphrase,
             );
+
+            if let Some((sig, pk)) = verified_proof.as_ref().filter(|_| profile_master == local_peer_str) {
+                let ctx = super::background_asks::Ctx {
+                    ws_cmd_tx, ws_room_peers, server_states, local_master: local_peer_str, local_device: device_peer_id,
+                    db_path, db_passphrase, has_session: &|d: &str| olm.has_session(d),
+                };
+                let sent = super::profile_background::FromSibling {
+                    device: peer_str, updated_at, profile_sig: sig, profile_pk: pk, background: background.as_deref(),
+                };
+                super::profile_background::own_profile_arrived(
+                    &mut pending_asset_asks.backgrounds, ctx, master_keypair, sent, is_invisible,
+                );
+            }
 
             // Light announce advertising blobs we don't match → pull once.
             social::maybe_request_full_profile(
@@ -16739,15 +16826,17 @@ async fn handle_incoming_request_inner(
         }
 
         HavenMessage::EmoteRequest { hashes } => {
-            emotes::handle_emote_request(ws_cmd_tx, peer_str, hashes, db_path, db_passphrase);
+            emotes::handle_emote_request(
+                ws_cmd_tx, &mut pending_asset_asks.backgrounds, peer_str, hashes, local_peer_str, db_path, db_passphrase,
+            );
         }
 
         HavenMessage::EmoteAssets { bundle_json, missing } => {
-            emotes::handle_emote_assets(
-                ws_cmd_tx, ws_room_peers, event_tx, pending_asset_asks,
-                peer_str, bundle_json, missing, local_peer_str,
-                db_path, db_passphrase,
-            ).await;
+            let ctx = super::background_asks::Ctx {
+                ws_cmd_tx, ws_room_peers, server_states, local_master: local_peer_str, local_device: device_peer_id,
+                db_path, db_passphrase, has_session: &|d: &str| olm.has_session(d),
+            };
+            emotes::handle_emote_assets(ctx, event_tx, pending_asset_asks, peer_str, bundle_json, missing);
         }
 
         msg @ (HavenMessage::OverlayLookAsk { .. } | HavenMessage::OverlayLookAnswer { .. }) => {
@@ -16777,7 +16866,7 @@ async fn handle_incoming_request_inner(
         HavenMessage::ProfileRelay {
             source_peer_id, display_name, status, about_me, updated_at, avatar_b64, twitch_username,
             avatar_hash, banner_hash, showcase_board, showcase_assets_hash, avatar_frame, avatar_anim,
-            banner_anim, profile_sig, profile_pk, name_color, name_color_sig,
+            banner_anim, profile_sig, profile_pk, name_color, name_color_sig, background,
         } => {
             hollow_log!("[HOLLOW-PROFILE] ProfileRelay for {source_peer_id} from {peer_str}");
             social::handle_profile_relay(
@@ -16785,7 +16874,7 @@ async fn handle_incoming_request_inner(
                 social::RelayedProfile {
                     source_peer_id, display_name, status, about_me, updated_at, avatar_b64, twitch_username,
                     avatar_hash, banner_hash, showcase_board, showcase_assets_hash, avatar_frame, avatar_anim,
-                    banner_anim, name_color, name_color_sig, profile_sig, profile_pk,
+                    banner_anim, name_color, name_color_sig, background, profile_sig, profile_pk,
                 },
                 local_peer_str, super::frame_auth::stamp_ceiling(frame_ts_ms),
                 db_path, db_passphrase,
@@ -16827,6 +16916,16 @@ async fn handle_incoming_request_inner(
                 &voice_channel_participants, voice_channel_gossip_mode,
                 &gossip_overlays, device_peer_id, &event_tx,
             ).await;
+        }
+
+        HavenMessage::VoiceMove { server_id, from, to } => {
+            super::voice_move::hear(
+                &mut seat_book.moves,
+                super::voice_move::Here { server_states, participants: voice_channel_participants, call_book, local_master: local_peer_str, device_peer_id },
+                super::voice_move::Ask { server_id: &server_id, from: &from, to: &to, sender: peer_str, sealed_ms: frame_ts_ms, now_ms: super::frame_auth::now_ms() },
+                event_tx, db_path, db_passphrase,
+            )
+            .await;
         }
 
         HavenMessage::VoiceChannelAudioState { server_id, channel_id, muted, deafened } => {

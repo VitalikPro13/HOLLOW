@@ -120,8 +120,8 @@ OverlayRoom overlayRoomFrom({
         for (final e in byMaster.entries)
           OverlayRoomEntry(e.key, List.unmodifiable(e.value..sort())),
       ],
-      selfMuted: vc.isMuted,
-      selfDeafened: vc.isDeafened,
+      selfMuted: vc.showsMuted,
+      selfDeafened: vc.showsDeafened,
       deviceAudio: audio,
     );
   }

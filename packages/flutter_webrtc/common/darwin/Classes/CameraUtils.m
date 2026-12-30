@@ -1,4 +1,6 @@
 #import "CameraUtils.h"
+#import "CameraFilter.h"
+#import "VideoProcessingAdapter.h"
 
 @implementation FlutterWebRTCPlugin (CameraUtils)
 
@@ -276,6 +278,14 @@
     NSLog(@"Video capturer is null. Can't switch camera");
     return;
   }
+  // Hollow fork (#31): the filter of the camera that runs, whatever track was named. Held
+  // until the new lens runs, so no late picture of the old one takes its fresh mask.
+  RTCCameraVideoCapturer* capturer = self.videoCapturer;
+  id<RTCVideoCapturerDelegate> camera = capturer.delegate;
+  CameraFilter* filter = [(id)camera isKindOfClass:[VideoProcessingAdapter class]]
+                             ? ((VideoProcessingAdapter*)camera).cameraFilter
+                             : nil;
+  const uint64_t hold = [filter hold];
 #if TARGET_OS_IPHONE
   [self.videoCapturer stopCapture];
 #endif
@@ -285,12 +295,20 @@
   AVCaptureDevice* videoDevice = [self findDeviceForPosition:position];
   AVCaptureDeviceFormat* selectedFormat = [self selectFormatForDevice:videoDevice
                                                           targetWidth:self._lastTargetWidth
-                                                         targetHeight:self._lastTargetHeight];
+                                                         targetHeight:self._lastTargetHeight
+                                                            targetFps:self._lastTargetFps];
   [self.videoCapturer startCaptureWithDevice:videoDevice
                                       format:selectedFormat
                                          fps:[self selectFpsForFormat:selectedFormat
                                                             targetFps:self._lastTargetFps]
                            completionHandler:^(NSError* error) {
+                             // Behind the old lens's last picture on the camera's own queue. After
+                             // a failure too: on a Mac the old lens runs on.
+                             dispatch_queue_t pictures =
+                                 [self videoOutputOf:capturer].sampleBufferCallbackQueue;
+                             dispatch_async(pictures ?: dispatch_get_main_queue(), ^{
+                               [filter release:hold];
+                             });
                              if (error != nil) {
                                result([FlutterError errorWithCode:@"Error while switching camera"
                                                           message:@"Error while switching camera"
@@ -301,6 +319,16 @@
                            }];
 }
 
+
+- (AVCaptureVideoDataOutput*)videoOutputOf:(RTCCameraVideoCapturer*)capturer {
+  for (AVCaptureOutput* output in capturer.captureSession.outputs) {
+    if ([output isKindOfClass:[AVCaptureVideoDataOutput class]] &&
+        ((AVCaptureVideoDataOutput*)output).sampleBufferDelegate == (id)capturer) {
+      return (AVCaptureVideoDataOutput*)output;
+    }
+  }
+  return nil;
+}
 
 - (AVCaptureDevice*)findDeviceForPosition:(AVCaptureDevicePosition)position {
   if (position == AVCaptureDevicePositionUnspecified) {
@@ -315,22 +343,29 @@
   return captureDevices[0];
 }
 
+// Hollow fork: a camera lists one size several times at different rates, so among
+// the formats of the nearest size one that reaches targetFps comes first. Kept
+// alike in FlutterRTCMediaStream.m and CameraUtils.m.
 - (AVCaptureDeviceFormat*)selectFormatForDevice:(AVCaptureDevice*)device
                                     targetWidth:(NSInteger)targetWidth
-                                   targetHeight:(NSInteger)targetHeight {
+                                   targetHeight:(NSInteger)targetHeight
+                                      targetFps:(NSInteger)targetFps {
   NSArray<AVCaptureDeviceFormat*>* formats =
       [RTCCameraVideoCapturer supportedFormatsForDevice:device];
   AVCaptureDeviceFormat* selectedFormat = nil;
   long currentDiff = INT_MAX;
+  BOOL selectedFast = NO;
   for (AVCaptureDeviceFormat* format in formats) {
     CMVideoDimensions dimension = CMVideoFormatDescriptionGetDimensions(format.formatDescription);
     FourCharCode pixelFormat = CMFormatDescriptionGetMediaSubType(format.formatDescription);
     //NSLog(@"AVCaptureDeviceFormats,fps %d, dimension: %dx%d", format.videoSupportedFrameRateRanges, dimension.width, dimension.height);
       long diff = labs(targetWidth - dimension.width) + labs(targetHeight - dimension.height);
-    if (diff < currentDiff) {
+    BOOL fast = [self selectFpsForFormat:format targetFps:targetFps] >= targetFps - 1;
+    if (diff < currentDiff || (diff == currentDiff && fast && !selectedFast)) {
       selectedFormat = format;
       currentDiff = diff;
-    } else if (diff == currentDiff &&
+      selectedFast = fast;
+    } else if (diff == currentDiff && fast == selectedFast &&
                pixelFormat == [self.videoCapturer preferredOutputPixelFormat]) {
       selectedFormat = format;
     }

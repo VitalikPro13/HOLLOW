@@ -299,6 +299,7 @@ class _MemberRow extends ConsumerWidget {
               serverId: serverId,
               // Re-read on resize so the card follows the row (issue #54).
               anchorOf: () => memberCardAnchor(context),
+              anchorRight: true,
             ),
     );
     if (touch) return row;
@@ -319,11 +320,11 @@ class _MemberRow extends ConsumerWidget {
   }
 }
 
-/// Where a member row's profile card hangs: to the LEFT of the panel, lifted so
+/// The top RIGHT corner of a member row's profile card: beside the panel, lifted so
 /// a row near the bottom does not open a card that runs off screen.
 Offset memberCardAnchor(BuildContext context) {
   final pos = overlayAnchorOf(context);
-  return Offset(pos.dx - kProfileCardPopupWidth - 10, pos.dy - 100);
+  return Offset(pos.dx - 10, pos.dy - 100);
 }
 
 class _PresenceNote extends ConsumerWidget {

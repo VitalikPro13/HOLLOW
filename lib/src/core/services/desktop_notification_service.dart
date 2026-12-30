@@ -131,6 +131,7 @@ class DesktopNotificationService {
   /// While locked every message replaces this one toast, so not even the
   /// number of conversations shows. Outside the per-message counter's range.
   static const int _lockedToastId = 0x7ffffff0;
+  static const int _lockedMoveToastId = 0x7ffffff1;
 
   static void registerOpenHandler(void Function(String payload) handler) {
     _openHandler = handler;
@@ -416,7 +417,13 @@ class DesktopNotificationService {
   }
 
   /// The toast App Lock allows (C-35): no name, no text, no avatar, no Reply.
-  Future<void> showHidden() async {
+  Future<void> showHidden() => _showHidden(_lockedToastId, kHiddenNotificationBody);
+
+  /// Beside it, never over it: a waiting message is still said.
+  Future<void> showHiddenMove() =>
+      _showHidden(_lockedMoveToastId, kHiddenMoveBody);
+
+  Future<void> _showHidden(int toastId, String body) async {
     await init();
     if (!_initialized) {
       notifLog('DROPPED locked toast — backend never initialized');
@@ -424,19 +431,17 @@ class DesktopNotificationService {
     }
     try {
       if (_isWindows) {
-        await _win.show(_lockedToastId, kHiddenNotificationTitle,
-            kHiddenNotificationBody,
+        await _win.show(toastId, kHiddenNotificationTitle, body,
             payload: lockedPayload, details: const WindowsNotificationDetails());
       } else if (_isMacOS) {
-        await _mac.show(_lockedToastId, kHiddenNotificationTitle,
-            kHiddenNotificationBody,
+        await _mac.show(toastId, kHiddenNotificationTitle, body,
             payload: lockedPayload,
             notificationDetails: const DarwinNotificationDetails());
       } else {
         final id = await _postNative(
             sourceKey: lockedPayload,
             title: kHiddenNotificationTitle,
-            body: kHiddenNotificationBody);
+            body: body);
         if (id == null) return;
       }
       notifLog('locked toast posted');

@@ -38,7 +38,15 @@ decisions in its section 11. Android: `OsCallBridge.kt`, `HollowCallService.kt` 
   through ONE queue: one native call at a time, each step reading the session as it is THEN.
   So a room -> DM switch is always `end` (room) before `begin` (DM), and a ring answered
   elsewhere inside one beat begins nothing.
-- Keys: `dm:<callId>`, `vc:<server>/<channel>`, `meet:<confId>`; a media rebuild keeps the key
+- **Room -> room is ONE call** (#109, `_goesOn`): own click, move and AFK alike. While
+  `VoiceChannelState.changingRoom` the derived session is `betweenRooms`, which keeps a call up
+  and begins none; on landing `_enterRoom` takes the new key, title and server picture by
+  `update`. Never `end` + `begin` there: `HollowCallService` would stop, and Android refuses to
+  start it again with a microphone from the background. A title once "Hollow" stays "Hollow" in
+  the next room, as native's `TitleLatch` has it, and the chronometer runs on. A hang-up or a
+  mute pressed on the way counts: `osEnd` leaves for good, `osMute` goes to the carried mic.
+  The mute the OS shows is `showsMuted` (on in the AFK room). `test/os_call_room_change_test.dart`.
+- Keys: `dm:<callId>`, `vc:<server>/<channel>` (`vc:` between rooms), `meet:<confId>`; a media rebuild keeps the key
   and the OS call. The uuid native sees is a random v4 minted at `begin`, never derived from
   any id.
 - EVERY session calls `begin` and `end`, whatever `available` said: iOS audio depends on it
@@ -71,8 +79,8 @@ decisions in its section 11. Android: `OsCallBridge.kt`, `HollowCallService.kt` 
   `loadOsCallServerPicture` (never a `conf:` server; Rust's `serverAgeHiddenNow` again, failing
   closed; then `getServerAvatar` = image_gate `shown`) -> `renderOsCallAvatar`. It follows the DM
   face's rules: only beside a named title, loaded off the queue after `begin`, sent as an `update`
-  only to the mirror it was loaded for (`identical(_live, mirror)`: a room or channel switch is a
-  new mirror) and only while content is allowed and the server is not age-hidden; dropped for good
+  only to the mirror and server it was loaded for (another room of the same server keeps the
+  picture) and only while content is allowed and the server is not age-hidden; dropped for good
   with the name. No icon = the notification as before. A server icon changed mid-room is not
   followed (read once per room join).
 - OS actions go through the app's own paths: `osEnd` -> `endCall()` or

@@ -1632,6 +1632,52 @@ pub fn set_channel_nsfw(server_id: String, channel_id: String, nsfw: bool) -> Re
     super::network::send_node_command(node::NodeCommand::SetChannelNsfw { server_id, channel_id, nsfw })
 }
 
+/// The held state of `server_id`, read from the store; `None` for one we do not hold.
+fn stored_state(server_id: &str) -> Result<Option<crate::crdt::server_state::ServerState>, String> {
+    let store = super::storage::get_store();
+    let guard = store.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
+    let json = guard.as_ref().ok_or("Message store is not open")?.load_server_state(server_id)?;
+    json.map(|j| serde_json::from_str(&j).map_err(|e| format!("Failed to read the server: {e}"))).transpose()
+}
+
+/// The server's AFK voice room (#109): whoever is away `minutes` in another voice room of
+/// the server goes there by its own app.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AfkVoiceFfi {
+    pub channel_id: String,
+    pub minutes: u32,
+}
+
+/// Name the server's AFK voice room, or none with an empty `channel_id` and 0 minutes.
+/// MANAGE_CHANNELS; 5, 15, 30 or 60 minutes.
+#[frb]
+pub fn set_server_afk_voice(server_id: String, channel_id: String, minutes: u32) -> Result<(), String> {
+    super::network::send_node_command(node::NodeCommand::SetServerAfkVoice { server_id, channel_id, minutes })
+}
+
+#[frb]
+pub fn server_afk_voice(server_id: String) -> Result<Option<AfkVoiceFfi>, String> {
+    Ok(stored_state(&server_id)?.and_then(|s| s.afk_voice()).map(|(channel_id, minutes)| AfkVoiceFfi { channel_id, minutes }))
+}
+
+/// The voice rooms we may move `device`, seated in `from`, to: none when we may not move
+/// its person at all. A room this device hides is not named.
+#[frb]
+pub fn voice_move_rooms(server_id: String, from: String, device: String) -> Result<Vec<String>, String> {
+    let Some(state) = stored_state(&server_id)? else { return Ok(Vec::new()) };
+    let Some(me) = crate::identity::load_existing_identity().ok().flatten().map(|id| id.keypair.peer_id()) else { return Ok(Vec::new()) };
+    let hidden = super::age_gate::nsfw_hidden_channels(Some(server_id))?;
+    let mut rooms: Vec<String> = state
+        .channels
+        .keys()
+        .filter(|to| !hidden.contains(to))
+        .filter(|to| crate::node::voice_move::offer_refusal(&state, &me, &device, &from, to).is_none())
+        .cloned()
+        .collect();
+    rooms.sort_unstable();
+    Ok(rooms)
+}
+
 /// Set a voice channel's text chat (#107): `mode` is "server" (follow the
 /// server's setting), "on" or "off".
 #[frb]

@@ -523,6 +523,15 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
   other profile field (`hollow-profile2`, 0.12); ceilings
   (512; 1200x480 **2.5:1**, the SERVER banner stays 3:1; frames square ≤512) never
   upscale; render `imageBytes` > rail > still. `project_profile_media_asset_rail`.
+- Profile background (#187): value `1:<still>[:<animation>]` under its OWN signature, both blobs on the
+  rail, fetched when a card opens ONLY through `request_profile_background` (`node/background_asks.rs`), never
+  `request_assets`: whoever is asked (the owner, or people who share a server) learns that this card is being
+  opened, so never call it for a list, a chat or a blocked person. NULL in the store = never heard of, which
+  our own announce passes over in silence; `""` = removed. The field carries the stamp of the edit that
+  CHOSE the value (`at`), and the later choice wins on every row, or a device that missed a Remove brings the
+  picture back. Dart reads it through `profileBackgroundProvider`
+  alone. Wiki `emotes`,
+  `ui_profile_card`, `security_write_gates` §118.
 - Lossy WebP = `node/webp_anim.rs` (`method` 4 everywhere; stills via `encode_still`,
   NEVER the anim encoder). Decide animation from BYTES via `is_animated_image`; a
   `GIF8`/extension branch silently FLATTENS APNG. `project_animated_avatar_encoding`.

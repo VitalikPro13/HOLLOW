@@ -56,6 +56,7 @@ class _RecordingProfiles extends ProfileNotifier {
           bannerAnim: '',
           supportCreds: '',
           nameColor: '',
+          background: '',
         ),
       };
 
@@ -74,6 +75,7 @@ class _RecordingProfiles extends ProfileNotifier {
     String? bannerAnim,
     String? supportCreds,
     String? nameColor,
+    String? background,
   }) async {
     if (fail) throw Exception('node is down');
     nameColors.add(nameColor);
@@ -236,6 +238,7 @@ void main() {
     for (final title in [
       'Avatar',
       'Banner',
+      'Background',
       'Frame',
       'Display name',
       'Appear invisible',

@@ -66,6 +66,11 @@ Two profile fields, both LWW under `updated_at` via `save_profile`:
   sends; staleness pull via `maybe_request_full_profile` (compares
   avatar+banner+assets hashes). 2MB wire cap, 1.5MB authoring cap.
 
+The bundle is not images only: a game's `details` asset is JSON text. `get_showcase_assets`
+sends images through `image_gate` and lets details past it (`is_game_details`). From 0.13.0
+to 0.15.3 it judged them as images and dropped them, so every game card opened empty, and a
+board saved in the editor in those versions lost its details and company logos for good
+(the editor prunes what it was not handed): picking the game again brings them back.
 Bundle = JSON map hash→base64 (`api/showcase.rs` encode/decode);
 `decode_asset_bundle` verifies content-addressing — entries whose bytes
 don't hash to their key are DROPPED. Harness test:

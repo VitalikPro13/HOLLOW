@@ -8,6 +8,7 @@ import 'package:hollow/src/core/services/voice_channel_service.dart';
 import 'package:hollow/src/core/services/voice_service.dart';
 import 'package:hollow/src/rust/frb_generated.dart';
 
+import 'helpers/fake_frame_cryptor.dart';
 import 'helpers/fake_jsep.dart';
 import 'helpers/vc_pair.dart';
 
@@ -160,7 +161,8 @@ void main() {
       VoiceService.micSwapBound = const Duration(seconds: 20);
     });
     mockNativeMic();
-    final svc = VoiceService(localPeerId: 'a', iceServers: const {});
+    final svc = VoiceService(localPeerId: 'a', iceServers: const {})
+      ..debugCryptorFactory = FakeFrameCryptorFactory();
     final pc = FakeJsepPc('a');
     final stream =
         await navigator.mediaDevices.getUserMedia({'audio': true, 'video': false});

@@ -1,5 +1,6 @@
 #import <objc/runtime.h>
 #import "AudioUtils.h"
+#import "CameraFilter.h"
 #import "CameraUtils.h"
 #import "FlutterRTCFrameCapturer.h"
 #import "FlutterRTCMediaStream.h"
@@ -37,6 +38,8 @@
 }
 
 @end
+
+static NSString* const kBlurUnavailable = @"blur_unavailable";
 
 @implementation FlutterWebRTCPlugin (RTCMediaStream)
 
@@ -236,7 +239,10 @@ typedef void (^NavigatorUserMediaSuccessCallback)(RTCMediaStream* mediaStream);
         });
       }
       errorCallback:^(NSString* errorType, NSString* errorMessage) {
-        result([FlutterError errorWithCode:[NSString stringWithFormat:@"Error %@", errorType]
+        // Hollow fork: a code Dart acts on, so it goes out bare; the message carries it too.
+        const BOOL blur = [errorType isEqualToString:kBlurUnavailable];
+        result([FlutterError errorWithCode:blur ? errorType
+                                                : [NSString stringWithFormat:@"Error %@", errorType]
                                    message:errorMessage
                                    details:nil]);
       }
@@ -330,7 +336,10 @@ typedef void (^NavigatorUserMediaSuccessCallback)(RTCMediaStream* mediaStream);
     }
   } else if ([constraint isKindOfClass:[NSDictionary class]]) {
     id idealConstraint = constraint[@"ideal"];
-    if ([idealConstraint isKindOfClass:[NSString class]]) {
+    // Hollow fork: Dart's {ideal: 1280} is a number, and upstream took text only, so every
+    // size and rate asked for was ignored here.
+    if ([idealConstraint isKindOfClass:[NSString class]] ||
+        [idealConstraint isKindOfClass:[NSNumber class]]) {
       int possibleValue = [idealConstraint intValue];
       if (possibleValue != 0) {
         return possibleValue;
@@ -485,6 +494,21 @@ typedef void (^NavigatorUserMediaSuccessCallback)(RTCMediaStream* mediaStream);
     }
   }
 
+  // Hollow fork (#31): `backgroundBlur` present = this camera must be able to blur later.
+  // Judged before anything of the camera is touched, so a refusal lights no camera.
+  id blurWish = [videoConstraints isKindOfClass:[NSDictionary class]]
+                    ? videoConstraints[@"backgroundBlur"]
+                    : nil;
+  CameraFilter* cameraFilter = [CameraFilter new];
+  if (videoDevice && blurWish) {
+    const BOOL blur = CameraBlurWished(blurWish);
+    if (![cameraFilter loadBlur] && blur) {
+      errorCallback(kBlurUnavailable, @"blur_unavailable: the filter could not be made");
+      return;
+    }
+    if (blur) [cameraFilter setOn:YES];
+  }
+
   if (videoDevice) {
     RTCVideoSource* videoSource = [self.peerConnectionFactory videoSource];
 #if TARGET_OS_OSX
@@ -493,34 +517,33 @@ typedef void (^NavigatorUserMediaSuccessCallback)(RTCMediaStream* mediaStream);
     }
 #endif
       
-    VideoProcessingAdapter *videoProcessingAdapter = [[VideoProcessingAdapter alloc] initWithRTCVideoSource:videoSource];
+    VideoProcessingAdapter *videoProcessingAdapter = [[VideoProcessingAdapter alloc] initWithRTCVideoSource:videoSource cameraFilter:cameraFilter];
     self.videoCapturer = [[RTCCameraVideoCapturer alloc] initWithDelegate:videoProcessingAdapter];
+    // WebRTC keeps every late picture, and a filter that falls behind would send old ones.
+    if (blurWish) [self videoOutputOf:self.videoCapturer].alwaysDiscardsLateVideoFrames = YES;
       
     AVCaptureDeviceFormat* selectedFormat = [self selectFormatForDevice:videoDevice
                                                             targetWidth:targetWidth
-                                                           targetHeight:targetHeight];
+                                                           targetHeight:targetHeight
+                                                              targetFps:targetFps];
 
     CMVideoDimensions selectedDimension = CMVideoFormatDescriptionGetDimensions(selectedFormat.formatDescription);
     NSInteger selectedWidth = (NSInteger) selectedDimension.width;
     NSInteger selectedHeight = (NSInteger) selectedDimension.height;
     NSInteger selectedFps = [self selectFpsForFormat:selectedFormat targetFps:targetFps];
 
-    self._lastTargetFps = selectedFps;
+    // Hollow fork: the rate ASKED for, as with the size. Keeping what this lens
+    // could do held a flip to a faster one at its rate.
+    self._lastTargetFps = targetFps;
     self._lastTargetWidth = targetWidth;
     self._lastTargetHeight = targetHeight;
     
     NSLog(@"target format %ldx%ld, targetFps: %ld, selected format: %ldx%ld, selected fps %ld", targetWidth, targetHeight, targetFps, selectedWidth, selectedHeight, selectedFps);
 
-    if ([videoDevice lockForConfiguration:NULL]) {
-      @try {
-        videoDevice.activeVideoMaxFrameDuration = CMTimeMake(1, (int32_t)selectedFps);
-        videoDevice.activeVideoMinFrameDuration = CMTimeMake(1, (int32_t)selectedFps);
-      } @catch (NSException* exception) {
-        NSLog(@"Failed to set active frame rate!\n User info:%@", exception.userInfo);
-      }
-      [videoDevice unlockForConfiguration];
-    }
-
+    // Hollow fork: the rate is left to the capturer, which sets it after the format. Upstream
+    // set it here, on the format the device had: a rate that one lacks ends the app (AVFoundation
+    // throws inside a dispatch_sync, past any @catch), and the call waits for a camera that
+    // still stops.
     [self.videoCapturer startCaptureWithDevice:videoDevice
                                         format:selectedFormat
                                            fps:selectedFps
@@ -551,15 +574,18 @@ typedef void (^NavigatorUserMediaSuccessCallback)(RTCMediaStream* mediaStream);
                                                                           : @"unspecified";
     }
 
-    videoTrack.settings = @{
+    NSMutableDictionary* settings = [@{
       @"deviceId" : videoDeviceId,
       @"kind" : @"videoinput",
       @"width" : [NSNumber numberWithInteger:selectedWidth],
       @"height" : [NSNumber numberWithInteger:selectedHeight],
       @"frameRate" : [NSNumber numberWithInteger:selectedFps],
       @"facingMode" : facingMode,
-    };
+    } mutableCopy];
+    if (blurWish) settings[@"backgroundBlur"] = cameraFilter.on ? @YES : @NO;
+    videoTrack.settings = settings;
 
+    self.cameras[trackUUID] = videoProcessingAdapter;
     [mediaStream addVideoTrack:videoTrack];
 
     [self.localTracks setObject:localVideoTrack forKey:trackUUID];
@@ -977,13 +1003,18 @@ typedef void (^NavigatorUserMediaSuccessCallback)(RTCMediaStream* mediaStream);
   return nil;
 }
 
+// Hollow fork: a camera lists one size several times at different rates, so among
+// the formats of the nearest size one that reaches targetFps comes first. Kept
+// alike in FlutterRTCMediaStream.m and CameraUtils.m.
 - (AVCaptureDeviceFormat*)selectFormatForDevice:(AVCaptureDevice*)device
                                     targetWidth:(NSInteger)targetWidth
-                                   targetHeight:(NSInteger)targetHeight {
+                                   targetHeight:(NSInteger)targetHeight
+                                      targetFps:(NSInteger)targetFps {
   NSArray<AVCaptureDeviceFormat*>* formats =
       [RTCCameraVideoCapturer supportedFormatsForDevice:device];
   AVCaptureDeviceFormat* selectedFormat = nil;
   long currentDiff = INT_MAX;
+  BOOL selectedFast = NO;
   for (AVCaptureDeviceFormat* format in formats) {
     CMVideoDimensions dimension = CMVideoFormatDescriptionGetDimensions(format.formatDescription);
     FourCharCode pixelFormat = CMFormatDescriptionGetMediaSubType(format.formatDescription);
@@ -996,10 +1027,12 @@ typedef void (^NavigatorUserMediaSuccessCallback)(RTCMediaStream* mediaStream);
 #endif
     //NSLog(@"AVCaptureDeviceFormats,fps %d, dimension: %dx%d", format.videoSupportedFrameRateRanges, dimension.width, dimension.height);
     long diff = labs(targetWidth - dimension.width) + labs(targetHeight - dimension.height);
-    if (diff < currentDiff) {
+    BOOL fast = [self selectFpsForFormat:format targetFps:targetFps] >= targetFps - 1;
+    if (diff < currentDiff || (diff == currentDiff && fast && !selectedFast)) {
       selectedFormat = format;
       currentDiff = diff;
-    } else if (diff == currentDiff &&
+      selectedFast = fast;
+    } else if (diff == currentDiff && fast == selectedFast &&
                pixelFormat == [self.videoCapturer preferredOutputPixelFormat]) {
       selectedFormat = format;
     }

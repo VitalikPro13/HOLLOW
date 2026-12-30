@@ -58,6 +58,21 @@ public final class HighSpeedCamera2Capturer extends CameraCapturer {
       int width,
       int height,
       int framerate) {
+    // Hollow fork: asked per camera, since a flip lands here with the other one. A front camera
+    // often has no high-speed size, and the high-speed session then fails the whole flip.
+    if (!isSupported(applicationContext, cameraName, width, height, framerate)) {
+      Camera2Session.create(
+          createSessionCallback,
+          events,
+          applicationContext,
+          cameraManager,
+          surfaceTextureHelper,
+          cameraName,
+          width,
+          height,
+          framerate);
+      return;
+    }
     HighSpeedCamera2Session.create(
         createSessionCallback,
         events,

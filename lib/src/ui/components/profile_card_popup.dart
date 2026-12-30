@@ -6,6 +6,7 @@ import 'package:hollow/src/rust/api/crdt.dart' as crdt_api;
 import 'package:hollow/src/theme/hollow_shadows.dart';
 import 'package:hollow/src/theme/hollow_theme.dart';
 import 'package:hollow/src/ui/animations/hollow_curves.dart';
+import 'package:hollow/src/ui/components/profile_backdrop.dart';
 import 'package:hollow/src/ui/components/profile_identity_column.dart';
 import 'package:hollow/src/ui/dialogs/profile_dialog.dart';
 
@@ -20,7 +21,8 @@ export 'package:hollow/src/ui/components/profile_card_body.dart'
 ///
 /// [anchorOf] is a FUNCTION, not a point: the window can be resized while the
 /// card is open, and a point captured at click time leaves the card stranded.
-/// Call sites with nothing to follow pass a constant closure.
+/// Call sites with nothing to follow pass a constant closure. It names the card's
+/// left edge, or its right with [anchorRight]: a framed card is wider.
 void showProfileCardPopup({
   required BuildContext context,
   required WidgetRef ref,
@@ -31,6 +33,7 @@ void showProfileCardPopup({
   String? serverId,
   required Offset Function() anchorOf,
   bool anchorBottom = false,
+  bool anchorRight = false,
 }) {
   if (ref.read(profileCardStyleProvider) == ProfileCardStyle.expanded) {
     showProfileDialog(
@@ -55,20 +58,25 @@ void showProfileCardPopup({
     transitionDuration: HollowDurations.fast,
     pageBuilder: (_, _, _) => SplitPane(
       index: pane,
-      child: _ProfileCardOverlay(
+      child: ProfileBackdropScope(
         peerId: peerId,
-        nickname: nickname,
-        role: role,
-        labels: labels,
         serverId: serverId,
-        anchorOf: anchorOf,
-        anchorBottom: anchorBottom,
+        child: _ProfileCardOverlay(
+          peerId: peerId,
+          nickname: nickname,
+          role: role,
+          labels: labels,
+          serverId: serverId,
+          anchorOf: anchorOf,
+          anchorBottom: anchorBottom,
+          anchorRight: anchorRight,
+        ),
       ),
     ),
   );
 }
 
-/// Width of the compact anchored card; call-site anchor offsets derive from it.
+/// Width of the compact anchored card without a background's frame.
 const double kProfileCardPopupWidth = kProfileCompactWidth;
 
 class _ProfileCardOverlay extends ConsumerStatefulWidget {
@@ -79,6 +87,7 @@ class _ProfileCardOverlay extends ConsumerStatefulWidget {
   final String? serverId;
   final Offset Function() anchorOf;
   final bool anchorBottom;
+  final bool anchorRight;
 
   const _ProfileCardOverlay({
     required this.peerId,
@@ -88,6 +97,7 @@ class _ProfileCardOverlay extends ConsumerStatefulWidget {
     this.serverId,
     required this.anchorOf,
     this.anchorBottom = false,
+    this.anchorRight = false,
   });
 
   @override
@@ -178,10 +188,14 @@ class _ProfileCardOverlayState extends ConsumerState<_ProfileCardOverlay> {
   Widget build(BuildContext context) {
     final hollow = HollowTheme.of(context);
 
-    const cardWidth = kProfileCardPopupWidth;
+    // Framed by a background picture, the card grows by its frame, so its text
+    // keeps its width.
+    final framed = ProfileBackdrop.on(context);
+    final cardWidth = kProfileCardPopupWidth +
+        (framed ? profileBackdropEdge(ProfileCardDensity.compact) * 2 : 0);
 
     final screenSize = MediaQuery.of(context).size;
-    double left = _anchor.dx;
+    double left = widget.anchorRight ? _anchor.dx - cardWidth : _anchor.dx;
 
     if (left < 8) left = 8;
     if (left + cardWidth > screenSize.width - 8) {
@@ -190,7 +204,10 @@ class _ProfileCardOverlayState extends ConsumerState<_ProfileCardOverlay> {
 
     // The card's height is variable, so a generous estimate decides whether to
     // open downward or flip and open upward from the anchor.
-    const estimatedCardHeight = 400.0;
+    // A framed one holds its full content: 520 at text 1.0, 745 at 2.0.
+    final estimatedCardHeight = framed
+        ? 320 + MediaQuery.textScalerOf(context).scale(220)
+        : 400.0;
     double? top;
     double? bottom;
     // How far up the card may be pushed before its TOP leaves the window:
@@ -244,7 +261,7 @@ class _ProfileCardOverlayState extends ConsumerState<_ProfileCardOverlay> {
                     boxShadow: HollowShadows.float,
                   ),
                   clipBehavior: Clip.antiAlias,
-                  child: ProfileIdentityColumn(
+                  child: ProfileBackdropFill(child: ProfileIdentityColumn(
                     peerId: widget.peerId,
                     nickname: widget.nickname,
                     role: widget.role,
@@ -254,7 +271,7 @@ class _ProfileCardOverlayState extends ConsumerState<_ProfileCardOverlay> {
                     width: cardWidth,
                     dismissHost: _dismiss,
                     onExpand: _expand,
-                  ),
+                  )),
                 ),
               ),
             ),

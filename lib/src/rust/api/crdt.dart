@@ -6,8 +6,8 @@
 import '../frb_generated.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `cache_stands`, `cached_vault_file_stands`, `channels_for`, `channels_from_state`, `invite_link_read`, `invite_paused_for`, `joined_servers_in`, `live_own_listings`, `live_server_state`, `stored_own_listing`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `clone`, `eq`, `fmt`
+// These functions are ignored because they are not marked as `pub`: `cache_stands`, `cached_vault_file_stands`, `channels_for`, `channels_from_state`, `invite_link_read`, `invite_paused_for`, `joined_servers_in`, `live_own_listings`, `live_server_state`, `own_file_kept`, `stored_own_listing`, `stored_state`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `clone`, `clone`, `eq`, `eq`, `fmt`, `fmt`
 
 /// Create a new server. Returns the server_id.
 Future<String> createServer({required String name}) =>
@@ -544,6 +544,33 @@ Future<void> setChannelNsfw({
   nsfw: nsfw,
 );
 
+/// Name the server's AFK voice room, or none with an empty `channel_id` and 0 minutes.
+/// MANAGE_CHANNELS; 5, 15, 30 or 60 minutes.
+Future<void> setServerAfkVoice({
+  required String serverId,
+  required String channelId,
+  required int minutes,
+}) => RustLib.instance.api.crateApiCrdtSetServerAfkVoice(
+  serverId: serverId,
+  channelId: channelId,
+  minutes: minutes,
+);
+
+Future<AfkVoiceFfi?> serverAfkVoice({required String serverId}) =>
+    RustLib.instance.api.crateApiCrdtServerAfkVoice(serverId: serverId);
+
+/// The voice rooms we may move `device`, seated in `from`, to: none when we may not move
+/// its person at all. A room this device hides is not named.
+Future<List<String>> voiceMoveRooms({
+  required String serverId,
+  required String from,
+  required String device,
+}) => RustLib.instance.api.crateApiCrdtVoiceMoveRooms(
+  serverId: serverId,
+  from: from,
+  device: device,
+);
+
 /// Set a voice channel's text chat (#107): `mode` is "server" (follow the
 /// server's setting), "on" or "off".
 Future<void> setChannelVoiceChat({
@@ -658,6 +685,26 @@ Future<String> vaultDownloadFile({
   serverId: serverId,
   contentId: contentId,
 );
+
+/// The server's AFK voice room (#109): whoever is away `minutes` in another voice room of
+/// the server goes there by its own app.
+class AfkVoiceFfi {
+  final String channelId;
+  final int minutes;
+
+  const AfkVoiceFfi({required this.channelId, required this.minutes});
+
+  @override
+  int get hashCode => channelId.hashCode ^ minutes.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is AfkVoiceFfi &&
+          runtimeType == other.runtimeType &&
+          channelId == other.channelId &&
+          minutes == other.minutes;
+}
 
 /// Channel info for FFI (Dart-visible).
 ///

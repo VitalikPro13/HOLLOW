@@ -7,6 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart' as webrtc_helper;
 import 'package:hollow/src/core/providers/call_provider.dart'
     show callProvider;
+import 'package:hollow/src/core/providers/camera_preview_provider.dart';
 import 'package:hollow/src/core/services/mic_level_capture.dart';
 import 'package:hollow/src/core/services/webrtc_native_log.dart';
 import 'package:hollow/src/core/providers/settings_provider.dart'
@@ -117,6 +118,70 @@ class ProbeAudioOps {
     final v = (step['value'] as num).toDouble();
     await c.read(callProvider.notifier).setRemoteVolume(v);
     return 'call_volume $v';
+  }
+
+  /// `{"op":"call_video","ms":3000,"grab":"name"}`: the DM call's pictures over
+  /// `ms`: per direction the size and pictures a second, and the blur filter's own
+  /// reading of our camera, the Settings check's included. `grab` writes the newest
+  /// received picture to `<name>.png`: a shot of the app cannot show video.
+  Future<String> callVideo(
+      ProviderContainer c, Map<String, dynamic> step) async {
+    final pc = c.read(callProvider.notifier).voiceService?.peerConnection;
+    Future<Map<String, Map<dynamic, dynamic>>> read() async => {
+          for (final r in await pc?.getStats() ?? const <webrtc_helper.StatsReport>[])
+            if (r.values['kind'] == 'video' &&
+                (r.type == 'inbound-rtp' || r.type == 'outbound-rtp'))
+              r.id: {...r.values, 'way': r.type == 'inbound-rtp' ? 'in' : 'out'},
+        };
+    final ms = step['ms'] as int? ?? 2000;
+    final before = await read();
+    await Future<void>.delayed(Duration(milliseconds: ms));
+    final out = <String, Object?>{};
+    for (final MapEntry(key: id, value: v) in (await read()).entries) {
+      final counter = v['way'] == 'in' ? 'framesDecoded' : 'framesEncoded';
+      final now = (v[counter] as num?) ?? 0;
+      final was = (before[id]?[counter] as num?) ?? 0;
+      out['${v['way']}:${v['mid'] ?? id}'] = '${v['frameWidth']}x${v['frameHeight']} '
+          'fps=${((now - was) * 1000 / ms).toStringAsFixed(1)} frames=$now '
+          'keysLost=${v['pliCount']} codec=${v['codecId']}';
+    }
+    final cameras = {
+      for (final s in await pc?.getSenders() ?? const <webrtc_helper.RTCRtpSender>[])
+        if (s.track?.kind == 'video') 'call': s.track!.id!,
+    };
+    final checked = c
+        .read(cameraPreviewProvider)
+        .renderer
+        ?.srcObject
+        ?.getVideoTracks()
+        .firstOrNull;
+    if (checked != null) cameras['check'] = checked.id!;
+    for (final MapEntry(:key, :value) in cameras.entries) {
+      try {
+        out['blur:$key'] = await webrtc_helper.Helper.cameraBlurStats(value);
+      } catch (e) {
+        out['blur:$key'] = '$e';
+      }
+    }
+    final grab = step['grab'] as String?;
+    if (grab != null) {
+      final got = [
+        for (final r in await pc?.getReceivers() ?? const <webrtc_helper.RTCRtpReceiver>[])
+          if (r.track?.kind == 'video') r.track!,
+      ];
+      for (final (i, track) in got.indexed) {
+        try {
+          final png = await track.captureFrame();
+          final name = i == 0 ? grab : '$grab-$i';
+          File('$outDir${Platform.pathSeparator}$name.png')
+              .writeAsBytesSync(png.asUint8List());
+          out['grab:$name'] = png.lengthInBytes;
+        } catch (e) {
+          out['grab:$i'] = '$e';
+        }
+      }
+    }
+    return 'call_video ${jsonEncode(out)}';
   }
 
   /// `{"op":"spawn","exe":"...","args":[...],"wait":true,"timeout_ms":60000}`

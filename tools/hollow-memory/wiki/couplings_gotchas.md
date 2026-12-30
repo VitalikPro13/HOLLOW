@@ -180,8 +180,9 @@ Fields that already have `#[serde(default)]` in ServerState: `nicknames`, `twitc
 **Why:** On Windows, `replaceTrack` silently fails in libwebrtc -- the receiver's renderer stays bound to a stale muted track. The `onTrack` callback does not fire on the remote peer because the transceiver is reused. This means the remote peer never renders the new video/audio.
 
 **Where:**
-- `lib/src/core/services/voice_channel_service.dart` -- `startCamera()`, `stopCamera()`, `_addLocalVideoTracks()`
+- `lib/src/core/services/voice_channel_service.dart` -- `startCamera()`, `stopCamera()`, `_sendCameraTo()`
 - `lib/src/core/services/voice_service.dart` -- `toggleVideo()`
+- The microphone's doors, `_sendMic()` (call) and `_sendMicTo()` (room): a new sender needs the SFrame cryptor moved onto it before any description of ours names it (HOL-SEC-332)
 - Any code that adds/removes media tracks on an existing RTCPeerConnection
 
 **The one exception (#172):** a screen share changing source replaces its LIVE video track with another live one on the same sender (`ScreenShareService.replaceCaptureStream`): the receiver keeps its track and simply gets frames of the new source, and SFrame stays bound to the sender. Proven on the Windows fleet (`i15_media_desktop`: the watcher keeps decoding after the switch, SFrame on, on a forwarder ingest leg). The Dart side is tested on the real method (`test/screen_share_replace_test.dart`).

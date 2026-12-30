@@ -5,6 +5,7 @@ import 'package:hollow/src/core/services/voice_service.dart';
 import 'package:hollow/src/core/voice/voice_chain_settings.dart';
 import 'package:hollow/src/rust/frb_generated.dart';
 
+import 'helpers/fake_frame_cryptor.dart';
 import 'helpers/fake_jsep.dart';
 import 'helpers/vc_pair.dart';
 
@@ -33,7 +34,8 @@ void main() {
       navigator.mediaDevices.getUserMedia({'audio': true, 'video': false});
 
   Future<_Call> end(String id) async {
-    final svc = VoiceService(localPeerId: id, iceServers: const {});
+    final svc = VoiceService(localPeerId: id, iceServers: const {})
+      ..debugCryptorFactory = FakeFrameCryptorFactory();
     final pc = FakeJsepPc(id);
     final stream = await mic();
     await pc.addTrack(stream.getAudioTracks().first, stream);

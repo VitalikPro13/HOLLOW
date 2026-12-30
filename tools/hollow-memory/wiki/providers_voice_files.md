@@ -91,14 +91,14 @@ The `VoiceChannelNotifier` holds significant mutable state beyond the immutable 
 **`joinChannel(serverId, channelId)`**
 1. Blocks if local user is in a 1:1 call (`callProvider.status != idle`).
 1b. Blocks with a toast when the relay refuses the server or meeting (`serverRelayDeniedProvider`, 0.14; `voice_room_switch.dart` does the same before it asks to leave the room we are in, so a refused target keeps the current room).
-2. If already in a voice channel, calls `leaveChannel()` first.
+2. Runs in `_oneSwitch`, after every change of room asked for before it; a newer click or leave drops it (`_seatWish`). If already in a voice channel, leaves it first (`_leaveRoom`) and carries the mute and the deafen along (`CarriedMic`, #109); the session (relay flag, call audio, OS call, a phone's loudspeaker or earpiece) goes on through it (`changingRoom`, `rules_media_calls`).
 3. Sends `voiceChannelJoin` FFI to Rust.
 4. Does NOT update state here -- waits for the local join event to call `onLocalJoined`.
 
 **`onLocalJoined(serverId, channelId)`**
 Called by event_provider after the Rust event arrives. This is the real initialization:
 0. **Takes a join generation** (`final gen = ++_joinGen;`). Everything below is awaited, and the user can leave or hop channels straight through it — `_joinSuperseded(gen, svc)` is re-checked before `startAudio`, after it, and between per-peer dials, returning early when this run no longer owns the call. Both `leaveChannel()` and `_teardownCall()` bump `_joinGen`. See memory `feedback_voice_join_generation_guard`.
-1. Updates state with `currentServerId`, `currentChannelId`, `isMuted: false`, `isDeafened: false`, `joinedAt: DateTime.now()`.
+1. Updates state with `currentServerId`, `currentChannelId`, the carried mute and deafen (`micOnLanding`; open on a fresh join), `joinedAt: DateTime.now()`, and `isSilent` when the room is the server's AFK room. A silent room ends here: no service, `CallAudioHold` released. The rest is `_openMedia`, which `_wakeRoom` runs again when the room stops being the AFK room.
 2. Creates `VoiceChannelService` with local peer ID and ICE config, and configures it through a LOCAL `svc` handle — never `_service!`, which a leave landing between two awaits nulls (the 0.8.5 "Null check operator used on a null value" crash).
 3. Loads device preferences from `audioInputDeviceProvider`, `audioOutputDeviceProvider`, `cameraDeviceProvider`.
 4. Loads audio quality preset (bitrate, stereo) from `audioQualityProvider`.
@@ -136,7 +136,7 @@ Called by event_provider on the `VoiceChannelLeft` event for the local peer. Two
 
 ### Methods: Audio Controls
 
-**`toggleMute()`** / **`toggleDeafen()`** -- one model (`MuteDeafen`, #154 Nov 24): deafen mutes the mic, Unmute while deafened also undeafens, undeafen gives back the mic from before the deafen (`_mutedBeforeDeafen`). Both go through `_setMic`: state, the tx gate (`_service.setMuted`), `_service.setDeafened` + `ShareAudioLevel.setDeafened` only when deafen changed (fire-and-forget, own `.catchError`), then the audio state broadcast.
+**`toggleMute()`** / **`toggleDeafen()`** -- one model (`MuteDeafen`, #154 Nov 24): deafen mutes the mic, Unmute while deafened also undeafens, undeafen gives back the mic from before the deafen (`_mutedBeforeDeafen`). Between two rooms the press goes to the carried mic (`_pressMic`, #109). Otherwise both go through `_setMic`: state, the tx gate (`_service.setMuted`), `_service.setDeafened` + `ShareAudioLevel.setDeafened` only when deafen changed (fire-and-forget, own `.catchError`), then the audio state broadcast.
 
 
 **`setPeerVolume(peerId, volume)`** -- stores in `peerVolumes` map, calls `_service.setRemoteVolume()` (receiver-keyed, HOL-SEC-190; only recorded while deafened).
@@ -385,7 +385,7 @@ The `_service` getter lazily creates `VoiceService` with `localPeerId` and `iceC
 **`toggleVideo()`**
 1. Calls `_service.toggleVideo()`.
 2. If state actually changed, sends `video_state` signal so remote UI updates.
-3. Creates SDP renegotiation offer (guarded by `_renegotiationInProgress`) so remote WebRTC stack picks up the new track. Without renegotiation, `replaceTrack` alone is silently ignored by the receiver.
+3. Creates SDP renegotiation offer (guarded by `_renegotiationInProgress`; one that finds another under way waits for it, `_renegWhenSettled`) so remote WebRTC stack picks up the new track. Without renegotiation, `replaceTrack` alone is silently ignored by the receiver.
 
 **`switchCamera()`** -- calls `_service.switchCamera()` (front/back camera swap) and writes the RETURNED facing into `CallState.isFrontCamera` (true = front; default true, reset on call end). VoiceChannelNotifier has the twin (`VoiceChannelState.isFrontCamera`, reset via clearCurrent; also synced from the service getter when the camera turns on). Mobile local previews use it as the mirror flag — mirror ONLY when front-facing (a mirrored back camera reads reversed); remote tiles never mirror. The in-place capturer swap keeps the same track/sender, so NO renegotiation and NO SFrame rebind. Flip buttons: VC route + DM call screen controls (conditional 7th button while the camera is on).
 
@@ -692,8 +692,8 @@ All of these providers are driven by events from `event_provider.dart`, which wa
 
 Mic/camera/speaker Settings picker changes apply to ACTIVE calls/voice channels. Before this, `audioInputDeviceProvider`/`cameraDeviceProvider`/`audioOutputDeviceProvider` writes only persisted — the running service kept the old stream until the next call.
 
-- **call_provider**: `ref.listen` on the three device providers in `_wireCallbacks` (next to the mic-gain listeners), guarded `prev?.valueOrNull == next.valueOrNull` (AsyncNotifier listeners also fire on initial load). Mic/camera changes call `_applyInputDeviceChange`/`_applyCameraDeviceChange` → `VoiceService.setAudioInputDevice/setCameraDevice`; when the service reports a swap, `_sendDeviceSwitchReneg` sends the `sdp_offer` through the SAME `_renegotiationInProgress` glare guard as `toggleVideo`. Output → `setAudioOutputDevice` directly.
-- **voice_channel_provider**: same three listeners registered ONCE via `_deviceListenersWired` (the join path re-runs per join and would stack duplicates — the pre-existing mic-gain listeners do stack, harmlessly, because they're idempotent). Camera goes through `_applyCameraDevice`, which rebinds `_localCameraRenderer.srcObject` to the stream `setCameraDevice` returns. The VC service renegotiates per-PC internally.
+- **call_provider**: `ref.listen` on the three device providers in `_wireCallbacks` (next to the mic-gain listeners), guarded `prev?.valueOrNull == next.valueOrNull` (AsyncNotifier listeners also fire on initial load). Mic/camera changes call `_applyInputDeviceChange`/`_applyCameraDeviceChange` → `VoiceService.setAudioInputDevice/setCameraDevice`; when the service reports a swap, `_sendDeviceSwitchReneg` sends the `sdp_offer` through the SAME `_renegotiationInProgress` glare guard as `toggleVideo`, after the answer to one still out. `cameraModeProvider` (resolution, frame rate) → `setCameraMode`. Output → `setAudioOutputDevice` directly.
+- **voice_channel_provider**: same listeners (`cameraModeProvider` too) registered ONCE via `_deviceListenersWired` (the join path re-runs per join and would stack duplicates — the pre-existing mic-gain listeners do stack, harmlessly, because they're idempotent). Camera goes through `_applyCameraDevice`, which rebinds `_localCameraRenderer.srcObject` to the stream `setCameraDevice` returns. The VC service renegotiates per-PC internally.
 - Service-side mechanics + the SFrame both-ends rebind rule: services_voice_webrtc.md §Live Device Switching. Camera switch is a NO-OP on Linux (V4L2 open-once).
 - **Mobile is a separate mechanism (2026-08-15).** The three Settings pickers are DESKTOP-only; a phone picks a ROUTE, not a device. `audioRouteProvider` + `core/services/audio_route.dart` own it, and both notifiers gained `selectAudioRoute(AudioRoute)` (sets `isSpeakerOn = kind != earpiece`, then delegates) alongside a rewritten `_setSpeakerRoute` that routes through `AudioRoutes.preferLoudRoute()` instead of `Helper.setSpeakerphoneOn` — **a connected headset always beats the loudspeaker**. Both call `audioRouteProvider.notifier.refresh()` after applying and `.reset()` in `_cleanup()`/`onLocalLeft()`. UI + the full rule: ui_mobile.md §Audio routing + device picker.
 

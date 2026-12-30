@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:hollow/src/core/providers/camera_blur_provider.dart';
 import 'package:hollow/src/core/providers/recording_provider.dart';
 import 'package:hollow/src/core/providers/settings_place_provider.dart';
 import 'package:hollow/src/core/services/macos_version.dart';
@@ -14,6 +15,7 @@ import 'package:hollow/src/theme/hollow_typography.dart';
 import 'package:hollow/src/ui/call/call_route.dart';
 import 'package:hollow/src/ui/call/call_stage_data.dart';
 import 'package:hollow/src/ui/call/call_theme.dart';
+import 'package:hollow/src/ui/call/camera_blur_control.dart';
 import 'package:hollow/src/ui/components/call_duration_text.dart';
 import 'package:hollow/src/ui/components/hollow_divider.dart';
 import 'package:hollow/src/ui/components/hollow_icon_button.dart';
@@ -33,8 +35,14 @@ class CallBarModel {
   final DateTime? startedAt;
   final bool muted;
   final bool deafened;
-  final VoidCallback onMute;
-  final VoidCallback onDeafen;
+
+  /// Null greys the button: nothing to mute in the AFK room.
+  final VoidCallback? onMute;
+  final VoidCallback? onDeafen;
+
+  /// Whether More offers to record: the AFK room opens no microphone, the recorder's
+  /// included.
+  final bool canRecord;
   final bool cameraOn;
   final VoidCallback? onCamera;
   final bool sharing;
@@ -74,6 +82,7 @@ class CallBarModel {
     required this.deafened,
     required this.onMute,
     required this.onDeafen,
+    this.canRecord = true,
     required this.cameraOn,
     required this.onCamera,
     required this.sharing,
@@ -353,7 +362,7 @@ class CallStageBar extends ConsumerWidget {
         final rec = menuRef.watch(recordingProvider);
         final blocked = MacOsScreenAudioSupport.recordBlockedByOldOs;
         return [
-          if (recorderAvailable)
+          if (recorderAvailable && model.canRecord)
             HollowMenuItem(
               icon: rec.isMyRecording ? LucideIcons.circleStop : LucideIcons.circle,
               label: rec.isMyRecording ? 'Stop recording' : 'Record the call',
@@ -371,6 +380,8 @@ class CallStageBar extends ConsumerWidget {
             const HollowMenuCustom(ShareVolumePanel(), alignToRows: true),
             const HollowMenuDivider(),
           ],
+          ?cameraBlurMenuItem(
+              buttonContext, menuRef.watch(cameraBlurViewProvider)),
           HollowMenuItem(
             icon: LucideIcons.settings2,
             label: 'Audio and video settings',

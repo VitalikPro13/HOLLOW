@@ -470,6 +470,9 @@ pub struct UserProfile {
     /// lowercase `rrggbb` stops, already through the receive gate. Renderers parse it
     /// leniently and fall back on anything else.
     pub name_color: String,
+    /// The person's profile background, already through the receive gate: `""` = none,
+    /// else the value [`crate::api::network::get_profile_background`] turns into pictures.
+    pub background: String,
 }
 
 /// Get a profile for a specific peer (or ourselves). Returns None if no profile stored.
@@ -497,6 +500,7 @@ pub fn get_profile(peer_id: String) -> Result<Option<UserProfile>, String> {
             banner_anim: p.banner_anim,
             support_creds: p.support_creds,
             name_color: p.name_color,
+            background: p.background.unwrap_or_default(),
         })),
         None => Ok(None),
     }
@@ -528,6 +532,7 @@ pub fn get_all_profiles() -> Result<Vec<UserProfile>, String> {
             banner_anim: p.banner_anim,
             support_creds: p.support_creds,
             name_color: p.name_color,
+            background: p.background.unwrap_or_default(),
         })
         .collect())
 }
@@ -557,6 +562,7 @@ pub fn get_all_profiles_light() -> Result<Vec<UserProfile>, String> {
             banner_anim: p.banner_anim,
             support_creds: p.support_creds,
             name_color: p.name_color,
+            background: p.background.unwrap_or_default(),
         })
         .collect())
 }
@@ -584,6 +590,7 @@ pub fn get_profile_light(peer_id: String) -> Result<Option<UserProfile>, String>
             banner_anim: p.banner_anim,
             support_creds: p.support_creds,
             name_color: p.name_color,
+            background: p.background.unwrap_or_default(),
         })),
         None => Ok(None),
     }
@@ -1835,6 +1842,8 @@ fn referenced_asset_hashes(ms: &crate::storage::MessageStore) -> std::collection
             keep.insert(hash);
         }
     }
+    // Our own background, for the same reason.
+    keep.extend(crate::node::profile_background::pinned(ms));
     // Art bought from the artist shop, worn or not: a `.hollowpack` import is the one
     // thing on the rail with no peer to re-pull it from and a receipt behind it, so
     // evicting it would destroy something somebody paid for. Every owned hash is
@@ -3696,6 +3705,87 @@ mod tests {
         });
     }
 
+    /// #187: a blob inside the rail's own caps but past what a background may cost, or a
+    /// moving one named as the still, never reaches Dart.
+    #[test]
+    fn a_background_past_its_budget_is_not_handed_to_dart() {
+        let _lock = fresh_store();
+        let gif = |w: u32, h: u32| {
+            let mut buf = Vec::new();
+            let mut encoder = image::codecs::gif::GifEncoder::new(&mut buf);
+            for i in 0..2u8 {
+                let img = image::RgbaImage::from_pixel(w, h, image::Rgba([i * 200, 30, 90, 255]));
+                encoder.encode_frame(image::Frame::from_parts(img, 0, 0, image::Delay::from_numer_denom_ms(100, 1))).unwrap();
+            }
+            drop(encoder);
+            buf
+        };
+        let (still, moving) = crate::node::image_convert::process_profile_background(&gif(320, 200)).unwrap();
+        // A banner may be 1200 wide, an animated background 960.
+        let (wide, _) = crate::node::image_convert::process_user_banner_anim(&gif(1200, 480)).unwrap();
+        let hashes: Vec<String> = [still, moving.unwrap(), wide]
+            .iter()
+            .map(|b| {
+                let hash = crate::node::image_gate::digest(b);
+                with_store(|ms| ms.save_asset_blob(&hash, b, false, "profile").unwrap());
+                hash
+            })
+            .collect();
+        let read = |value: String| {
+            crate::api::network::get_profile_background(value).unwrap().map(|a| a.animation.is_some())
+        };
+        let [still, moving, wide] = &hashes[..] else { panic!() };
+        assert_eq!(read(format!("1:{still}:{moving}")), Some(true), "CONTROL: what we author shows");
+        assert_eq!(read(format!("1:{still}:{wide}")), Some(false), "an oversized animation leaves the still");
+        assert_eq!(read(format!("1:{moving}")), None, "a still that moves");
+        assert_eq!(read(format!("1:{}", "cd".repeat(32))), None, "a picture we do not hold");
+    }
+
+    /// #187: a background whose pictures are not here is never published: nobody could
+    /// ever show it.
+    #[test]
+    fn a_background_we_do_not_hold_cannot_be_published() {
+        let _lock = fresh_store();
+        let send = |value: String| {
+            crate::api::network::update_profile(
+                "Ada".into(), String::new(), String::new(), None, None, String::new(),
+                None, None, None, None, None, None, None, Some(value),
+            )
+        };
+        let refused = Err("That background can't be used".to_string());
+        let [still, animation] = ["b1", "b2"].map(|b| b.repeat(32));
+        let (one, both) = (format!("1:{still}"), format!("1:{still}:{animation}"));
+        assert_eq!(send(one.clone()), refused, "neither picture");
+        with_store(|ms| ms.save_asset_blob(&still, b"still", false, "background").unwrap());
+        assert_eq!(send(both.clone()), refused, "no animation");
+        // Past this gate only the missing node stops it.
+        assert_ne!(send(one), refused);
+        with_store(|ms| ms.save_asset_blob(&animation, b"moving", true, "background").unwrap());
+        assert_ne!(send(both), refused);
+        assert_ne!(send(String::new()), refused, "a Remove needs no picture");
+    }
+
+    /// Our own background has no other holder until a friend's device pulled it, so
+    /// "clear" keeps both its blobs; somebody else's goes.
+    #[test]
+    fn our_own_background_is_pinned_against_asset_eviction() {
+        let _lock = fresh_store();
+        let [still, anim, theirs] = ["a1", "a2", "a3"].map(|b| b.repeat(32));
+        with_store(|ms| {
+            for h in [&still, &anim, &theirs] {
+                ms.save_asset_blob(h, &vec![7u8; 1024], false, "profile").unwrap();
+            }
+            crate::node::profile_background::pin_own(ms, &format!("1:{still}:{anim}"));
+        });
+        assert_eq!(clear_unreferenced_asset_blobs().expect("clear"), 1024);
+        with_store(|ms| {
+            assert!(ms.has_emote_blob(&still).unwrap() && ms.has_emote_blob(&anim).unwrap());
+            assert!(!ms.has_emote_blob(&theirs).unwrap());
+            crate::node::profile_background::pin_own(ms, "");
+        });
+        assert_eq!(clear_unreferenced_asset_blobs().expect("clear"), 2048, "a removed background is let go");
+    }
+
     /// Art bought from the artist shop is PINNED against the asset evictor: everything
     /// else on the rail has a peer behind it, while a `.hollowpack` import has a receipt
     /// and nobody to re-pull it from.
@@ -3756,6 +3846,7 @@ mod tests {
         // SAFETY: serialized by the locks above.
         unsafe { std::env::set_var("HOLLOW_DATA_DIR", tmp.path()) };
         crate::identity::encryption::clear_session_key();
+        let background = format!("1:{}", "c7".repeat(32));
         let master = crate::identity::native_identity::NativeKeypair::from_secret_bytes(&[0x61; 32]);
         let key_bytes = master.to_protobuf_encoding().unwrap();
         std::fs::write(tmp.path().join("identity.key"), &key_bytes).unwrap();
@@ -3773,6 +3864,11 @@ mod tests {
             store.save_mls_state(&save).unwrap();
             store.save_setting("recovery_mnemonic", "abandon abandon about").unwrap();
             store.save_setting("kept", "yes").unwrap();
+            // #187: our background travels whole, its bytes and its pin with it.
+            store.save_profile("me", "Me", "", "", 5, None, None, "", None, None, None, None, None, None, None).unwrap();
+            store.set_background("me", &background, None, 5).unwrap();
+            store.save_asset_blob(&background[2..], b"art", false, "profile").unwrap();
+            crate::node::profile_background::pin_own(&store, &background);
             // T2: what this device knew it held whole is no copy's to claim.
             store.confirm_channel_start("srv", "ch", &["a".into(), "b".into()], None, 1).unwrap();
             store.wal_checkpoint().unwrap();
@@ -3799,6 +3895,9 @@ mod tests {
                 left.push("a known channel start");
             }
             assert_eq!(store.load_setting("kept").unwrap().as_deref(), Some("yes"), "everything else travels");
+            assert_eq!(store.load_profile("me").unwrap().unwrap().background.as_deref(), Some(background.as_str()));
+            assert!(store.has_emote_blob(&background[2..]).unwrap());
+            assert_eq!(crate::node::profile_background::pinned(&store), vec![background[2..].to_string()]);
             left
         };
         let raw_db = std::fs::read(&db).unwrap();

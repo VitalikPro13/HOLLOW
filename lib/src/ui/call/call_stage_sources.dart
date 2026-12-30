@@ -373,8 +373,8 @@ class VcCallStageSource extends CallStageSource {
         cameraOn: vc.isCameraOn,
         camera: vc.isCameraOn ? notifier.getCameraRenderer(me) : null,
         mirror: vc.isFrontCamera,
-        muted: vc.isMuted,
-        deafened: vc.isDeafened,
+        muted: vc.showsMuted,
+        deafened: vc.showsDeafened,
         speaking: vcLocalSpeakingProvider,
       ),
       for (final p in vcRemoteParticipants(ref, vc, serverId, channelId))
@@ -524,14 +524,17 @@ class VcCallStageSource extends CallStageSource {
     final layout = stageLayoutAction(data);
     return CallBarModel(
       startedAt: vc.joinedAt,
-      muted: vc.isMuted,
-      deafened: vc.isDeafened,
-      onMute: notifier.toggleMute,
-      onDeafen: notifier.toggleDeafen,
+      muted: vc.showsMuted,
+      deafened: vc.showsDeafened,
+      // Nothing to press in the AFK room but Leave (#109).
+      onMute: vc.isSilent ? null : notifier.toggleMute,
+      onDeafen: vc.isSilent ? null : notifier.toggleDeafen,
       cameraOn: vc.isCameraOn,
-      onCamera: () => toggleCallCamera(context, dm: false),
+      onCamera:
+          vc.isSilent ? null : () => toggleCallCamera(context, dm: false),
+      canRecord: !vc.isSilent,
       sharing: vc.isScreenSharing,
-      onShare: callCanShareScreen
+      onShare: callCanShareScreen && !vc.isSilent
           ? () => toggleVcScreenShare(context, ref)
           : null,
       onChangeSource: callCanShareScreen

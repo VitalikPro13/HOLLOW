@@ -146,6 +146,7 @@ fn element_op_classifies_every_payload() {
         (P::ServerDeleted { deleted_at: 1 }, false),
         (withdrawn(), false),
         (P::ChannelNsfwChanged { channel_id: "c".into(), nsfw: true }, false),
+        (P::VoiceAfkChanged { channel_id: "c".into(), minutes: 5 }, false),
     ] {
         assert_eq!(element_op(&p), want, "{p:?}");
     }

@@ -66,20 +66,59 @@ Renders: `test/screenshots/redesign_after_profile_screenshot_test.dart` (19
 states into `build/ui_screenshots/redesign_after/`); widget tests
 `test/widget/profile_redesign_test.dart`, `test/widget/support_marks_chip_test.dart`.
 
+## Background picture (#187, `components/profile_backdrop.dart`)
+
+`ProfileBackdropScope(peerId:, serverId:)` wraps the popup, the dialog, the phone sheet, the settings preview
+(with the draft's `value:`) and the desktop showcase editor. It is OFF (and every surface draws exactly as
+without the feature) for no value, a blocked person, and reduce transparency, a setting not read yet included.
+The DM side panel never shows it: it stays open beside the chat.
+
+**On demand.** The frame stands from the profile's value alone, so nothing moves when the picture lands; until
+then its place is plain `elevated`, with no spinner and no error, however long that takes.
+`profileBackgroundProvider` (`core/providers/profile_background_provider.dart`) reads the picture from this
+device and, when a part is missing, calls `requestBackgroundProvider`, the ONE ask: the owner, or people in a
+shared server, learn that the card is being opened. So only a surface that DRAWS the picture may watch it, and
+only behind the scope's checks (a test lists the files allowed to). It is called again on every open, for a
+missing animation and for a changed value; Rust turns repeats into one and spaces out an owner who keeps
+changing the picture. `OpenBackgrounds.onAssetsReceived` makes the open surfaces read again.
+
+`ProfileBackgroundPicture`: a picture that can paint within 100 ms of the surface opening is simply there; a
+later one fades in (`HollowDurations.normal`), stored or not. After that no frame is ever plain: what is on screen
+stays under the next picture until that one has a frame (`AnimatedGifImage.onReady`), then leaves, or it would
+show through a see-through one. This covers still to animation, reduce motion switched on or off (it shows the
+still, without a fade), and a changed value. **Trap:** `AnimatedGifImage` tells pictures apart by the IDENTITY of
+their bytes and every FFI read answers with a new copy, so `profileBackgroundProvider` keeps the bytes it already
+holds; a test's fake API must answer with copies too, or it hides this. Save patches the new value into
+`profileProvider` (`patchMyMedia`), since the saved row comes back only after the node wrote it.
+
+When on (`ProfileBackdrop.on(context)`), `ProfileBackdropFill` paints the picture over the whole surface at full
+strength, still behind the scroll, and text stands on opaque `overlay` panels with a hairline, or a white panel
+would melt into a white picture:
+- Edge `profileBackdropEdge`: 12 compact and touch, 16 full, 8 in the settings preview. The popup grows
+  300 -> 324 so its text keeps its width.
+- With a banner it stays, inside the panel. Without one the picture stands open in the banner's 2.5:1 place.
+- Showcase: one `ProfilePanel` per block, 340 of content plus 12 padding, 16 apart (12 on a phone); on a phone
+  the shelf's four covers shrink to fit. In the editor each SIDE is one panel, since its count and Add block need
+  solid ground.
+- Nothing interactive sits bare on the picture: a button over the open picture has a solid fill with a hairline,
+  over a banner it keeps the scrim, and the sheet's handle stands on a solid pill with the same hairline.
+
+Never let text, a badge or a mark sit on the picture: its owner could draw a fake one there.
+
 ## showProfileCardPopup() — Compact Popup (desktop)
 
 `lib/src/ui/components/profile_card_popup.dart`. A ROUTE since 2026-09-26
 (`showGeneralDialog`, transparent barrier, barrier-dismissible): it was a raw
 OverlayEntry, which sat above every route and painted over its own More menu
 (the menu opened UNDER the card, its first row hidden). Keeps the
-anchoring/flip/clamp shell (estimated height 400, flip-up when overflowing
+anchoring/flip/clamp shell (estimated height 400, 540 when framed by a background and more with larger text, flip-up when overflowing
 the bottom, horizontal clamp) and the popover motion (scale from
 `HollowMotion.popoverScale` + fade on the route's animation, growing from the
 anchor corner: `topLeft` when it opens downward, else `bottomLeft`; plain
 `hollow.border` hairline, `HollowShadows.float`). `dismissHost` pops THIS route
 by identity (`removeRoute` when a dialog already sits on top). The card
-interior is `ProfileIdentityColumn(density: compact)`. Member panel anchors derive from
-`kProfileCardPopupWidth`. `showLocalNicknameDialog` lives in
+interior is `ProfileIdentityColumn(density: compact)`. The member panel anchors the card's RIGHT edge
+(`anchorRight: true`), since a framed card is 24 wider; every other site anchors the left. `showLocalNicknameDialog` lives in
 profile_card_body.dart and is RE-EXPORTED here (chat_pane imports it).
 Expand affordance: "View full profile" over the banner (`onExpand`) → pops
 the card → `showProfileDialog`.

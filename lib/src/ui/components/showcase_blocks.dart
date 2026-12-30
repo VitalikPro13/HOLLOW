@@ -12,7 +12,9 @@ import 'package:hollow/src/ui/chat/message_text_parser.dart';
 import 'package:hollow/src/ui/components/animated_gif_image.dart';
 import 'package:hollow/src/ui/components/hollow_list_row.dart';
 import 'package:hollow/src/ui/components/hollow_pressable.dart';
+import 'package:hollow/src/ui/components/hollow_scroll_behavior.dart';
 import 'package:hollow/src/ui/components/hollow_section_header.dart';
+import 'package:hollow/src/ui/components/profile_backdrop.dart';
 import 'package:hollow/src/ui/dialogs/game_card_dialog.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
@@ -27,6 +29,15 @@ const double kShowcasePanePadding = HollowSpacing.xl;
 
 /// Width of a wide artwork: both columns and the gap between them, as one.
 const double kShowcaseWideWidth = kShowcaseColumnWidth * 2 + kShowcaseGap;
+
+/// Over a background picture each block stands on a panel, so its content keeps the
+/// column's 340 and the gaps tighten.
+const double kShowcasePanelGap = HollowSpacing.lg;
+const double kShowcasePanelWidth = kShowcaseColumnWidth + HollowSpacing.md * 2;
+
+/// A phone's panels stand as far apart as they do from its edges.
+double showcasePanelGap(BuildContext context) =>
+    scrollGutterOf(context) == 0 ? HollowSpacing.md : kShowcasePanelGap;
 
 /// One side of a showcase board: its blocks stacked, directly on the surface.
 ///
@@ -53,13 +64,15 @@ class ShowcaseBoardColumn extends ConsumerWidget {
           ShowcaseBlockView(block: b, assets: assets, ownerPeerId: peerId),
     ];
     if (views.isEmpty) return const SizedBox.shrink();
+    final panels = ProfileBackdrop.on(context);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
       children: [
         for (var i = 0; i < views.length; i++) ...[
-          if (i > 0) const SizedBox(height: kShowcaseGap),
-          views[i],
+          if (i > 0)
+            SizedBox(height: panels ? showcasePanelGap(context) : kShowcaseGap),
+          panels ? ProfilePanel(child: views[i]) : views[i],
         ],
       ],
     );
@@ -175,6 +188,9 @@ class ShowcaseBoardView extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final assets =
         ref.watch(showcaseAssetsProvider(peerId)).valueOrNull ?? const {};
+    final panels = ProfileBackdrop.on(context);
+    final columnWidth = panels ? kShowcasePanelWidth : kShowcaseColumnWidth;
+    final gap = panels ? showcasePanelGap(context) : kShowcaseGap;
     final Widget boards;
     if (columns == 2) {
       boards = Row(
@@ -182,12 +198,12 @@ class ShowcaseBoardView extends ConsumerWidget {
         mainAxisSize: MainAxisSize.min,
         children: [
           SizedBox(
-            width: kShowcaseColumnWidth,
+            width: columnWidth,
             child: ShowcaseBoardColumn(peerId: peerId, blocks: board.left),
           ),
-          const SizedBox(width: kShowcaseGap),
+          SizedBox(width: gap),
           SizedBox(
-            width: kShowcaseColumnWidth,
+            width: columnWidth,
             child: ShowcaseBoardColumn(peerId: peerId, blocks: board.right),
           ),
         ],
@@ -199,8 +215,7 @@ class ShowcaseBoardView extends ConsumerWidget {
         children: [
           if (board.hasLeft)
             ShowcaseBoardColumn(peerId: peerId, blocks: board.left),
-          if (board.hasLeft && board.hasRight)
-            const SizedBox(height: kShowcaseGap),
+          if (board.hasLeft && board.hasRight) SizedBox(height: gap),
           if (board.hasRight)
             ShowcaseBoardColumn(peerId: peerId, blocks: board.right),
         ],
@@ -211,12 +226,12 @@ class ShowcaseBoardView extends ConsumerWidget {
     final hasBoards = board.hasLeft || board.hasRight;
     // Pinned to the two columns: a stretch would take the pane's scroll
     // gutter too and run past the right board.
-    final art = columns == 2
-        ? SizedBox(
-            width: kShowcaseWideWidth,
-            child: ShowcaseWideArtwork(block: wide, assets: assets),
-          )
+    final Widget piece = panels
+        ? ProfilePanel(child: ShowcaseWideArtwork(block: wide, assets: assets))
         : ShowcaseWideArtwork(block: wide, assets: assets);
+    final art = columns == 2
+        ? SizedBox(width: columnWidth * 2 + gap, child: piece)
+        : piece;
     return Column(
       crossAxisAlignment: columns == 2
           ? CrossAxisAlignment.start
@@ -224,9 +239,9 @@ class ShowcaseBoardView extends ConsumerWidget {
       mainAxisSize: MainAxisSize.min,
       children: [
         if (board.wideAtTop) art,
-        if (board.wideAtTop && hasBoards) const SizedBox(height: kShowcaseGap),
+        if (board.wideAtTop && hasBoards) SizedBox(height: gap),
         if (hasBoards) boards,
-        if (!board.wideAtTop && hasBoards) const SizedBox(height: kShowcaseGap),
+        if (!board.wideAtTop && hasBoards) SizedBox(height: gap),
         if (!board.wideAtTop) art,
       ],
     );
@@ -496,6 +511,12 @@ class _GameShelfBody extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final hollow = HollowTheme.of(context);
+    // On a phone a panel is narrower than the column, and a shelf keeps its four.
+    final coverWidth = ProfileBackdrop.on(context)
+        ? _shelfCoverWidthIn(
+            MediaQuery.sizeOf(context).width - HollowSpacing.md * 4,
+          )
+        : _kShelfCoverWidth;
     return Wrap(
       spacing: HollowSpacing.md,
       runSpacing: HollowSpacing.md,
@@ -525,12 +546,12 @@ class _GameShelfBody extends StatelessWidget {
             borderRadius: BorderRadius.circular(hollow.radiusMd),
             padding: const EdgeInsets.all(HollowSpacing.xs),
             child: SizedBox(
-              width: _kShelfCoverWidth,
+              width: coverWidth,
               child: Column(
                 children: [
                   ShowcaseCover(
                     bytes: assets[(game['cover'] as String?) ?? ''],
-                    width: _kShelfCoverWidth,
+                    width: coverWidth,
                   ),
                   const SizedBox(height: HollowSpacing.xs),
                   Text(
@@ -553,6 +574,11 @@ class _GameShelfBody extends StatelessWidget {
 
 /// Four covers and their padding fill a 340 column exactly.
 const double _kShelfCoverWidth = 68.0;
+
+double _shelfCoverWidthIn(double width) =>
+    ((width - HollowSpacing.md * 3) / 4 - HollowSpacing.xs * 2)
+        .floorToDouble()
+        .clamp(40.0, _kShelfCoverWidth);
 
 /// An artwork: the replicated image or GIF at its own aspect, caption under
 /// it.

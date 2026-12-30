@@ -33,7 +33,6 @@ class CallSetupTrace {
   static const kAccept = 'accept';
 
   static const kGumAudio = 'gum-audio';
-  static const kGumVideo = 'gum-video';
   static const kPc = 'pc';
   static const kSdp = 'sdp';
 

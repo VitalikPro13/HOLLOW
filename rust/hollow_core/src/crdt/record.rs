@@ -69,7 +69,8 @@ fn out_of_record(p: &CrdtPayload) -> bool {
         | P::StickerRemoved { .. }
         | P::DeviceRetired { .. }
         | P::JoinWithdrawn { .. }
-        | P::ChannelNsfwChanged { .. } => false,
+        | P::ChannelNsfwChanged { .. }
+        | P::VoiceAfkChanged { .. } => false,
     }
 }
 

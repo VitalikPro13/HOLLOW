@@ -144,6 +144,7 @@ storage_api.UserProfile _profile(String peer, String name, String status) =>
       bannerAnim: '',
       supportCreds: '',
       nameColor: '',
+      background: '',
     );
 
 class _Profiles extends ProfileNotifier {

@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:hollow/src/core/providers/afk_room_provider.dart';
 import 'package:hollow/src/ui/mobile/tabs/mobile_settings_tab.dart'
     show openMobileSettingsPage;
 import 'package:hollow/src/ui/components/server_name_text.dart';
@@ -360,8 +361,13 @@ class _ChannelRow extends ConsumerWidget {
             ? hollow.textTertiary
             : hollow.textSecondary;
 
+    final isAfk = isVoice &&
+        ref.watch(serverAfkVoiceProvider(serverId)
+                .select((a) => a.valueOrNull?.channelId)) ==
+            id;
     final trailing = <Widget>[
       if (channel.nsfw) const NsfwBadge(),
+      if (isAfk) const HollowBadge('AFK'),
       if (muted)
         Semantics(
           label: 'Muted',

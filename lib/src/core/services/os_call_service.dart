@@ -134,11 +134,12 @@ VoidCallback? unlessOsHeld(ProviderRead read, VoidCallback? act) =>
           };
 
 class _Mirror {
-  final String key;
+  /// Moves with the person from room to room.
+  String key;
   final OsCallKind kind;
 
   /// A room's server, whose picture it shows; null for a DM call or meeting.
-  final String? serverId;
+  String? serverId;
   String uuid;
   String title;
 
@@ -401,15 +402,29 @@ class OsCallService {
       ? const {}
       : {'avatar': face.rgba, 'avatarSide': face.side};
 
+  /// Whether [want] goes on in [mirror]'s call. Every room is one call, the way from one to
+  /// the next included (#109): Android refuses the microphone to a call service started
+  /// from the background, so an `end` there would silence a phone for good.
+  static bool _goesOn(_Mirror mirror, OsSession? want) =>
+      want != null &&
+      (want.key == mirror.key ||
+          (mirror.kind == OsCallKind.room && want.kind == OsCallKind.room));
+
   Future<void> _reconcileSession(OsSession? want) async {
     var mirror = _live;
-    if (mirror != null && (want == null || want.key != mirror.key)) {
+    if (mirror != null && !_goesOn(mirror, want)) {
       _live = null;
       await _end(mirror);
       mirror = null;
     }
-    if (want == null) return;
-    mirror ??= await _begin(want);
+    if (want == null || (mirror == null && want.betweenRooms)) return;
+    var retitle = false;
+    if (mirror == null) {
+      mirror = await _begin(want);
+    } else if (want.key != mirror.key && !want.betweenRooms) {
+      _enterRoom(mirror, want);
+      retitle = true;
+    }
     if (want.live && !mirror.connected) {
       mirror.connected = true;
       await _send('connected', {'uuid': mirror.uuid});
@@ -425,7 +440,6 @@ class OsCallService {
     }
     // One way only: a title that may no longer show turns "Hollow" and is
     // never named again in this session (1.6).
-    var retitle = false;
     if (mirror.title != kHiddenNotificationTitle &&
         (!_read(osContentAllowedProvider) || _serverHidden(mirror))) {
       mirror.title = kHiddenNotificationTitle;
@@ -455,28 +469,47 @@ class OsCallService {
       ..sentSpeaker = want.speaker;
     _live = mirror;
     await _sendBegin(mirror, outgoing: want.outgoing);
-    final source = osCallShowsAvatar(mirror.title) ? _pictureOf(mirror) : null;
-    if (source != null) {
-      _faceThen(source, (face) async {
-        // Only the call or room it was loaded for, still named. The content
-        // and age checks cover a lock or a hide whose reconcile is queued
-        // behind this step.
-        if (!identical(_live, mirror) ||
-            !osCallShowsAvatar(mirror.title) ||
-            !_read(osContentAllowedProvider) ||
-            _serverHidden(mirror)) {
-          return;
-        }
-        mirror.avatar = face;
-        await _send('update', {
-          'uuid': mirror.uuid,
-          'title': mirror.title,
-          'video': mirror.sentVideo,
-          ..._avatarArgs(face),
-        });
-      });
-    }
+    _loadPicture(mirror);
     return mirror;
+  }
+
+  /// The person sits in [want]'s room now: the same call under the new room's name. A name
+  /// once hidden stays hidden, as native keeps it.
+  void _enterRoom(_Mirror mirror, OsSession want) {
+    if (mirror.serverId != want.serverId) mirror.avatar = null;
+    mirror
+      ..key = want.key
+      ..serverId = want.serverId;
+    if (mirror.title != kHiddenNotificationTitle) {
+      mirror.title = osCallTitle(_read, want);
+    }
+    if (mirror.title == kHiddenNotificationTitle) mirror.avatar = null;
+    if (mirror.avatar == null) _loadPicture(mirror);
+  }
+
+  void _loadPicture(_Mirror mirror) {
+    final source = osCallShowsAvatar(mirror.title) ? _pictureOf(mirror) : null;
+    if (source == null) return;
+    final server = mirror.serverId;
+    _faceThen(source, (face) async {
+      // Only the call and the server it was loaded for, still named. The content
+      // and age checks cover a lock or a hide whose reconcile is queued
+      // behind this step.
+      if (!identical(_live, mirror) ||
+          mirror.serverId != server ||
+          !osCallShowsAvatar(mirror.title) ||
+          !_read(osContentAllowedProvider) ||
+          _serverHidden(mirror)) {
+        return;
+      }
+      mirror.avatar = face;
+      await _send('update', {
+        'uuid': mirror.uuid,
+        'title': mirror.title,
+        'video': mirror.sentVideo,
+        ..._avatarArgs(face),
+      });
+    });
   }
 
   Future<void> _sendBegin(_Mirror mirror, {required bool outgoing}) async {
@@ -599,7 +632,7 @@ class OsCallService {
   /// the app's own leave. A meeting guest leaves the meeting, a host steps out
   /// (it runs on), a room is left; never a bare voice leave.
   void _osEnd(_Mirror mirror) {
-    if (_read(osSessionProvider)?.key != mirror.key) return;
+    if (!_goesOn(mirror, _read(osSessionProvider))) return;
     final Future<void> leaving = mirror.kind == OsCallKind.dm
         ? _read(callProvider.notifier).endCall()
         : leaveVoiceForDmCall(_read);
@@ -607,6 +640,11 @@ class OsCallService {
       log('[HOLLOW-OSCALL] OS hang-up failed: $e');
     }));
   }
+
+  /// What a mute shows: in the AFK room it is on, whatever the person set.
+  bool _showsMuted(OsCallKind kind) => kind == OsCallKind.dm
+      ? _read(callProvider).isMuted
+      : _read(voiceChannelProvider).showsMuted;
 
   ({bool muted, bool deafened}) _audio(OsCallKind kind) {
     if (kind == OsCallKind.dm) {
@@ -630,17 +668,17 @@ class OsCallService {
   /// told the truth, so it never shows a state we are not in (A2-8). A value
   /// that only repeats what we last told it is our own echo.
   void _osMute(_Mirror mirror, bool muted) {
-    if (muted == _audio(mirror.kind).muted && muted == mirror.sentMuted) return;
+    if (muted == _showsMuted(mirror.kind) && muted == mirror.sentMuted) return;
     if (mirror.held) {
       // The app's Unmute while held asks the OS to resume (A2-4); acting here
       // would undeafen us into the carrier call. Held is already muted.
       if (!muted) requestUnhold();
-    } else if (muted != _audio(mirror.kind).muted) {
+    } else if (muted != _showsMuted(mirror.kind)) {
       _toggleMute(mirror.kind);
     }
     _enqueue(() async {
       if (!identical(_live, mirror)) return;
-      final truth = _audio(mirror.kind).muted;
+      final truth = _showsMuted(mirror.kind);
       mirror.sentMuted = truth;
       await _send('setMuted', {'uuid': mirror.uuid, 'muted': truth});
     });

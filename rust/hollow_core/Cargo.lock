@@ -1847,6 +1847,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "hollow_blur"
+version = "0.1.0"
+
+[[package]]
 name = "hollow_core"
 version = "0.1.0"
 dependencies = [
@@ -1867,6 +1871,7 @@ dependencies = [
  "hex",
  "hkdf 0.12.4",
  "hmac 0.12.1",
+ "hollow_blur",
  "hollow_voice",
  "image",
  "jni",

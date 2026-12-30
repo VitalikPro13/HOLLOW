@@ -60,6 +60,35 @@ pub(crate) fn nsfw_key_channel(key: &str) -> Option<&str> {
     key.strip_prefix(NSFW_PREFIX)
 }
 
+/// The register of the server's AFK voice room, written by `VoiceAfkChanged` alone: a
+/// setting for the reason the NSFW marks are. It sorts before them, since an older build
+/// keeps the settings it cannot read in key order, within [`MAX_UNKNOWN_SETTING_BYTES`].
+pub(crate) const AFK_VOICE_KEY: &str = "afk_voice";
+
+/// The minutes away an AFK room may ask for.
+pub(crate) const AFK_MINUTES: [u32; 4] = [5, 15, 30, 60];
+
+/// The register's text for a room, or for none (empty).
+pub(crate) fn afk_voice_value(channel_id: &str, minutes: u32) -> String {
+    if channel_id.is_empty() { String::new() } else { format!("{minutes}:{channel_id}") }
+}
+
+/// What [`afk_voice_value`] wrote: `Some(None)` for no room, `None` for garbage.
+pub(crate) fn afk_voice_parse(value: &str) -> Option<Option<(&str, u32)>> {
+    if value.is_empty() {
+        return Some(None);
+    }
+    let (minutes, channel) = value.split_once(':')?;
+    let minutes = AFK_MINUTES.into_iter().find(|m| m.to_string() == minutes)?;
+    super::valid_channel_id(channel).then_some(Some((channel, minutes)))
+}
+
+/// A register only its own payload writes: never `ServerSettingChanged`, and never charged
+/// to the unknown settings' budget.
+pub(crate) fn own_payload_key(key: &str) -> bool {
+    key == AFK_VOICE_KEY || nsfw_key_channel(key).is_some()
+}
+
 /// The still server icon's key, whose value is the one large setting.
 pub(crate) const SERVER_AVATAR_KEY: &str = "server_avatar";
 

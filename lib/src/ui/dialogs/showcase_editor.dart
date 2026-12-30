@@ -22,6 +22,7 @@ import 'package:hollow/src/ui/components/hollow_menu.dart';
 import 'package:hollow/src/ui/components/hollow_scroll_behavior.dart';
 import 'package:hollow/src/ui/components/hollow_toast.dart';
 import 'package:hollow/src/ui/components/overlay_anchor.dart';
+import 'package:hollow/src/ui/components/profile_backdrop.dart';
 import 'package:hollow/src/ui/components/profile_identity_column.dart';
 import 'package:hollow/src/ui/components/showcase_blocks.dart';
 import 'package:hollow/src/ui/dialogs/profile_dialog.dart';
@@ -282,15 +283,26 @@ class _ShowcaseEditorDialogState extends ConsumerState<ShowcaseEditorDialog> {
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => ProfileBackdropScope(
+    peerId: _draft.peerId,
+    child: Builder(builder: _body),
+  );
+
+  Widget _body(BuildContext context) {
+    final framed = ProfileBackdrop.on(context);
     final size = MediaQuery.sizeOf(context);
     final available = size.width - HollowSpacing.xl * 2;
+    // The hairline between column and pane; panels need none.
+    final column = kProfileColumnWidth + (framed ? 0.0 : 1.0);
     final twoColumns =
-        kProfileColumnWidth + 1 + showcasePaneWidth(2) <= available;
+        column + showcasePaneWidth(2, framed: framed) <= available;
     final withIdentity =
-        kProfileColumnWidth + 1 + showcasePaneWidth(1) <= available;
-    final paneWidth = showcasePaneWidth(twoColumns ? 2 : 1);
-    final width = (withIdentity ? kProfileColumnWidth + 1 : 0) + paneWidth;
+        column + showcasePaneWidth(1, framed: framed) <= available;
+    final paneWidth = showcasePaneWidth(twoColumns ? 2 : 1, framed: framed);
+    // Without the identity column the pane needs its own frame on the left.
+    final paneFrame = framed && !withIdentity ? kShowcasePanelGap : 0.0;
+    final width =
+        (withIdentity ? column : 0) + paneWidth + paneFrame;
     final height = math.min(820.0, size.height - HollowSpacing.xl * 2);
 
     return PopScope(
@@ -308,7 +320,7 @@ class _ShowcaseEditorDialogState extends ConsumerState<ShowcaseEditorDialog> {
           child: Column(
             children: [
               Expanded(
-                child: Row(
+                child: ProfileBackdropFill(child: Row(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
                     if (withIdentity) ...[
@@ -331,18 +343,19 @@ class _ShowcaseEditorDialogState extends ConsumerState<ShowcaseEditorDialog> {
                           ),
                         ),
                       ),
-                      const HollowVerticalDivider(),
+                      if (!framed) const HollowVerticalDivider(),
                     ],
                     SizedBox(
-                      width: paneWidth,
+                      width: paneWidth + paneFrame,
                       child: _EditorPane(
+                        paneFrame: paneFrame,
                         draft: _draft,
                         columns: twoColumns ? 2 : 1,
                         search: _search,
                       ),
                     ),
                   ],
-                ),
+                )),
               ),
               const HollowDivider(),
               _Footer(
@@ -365,8 +378,10 @@ class _EditorPane extends StatelessWidget {
   final ShowcaseDraft draft;
   final int columns;
   final _AnchoredSearch search;
+  final double paneFrame;
 
   const _EditorPane({
+    required this.paneFrame,
     required this.draft,
     required this.columns,
     required this.search,
@@ -376,64 +391,67 @@ class _EditorPane extends StatelessWidget {
   Widget build(BuildContext context) {
     final board = draft.board;
     final gutter = scrollGutterOf(context);
+    // Over a background picture each side is ONE panel: its count, its blocks and Add
+    // block all need solid ground.
+    final framed = ProfileBackdrop.on(context);
+    final gap = framed ? kShowcasePanelGap : kShowcaseGap;
+    final columnWidth = framed ? kShowcasePanelWidth : kShowcaseColumnWidth;
+    Widget side(ShowcaseSide side, {bool trailing = false}) {
+      final column = _BoardColumn(
+        draft: draft,
+        side: side,
+        search: search,
+        trailing: trailing,
+      );
+      return framed ? ProfilePanel(child: column) : column;
+    }
+
     final Widget boards = columns == 2
         ? Row(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
+              SizedBox(width: columnWidth, child: side(ShowcaseSide.left)),
+              SizedBox(width: gap),
               SizedBox(
-                width: kShowcaseColumnWidth,
-                child: _BoardColumn(
-                  draft: draft,
-                  side: ShowcaseSide.left,
-                  search: search,
-                ),
-              ),
-              const SizedBox(width: kShowcaseGap),
-              SizedBox(
-                width: kShowcaseColumnWidth,
-                child: _BoardColumn(
-                  draft: draft,
-                  side: ShowcaseSide.right,
-                  search: search,
-                  trailing: true,
-                ),
+                width: columnWidth,
+                child: side(ShowcaseSide.right, trailing: true),
               ),
             ],
           )
         : Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              _BoardColumn(
-                draft: draft,
-                side: ShowcaseSide.left,
-                search: search,
-              ),
-              const SizedBox(height: kShowcaseGap),
-              _BoardColumn(
-                draft: draft,
-                side: ShowcaseSide.right,
-                search: search,
-              ),
+              side(ShowcaseSide.left),
+              SizedBox(height: gap),
+              side(ShowcaseSide.right),
             ],
           );
     final hasWide = board.hasWide || draft.processingWide;
     return SingleChildScrollView(
-      padding: EdgeInsets.fromLTRB(
-        kShowcasePanePadding,
-        kShowcasePanePadding,
-        kShowcasePanePadding - gutter,
-        kShowcasePanePadding,
-      ),
+      padding: framed
+          ? EdgeInsets.fromLTRB(
+              // Without the identity column beside it the pane frames itself.
+              paneFrame,
+              kShowcasePanelGap,
+              kShowcasePanelGap - gutter,
+              kShowcasePanelGap,
+            )
+          : EdgeInsets.fromLTRB(
+              kShowcasePanePadding,
+              kShowcasePanePadding,
+              kShowcasePanePadding - gutter,
+              kShowcasePanePadding,
+            ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           if (hasWide && board.wideAtTop) ...[
             _WideSlot(draft: draft, columns: columns),
-            const SizedBox(height: kShowcaseGap),
+            SizedBox(height: gap),
           ],
           boards,
           if (hasWide && !board.wideAtTop) ...[
-            const SizedBox(height: kShowcaseGap),
+            SizedBox(height: gap),
             _WideSlot(draft: draft, columns: columns),
           ],
         ],
@@ -707,11 +725,17 @@ class _WideSlot extends StatelessWidget {
     }
     // The wide piece spans exactly the columns under it, however wide the
     // scroll view is.
+    final framed = ProfileBackdrop.on(context);
+    final piece = HollowBleed(horizontal: HollowSpacing.sm, child: child);
     return Align(
       alignment: AlignmentDirectional.centerStart,
       child: SizedBox(
-        width: columns == 2 ? kShowcaseWideWidth : kShowcaseColumnWidth,
-        child: HollowBleed(horizontal: HollowSpacing.sm, child: child),
+        width: framed
+            ? kShowcasePanelWidth * columns + kShowcasePanelGap * (columns - 1)
+            : columns == 2
+            ? kShowcaseWideWidth
+            : kShowcaseColumnWidth,
+        child: framed ? ProfilePanel(child: piece) : piece,
       ),
     );
   }

@@ -169,7 +169,9 @@ void main() {
         for (final f in Directory('packages/flutter_webrtc/$dir')
             .listSync(recursive: true)
             .whereType<File>())
+          // The native tests stand in for a whole track factory.
           if (RegExp(r'\.(cc|cpp|h)$').hasMatch(f.path) &&
+              !f.uri.pathSegments.contains('test') &&
               RegExp(r'SourceType::kCustom|\bLoopbackCapturer\b')
                   .hasMatch(f.readAsStringSync()))
             f.uri.pathSegments.last,

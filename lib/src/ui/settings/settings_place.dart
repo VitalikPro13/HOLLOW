@@ -3,12 +3,14 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/age_gate.dart';
 import 'package:hollow/src/core/build_variant.dart';
 import 'package:hollow/src/core/friendly_error.dart';
+import 'package:hollow/src/core/providers/afk_room_provider.dart';
 import 'package:hollow/src/core/providers/audio_route_provider.dart';
 import 'package:hollow/src/core/providers/custom_themes_provider.dart';
 import 'package:hollow/src/core/providers/profile_draft_provider.dart';
 import 'package:hollow/src/core/providers/settings_place_provider.dart';
 import 'package:hollow/src/core/providers/shell_tab.dart';
 import 'package:hollow/src/core/providers/twitch_provider.dart';
+import 'package:hollow/src/core/services/system_idle.dart';
 import 'package:hollow/src/theme/hollow_spacing.dart';
 import 'package:hollow/src/theme/hollow_theme.dart';
 import 'package:hollow/src/theme/hollow_typography.dart';
@@ -164,11 +166,13 @@ class _Rail extends StatelessWidget {
 /// [nsfwNamed] = `AgeGateState.namesMarked`: a closed phone finds nothing.
 /// [fixedTheme] = Dark or Light is in use, so their accent row exists (#156).
 /// [online] = the rows on screen here that an F-Droid build may lack (#56).
+/// [computer] = not a phone, so the AFK row exists (#109).
 List<SettingsSearchEntry> settingsSearchHits(String query, AgeGateMode mode,
         {bool earpiece = false,
         bool nsfwNamed = true,
         bool fixedTheme = true,
-        Set<OnlineRow> online = const {...OnlineRow.values}}) =>
+        Set<OnlineRow> online = const {...OnlineRow.values},
+        bool computer = true}) =>
     [
       for (final c in SettingsCategory.values)
         if (c.label.toLowerCase().contains(query.toLowerCase()))
@@ -184,7 +188,8 @@ List<SettingsSearchEntry> settingsSearchHits(String query, AgeGateMode mode,
             } &&
             (!e.phoneOnly || earpiece) &&
             (!e.fixedThemeOnly || fixedTheme) &&
-            (e.onlineRow == null || online.contains(e.onlineRow)))
+            (e.onlineRow == null || online.contains(e.onlineRow)) &&
+            (!e.computerOnly || computer))
           e,
     ];
 
@@ -205,7 +210,8 @@ class _SearchResults extends ConsumerWidget {
         online: {
           if (ref.watch(onlineCatalogsProvider)) OnlineRow.gifSearch,
           if (ref.watch(twitchRowShownProvider)) OnlineRow.twitch,
-        });
+        },
+        computer: ref.watch(idleSupportProvider) != IdleSupport.phone);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [

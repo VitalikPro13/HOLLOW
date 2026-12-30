@@ -1953,6 +1953,7 @@ pub(crate) async fn handle_update_profile(
     banner_anim: Option<String>,
     support_creds: Option<String>,
     name_color: Option<String>,
+    background: Option<String>,
     db_path: &str,
     db_passphrase: &str,
 ) {
@@ -1993,11 +1994,11 @@ pub(crate) async fn handle_update_profile(
     // converge even when this update didn't touch the board.
     let (
         avatar_hash, banner_hash, stored_showcase, stored_assets_hash, stored_frame,
-        stored_avatar_anim, stored_banner_anim, stored_support_creds, stored_name_color,
+        stored_avatar_anim, stored_banner_anim, stored_support_creds, stored_name_color, stored_background,
     ) = {
         let mut stored = (
             String::new(), String::new(), String::new(), String::new(), String::new(),
-            String::new(), String::new(), String::new(), String::new(),
+            String::new(), String::new(), String::new(), String::new(), None,
         );
         if let Ok(db) = crate::storage::MessageStore::lease(db_path, db_passphrase) {
             if let Err(e) = db.save_profile(
@@ -2018,7 +2019,16 @@ pub(crate) async fn handle_update_profile(
                     hollow_log!("[HOLLOW-PROFILE] Ignored a malformed name colour from our own UI");
                 }
             }
+            if let Some(value) = background.as_deref() {
+                if super::profile_background::may_publish(&db, value) {
+                    let _ = db.set_background(local_peer_str, value, None, now);
+                    super::profile_background::pin_own(&db, value);
+                } else {
+                    hollow_log!("[HOLLOW-PROFILE] Ignored a background from our own UI: malformed, or its pictures are not here");
+                }
+            }
             if let Ok(Some(p)) = db.load_profile(local_peer_str) {
+                let background = p.background_to_announce().map(|(value, at)| (value.to_string(), at));
                 stored = (
                     profile_blob_hash(p.avatar_bytes.as_deref()),
                     profile_blob_hash(p.banner_bytes.as_deref()),
@@ -2029,6 +2039,7 @@ pub(crate) async fn handle_update_profile(
                     p.banner_anim,
                     p.support_creds,
                     p.name_color,
+                    background,
                 );
             }
         }
@@ -2068,6 +2079,10 @@ pub(crate) async fn handle_update_profile(
         master_keypair, local_peer_str, now, profile_sig.as_deref(), Some(&stored_name_color),
     );
 
+    let background = stored_background.and_then(|(value, at)| {
+        super::profile_background::own_field(master_keypair, local_peer_str, now, profile_sig.as_deref(), &value, at)
+    });
+
     // Our card rides along (D6).
     let card = super::profile_card::own_card(master_keypair, db_path, db_passphrase);
     let stream_overlay = crate::storage::MessageStore::lease(db_path, db_passphrase)
@@ -2096,6 +2111,7 @@ pub(crate) async fn handle_update_profile(
         support_creds_sig: support_creds_sig.clone(),
         name_color: Some(stored_name_color.clone()),
         name_color_sig: name_color_sig.clone(),
+        background: background.clone(),
         profile_sig: profile_sig.clone(),
         profile_pk: profile_pk.clone(),
         card: card.clone().map(Box::new),
@@ -2145,6 +2161,7 @@ pub(crate) async fn handle_update_profile(
         support_creds_sig,
         name_color: Some(stored_name_color),
         name_color_sig,
+        background,
         profile_sig,
         profile_pk,
         card: card.clone().map(Box::new),
@@ -2276,6 +2293,8 @@ pub(crate) fn save_incoming_profile(
     support_creds_sig: Option<&str>,
     // The RAW name colour and its master signature; see [`super::name_color::gated`].
     (name_color, name_color_sig): (Option<&str>, Option<&str>),
+    // The RAW background field; see [`super::profile_background::gated`].
+    background: Option<&super::types::BackgroundField>,
     // The stream overlay field, signed on its own; see [`super::overlay::ingest_field`].
     stream_overlay: Option<&super::types::OverlayField>,
     // The frame's [`super::frame_auth::stamp_ceiling`].
@@ -2321,6 +2340,7 @@ pub(crate) fn save_incoming_profile(
     );
     // The ONE gate for the name colour: its own master signature for THIS profile.
     let name_color = super::name_color::gated(&master, updated_at, proof.sig, name_color, name_color_sig, Some(proof.pk));
+    let background = super::profile_background::gated(&master, updated_at, proof.sig, proof.pk, background);
     // PROFILE-1: the stills are the one part of an incoming profile that is
     // raw remote BYTES rather than a bounded string or a hash. A refused blob
     // preserves whatever we already stored.
@@ -2348,8 +2368,12 @@ pub(crate) fn save_incoming_profile(
             // stamp and the profile signature), so an older or a sibling profile's
             // colour never lands.
             if let (Some(color), Some(sig)) = (name_color.as_ref(), name_color_sig) {
-                let signed = crate::storage::SignedNameColor { sig, value: color.signed.as_deref(), profile_sig: proof.sig };
+                let signed = crate::storage::SignedField { sig, value: color.signed.as_deref(), profile_sig: proof.sig };
                 let _ = db.set_name_color(&master, &color.shown, Some(signed), updated_at);
+            }
+            if let Some(bg) = background {
+                let signed = crate::storage::SignedField { sig: bg.sig, value: bg.signed, profile_sig: proof.sig };
+                let _ = db.set_background(&master, bg.shown, Some((signed, bg.at)), updated_at);
             }
             // A first profile made the row the field lives on.
             if written && !field_kept {
@@ -2903,6 +2927,9 @@ pub(crate) fn own_profile_update(
     );
     let name_color_sig =
         super::name_color::sign(master_keypair, local_master, p.updated_at, profile_sig.as_deref(), Some(&p.name_color));
+    let background = p.background_to_announce().and_then(|(value, at)| {
+        super::profile_background::own_field(master_keypair, local_master, p.updated_at, profile_sig.as_deref(), value, at)
+    });
     Some(HavenMessage::ProfileUpdate {
         avatar_b64: b64(&p.avatar_bytes),
         banner_b64: b64(&p.banner_bytes),
@@ -2925,6 +2952,7 @@ pub(crate) fn own_profile_update(
         support_creds_sig,
         name_color: Some(p.name_color),
         name_color_sig,
+        background,
         profile_sig,
         profile_pk,
         card: super::profile_card::own_card(master_keypair, db_path, db_passphrase).map(Box::new),
@@ -3061,6 +3089,7 @@ pub(crate) async fn handle_envelope_profile_update(
     support_creds_sig: Option<String>,
     name_color: Option<String>,
     name_color_sig: Option<String>,
+    background: Option<Box<super::types::BackgroundField>>,
     profile_sig: Option<String>,
     profile_pk: Option<String>,
     stream_overlay: Option<Box<super::types::OverlayField>>,
@@ -3088,7 +3117,7 @@ pub(crate) async fn handle_envelope_profile_update(
         showcase_assets_b64: showcase_assets_b64.clone(), showcase_assets_hash: showcase_assets_hash.clone(),
         avatar_frame: avatar_frame.clone(), avatar_anim: avatar_anim.clone(), banner_anim: banner_anim.clone(),
         support_creds: support_creds.clone(), support_creds_sig: support_creds_sig.clone(),
-        name_color: name_color.clone(), name_color_sig: name_color_sig.clone(),
+        name_color: name_color.clone(), name_color_sig: name_color_sig.clone(), background: background.clone(),
         profile_sig: profile_sig.clone(), profile_pk: profile_pk.clone(), card: card.cloned().map(Box::new),
         stream_overlay: stream_overlay.clone(),
     };
@@ -3170,6 +3199,7 @@ pub(crate) async fn handle_envelope_profile_update(
         support_creds.as_deref(),
         support_creds_sig.as_deref(),
         (name_color.as_deref(), name_color_sig.as_deref()),
+        background.as_deref(),
         stream_overlay.as_deref(),
         ceiling,
         db_path, db_passphrase,
@@ -3243,6 +3273,10 @@ fn profile_relay_frame(target_peer_id: &str, profile: crate::storage::messages::
     let (name_color, name_color_sig) = relayable_name_color(
         target_peer_id, profile.updated_at, &sig, profile.name_color_signed, profile.name_color_sig, &pk,
     );
+    let background = super::profile_background::relayable(
+        target_peer_id, profile.updated_at, &sig, &pk, profile.background_signed,
+        profile.background_at, profile.background_sig,
+    );
     Some(HavenMessage::ProfileRelay {
         source_peer_id: target_peer_id.to_string(),
         display_name: profile.display_name,
@@ -3260,6 +3294,7 @@ fn profile_relay_frame(target_peer_id: &str, profile: crate::storage::messages::
         banner_anim: profile.banner_anim,
         name_color,
         name_color_sig,
+        background,
         profile_sig: Some(sig),
         profile_pk: Some(pk),
     })
@@ -3307,6 +3342,8 @@ pub(crate) struct RelayedProfile {
     /// The owner's name colour and its signature for this profile (`name_color::gated`).
     pub name_color: Option<String>,
     pub name_color_sig: Option<String>,
+    /// The owner's background for this profile (`profile_background::gated`).
+    pub background: Option<Box<super::types::BackgroundField>>,
     pub profile_sig: Option<String>,
     pub profile_pk: Option<String>,
 }
@@ -3398,13 +3435,21 @@ pub(crate) async fn handle_profile_relay(
         let (Some(color), Some(color_sig)) = (name_color.as_ref(), relayed.name_color_sig.as_deref()) else {
             return false;
         };
-        let signed = crate::storage::SignedNameColor { sig: color_sig, value: color.signed.as_deref(), profile_sig: sig };
+        let signed = crate::storage::SignedField { sig: color_sig, value: color.signed.as_deref(), profile_sig: sig };
         store.set_name_color(source, &color.shown, Some(signed), relayed.updated_at).unwrap_or(false)
     };
-    // The very profile we hold: only its colour can still settle (the higher colour
+    let background =
+        super::profile_background::gated(source, relayed.updated_at, sig, pk, relayed.background.as_deref());
+    let set_background = |store: &crate::storage::MessageStore| {
+        background.as_ref().is_some_and(|bg| {
+            let signed = crate::storage::SignedField { sig: bg.sig, value: bg.signed, profile_sig: sig };
+            store.set_background(source, bg.shown, Some((signed, bg.at)), relayed.updated_at).unwrap_or(false)
+        })
+    };
+    // The very profile we hold: only its own-signed fields can still settle (the higher
     // signature stays, as for a direct announce).
     if held.as_ref().is_some_and(|(at, h)| *at == relayed.updated_at && h.as_deref() == Some(sig)) {
-        if set_color(&store) {
+        if set_color(&store) | set_background(&store) {
             let _ = event_tx.send(NetworkEvent::ProfileUpdated { peer_id: relayed.source_peer_id }).await;
         }
         return;
@@ -3442,6 +3487,7 @@ pub(crate) async fn handle_profile_relay(
     // Only onto the row this relayed profile just wrote, like a direct announce.
     if written == Ok(true) {
         set_color(&store);
+        set_background(&store);
     }
     hollow_log!("[HOLLOW-PROFILE] Saved relayed profile for {source}");
 
@@ -3923,7 +3969,7 @@ mod tests {
         let save = |updated_at: i64, avatar: Option<&[u8]>| {
             save_incoming_profile(
                 &master, "Anon", "", "", updated_at, avatar, None, "", None, None, Some(proof),
-                None, None, None, None, None, (None, None), None, i64::MAX, &db, &pass,
+                None, None, None, None, None, (None, None), None, None, i64::MAX, &db, &pass,
             )
             .1
         };
@@ -3937,7 +3983,7 @@ mod tests {
         // Every blob is signed by hash, the banner included (N1 since 0.12).
         assert!(save_incoming_profile(
             &master, "Anon", "", "", 9 * 86_400_000, None, Some(&forged), "", None, None, Some(proof),
-            None, None, None, None, None, (None, None), None, i64::MAX, &db, &pass,
+            None, None, None, None, None, (None, None), None, None, i64::MAX, &db, &pass,
         ).1);
         assert_eq!(stored_banner(), None, "a banner that misses its signed hash was stored");
 
@@ -4027,7 +4073,7 @@ mod tests {
             let (_, saved) = save_incoming_profile(
                 &self.master_id, "Anon", "", "", updated_at,
                 None, None, "", None, None, Some(proof), None, None, None,
-                creds, creds_sig, (None, None), None, i64::MAX, &self.db, &self.pass,
+                creds, creds_sig, (None, None), None, None, i64::MAX, &self.db, &self.pass,
             );
             saved
         }
@@ -4150,7 +4196,7 @@ mod tests {
             let proof = crate::storage::ProfileProof { sig: &sig, pk: &pk, avatar_hash: "", banner_hash: "", assets_hash: "" };
             save_incoming_profile(
                 &self.master_id, "Anon", status, "", updated_at, None, None, "", None, None, Some(proof),
-                None, None, None, None, None, (color, color_sig), None, i64::MAX, &self.db, &self.pass,
+                None, None, None, None, None, (color, color_sig), None, None, i64::MAX, &self.db, &self.pass,
             )
             .1
         }
@@ -4282,7 +4328,7 @@ mod tests {
             device_list: None, avatar_hash: String::new(), banner_hash: String::new(), showcase_board: Some(String::new()),
             showcase_assets_b64: String::new(), showcase_assets_hash: String::new(), avatar_frame: Some(String::new()),
             avatar_anim: Some(String::new()), banner_anim: Some(String::new()), support_creds: None, support_creds_sig: None,
-            name_color: Some("1:ff8800".into()), name_color_sig: Some(f.sig(1_000, "1:ff8800")),
+            background: None, name_color: Some("1:ff8800".into()), name_color_sig: Some(f.sig(1_000, "1:ff8800")),
             profile_sig: sig, profile_pk: pk, card: None, stream_overlay: None,
         };
         let json = serde_json::to_value(&new).unwrap();
@@ -4346,6 +4392,7 @@ mod tests {
                 avatar_anim: String::new(),
                 banner_anim: String::new(),
                 name_color: color.map(str::to_string),
+                background: None,
                 name_color_sig: color_sig,
                 profile_sig,
                 profile_pk,
@@ -4514,7 +4561,7 @@ mod tests {
             updated_at: 4_000, avatar_b64: String::new(), twitch_username: String::new(), avatar_hash: String::new(),
             banner_hash: String::new(), showcase_board: String::new(), showcase_assets_hash: String::new(),
             avatar_frame: String::new(), avatar_anim: String::new(), banner_anim: String::new(),
-            profile_sig: None, profile_pk: None, name_color: color, name_color_sig: sig,
+            profile_sig: None, profile_pk: None, name_color: color, name_color_sig: sig, background: None,
         };
         let mut json = serde_json::to_value(&msg).unwrap();
         assert_eq!(json["name_color"], red);
@@ -4600,6 +4647,315 @@ mod tests {
         }
     }
 
+    /// 0.15.2's profile frames: 0.14.0's and the name colour (`v0.15.2-beta`).
+    mod old0152 {
+        use serde::{Deserialize, Serialize};
+
+        #[derive(Serialize, Deserialize, Debug, PartialEq)]
+        pub struct Coloured<T> {
+            #[serde(flatten)] pub base: T,
+            #[serde(default, skip_serializing_if = "Option::is_none")] pub name_color: Option<String>,
+            #[serde(default, skip_serializing_if = "Option::is_none")] pub name_color_sig: Option<String>,
+        }
+    }
+
+    /// The value and field a background test sends, signed for the fixture's profile.
+    impl ColorFixture {
+        fn background(&self, at: i64, status: &str, value: &str) -> crate::node::types::BackgroundField {
+            let psig = self.psig(at, status);
+            *crate::node::profile_background::own_field(&self.master, &self.master_id, at, Some(&psig), value, at).unwrap()
+        }
+
+        /// One announce with a genuine profile signature and the given background.
+        fn announce_bg(&self, at: i64, status: &str, field: Option<&crate::node::types::BackgroundField>) -> bool {
+            let fields = crate::node::crypto_handler::ProfileFields { display_name: "Anon", status, ..Default::default() };
+            let (sig, pk) = crate::node::crypto_handler::sign_profile(&self.master, &self.master_id, at, &fields);
+            let (sig, pk) = (sig.unwrap(), pk.unwrap());
+            let proof = crate::storage::ProfileProof { sig: &sig, pk: &pk, avatar_hash: "", banner_hash: "", assets_hash: "" };
+            save_incoming_profile(
+                &self.master_id, "Anon", status, "", at, None, None, "", None, None, Some(proof),
+                None, None, None, None, None, (None, None), field, None, i64::MAX, &self.db, &self.pass,
+            )
+            .1
+        }
+    }
+
+    fn bg(b: u8) -> String {
+        format!("1:{}", hex::encode([b; 32]))
+    }
+
+    /// #187: the ingest keeps what it holds for an absent, forged, moved, stale or
+    /// stripped field, and takes the owner's own set, change and clear.
+    #[test]
+    fn background_lands_only_under_its_own_signature() {
+        let _lock = crate::node::resolver::test_lock();
+        crate::node::resolver::clear_all();
+        let f = ColorFixture::new(0x90);
+        let held = || f.row().background.expect("heard of");
+        assert!(f.announce_bg(1_000, "", Some(&f.background(1_000, "", &bg(1)))));
+        assert_eq!(held(), bg(1));
+        assert!(f.announce_bg(2_000, "", None), "an older client's profile saves");
+        assert_eq!(held(), bg(1), "absent preserves");
+        let field = |value: String, sig: String| crate::node::types::BackgroundField { value, at: if sig.is_empty() { 3_000 } else { 3_001 }, sig };
+        for (at, what, bad) in [
+            (3_000, "unsigned", field(bg(2), String::new())),
+            (3_001, "stripped", field(String::new(), f.background(3_001, "", &bg(1)).sig)),
+            (3_002, "from an older profile", f.background(1_000, "", &bg(2))),
+            (3_003, "from a sibling profile", f.background(3_003, "other", &bg(2))),
+        ] {
+            assert!(f.announce_bg(at, "", Some(&bad)), "{what}: the signed profile still lands");
+            assert_eq!(held(), bg(1), "{what}");
+        }
+        // The whole older frame, replayed: neither the row nor the field moves.
+        assert!(!f.announce_bg(500, "", Some(&f.background(500, "", &bg(3)))));
+        assert_eq!(held(), bg(1), "a stale frame");
+        assert!(f.announce_bg(4_000, "", Some(&f.background(4_000, "", &bg(4)))));
+        assert_eq!(held(), bg(4), "a change");
+        assert!(f.announce_bg(5_000, "", Some(&f.background(5_000, "", "2:later"))));
+        assert_eq!(held(), "", "a later version is never a stale picture");
+        assert!(f.announce_bg(6_000, "", Some(&f.background(6_000, "", &bg(5)))));
+        assert!(f.announce_bg(7_000, "", Some(&f.background(7_000, "", ""))));
+        assert_eq!(held(), "", "the owner's clear");
+        crate::node::resolver::clear_all();
+    }
+
+    /// #187: the same rules when another member hands the profile over, and what a
+    /// relayer may forward.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)]
+    async fn background_rides_a_relayed_profile_only_as_its_owner_signed_it() {
+        let _lock = crate::node::resolver::test_lock();
+        crate::node::resolver::clear_all();
+        let f = ColorFixture::new(0x91);
+        let relayed = |at: i64, field: Option<crate::node::types::BackgroundField>| {
+            let mut r = f.relayed(at, "", None, None);
+            r.background = field.map(Box::new);
+            r
+        };
+        f.take_relay(relayed(1_000, Some(f.background(1_000, "", &bg(1))))).await;
+        let held = || f.row().background.expect("heard of");
+        assert_eq!(held(), bg(1));
+        let mut swapped = f.background(2_000, "", &bg(1));
+        swapped.value = bg(2);
+        f.take_relay(relayed(2_000, Some(swapped))).await;
+        assert_eq!((f.row().updated_at, held()), (2_000, bg(1)), "a relayer's swap preserves");
+
+        let forwards = || match super::profile_relay_frame(&f.master_id, f.row()) {
+            Some(crate::node::types::HavenMessage::ProfileRelay { background, .. }) => background,
+            _ => panic!("no frame"),
+        };
+        assert_eq!(forwards(), None, "a field held over from an older profile is not forwarded");
+        // The very profile we hold can still bring the field it lacked.
+        f.take_relay(relayed(2_000, Some(f.background(2_000, "", &bg(3))))).await;
+        assert_eq!(held(), bg(3));
+        assert_eq!(forwards().map(|b| *b), Some(f.background(2_000, "", &bg(3))));
+        let psig = f.psig(2_500, "");
+        let kept = *crate::node::profile_background::own_field(&f.master, &f.master_id, 2_500, Some(&psig), &bg(3), 2_000).unwrap();
+        f.take_relay(relayed(2_500, Some(kept.clone()))).await;
+        assert_eq!(forwards().map(|b| *b), Some(kept), "with the moment it was chosen");
+        f.take_relay(relayed(3_000, Some(f.background(3_000, "", "")))).await;
+        assert_eq!(held(), "", "the owner's clear, relayed");
+        crate::node::resolver::clear_all();
+    }
+
+    /// What the fixture's identity announces of its background from the row it holds.
+    fn own_field_now(f: &ColorFixture) -> Option<crate::node::types::BackgroundField> {
+        let Some(crate::node::types::HavenMessage::ProfileUpdate { background, .. }) =
+            super::own_profile_update(&f.master, &f.master_id, false, false, None, &f.db, &f.pass)
+        else {
+            panic!("no announce")
+        };
+        background.map(|b| *b)
+    }
+
+    fn own_background(f: &ColorFixture) -> Option<String> {
+        own_field_now(f).map(|b| b.value)
+    }
+
+    /// `f`, a device of its identity, sets its background by an edit made there.
+    fn chooses(f: &ColorFixture, at: i64, value: &str) {
+        let store = crate::storage::MessageStore::lease(&f.db, &f.pass).unwrap();
+        store.save_profile(&f.master_id, "Anon", "", "", at, None, None, "", None, None, None, None, None, None, None).unwrap();
+        assert!(store.set_background(&f.master_id, value, None, at).unwrap());
+    }
+
+    /// P1-1: a device that has just been updated holds our profile but never heard of the
+    /// background another device of ours set. It says nothing about it, never a clear.
+    #[test]
+    fn rev187_a_background_never_heard_of_is_not_announced_as_a_clear() {
+        let _lock = crate::node::resolver::test_lock();
+        crate::node::resolver::clear_all();
+        let f = ColorFixture::new(0x9a);
+        assert!(f.announce_bg(1_000, "", None), "the row as 0.15.2 left it");
+        assert_eq!(own_background(&f), None);
+        assert!(f.announce_bg(2_000, "", Some(&f.background(2_000, "", &bg(1)))));
+        assert_eq!(own_background(&f), Some(bg(1)), "CONTROL: once heard of it is announced");
+        assert!(f.announce_bg(3_000, "", Some(&f.background(3_000, "", ""))));
+        assert_eq!(own_background(&f).as_deref(), Some(""), "CONTROL: so is a Remove");
+        crate::node::resolver::clear_all();
+    }
+
+    /// P1-1, second half: a sibling on a later build signed a value this build cannot
+    /// read; it is repeated word for word, and one too long to keep is passed over.
+    #[test]
+    fn rev187_a_later_builds_background_is_announced_word_for_word() {
+        let _lock = crate::node::resolver::test_lock();
+        crate::node::resolver::clear_all();
+        let f = ColorFixture::new(0x9b);
+        assert!(f.announce_bg(1_000, "", Some(&f.background(1_000, "", "2:later"))));
+        assert_eq!(f.row().background.as_deref(), Some(""), "it shows as none");
+        assert_eq!(own_background(&f).as_deref(), Some("2:later"));
+        assert!(f.announce_bg(2_000, "", Some(&f.background(2_000, "", &"2".repeat(300)))));
+        assert_eq!(own_background(&f), None);
+        crate::node::resolver::clear_all();
+    }
+
+    /// The desktop removed the background while the phone was away; a laptop that never
+    /// heard of backgrounds then edited the status, and the phone met that edit first.
+    #[test]
+    fn last187_a_removed_background_stays_removed() {
+        let _lock = crate::node::resolver::test_lock();
+        crate::node::resolver::clear_all();
+        // The phone: the picture of edit 1, then the laptop's edit 3 without the field.
+        let phone = ColorFixture::new(0x9c);
+        assert!(phone.announce_bg(1_000, "", Some(&phone.background(1_000, "", &bg(1)))));
+        assert!(phone.announce_bg(3_000, "laptop", None));
+        let phones = own_field_now(&phone).expect("the phone announces edit 3");
+        assert_eq!(phones.value, bg(1), "precondition: the phone knows nothing of the Remove");
+        // The desktop: its own Remove as edit 2, then the laptop's edit 3, then the phone.
+        let desktop = ColorFixture::new(0x9c);
+        assert!(desktop.announce_bg(1_000, "", Some(&desktop.background(1_000, "", &bg(1)))));
+        chooses(&desktop, 2_000, "");
+        assert!(desktop.announce_bg(3_000, "laptop", None));
+        assert_eq!(own_background(&desktop).as_deref(), Some(""), "CONTROL: still removed");
+        desktop.announce_bg(3_000, "laptop", Some(&phones));
+        assert_eq!(own_background(&desktop).as_deref(), Some(""), "the removed picture is back on the device that removed it");
+        // And the phone, the device that missed it, learns of the Remove.
+        phone.announce_bg(3_000, "laptop", own_field_now(&desktop).as_ref());
+        assert_eq!(own_background(&phone).as_deref(), Some(""));
+        crate::node::resolver::clear_all();
+    }
+
+    /// Two devices that each chose, a 0.15.2 laptop's edit both hold, and whoever else hears
+    /// the two (a third updated device, a friend): all end with the later choice, whichever
+    /// they hear first and whichever signature is higher.
+    #[test]
+    fn last187_every_row_ends_with_the_later_choice() {
+        let _lock = crate::node::resolver::test_lock();
+        crate::node::resolver::clear_all();
+        for (seed, status) in (0xa0..0xa6u8).flat_map(|s| [(s, "x"), (s, "y")]) {
+            let [desktop, phone, other] = [(); 3].map(|_| ColorFixture::new(seed));
+            assert!(other.announce_bg(1_000, "", Some(&other.background(1_000, "", &bg(1)))));
+            chooses(&desktop, 1_000, &bg(1));
+            chooses(&phone, 2_000, "");
+            for f in [&desktop, &phone, &other] {
+                assert!(f.announce_bg(3_000, status, None), "the laptop's edit");
+            }
+            let (old, new) = (own_field_now(&desktop).unwrap(), own_field_now(&phone).unwrap());
+            assert_eq!((old.value.clone(), old.at, new.value.as_str(), new.at), (bg(1), 1_000, "", 2_000));
+            desktop.announce_bg(3_000, status, Some(&new));
+            phone.announce_bg(3_000, status, Some(&old));
+            for f in if seed % 2 == 0 { [&old, &new] } else { [&new, &old] } {
+                other.announce_bg(3_000, status, Some(f));
+            }
+            for (f, who) in [(&desktop, "desktop"), (&phone, "phone"), (&other, "other")] {
+                assert_eq!(f.row().background.as_deref(), Some(""), "{who} {seed:x} {status}");
+            }
+            assert_eq!(own_field_now(&desktop), own_field_now(&phone), "and they announce the same");
+        }
+        crate::node::resolver::clear_all();
+    }
+
+    /// A 0.15.2 laptop hands the desktop's newest edit on without its background before the
+    /// desktop itself is heard: the new picture still lands on a phone that had removed one.
+    #[test]
+    fn last187_an_old_sibling_never_hides_a_new_choice() {
+        let _lock = crate::node::resolver::test_lock();
+        crate::node::resolver::clear_all();
+        let phone = ColorFixture::new(0x9d);
+        chooses(&phone, 2_000, "");
+        assert!(phone.announce_bg(4_000, "", None), "through the laptop");
+        assert_eq!(own_background(&phone).as_deref(), Some(""));
+        phone.announce_bg(4_000, "", Some(&phone.background(4_000, "", &bg(2))));
+        assert_eq!(own_background(&phone), Some(bg(2)));
+        crate::node::resolver::clear_all();
+    }
+
+    /// `to` takes the profile and field `from` announces now, as a sibling's or a friend's frame.
+    fn at187_take(to: &ColorFixture, at: i64, status: &str, from: &ColorFixture) {
+        to.announce_bg(at, status, own_field_now(from).as_ref());
+    }
+    fn at187_edit(f: &ColorFixture, at: i64, status: &str) {
+        let st = crate::storage::MessageStore::lease(&f.db, &f.pass).unwrap();
+        assert!(st.save_profile(&f.master_id, "Anon", status, "", at, None, None, "", None, None, None, None, None, None, None).unwrap());
+    }
+
+    /// The desktop chose while its clock ran two hours ahead; the clock is right again.
+    #[test]
+    fn at187_a_clock_once_ahead_never_beats_a_later_choice() {
+        let _lock = crate::node::resolver::test_lock();
+        crate::node::resolver::clear_all();
+        let now = crate::node::frame_auth::now_ms();
+        let [desktop, phone] = [(); 2].map(|_| ColorFixture::new(0xb3));
+        chooses(&desktop, now + 7_200_000, &bg(1));
+        at187_edit(&desktop, now, "fixed");
+        at187_take(&phone, now, "fixed", &desktop);
+        assert_eq!(phone.row().background, Some(bg(1)), "CONTROL: the choice arrives");
+        // The desktop is away; the phone removes it, the desktop edits its status before it hears.
+        chooses(&phone, now + 1_000, "");
+        at187_edit(&desktop, now + 2_000, "again");
+        at187_take(&phone, now + 2_000, "again", &desktop);
+        assert_eq!(phone.row().background.as_deref(), Some(""), "the removed picture is back");
+    }
+
+    /// #187: 0.14.0 and 0.15.2 parse a profile that carries a background and verify the
+    /// WHOLE of it, since the field is outside `hollow-profile2`; theirs reads as absent.
+    #[test]
+    fn background_frames_cross_0_14_0_and_0_15_2_both_ways() {
+        use crate::node::types::HavenMessage;
+        let f = ColorFixture::new(0x92);
+        let fields = crate::node::crypto_handler::ProfileFields { display_name: "Anon", ..Default::default() };
+        let (sig, pk) = crate::node::crypto_handler::sign_profile(&f.master, &f.master_id, 1_000, &fields);
+        let update = HavenMessage::ProfileUpdate {
+            display_name: "Anon".into(), status: String::new(), about_me: String::new(), updated_at: 1_000,
+            avatar_b64: String::new(), banner_b64: String::new(), is_invisible: false, twitch_username: String::new(),
+            device_list: None, avatar_hash: String::new(), banner_hash: String::new(), showcase_board: Some(String::new()),
+            showcase_assets_b64: String::new(), showcase_assets_hash: String::new(), avatar_frame: Some(String::new()),
+            avatar_anim: Some(String::new()), banner_anim: Some(String::new()), support_creds: None, support_creds_sig: None,
+            name_color: Some("1:ff8800".into()), name_color_sig: Some(f.sig(1_000, "1:ff8800")),
+            background: Some(Box::new(f.background(1_000, "", &bg(1)))),
+            profile_sig: sig.clone(), profile_pk: pk, card: None, stream_overlay: None,
+        };
+        let json = serde_json::to_value(&update).unwrap();
+        assert_eq!(json["background"]["value"], bg(1));
+        let whole = |p: &old014::Profile| {
+            let theirs = crate::node::crypto_handler::ProfileFields {
+                display_name: &p.display_name, status: &p.status, about_me: &p.about_me, ..Default::default()
+            };
+            crate::node::crypto_handler::verify_profile_signature(
+                &f.master_id, p.updated_at, &theirs, p.profile_sig.as_deref(), p.profile_pk.as_deref(),
+            )
+        };
+        let old: old014::Haven = serde_json::from_value(json.clone()).expect("0.14.0 parses it");
+        let old014::Haven::ProfileUpdate(p) = &old else { panic!("not a profile") };
+        assert!(whole(p), "0.14.0 takes the whole profile");
+        let mid: old0152::Coloured<old014::Profile> = serde_json::from_value(json).expect("0.15.2 parses it");
+        assert!(whole(&mid.base) && mid.name_color.as_deref() == Some("1:ff8800"), "0.15.2 takes the whole profile");
+
+        for theirs in [serde_json::to_value(&old).unwrap(), {
+            let mut v = serde_json::to_value(&mid).unwrap();
+            v["type"] = "profile_update".into();
+            v
+        }] {
+            let HavenMessage::ProfileUpdate { background, profile_sig, .. } =
+                serde_json::from_value(theirs).expect("an older profile parses")
+            else {
+                panic!("not a profile")
+            };
+            assert_eq!((background, &profile_sig), (None, &sig));
+        }
+    }
+
     #[test]
     fn name_color_frames_parse_on_a_0_14_0_shaped_copy_both_ways() {
         use crate::node::types::{HavenMessage, MessageEnvelope};
@@ -4612,7 +4968,7 @@ mod tests {
             device_list: None, avatar_hash: "ah".into(), banner_hash: String::new(), showcase_board: Some(String::new()),
             showcase_assets_b64: String::new(), showcase_assets_hash: String::new(), avatar_frame: Some(String::new()),
             avatar_anim: Some(String::new()), banner_anim: Some(String::new()), support_creds: None, support_creds_sig: None,
-            name_color: color.clone(), name_color_sig: color_sig.clone(),
+            background: None, name_color: color.clone(), name_color_sig: color_sig.clone(),
             profile_sig: Some(psig.clone()), profile_pk: Some(ppk.clone()), card: None, stream_overlay: None,
         };
         let envelope = MessageEnvelope::ProfileUpdate {
@@ -4621,7 +4977,7 @@ mod tests {
             device_list: None, avatar_hash: "ah".into(), banner_hash: String::new(), showcase_board: Some(String::new()),
             showcase_assets_b64: String::new(), showcase_assets_hash: String::new(), avatar_frame: Some(String::new()),
             avatar_anim: Some(String::new()), banner_anim: Some(String::new()), support_creds: None, support_creds_sig: None,
-            name_color: color.clone(), name_color_sig: color_sig.clone(),
+            background: None, name_color: color.clone(), name_color_sig: color_sig.clone(),
             profile_sig: Some(psig.clone()), profile_pk: Some(ppk.clone()), card: None, stream_overlay: None,
         };
         let relay = HavenMessage::ProfileRelay {
@@ -4629,7 +4985,7 @@ mod tests {
             updated_at: 1_000, avatar_b64: String::new(), twitch_username: String::new(), avatar_hash: "ah".into(),
             banner_hash: String::new(), showcase_board: String::new(), showcase_assets_hash: String::new(),
             avatar_frame: String::new(), avatar_anim: String::new(), banner_anim: String::new(),
-            profile_sig: Some(psig.clone()), profile_pk: Some(ppk.clone()), name_color: color.clone(), name_color_sig: color_sig,
+            profile_sig: Some(psig.clone()), profile_pk: Some(ppk.clone()), background: None, name_color: color.clone(), name_color_sig: color_sig,
         };
 
         // New -> 0.14.0: every frame parses, keys and all, and the signed parts survive.
@@ -5057,6 +5413,7 @@ mod tests {
             avatar_anim: String::new(),
             banner_anim: String::new(),
             name_color: None,
+            background: None,
             name_color_sig: None,
             profile_sig,
             profile_pk,
@@ -5114,7 +5471,7 @@ mod tests {
             let proof = crate::storage::ProfileProof { sig: &sig, pk: &pk, avatar_hash: "", banner_hash: "", assets_hash: "" };
             save_incoming_profile(
                 &id, "Anon", "", "", updated_at, None, None, "", None, None, Some(proof),
-                None, None, None, None, None, (None, None), None, ceiling, &db, &pass,
+                None, None, None, None, None, (None, None), None, None, ceiling, &db, &pass,
             )
             .1
         };

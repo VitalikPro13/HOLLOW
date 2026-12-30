@@ -138,6 +138,7 @@ storage_api.UserProfile _me(bool marked) {
             '"parts":["12345","somestreamer"],"badge":false}]'
         : '',
     nameColor: '',
+    background: '',
   );
 }
 

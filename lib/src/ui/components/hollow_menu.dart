@@ -606,7 +606,7 @@ class _MenuRow extends StatelessWidget {
     final tint = item.isDanger ? hollow.error : hollow.textPrimary;
     final iconTint = item.isDanger ? hollow.error : hollow.textSecondary;
 
-    return HollowPressable(
+    final row = HollowPressable(
       onTap: enabled ? onActivate : null,
       disabled: !enabled,
       subtle: true,
@@ -657,6 +657,11 @@ class _MenuRow extends StatelessWidget {
         ],
       ),
     );
+    // The check mark is only drawn; a row without one says nothing, since most
+    // rows are no switch.
+    return item.isChecked
+        ? MergeSemantics(child: Semantics(checked: true, child: row))
+        : row;
   }
 }
 

@@ -123,6 +123,17 @@ pub(crate) struct StoredProfile {
     /// (`name_color::RELAY_MAX`); it differs from `name_color` for a later version this
     /// build shows as `""`. Full loads only.
     pub name_color_signed: Option<String>,
+    /// The person's profile background (`node::profile_background`, #187), `""` for none and
+    /// `None` until their word on it reached this device (`signed_field::to_announce`).
+    /// Written ONLY through `profile_background::gated` for a peer and by our own update
+    /// for us.
+    pub background: Option<String>,
+    /// The owner's signature and the exact value it covers, for a `ProfileRelay`; like
+    /// [`Self::name_color_sig`] it may belong to an older profile. Full loads only.
+    pub background_sig: Option<String>,
+    pub background_signed: Option<String>,
+    /// `updated_at` of the edit that chose `background`; a full load only.
+    pub background_at: Option<i64>,
     /// The SUBJECT's own signature over every field of this profile, persisted so we
     /// can forward it in a `ProfileRelay`. A relayed profile with no owner signature is
     /// refused, so one stored without it (a card, say) simply never gets relayed.
@@ -138,10 +149,22 @@ pub(crate) struct StoredProfile {
     pub profile_assets_hash: Option<String>,
 }
 
-/// A peer's name colour as its owner signed it (`node::name_color::Gated`).
+impl StoredProfile {
+    /// What we sign as our background when this row is our own, and the stamp of the edit
+    /// that chose it, never later than the row, as it is signed: two devices that compare a
+    /// date the other never hears would answer each other forever. A full load only.
+    pub(crate) fn background_to_announce(&self) -> Option<(&str, i64)> {
+        let value = crate::node::signed_field::to_announce(
+            self.background.as_deref(), self.background_sig.as_deref(), self.background_signed.as_deref(),
+        )?;
+        Some((value, self.background_at.unwrap_or_default().min(self.updated_at)))
+    }
+}
+
+/// A peer's profile field as its owner signed it on its own (`node::signed_field`).
 #[derive(Clone, Copy)]
-pub(crate) struct SignedNameColor<'a> {
-    /// The owner's colour signature.
+pub(crate) struct SignedField<'a> {
+    /// The owner's signature over the field.
     pub sig: &'a str,
     /// The exact signed value, `None` when too long to relay.
     pub value: Option<&'a str>,
@@ -1678,6 +1701,10 @@ fn profile_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredProfile> 
         name_color: row.get::<_, String>(19).unwrap_or_default(),
         name_color_sig: row.get(20).unwrap_or(None),
         name_color_signed: row.get(21).unwrap_or(None),
+        background: row.get(22).unwrap_or(None),
+        background_sig: row.get(23).unwrap_or(None),
+        background_signed: row.get(24).unwrap_or(None),
+        background_at: row.get(25).unwrap_or(None),
     })
 }
 
@@ -1711,6 +1738,11 @@ fn profile_light_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredPro
         name_color: row.get::<_, String>(11).unwrap_or_default(),
         name_color_sig: None,
         name_color_signed: None,
+        // Two hashes: a card needs to know a picture exists before it opens.
+        background: row.get(12).unwrap_or(None),
+        background_sig: None,
+        background_signed: None,
+        background_at: None,
     })
 }
 
@@ -2573,6 +2605,13 @@ impl MessageStore {
         // stored colour signature counts in a tie only while the row holds that profile.
         migrate(conn, "ALTER TABLE user_profiles ADD COLUMN name_color_signed TEXT;");
         migrate(conn, "ALTER TABLE user_profiles ADD COLUMN name_color_for TEXT;");
+        // -- Profile background (#187): the signed `background` field, kept like the colour but
+        // NULL until heard of: "never heard" announced as `''` is a signed clear.
+        migrate(conn, "ALTER TABLE user_profiles ADD COLUMN background TEXT;");
+        migrate(conn, "ALTER TABLE user_profiles ADD COLUMN background_sig TEXT;");
+        migrate(conn, "ALTER TABLE user_profiles ADD COLUMN background_signed TEXT;");
+        migrate(conn, "ALTER TABLE user_profiles ADD COLUMN background_for TEXT;");
+        migrate(conn, "ALTER TABLE user_profiles ADD COLUMN background_at INTEGER;");
         // The people this device shows on its stream overlay. LOCAL to this device and
         // profile: no sync reads it. `slot` is the stable number OBS links use.
         ddl(conn, "overlay_people table",
@@ -7762,7 +7801,11 @@ impl MessageStore {
                     avatar_frame = COALESCE(?14, user_profiles.avatar_frame),
                     avatar_anim = COALESCE(?15, user_profiles.avatar_anim),
                     banner_anim = COALESCE(?16, user_profiles.banner_anim),
-                    support_creds = COALESCE(?17, user_profiles.support_creds)
+                    support_creds = COALESCE(?17, user_profiles.support_creds),
+                    -- Our own edit (no signature given): a choice dated by a clock that ran
+                    -- ahead gives up that date, or a later choice elsewhere would lose to it.
+                    background_at = CASE WHEN ?11 IS NULL THEN MIN(user_profiles.background_at, excluded.updated_at)
+                                         ELSE user_profiles.background_at END
                  WHERE excluded.updated_at > user_profiles.updated_at
                     OR (excluded.updated_at = user_profiles.updated_at
                         AND (?11 IS NULL OR user_profiles.profile_sig IS NULL OR ?11 >= user_profiles.profile_sig))
@@ -7861,7 +7904,8 @@ impl MessageStore {
                     updated_at = excluded.updated_at,
                     avatar = CASE WHEN ?5 = '' THEN NULL ELSE COALESCE(excluded.avatar, user_profiles.avatar) END,
                     profile_sig = NULL, profile_pk = NULL, profile_avatar_hash = NULL,
-                    profile_banner_hash = NULL, profile_assets_hash = NULL, name_color_sig = NULL
+                    profile_banner_hash = NULL, profile_assets_hash = NULL, name_color_sig = NULL,
+                    background_sig = NULL
                  WHERE excluded.updated_at > user_profiles.updated_at
                     OR (?7 AND excluded.updated_at = user_profiles.updated_at AND user_profiles.profile_sig IS NULL)
                     OR user_profiles.updated_at > ?6",
@@ -7924,38 +7968,117 @@ impl MessageStore {
             .map_err(|e| format!("Failed to save stream overlay field: {e}"))
     }
 
-    /// Write `peer_id`'s name colour onto its row, only while the row still holds the
-    /// profile stamped `updated_at` and, for a peer's colour, signed `signed.profile_sig`:
-    /// the colour is signed for exactly that profile, so it never lands on a newer, an
-    /// older or a sibling profile. `shown` must already be through `name_color::gated`
-    /// (a peer's, with `signed`) or `name_color::valid_own` (ours, `signed` None).
-    ///
-    /// Of two signed colours for one profile the higher signature stays, so every
-    /// replica keeps the same one whatever order they arrive in. A stored signature
-    /// made for another profile (`name_color_for`) counts as none, so no profile write
-    /// has to clear it.
+    /// Write `peer_id`'s name colour onto its row; see [`Self::set_signed_field`].
+    /// `shown` must already be through `name_color::gated` (a peer's, with `signed`) or
+    /// `name_color::valid_own` (ours, `signed` None).
     pub fn set_name_color(
         &self,
         peer_id: &str,
         shown: &str,
-        signed: Option<SignedNameColor<'_>>,
+        signed: Option<SignedField<'_>>,
+        updated_at: i64,
+    ) -> Result<bool, String> {
+        self.set_signed_field("name_color", peer_id, shown, signed, None, updated_at)
+    }
+
+    /// Write `peer_id`'s profile background onto its row; see [`Self::set_signed_field`].
+    /// `shown` must already be through `profile_background::gated` (a peer's, `signed` with
+    /// the stamp of the edit that chose it) or `profile_background::valid_own` (chosen here
+    /// by the edit `updated_at`, `signed` None).
+    pub fn set_background(
+        &self,
+        peer_id: &str,
+        shown: &str,
+        signed: Option<(SignedField<'_>, i64)>,
+        updated_at: i64,
+    ) -> Result<bool, String> {
+        let chosen_at = signed.map_or(updated_at, |(_, at)| at);
+        self.set_signed_field("background", peer_id, shown, signed.map(|(s, _)| s), Some(chosen_at), updated_at)
+    }
+
+    /// Our OWN background, heard from another device of ours that holds this very edit of
+    /// our profile, onto a row that never heard of one or holds an older choice. Our row
+    /// keeps no signature of an edit made here, so [`Self::set_background`] could not match
+    /// it to that profile.
+    pub fn adopt_background(
+        &self,
+        own_master: &str,
+        shown: &str,
+        (signed, chosen_at): (SignedField<'_>, i64),
+        updated_at: i64,
+    ) -> Result<bool, String> {
+        self.conn
+            .execute(
+                "UPDATE user_profiles
+                    SET background = ?2, background_sig = ?4, background_signed = ?5, background_for = ?6,
+                        background_at = ?7
+                 WHERE peer_id = ?1 AND updated_at = ?3 AND (background IS NULL OR background_at < ?7)",
+                params![own_master, shown, updated_at, signed.sig, signed.value, signed.profile_sig, chosen_at],
+            )
+            .map(|n| n > 0)
+            .map_err(|e| format!("Failed to adopt our background: {e}"))
+    }
+
+    /// The row as a build from before backgrounds left it.
+    #[cfg(test)]
+    pub(crate) fn forget_background_for_test(&self, peer_id: &str) {
+        self.conn
+            .execute(
+                "UPDATE user_profiles SET background = NULL, background_sig = NULL, background_signed = NULL,
+                    background_for = NULL, background_at = NULL WHERE peer_id = ?1",
+                params![peer_id],
+            )
+            .unwrap();
+    }
+
+    /// Write a field signed on its own (`node::signed_field`) onto `peer_id`'s row, only
+    /// while the row still holds the profile stamped `updated_at` and, for a peer's
+    /// field, signed `signed.profile_sig`: it is signed for exactly that profile, so it
+    /// never lands on a newer, an older or a sibling profile.
+    ///
+    /// Of two signed values for one profile the higher signature stays, so every replica
+    /// keeps the same one whatever order they arrive in. A stored signature made for
+    /// another profile (`{column}_for`) counts as none, so no profile write has to clear it.
+    ///
+    /// A field that says when its value was chosen (`chosen_at`, kept in `{column}_at`)
+    /// goes by that first: an older choice never replaces a later one, whichever profile
+    /// carries it, and a later one needs no higher signature. A kept stamp past the row's
+    /// own is left from a planted profile since replaced, and counts for nothing.
+    fn set_signed_field(
+        &self,
+        column: &'static str,
+        peer_id: &str,
+        shown: &str,
+        signed: Option<SignedField<'_>>,
+        chosen_at: Option<i64>,
         updated_at: i64,
     ) -> Result<bool, String> {
         let (sig, raw, profile_sig) = match signed {
             Some(s) => (Some(s.sig), s.value, Some(s.profile_sig)),
             None => (None, None, None),
         };
+        let (keep_at, not_older, later) = match chosen_at {
+            Some(_) => (
+                format!(", {column}_at = ?7"),
+                format!("{column}_at IS NULL OR {column}_at > updated_at OR ?7 >= {column}_at"),
+                format!("?7 > {column}_at"),
+            ),
+            None => (String::new(), "?7 IS NULL".to_string(), "0".to_string()),
+        };
         self.conn
             .execute(
-                "UPDATE user_profiles
-                    SET name_color = ?2, name_color_sig = ?4, name_color_signed = ?5, name_color_for = ?6
-                 WHERE peer_id = ?1 AND updated_at = ?3
-                   AND (?6 IS NULL OR profile_sig IS ?6)
-                   AND (?4 IS NULL OR name_color_sig IS NULL OR name_color_for IS NOT ?6 OR ?4 >= name_color_sig)",
-                params![peer_id, shown, updated_at, sig, raw, profile_sig],
+                &format!(
+                    "UPDATE user_profiles
+                        SET {column} = ?2, {column}_sig = ?4, {column}_signed = ?5, {column}_for = ?6{keep_at}
+                     WHERE peer_id = ?1 AND updated_at = ?3
+                       AND (?6 IS NULL OR profile_sig IS ?6)
+                       AND (?4 IS NULL OR {not_older})
+                       AND (?4 IS NULL OR {column}_sig IS NULL OR {column}_for IS NOT ?6 OR {later} OR ?4 >= {column}_sig)"
+                ),
+                params![peer_id, shown, updated_at, sig, raw, profile_sig, chosen_at],
             )
             .map(|n| n > 0)
-            .map_err(|e| format!("Failed to save name colour: {e}"))
+            .map_err(|e| format!("Failed to save {column}: {e}"))
     }
 
     fn overlay_person_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<OverlayPersonRow> {
@@ -8054,7 +8177,7 @@ impl MessageStore {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT peer_id, display_name, status, about_me, updated_at, avatar, banner, twitch_username, showcase_board, showcase_assets, profile_sig, profile_pk, profile_avatar_hash, avatar_frame, avatar_anim, banner_anim, support_creds, profile_banner_hash, profile_assets_hash, name_color, name_color_sig, name_color_signed
+                "SELECT peer_id, display_name, status, about_me, updated_at, avatar, banner, twitch_username, showcase_board, showcase_assets, profile_sig, profile_pk, profile_avatar_hash, avatar_frame, avatar_anim, banner_anim, support_creds, profile_banner_hash, profile_assets_hash, name_color, name_color_sig, name_color_signed, background, background_sig, background_signed, background_at
                  FROM user_profiles WHERE peer_id = ?1",
             )
             .map_err(|e| format!("Failed to prepare profile query: {e}"))?;
@@ -8073,7 +8196,7 @@ impl MessageStore {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT peer_id, display_name, status, about_me, updated_at, avatar, banner, twitch_username, showcase_board, showcase_assets, profile_sig, profile_pk, profile_avatar_hash, avatar_frame, avatar_anim, banner_anim, support_creds, profile_banner_hash, profile_assets_hash, name_color, name_color_sig, name_color_signed
+                "SELECT peer_id, display_name, status, about_me, updated_at, avatar, banner, twitch_username, showcase_board, showcase_assets, profile_sig, profile_pk, profile_avatar_hash, avatar_frame, avatar_anim, banner_anim, support_creds, profile_banner_hash, profile_assets_hash, name_color, name_color_sig, name_color_signed, background, background_sig, background_signed, background_at
                  FROM user_profiles",
             )
             .map_err(|e| format!("Failed to prepare all profiles query: {e}"))?;
@@ -8088,7 +8211,7 @@ impl MessageStore {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT peer_id, display_name, status, about_me, updated_at, twitch_username, showcase_board, avatar_frame, avatar_anim, banner_anim, support_creds, name_color
+                "SELECT peer_id, display_name, status, about_me, updated_at, twitch_username, showcase_board, avatar_frame, avatar_anim, banner_anim, support_creds, name_color, background
                  FROM user_profiles",
             )
             .map_err(|e| format!("Failed to prepare light profiles query: {e}"))?;
@@ -8115,7 +8238,7 @@ impl MessageStore {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT peer_id, display_name, status, about_me, updated_at, twitch_username, showcase_board, avatar_frame, avatar_anim, banner_anim, support_creds, name_color
+                "SELECT peer_id, display_name, status, about_me, updated_at, twitch_username, showcase_board, avatar_frame, avatar_anim, banner_anim, support_creds, name_color, background
                  FROM user_profiles WHERE peer_id = ?1",
             )
             .map_err(|e| format!("Failed to prepare light profile query: {e}"))?;
@@ -15783,8 +15906,8 @@ mod tests_t17_name_color {
         super::ProfileProof { sig, pk: "pk", avatar_hash: "", banner_hash: "", assets_hash: "" }
     }
 
-    fn signed<'a>(sig: &'a str, profile_sig: &'a str) -> Option<super::SignedNameColor<'a>> {
-        Some(super::SignedNameColor { sig, value: Some("1:00ff00"), profile_sig })
+    fn signed<'a>(sig: &'a str, profile_sig: &'a str) -> Option<super::SignedField<'a>> {
+        Some(super::SignedField { sig, value: Some("1:00ff00"), profile_sig })
     }
 
     /// #140: a peer's colour lands only on the row holding the very profile it was
@@ -15815,6 +15938,94 @@ mod tests_t17_name_color {
         assert!(ms.set_name_color("p", "1:555555", signed("b", "P2"), 11).unwrap(), "a stale signature won the tie");
         assert_eq!(color(), "1:555555");
         assert!(!ms.set_name_color("p", "1:666666", signed("a", "P2"), 11).unwrap(), "the tie still holds for this profile");
+    }
+}
+
+#[cfg(test)]
+mod tests_c187_background {
+    /// #187: the background shares the colour's write rule on its own columns, reads as
+    /// "never heard" until somebody writes it, and a card leaves nothing to relay.
+    #[test]
+    fn background_binds_to_its_profile_and_is_unknown_until_written() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let ms = super::MessageStore::open(tmp.path().join("bg.db").to_str().unwrap(), &"ef".repeat(32)).unwrap();
+        let proof = super::ProfileProof { sig: "P1", pk: "pk", avatar_hash: "", banner_hash: "", assets_hash: "" };
+        ms.save_profile("p", "P", "", "", 10, None, None, "", None, None, Some(proof), None, None, None, None).unwrap();
+        let signed = |sig: &'static str, profile_sig: &'static str| {
+            Some((super::SignedField { sig, value: Some("raw"), profile_sig }, 9))
+        };
+        assert!(!ms.set_background("p", "x", signed("m", "P0"), 10).unwrap(), "another profile of the stamp");
+        assert!(!ms.set_background("p", "x", signed("m", "P1"), 9).unwrap(), "another stamp");
+        assert_eq!(ms.load_profile("p").unwrap().unwrap().background, None, "never heard of, not cleared");
+        assert_eq!(ms.load_profile_light("p").unwrap().unwrap().background, None);
+        assert!(ms.set_background("p", "one", signed("m", "P1"), 10).unwrap());
+        assert!(!ms.set_background("p", "two", signed("a", "P1"), 10).unwrap(), "the higher signature stays");
+        assert!(ms.set_name_color("p", "1:ff0000", signed("a", "P1").map(|(s, _)| s), 10).unwrap(), "the colour's tie is its own");
+        let row = ms.load_profile("p").unwrap().unwrap();
+        assert_eq!((row.background.as_deref(), row.background_sig.as_deref(), row.background_signed.as_deref()), (Some("one"), Some("m"), Some("raw")));
+        assert_eq!((row.name_color.as_str(), row.name_color_sig.as_deref()), ("1:ff0000", Some("a")));
+        assert_eq!(ms.load_profile_light("p").unwrap().unwrap().background.as_deref(), Some("one"));
+        assert_eq!(ms.load_all_profiles_light().unwrap()[0].background.as_deref(), Some("one"));
+        ms.save_profile_card("p", "P", 11, "", None).unwrap();
+        assert_eq!(ms.load_profile("p").unwrap().unwrap().background_sig, None, "a card's row has nothing to relay");
+    }
+
+    /// #187 (P1-1): our own row takes a sibling's word on a background it never heard of,
+    /// for the same edit only, and never over one chosen as late or later.
+    #[test]
+    fn background_is_adopted_only_where_none_was_ever_heard() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let ms = super::MessageStore::open(tmp.path().join("bg2.db").to_str().unwrap(), &"ef".repeat(32)).unwrap();
+        // An edit made here: the row keeps no signature of it.
+        ms.save_profile("me", "Me", "", "", 10, None, None, "", None, None, None, None, None, None, None).unwrap();
+        let field = |v: &'static str, at: i64| (super::SignedField { sig: "s", value: Some(v), profile_sig: "P" }, at);
+        let held = || ms.load_profile_light("me").unwrap().unwrap().background;
+        assert!(!ms.adopt_background("me", "old", field("old", 5), 9).unwrap(), "another edit's");
+        assert_eq!(held(), None);
+        assert!(ms.adopt_background("me", "one", field("one", 5), 10).unwrap());
+        assert!(!ms.adopt_background("me", "two", field("two", 5), 10).unwrap(), "over one it has");
+        assert_eq!(held().as_deref(), Some("one"));
+        assert!(ms.set_background("me", "", None, 10).unwrap(), "our own Remove");
+        assert!(!ms.adopt_background("me", "one", field("one", 5), 10).unwrap(), "a Remove is known, not unheard of");
+        assert_eq!(held().as_deref(), Some(""));
+        // An edit made here that says nothing of backgrounds, then a sibling's later choice.
+        ms.save_profile("me", "Me", "", "", 20, None, None, "", None, None, None, None, None, None, None).unwrap();
+        assert!(!ms.adopt_background("me", "old", field("old", 9), 20).unwrap(), "chosen before our Remove");
+        assert!(!ms.adopt_background("me", "new", field("new", 15), 19).unwrap(), "another edit's");
+        assert!(ms.adopt_background("me", "new", field("new", 15), 20).unwrap(), "chosen after it");
+        let row = ms.load_profile("me").unwrap().unwrap();
+        assert_eq!(row.background_to_announce(), Some(("new", 15)));
+    }
+
+    /// The choice made last stays, whatever profile or signature carries an older one.
+    #[test]
+    fn background_an_older_choice_never_replaces_a_later_one() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let ms = super::MessageStore::open(tmp.path().join("bg3.db").to_str().unwrap(), &"ef".repeat(32)).unwrap();
+        let save = |at: i64, sig: &str| {
+            let proof = super::ProfileProof { sig, pk: "pk", avatar_hash: "", banner_hash: "", assets_hash: "" };
+            ms.save_profile("p", "P", "", "", at, None, None, "", None, None, Some(proof), None, None, None, None).unwrap()
+        };
+        let set = |v: &str, sig: &str, profile_sig: &str, chosen: i64, at: i64| {
+            let field = super::SignedField { sig, value: Some("raw"), profile_sig };
+            ms.set_background("p", v, Some((field, chosen)), at).unwrap()
+        };
+        save(10, "P1");
+        assert!(set("one", "z", "P1", 5, 10));
+        assert!(set("two", "a", "P1", 6, 10), "a later choice needs no higher signature");
+        assert!(!set("one", "z", "P1", 5, 10), "nor does a higher one help an older choice");
+        save(20, "P2");
+        assert!(!set("one", "z", "P2", 5, 20), "on a newer profile either");
+        assert!(set("two", "a", "P2", 6, 20), "CONTROL: the same choice, signed for it");
+        assert_eq!(ms.load_profile("p").unwrap().unwrap().background_at, Some(6));
+
+        // A planted profile from far ahead gives way, and its choice with it.
+        let far = i64::MAX / 2;
+        save(far, "P3");
+        assert!(set("planted", "z", "P3", far, far));
+        save(30, "P4");
+        assert_eq!(ms.load_profile("p").unwrap().unwrap().updated_at, 30, "precondition");
+        assert!(set("real", "a", "P4", 25, 30));
     }
 }
 

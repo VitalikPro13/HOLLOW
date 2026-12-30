@@ -189,6 +189,49 @@ void main() {
     await tester.pump(const Duration(seconds: 2));
   });
 
+  // #109: someone moved while they look at their room's stage sees the new room, where the
+  // notice stands; the page to come back to is still the one from before the first room.
+  testWidgets('a person moved by someone else is followed by their page',
+      (tester) async {
+    await _pumpDesktop(tester);
+    await tester.tap(_voiceTile);
+    await _settle(tester);
+    final container = _container(tester);
+    final vc = container.read(voiceChannelProvider.notifier);
+    final events = container.read(eventStreamProvider.notifier);
+    expect(vc.preVcChannelId, kChannelId1, reason: 'precondition');
+    void seat(String channel, {required bool joined}) => events.debugDispatch(
+        joined
+            ? NetworkEvent.voiceChannelJoined(
+                serverId: kServerId1,
+                channelId: channel,
+                peerId: kLocalPeerId,
+                isSelf: true)
+            : NetworkEvent.voiceChannelLeft(
+                serverId: kServerId1,
+                channelId: channel,
+                peerId: kLocalPeerId,
+                isSelf: true));
+
+    container.read(selectedChannelProvider.notifier).state = kVoiceChannelId;
+    vc.movingTo = 'other-room';
+    seat(kVoiceChannelId, joined: false);
+    expect(container.read(selectedChannelProvider), 'other-room');
+    seat('other-room', joined: true);
+    expect(vc.preVcChannelId, kChannelId1);
+    vc.movingTo = null;
+    seat('other-room', joined: false);
+    expect(container.read(selectedChannelProvider), kChannelId1);
+
+    // Reading a text channel, they stay there.
+    seat(kVoiceChannelId, joined: true);
+    vc.movingTo = 'other-room';
+    seat(kVoiceChannelId, joined: false);
+    expect(container.read(selectedChannelProvider), kChannelId1);
+    await _settle(tester);
+    await tester.pump(const Duration(seconds: 2));
+  });
+
   testWidgets('a phone chat keeps its draft when the page closes and reopens',
       (tester) async {
     tester.view.physicalSize = const Size(400, 800);

@@ -49,6 +49,57 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   `reneg_answer` lands only on a connection that re-offered (`_renegOut`). `test/vc_camera_sframe_test.dart`;
   the fake models receivers and onTrack only with `FakeJsepPc.modelReceivers`, names senders by
   libwebrtc's rule, and `FakeFrameCryptorFactory.seals`/`opens` check the object a cryptor sits on.
+- A camera is opened ONLY through `_openCamera` (both services, over `openCameraCapture`, source-guarded), in the mode `CameraLane`
+  names, and its rungs come from `cameraLadder`, never a constant. Opening the same camera in a bigger
+  mode is not a device switch: take the track off every sender AND the self-view, stop, THEN open
+  (`_reopenCamera`); Linux never does it mid-call. A
+  `setParameters` before the section is negotiated is dropped although it answers yes: hold the rung
+  again after the answer (`_holdCameraRung`). `media-source` has no width or height on Windows and
+  Linux, and its `framesPerSecond` is paced by the slowest leg's cap. Wiki `services_voice_webrtc`
+  "Camera modes and their ladders", `test/camera_mode_room_test.dart`, `camera_mode_call_test`.
+- BACKGROUND BLUR (#31, R-ME-27, write gate §120): with blur on no clear picture leaves, whatever
+  fails. Every camera is opened through `openCameraCapture` (`camera_open.dart`: call, room and the check
+  in Settings; guard `camera_open_guard_test`), which ALWAYS sends `backgroundBlur` (a camera opened
+  without the key can never blur later) and checks the answer before a sender exists. Owners tell their
+  `CameraBlur` when a camera runs, is let go (`released`, BEFORE its track stops) and flips
+  (`flipping`, the pictures held back meanwhile are no failure). A refused switch leaves native
+  HOLDING, so the next "off" must always be sent (`inForce` null = unknown). A camera press carries its
+  wish (`setVideo(on)` / `setCamera(on)`), never "the other way" read behind the camera lock. Native: find the filter by
+  its CAMERA, never through the track object; a processor's nil/null is a drop; renaming `BlurBridge`
+  unbinds blur in silence; x86 is slow on subnormal numbers and the M4 hides it. A slow filter costs
+  pictures a second first (`CameraBlurPace.rates`, all numbers there): a rung cap on Windows, Linux
+  and Android, a camera opened again on Apple (it filters BEFORE libwebrtc drops) and with no viewer.
+  With blur on `CameraLane` remembers no size: the filter shrinks the picture by itself.
+- A phone's camera runs only while its person looks (R-ME-30): off from `hidden`, back at `resumed`, read from
+  `phoneAwayProvider`, never from a lifecycle listener of your own. A new way to turn a camera on by itself goes
+  through `_setVideo` / `_setCamera` (they wait while the phone is away), never the service, and never sets
+  `_cameraPressed`. Android does NOT close it in a DM call: the call's foreground service keeps it allowed
+  behind a locked screen (15 pictures a second, Dec 26, 2026); in a room it did. Wiki `services_voice_webrtc`
+  "Background blur", last points.
+- A camera is SEALED OR OFF, in a call and in a room (HOL-SEC-331, R-ME-13). It goes onto a sender
+  only through `_sendCamera` (1:1) or `_sendCameraTo` (room), always under `_withCamera`: `addTrack`,
+  cryptor, and only then anything else (codecs, rungs, offers). No key counts as no cryptor: a room
+  keeps the camera off its legs until the key lands, a call's toggle reads off. Our own descriptions go
+  through `_describe`, never a bare `setLocal`: it waits for a camera on its way to its cryptor, else a
+  peer's offer landing there lets it out unsealed. List the senders in the same breath as you bind:
+  a list read before other awaits names a sender a camera change has replaced meanwhile, and the
+  cryptor moves off the live one. Never drop a live sender's cryptor to make it again, an ICE restart
+  included: the restart keeps it, and a new one starts switched off. `closePeer` drops a peer's cryptors only while no newer
+  leg holds that peer: a slow close took them off the next leg, voice included.
+- A microphone is SEALED OR SILENT toward each peer (HOL-SEC-332, R-ME-28). It goes onto a sender only
+  through `_sendMic` (1:1) or `_sendMicTo` (room), behind the mic lock except at setup; the cryptor is made
+  with the sender, before the key, and native drops its frames until one lands. Never `enableForSender` in
+  the two services (its answer is easily dropped, source-guarded), never a bare `track.enabled =` in a call
+  (`_applyMic`), never the shared track in a room to silence ONE leg (take the sender off, or close the leg).
+  A failure is bounded (`MicSealTries`) and ends where the person sees it: muted, or that member's tile.
+  A throw or a refusal that leaves no microphone on the connection is `failed()`, never a log line. A new
+  path that adds, moves or drops the microphone's sender goes through the door. A mute covers EVERY track a
+  connection still carries, the one a switch is replacing too (HOL-SEC-333). Wiki `services_voice_webrtc`
+  "The microphone is sealed or silent".
+- A processor that cannot keep up shows as `qualityLimitationReason` = `cpu` with a slow SOURCE
+  (MAINTAIN_RESOLUTION), never as unencoded frames. `CameraLane` steps the size down for the whole call
+  and all legs at once; never feed it to `VideoLadderGovernor.observe` (it would light "Limited
+  bandwidth") and never step back up in a call. A leg through TURN is held to `kRelayedCameraTop`.
 - Voice gossip forwarding ships OFF (`gossipForwardingEnabled = false`: a re-sent remote
   track races the capture thread and aborts libwebrtc on Windows); a voice channel stays a
   full mesh to 16 (`VOICE_GOSSIP_THRESHOLD_UP/DOWN` = 17, `maxVoicePcs` 15). Never lower the
@@ -162,6 +213,33 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   await of a bring-up, and build legs only through `_createPeerConnection`, whose null means the room was
   left or the peer went while the connection was made. Until Dec 2026 a room left at the microphone prompt
   kept that microphone open with no room on screen until the app quit. `test/vc_build_race_test.dart`.
+- **One way to change rooms** (#109): a click, a move by someone else and the AFK move all go through
+  `VoiceChannelNotifier._oneSwitch` -> `_changeRoom`, one after another. Never call the join FFI beside it:
+  two changes at once seat one device twice. `_seatWish` lets the person's newest click or leave win. The mic
+  and the deafen are CARRIED (`CarriedMic`), set on the service BEFORE `startAudio` and then announced; before
+  this every switch, a click too, arrived unmuted. `micAfterSwitch`/`micOnLanding` (`voice_seat.dart`) are the
+  whole rule: never more open than before, muted when someone else moves a person out of the AFK room or while
+  they are away. Whoever leaves for another room unasked sets `movingTo`, so the open page follows.
+- **A change of room is ONE voice session** (#109): `VoiceChannelState.changingRoom` is true from the leave
+  until the new seat landed, `_holdSession`/`_endSession` are the only pair on `RealtimeSessionFlag` and
+  `CallAudioHold`, and the phone's OS call is kept and renamed (`os_calls`). An `end` + `begin` in between
+  silences a backgrounded Android phone for good: its microphone service cannot start from there. Ask
+  `inVoiceSession`, not `isInVoiceChannel`, for anything that must not stop and start in a move (hotkeys, App
+  Lock, tray, a DM call picked up on the way). A press of Mute or Deafen on the way goes to the carried mic
+  (`_pressMic`). A change that ends in no room ends the session (`_endIfNowhere`), at the latest 20 s after a
+  join the node never confirmed (`landingWait`). `onLocalLeft` during a change is the OLD room's end unless
+  `onLocalJoined` already began (`_landing`). A phone keeps its loudspeaker or earpiece (`isSpeakerOn`) through the
+  change and through the AFK room; only a landing that BEGINS a session is loud, or a move by someone else would
+  shout into the person's ear. `test/os_call_room_change_test.dart`,
+  `test/vc_room_change_gaps_test.dart`.
+- **The AFK room has no `VoiceChannelService`** (`VoiceChannelState.isSilent`): no mic, no legs, every media
+  signal dropped in `handleSignal`. Show the mic through `showsMuted`/`showsDeafened`, never `isMuted`, which
+  there holds what the person had. A new media entry point asks `isSilent` first; the recorder does too, since
+  it opens the microphone itself. A room NAMED AFK while people talk warns for 10 s (`fallsSilent`) before it goes
+  silent; one that stops being AFK reopens muted (`_wakeRoom`). `test/vc_silent_room_test.dart`.
+- Away is judged only from the computer's own idle time (`SystemIdle`: Windows `GetLastInputInfo`, macOS
+  `CGEventSource`, X11 XScreenSaver) together with speech, camera, share and watching (`AfkClock`). No source =
+  nobody is ever away: phones, and Wayland, where Hollow runs through XWayland and X11 hears only X11 windows.
 - Which key seals a room is asked of the node BY SERVER ID, only in `VoiceChannelNotifier._keyRoom`, and an
   unknown room takes no server-wide key (HOL-SEC-316, R-ME-23). `channelListProvider`,
   `selectedServerProvider` and `visibleChannelsProvider` describe the SCREEN: never let them pick a key, a
@@ -697,11 +775,11 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   has sent on it, so it never reuses it; once both ends retired it, nobody else stops it).
   Without the stop every re-capture added a transceiver on both ends. The CAMERA follows the
   same rule (#176 round 3): camera off and a camera device switch retire the video sender
-  (VC `_removeVideoSendersFromPeers`/`_swapVideoSendersToTrack`, 1:1
-  `_disableVideoDesktop`/`_swapVideoSender`); before, every camera on/off added a video
+  (VC `_removeVideoSendersFromPeers`/`_swapVideoSendersTo`, 1:1
+  `_takeCameraOff`); before, every camera on/off added a video
   section to both ends for good. After every remote description the leg checks our live mic
-  and camera still ride a live section (else re-add + re-offer, `_healLostMic`/
-  `_healLostTrack`; a VC camera waiting in `_pendingCameraReneg` is left to that), and a peer
+  and camera still ride a live section (else re-add + re-offer, `_healLostSection`/
+  `_healLostTrack`, the camera's behind the camera lock; a VC camera waiting in `_pendingCameraReneg` is left to that), and a peer
   offer that still sends on a section we stopped arms a 4 s watch that rebuilds the leg unless
   the peer offers again (a 0.14.x peer never heals itself). Heals and those rebuilds are spaced
   by `RebuildBackoff`, and a forced rebuild that a rebuild under way would refuse waits out its
@@ -739,7 +817,7 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   Dart's `CallAudioHold` keys, which carry the gaps tracks leave (a media restart drops every
   track until the peer's new offer; a call answered inside a room has none between the room's
   leave and the offer). `dm-call` is held from `startCall`/`acceptCall` (before the room's
-  leave) to `_cleanup()`; `voice-channel` sits on every `RealtimeSessionFlag` edge of a room;
+  leave) to `_cleanup()`; `voice-channel` sits on both `RealtimeSessionFlag` edges of a voice session;
   every hold asks for the fork's FGS again. Call mode follows REAL audio only: a mic track or an
   audio connection activates it (`CallAudioHolders.activates`), and 4 s after the last one goes it
   ends even while an app key still holds the service (`endCallModeOnly`), so a ringing call stays

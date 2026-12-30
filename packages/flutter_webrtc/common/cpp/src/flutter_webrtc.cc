@@ -587,10 +587,34 @@ void FlutterWebRTC::HandleMethodCall(
         audio_op_queue().Post("setEnabled",
                               [track, value]() { track->set_enabled(value); });
       } else {
+        // The blur works again before anybody sees the camera, and rests only
+        // once nobody does.
+        FlutterCameraFilter* filter = CameraFilterForId(track_id);
+        if (filter && value) filter->SetPaused(false);
         track->set_enabled(value);
+        if (filter && !value) filter->SetPaused(true);
       }
     }
     result->Success();
+  } else if (method_call.method_name().compare("cameraBlurSet") == 0) {
+    if (!method_call.arguments()) {
+      result->Error("Bad Arguments", "Null constraints arguments received");
+      return;
+    }
+    const EncodableMap params =
+        GetValue<EncodableMap>(*method_call.arguments());
+    const EncodableValue on = findEncodableValue(params, "on");
+    // Only a clear "off" is off.
+    CameraBlurSet(findString(params, "trackId"),
+                  !TypeIs<bool>(on) || GetValue<bool>(on), std::move(result));
+  } else if (method_call.method_name().compare("cameraBlurStats") == 0) {
+    if (!method_call.arguments()) {
+      result->Error("Bad Arguments", "Null constraints arguments received");
+      return;
+    }
+    const EncodableMap params =
+        GetValue<EncodableMap>(*method_call.arguments());
+    CameraBlurStats(findString(params, "trackId"), std::move(result));
   } else if (method_call.method_name().compare("videoTrackSetContentHint") ==
              0) {
     if (!method_call.arguments()) {

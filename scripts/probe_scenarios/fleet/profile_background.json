@@ -1,0 +1,943 @@
+{
+ "_": [
+  "#187, three desktop peers: a sets a still (crop), then a GIF; b sees card and full profile, a second opening at once; Remove is gone everywhere;",
+  "a new still reaches c after a has quit, from b who holds it. Fixtures: bash scripts/make_background_fixtures.sh (copy build/background_fixtures to the PC for windows: peers).",
+  "Windows only for a: it ends its own process for the last part (the quit op leaves the app running and connected)."
+ ],
+ "peers": [
+  "a",
+  "b",
+  "c"
+ ],
+ "steps": [
+  {
+   "peer": "all",
+   "op": "wait_for",
+   "provider": "connection",
+   "equals": "connected",
+   "timeout_ms": 120000
+  },
+  {
+   "peer": "b",
+   "op": "log",
+   "message": "b owns the server; a, whose card is looked at, is a plain member"
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "semantics:Create a server"
+  },
+  {
+   "peer": "b",
+   "op": "enter_text",
+   "target": "hint:My Awesome Server",
+   "value": "bg187-${RUN}"
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "text:Create",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "server:bg187-${RUN}",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "b",
+   "op": "open_server",
+   "name": "bg187-${RUN}"
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "channel:general",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "b",
+   "op": "right_click",
+   "target": "server:bg187-${RUN}"
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "menu > text:Invite people"
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "type:HollowCopyField",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "b",
+   "op": "capture",
+   "target": "type:HollowCopyField",
+   "as": "INVITE"
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "dialog > semantics:Close",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "gone": "dialog",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Create a server"
+  },
+  {
+   "peer": "a",
+   "op": "enter_text",
+   "target": "hint:Invite link",
+   "value": "${INVITE}"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:Join",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "server:bg187-${RUN}",
+   "timeout_ms": 90000
+  },
+  {
+   "peer": "a",
+   "op": "open_server",
+   "name": "bg187-${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "channel:general",
+   "timeout_ms": 60000
+  },
+  {
+   "peer": "c",
+   "op": "tap",
+   "target": "semantics:Create a server"
+  },
+  {
+   "peer": "c",
+   "op": "enter_text",
+   "target": "hint:Invite link",
+   "value": "${INVITE}"
+  },
+  {
+   "peer": "c",
+   "op": "tap",
+   "target": "text:Join",
+   "index": 0
+  },
+  {
+   "peer": "c",
+   "op": "wait_for",
+   "target": "server:bg187-${RUN}",
+   "timeout_ms": 90000
+  },
+  {
+   "peer": "c",
+   "op": "open_server",
+   "name": "bg187-${RUN}"
+  },
+  {
+   "peer": "c",
+   "op": "wait_for",
+   "target": "channel:general",
+   "timeout_ms": 60000
+  },
+  {
+   "peer": "a",
+   "op": "open_channel",
+   "name": "general"
+  },
+  {
+   "peer": "b",
+   "op": "open_channel",
+   "name": "general"
+  },
+  {
+   "peer": "c",
+   "op": "open_channel",
+   "name": "general"
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 5000
+  },
+  {
+   "peer": "a",
+   "op": "log",
+   "message": "a still picture through the crop"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Settings",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "type:SettingsPlace",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "type:SettingsPlace > text:Profile",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "reveal",
+   "target": "text:Background",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "arm_file_pick",
+   "path": "${REPO}/build/background_fixtures/still.png"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Change background",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "text:Apply",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 800
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "bg-01-crop"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:Apply",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 6000
+  },
+  {
+   "peer": "a",
+   "op": "reveal",
+   "target": "text:Background",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "bg-02-settings-still"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:Save",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 3000
+  },
+  {
+   "peer": "a",
+   "op": "key",
+   "value": "escape"
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "gone": "type:SettingsPlace",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "b",
+   "op": "log",
+   "message": "b opens the card, the full profile, and the card again"
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 4000
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "type:_MemberRow > text:probe-a",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "type:ProfileBackdropScope",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "type:ProfileBackgroundPicture > type:RawImage",
+   "timeout_ms": 90000
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 600
+  },
+  {
+   "peer": "b",
+   "op": "shot",
+   "name": "bg-03-card-dark"
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "semantics:View full profile",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "type:ProfileDialog > type:ProfileBackgroundPicture > type:RawImage",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 800
+  },
+  {
+   "peer": "b",
+   "op": "shot",
+   "name": "bg-04-full-dark"
+  },
+  {
+   "peer": "b",
+   "op": "theme",
+   "value": "light"
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 800
+  },
+  {
+   "peer": "b",
+   "op": "shot",
+   "name": "bg-05-full-light"
+  },
+  {
+   "peer": "b",
+   "op": "key",
+   "value": "escape"
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 800
+  },
+  {
+   "peer": "b",
+   "op": "key",
+   "value": "escape"
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "gone": "type:ProfileBackdropScope",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "b",
+   "op": "frame_shots",
+   "target": "type:_MemberRow > text:probe-a",
+   "index": 0,
+   "action": "tap",
+   "count": 25,
+   "step_ms": 16,
+   "shot": "bg-06-second"
+  },
+  {
+   "peer": "b",
+   "op": "shot",
+   "name": "bg-07-card-light"
+  },
+  {
+   "peer": "b",
+   "op": "theme",
+   "value": "dark"
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 500
+  },
+  {
+   "peer": "b",
+   "op": "key",
+   "value": "escape"
+  },
+  {
+   "peer": "a",
+   "op": "log",
+   "message": "an animated GIF replaces it"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Settings",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "type:SettingsPlace",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "type:SettingsPlace > text:Profile",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "reveal",
+   "target": "text:Background",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "arm_file_pick",
+   "path": "${REPO}/build/background_fixtures/moving.gif"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Change background",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 6000
+  },
+  {
+   "peer": "a",
+   "op": "reveal",
+   "target": "text:Background",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "bg-08-settings-gif"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:Save",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 3000
+  },
+  {
+   "peer": "a",
+   "op": "key",
+   "value": "escape"
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "gone": "type:SettingsPlace",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 4000
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "type:_MemberRow > text:probe-a",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "type:ProfileBackdropScope",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "type:ProfileBackgroundPicture > type:RawImage",
+   "timeout_ms": 90000
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 600
+  },
+  {
+   "peer": "b",
+   "op": "shot",
+   "name": "bg-09-gif-1"
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 5000
+  },
+  {
+   "peer": "b",
+   "op": "shot",
+   "name": "bg-10-gif-2"
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 700
+  },
+  {
+   "peer": "b",
+   "op": "shot",
+   "name": "bg-11-gif-3"
+  },
+  {
+   "peer": "b",
+   "op": "key",
+   "value": "escape"
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "gone": "type:ProfileBackdropScope",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "a",
+   "op": "log",
+   "message": "removed: gone at b and at c, who never opened the card before"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Settings",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "type:SettingsPlace",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "type:SettingsPlace > text:Profile",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "reveal",
+   "target": "text:Background",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Remove background",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 6000
+  },
+  {
+   "peer": "a",
+   "op": "reveal",
+   "target": "text:Background",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "bg-12-settings-removed"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:Save",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 3000
+  },
+  {
+   "peer": "a",
+   "op": "key",
+   "value": "escape"
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "gone": "type:SettingsPlace",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 5000
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "type:_MemberRow > text:probe-a",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 2500
+  },
+  {
+   "peer": "b",
+   "op": "expect_count",
+   "target": "type:ProfileBackgroundPicture",
+   "value": 0
+  },
+  {
+   "peer": "b",
+   "op": "shot",
+   "name": "bg-13-card-removed"
+  },
+  {
+   "peer": "b",
+   "op": "key",
+   "value": "escape"
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 500
+  },
+  {
+   "peer": "c",
+   "op": "tap",
+   "target": "type:_MemberRow > text:probe-a",
+   "index": 0
+  },
+  {
+   "peer": "c",
+   "op": "wait",
+   "ms": 2500
+  },
+  {
+   "peer": "c",
+   "op": "expect_count",
+   "target": "type:ProfileBackgroundPicture",
+   "value": 0
+  },
+  {
+   "peer": "c",
+   "op": "shot",
+   "name": "bg-13-card-removed"
+  },
+  {
+   "peer": "c",
+   "op": "key",
+   "value": "escape"
+  },
+  {
+   "peer": "c",
+   "op": "wait",
+   "ms": 500
+  },
+  {
+   "peer": "a",
+   "op": "log",
+   "message": "a new still, seen by b only; then a goes and c still gets it"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Settings",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "type:SettingsPlace",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "type:SettingsPlace > text:Profile",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "reveal",
+   "target": "text:Background",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "arm_file_pick",
+   "path": "${REPO}/build/background_fixtures/still.png"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Change background",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "text:Apply",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 800
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:Apply",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 6000
+  },
+  {
+   "peer": "a",
+   "op": "reveal",
+   "target": "text:Background",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "bg-14-settings-again"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:Save",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 3000
+  },
+  {
+   "peer": "a",
+   "op": "key",
+   "value": "escape"
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "gone": "type:SettingsPlace",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 4000
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "type:_MemberRow > text:probe-a",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "type:ProfileBackdropScope",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "type:ProfileBackgroundPicture > type:RawImage",
+   "timeout_ms": 90000
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 600
+  },
+  {
+   "peer": "b",
+   "op": "shot",
+   "name": "bg-15-card-again"
+  },
+  {
+   "peer": "b",
+   "op": "key",
+   "value": "escape"
+  },
+  {
+   "peer": "c",
+   "op": "expect_count",
+   "target": "type:ProfileBackgroundPicture",
+   "value": 0
+  },
+  {
+   "peer": "a",
+   "op": "spawn",
+   "exe": "powershell",
+   "args": [
+    "-NoProfile",
+    "-Command",
+    "Start-Sleep 4; Stop-Process -Force -Id (Get-CimInstance Win32_Process -Filter \"ProcessId=$PID\").ParentProcessId"
+   ]
+  },
+  {
+   "peer": "c",
+   "op": "wait",
+   "ms": 20000
+  },
+  {
+   "peer": "c",
+   "op": "shot",
+   "name": "bg-16-owner-offline"
+  },
+  {
+   "peer": "c",
+   "op": "tap",
+   "target": "type:_MemberRow > text:probe-a",
+   "index": 0
+  },
+  {
+   "peer": "c",
+   "op": "wait_for",
+   "target": "type:ProfileBackdropScope",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "c",
+   "op": "wait_for",
+   "target": "type:ProfileBackgroundPicture > type:RawImage",
+   "timeout_ms": 120000
+  },
+  {
+   "peer": "c",
+   "op": "wait",
+   "ms": 600
+  },
+  {
+   "peer": "c",
+   "op": "shot",
+   "name": "bg-17-c-from-b"
+  },
+  {
+   "peer": "c",
+   "op": "key",
+   "value": "escape"
+  }
+ ],
+ "cleanup": [
+  {
+   "peer": "b",
+   "op": "key",
+   "value": "escape",
+   "soft": true
+  },
+  {
+   "peer": "b",
+   "op": "key",
+   "value": "escape",
+   "soft": true
+  },
+  {
+   "peer": "b",
+   "op": "right_click",
+   "target": "server:bg187-${RUN}"
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "menu > text:Server settings"
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 400
+  },
+  {
+   "peer": "b",
+   "op": "reveal",
+   "target": "text:Delete server",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "text:Delete server",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "dialog > text:Delete server",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "gone": "server:bg187-${RUN}",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "c",
+   "op": "wait_for",
+   "gone": "server:bg187-${RUN}",
+   "timeout_ms": 90000
+  }
+ ]
+}

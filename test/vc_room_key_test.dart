@@ -324,10 +324,10 @@ void main() {
       await settle();
       final offers = [offerFrom('b'), offerFrom('c')];
       await settle();
-      final keying = plugin.hold('getSenders');
+      final keying = plugin.hold('getTransceivers');
       mic.complete();
       await settle();
-      expect(plugin.held, contains('getSenders'), reason: 'control');
+      expect(plugin.held, contains('getTransceivers'), reason: 'control');
       offers.add(offerFrom('d'));
       await settle();
       keying.complete();
@@ -341,9 +341,9 @@ void main() {
       await join();
       await offerFrom('b');
       await offerFrom('c');
-      final keying = plugin.hold('getSenders');
+      final keying = plugin.hold('getTransceivers');
       await epoch(6, server2);
-      expect(plugin.held, contains('getSenders'), reason: 'control');
+      expect(plugin.held, contains('getTransceivers'), reason: 'control');
       final offer = offerFrom('d');
       await settle();
       await epoch(7, 9);

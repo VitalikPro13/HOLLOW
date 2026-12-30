@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -20,6 +21,7 @@ import 'package:hollow/src/ui/call/call_person_tile.dart';
 import 'package:hollow/src/ui/call/call_stage_data.dart';
 import 'package:hollow/src/ui/call/call_stage_sources.dart';
 import 'package:hollow/src/ui/call/call_theme.dart';
+import 'package:hollow/src/ui/call/camera_blur_control.dart';
 import 'package:hollow/src/ui/components/call_duration_text.dart';
 import 'package:hollow/src/ui/components/hollow_avatar.dart';
 import 'package:hollow/src/ui/components/peer_id_text.dart';
@@ -279,6 +281,41 @@ class _MobileCallScreenState extends ConsumerState<MobileCallScreen> {
     );
   }
 
+  /// Our own picture in its corner, which a drag moves.
+  Widget _selfPicture(CallPerson me, Size area) {
+    final camera = me.camera;
+    if (camera == null) return _selfPictureAt(me, area, null);
+    return ValueListenableBuilder(
+      valueListenable: camera,
+      builder: (_, frame, _) => _selfPictureAt(
+          me, area, frame.width > 0 ? frame.aspectRatio : null),
+    );
+  }
+
+  Widget _selfPictureAt(CallPerson me, Size area, double? aspectRatio) {
+    final size = MobileCallMetrics.pipFor(aspectRatio);
+    // Clamped as it is drawn too: a phone turned on its side gives another
+    // box in another area.
+    Offset inside(Offset at) => Offset(
+          at.dx.clamp(HollowSpacing.md,
+              math.max(HollowSpacing.md, area.width - size.width - HollowSpacing.md)),
+          at.dy.clamp(HollowSpacing.md,
+              math.max(HollowSpacing.md, area.height - size.height - HollowSpacing.md)),
+        );
+    final at = inside(_pip);
+    return Positioned(
+      right: at.dx,
+      bottom: at.dy,
+      child: GestureDetector(
+        onPanUpdate: (d) => setState(() => _pip = inside(_pip - d.delta)),
+        child: SizedBox.fromSize(
+          size: size,
+          child: MobileOwnPicture(person: me, size: CallTileSize.strip),
+        ),
+      ),
+    );
+  }
+
   /// A camera is on: the other person's picture (yours when theirs is off)
   /// fills the screen, yours sits in a corner you can drag.
   Widget _videoView(CallStageData data, CallPerson me, CallPerson peer) {
@@ -292,35 +329,10 @@ class _MobileCallScreenState extends ConsumerState<MobileCallScreen> {
           Positioned.fill(
             child: Padding(
               padding: const EdgeInsets.all(HollowSpacing.md),
-              child: CallPersonTile(person: big, size: CallTileSize.large),
+              child: MobileOwnPicture(person: big, size: CallTileSize.large),
             ),
           ),
-          if (pip != null)
-            Positioned(
-              right: _pip.dx,
-              bottom: _pip.dy,
-              child: GestureDetector(
-                onPanUpdate: (d) => setState(() {
-                  _pip = Offset(
-                    (_pip.dx - d.delta.dx).clamp(
-                        HollowSpacing.md,
-                        box.maxWidth -
-                            MobileCallMetrics.pipWidth -
-                            HollowSpacing.md),
-                    (_pip.dy - d.delta.dy).clamp(
-                        HollowSpacing.md,
-                        box.maxHeight -
-                            MobileCallMetrics.pipHeight -
-                            HollowSpacing.md),
-                  );
-                }),
-                child: SizedBox(
-                  width: MobileCallMetrics.pipWidth,
-                  height: MobileCallMetrics.pipHeight,
-                  child: CallPersonTile(person: pip, size: CallTileSize.strip),
-                ),
-              ),
-            ),
+          if (pip != null) _selfPicture(pip, box.biggest),
           // Reachable with a camera on too: the offer used to exist only on
           // the audio screen.
           if (offer != null)
