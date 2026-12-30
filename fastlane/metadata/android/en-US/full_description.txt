@@ -1,0 +1,35 @@
+Hollow is a group chat app where the members are the server. When you join a community, its messages, files and history live encrypted on the members' own devices, not in a data center.
+
+There is no account to create and no email or phone number to hand over. Your identity is a cryptographic key made on your phone, backed by a 24-word recovery phrase that only you have.
+
+<b>What's inside</b>
+• Servers with text and voice channels, roles and moderation tools
+• Direct messages secured with Double Ratchet encryption
+• Server chats with MLS, the IETF standard for group messaging
+• Voice channels, video calls and screen sharing, with voice and picture encrypted end to end by SFrame
+• File sharing, custom emotes and stickers, your own GIFs and saved messages
+• Link previews made by the sender, so opening a chat never loads a stranger's link
+• Several devices linked to one identity, with your conversations on all of them
+
+<b>Notifications without Google</b>
+This version needs no Google services. A UnifiedPush app such as ntfy wakes Hollow when a message arrives. Install one, then pick it in Settings, under Notifications. The wake-up is encrypted and never holds the message itself. Without such an app, messages wait until you open Hollow.
+
+<b>The relay</b>
+A small relay helps devices find each other and carries encrypted traffic when they can't connect directly. If you're offline, it holds your messages in memory, still encrypted, for three days unless you choose otherwise. It can't read messages, calls or files.
+
+Hollow starts on our relay, relay.anonlisten.com. The relay is open source too. You can run your own and enter its address in Settings, under Network.
+
+<b>Privacy</b>
+• No ads or analytics, and nothing in the app tracks you
+• Messages and files are stored encrypted on your phone
+• News and outage notices from our website stay off until you turn them on
+
+<b>If you know the version from our website</b>
+This one has no art shop, no online search for GIFs, stickers, emotes or games, and no Twitch sign-in. The GIFs, stickers and emotes other people send still show. If a server only lets in Twitch followers or subscribers, join it from a linked computer and it appears on your phone too.
+
+You can install this version over the one from our website and keep your identity and messages.
+
+Hollow is free and still in beta. The code is on GitHub under the AGPL-3.0: https://github.com/VitalikPro13/HOLLOW
+
+Privacy Policy: https://hollow.anonlisten.com/privacy
+Terms of Use: https://hollow.anonlisten.com/terms

@@ -2064,3 +2064,16 @@ newest `reports/reference/gate_baselines/<version>.json`, a failing metric rerun
   `D:/dev/gate/voice/gate_audio_*.exe play "CABLE Input" <clip>` through `spawn`; `mem` before and after shows who is
   heard (`inAudioEnergy` per leg).
 
+## Store pictures (`scripts/store_shots/`, 2026-12-26)
+
+The F-Droid slides show the F-Droid RELEASE APK, which has no probe in it. `world.py` drives that phone by
+what uiautomator reads (`phone.py`, Flutter's semantics labels, so a label is what a screen reader says)
+and the other four people as desktop fleet peers through `fleet_send.ps1`. Its README has the steps.
+
+- `seed_join`, `seed_channel` and `seed_dm` send through the app's own providers without touching its screen:
+  a whole conversation takes seconds and works on a desktop and a phone peer alike.
+- The crop dialog is no `dialog >` target: tap plain `text:Apply`.
+- The gear is a toggle: `semantics:Settings` closes an open Settings.
+- `sysui_demo` commands give the phone a calm status bar (full signal and battery, no icons) that still shows
+  the real minute, so it never contradicts the message times.
+- Four freshly made iOS simulators cost about 7 GB and a load of 300 on the mini: use the PC.

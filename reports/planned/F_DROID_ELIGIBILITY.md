@@ -227,30 +227,24 @@ A Gradle `productFlavors { play; fdroid }` setup (Obtainium style, with Flutter'
 
 ---
 
-## 6. Metadata to add to our repo
+## 6. The store page (`fastlane/metadata/android/en-US/`)
 
-F-Droid reads fastlane metadata from the app repo at the tagged commit, and only from the latest release:
+**Built Dec 26, 2026.** F-Droid reads these files from the app repo at the tagged commit, and only from the latest release. `test/store_listing_guard_test.dart` holds the limits, because fdroidserver cuts a text that is too long without a word (title 50, summary 80, description 4000, changelog 500 characters).
 
-```
-fastlane/metadata/android/en-US/
-  title.txt                   "Hollow" (max 50 chars)
-  short_description.txt       max 80 chars, no trailing dot, mandatory
-  full_description.txt        max 4000 chars, mandatory; HTML subset only
-                              (b, i, em, strong, ul, ol, li, br, a ...); no img/script
-  video.txt                   optional, one URL
-  changelogs/<versionCode>.txt   max 500 chars, named after the highest ABI code (5.1)
-  images/icon.png             512x512 PNG (render from assets/branding/hollow_mark.svg)
-  images/featureGraphic.png   1024x500 PNG or JPG
-  images/phoneScreenshots/1.png, 2.png, ...   from throwaway fleet phones/emulators,
-                              never a real identity (feedback_probe_throwaway_identities_only)
-```
+| File | What it is |
+|---|---|
+| `title.txt`, `short_description.txt` | One plain line each, no dot at the end |
+| `full_description.txt` | The approved App Store text, adapted: no Google service needed, UnifiedPush for wake-ups, members host the server, the relay can be your own (keeps TetheredNet off), what this build leaves out, that it installs over the website's version |
+| `images/icon.png` | 512x512, the app's own tile, drawn by `scripts/make_app_icons.py` |
+| `images/featureGraphic.png` | 1024x500, the approved header (mark, name, teal lines) |
+| `images/phoneScreenshots/1.png` to `8.png` | 1080x2340, the approved captions over captures of the F-Droid release APK |
+| `changelogs/<versionCode>.txt` | Written at the release, see 7.2 |
 
-What each file needs:
-- **full_description.txt** should say plainly: no central servers, end-to-end encryption, members host it; push needs a UnifiedPush distributor such as ntfy and nothing arrives in the background without one; the default relay is relay.anonlisten.com and any self-hosted relay can replace it (Settings, Network), which keeps TetheredNet off; the app fetches a signed news and status feed from anonlisten.com; beta status; and the feature differences from our website APK (no shop, no GIF/IGDB/FFZ search).
-- **Changelogs:** one plain sentence per change, as our changelog rule says. Generate them from `changelog.txt` at release time (a step for the `release` skill). Keep the 500-char limit in mind; ours run long, so the F-Droid file is a short digest that links to the full changelog.
-- **All of this text is user-facing.** It goes through the `sepia` skill, uses no em dashes, uses plain words, and puts no colon where a dash would have gone.
-- Optional later: other locales (`fastlane/metadata/android/<locale>/`), `sevenInchScreenshots/`. A `Liberapay:` or `OpenCollective:` handle only if we open one; Ko-fi and Patreon go in `Donate:`.
-- Repo housekeeping that reviewers look at: `assets/sounds/LICENSE`, a short branding/trademark note (2.6), the SPDX id in README.
+- **Bullets are "•" on lines of their own, never `<ul>`.** The website turns every newline into `<br>`, inside a list too; the app does not. Plain lines look the same in both. Headings are `<b>`. Allowed tags are in the guard.
+- **What this build lacks is named in one paragraph only.** The guard refuses the shop, GIF search, Twitch and the like anywhere else in the text. A feature that joins or leaves the F-Droid build (`kFdroidBuild`) changes that paragraph and the guard's list.
+- **The pictures** are made by `scripts/store_shots/` (its README says how to retake them): throwaway people on an Android emulator, plain vector art drawn for this repo. No commissioned art goes in here. A slide is retaken when the screen it shows changes.
+- All of this is user-facing copy: `sepia`, plain words, no em dashes.
+- Optional later: other locales (`fastlane/metadata/android/<locale>/`), `sevenInchScreenshots/`, `video.txt`.
 
 ---
 
@@ -328,6 +322,7 @@ Run 51974138501 of `hollow-testing`, compressed libraries, four equal builds of 
 
 Nothing between GitHub's machines and the signature is taken on trust: `fetch_release.ps1` refuses a run that is not green, not of `fdroid.yml`, not of HOLLOW or not of the commit checked out here, builds that differ, an APK of another package, version, code or ABI, and one GitHub has not attested for this workflow and commit. `android_sign_release.ps1` takes an F-Droid APK only with the hash the first script printed. A quick patch (+N) skips all of this.
 
+0. Before the release commit: write `fastlane/metadata/android/en-US/changelogs/<code>.txt`, where the code is 10 x pubspec's build number + 4 (build 76 makes `764.txt`): F-Droid shows the file of the highest ABI code for all three APKs. At most 500 characters, plain lines, the few changes an Android user notices, taken from `changelog.txt` through `sepia`, nothing this build leaves out. The last line links to the release on GitHub for the rest. `flutter test test/store_listing_guard_test.dart`. F-Droid reads the file from the tag, so a later one is too late.
 1. The commit the tag will name (today the "Publish" commit, the second of a release) is final and pushed to `main`. Its time is in the library, so an amended commit is another APK. A security release is public from this push on, before any APK is out: push when everything else is ready.
 2. `gh workflow run fdroid.yml -R VitalikPro13/HOLLOW --ref main`, then `gh run list -R VitalikPro13/HOLLOW -w fdroid.yml -L 1` for the run id. About 40 minutes.
    - A job that died on a download: `gh run rerun <run> -R VitalikPro13/HOLLOW --failed`. The id stays the same.
@@ -357,10 +352,10 @@ Rehearse with a test run: `pwsh scripts/fdroid/fetch_release.ps1 <run> <folder> 
 6. **`HOLLOW_FDROID` gates:** shop off, age gate `phoneLocal`, no manifest fetch, NonFreeNet features off (per step 1).
 7. **Build plumbing:** done Dec 26 2026: `scripts/toolchain_pins.env`, `scripts/fdroid/` (`prepare.sh`, `build.sh`, `build_apk.sh`), the version code per ABI under `hollow.fdroid`. Native libraries are compressed in this build only (7.1).
 8. **CI job:** `.github/workflows/fdroid.yml` builds, scans and compares; it runs on the test repo (`ci_remote.sh ... --fdroid`) or by hand on the release commit, not on every push to main (about 40 min, up to 13 runners at once).
-9. **Fastlane metadata** (section 6), screenshots from throwaway fleet phones, all copy through `sepia`.
+9. **Fastlane metadata:** done Dec 26 2026 (section 6). Each release adds its changelog file (7.2, step 0).
 10. **Tag a release** containing all of the above (for example v0.15.x-beta).
 11. **Local recipe run** in the fdroidserver buildserver container: `fdroid readmeta`, `fdroid rewritemeta com.anonlisten.hollow`, `fdroid checkupdates --allow-dirty com.anonlisten.hollow`, `fdroid lint com.anonlisten.hollow`, `fdroid build -v -l com.anonlisten.hollow`. Measure build time per ABI against the 7200 s default (raise with `timeout:` if needed) and watch Gradle heap.
-12. **Merge request** to gitlab.com/fdroid/fdroiddata from a branch named `com.anonlisten.hollow`, commit "New App: com.anonlisten.hollow", with MaintainerNotes as in 5.1. Developers are expected to open the MR themselves. An RFP issue on gitlab.com/fdroid/rfp waits for a volunteer packager and is slower. Answer reviewer questions quickly. Review typically takes weeks (UNVERIFIED: no published SLA).
+12. **Merge request** to gitlab.com/fdroid/fdroiddata from a branch named `com.anonlisten.hollow`, commit and merge request titled "New app: Hollow" (their form, read Dec 30 2026), with MaintainerNotes as in 5.1. Their form also wants the full commit hash in every `commit:`, not the tag our draft names, and only the newest version in the file. The author opens it himself. Developers are expected to open the MR themselves. An RFP issue on gitlab.com/fdroid/rfp waits for a volunteer packager and is slower. Answer reviewer questions quickly. Review typically takes weeks (UNVERIFIED: no published SLA).
 13. **After merge:** "about 24 to 48 hours" to publish (Quick Start Guide). From then on every matching tag auto-updates. Watch the F-Droid build monitor after each release, and give F-Droid users the same "update" message the status feed gives others.
 14. **Operations:** F-Droid users get each release days after our tag (UNVERIFIED lag: build cycle plus signing). Relay deploys that break the wire format (like 0.14) need a compatibility window at least that long, or F-Droid users get cut off. Note this in the `release` skill.
 15. **Optional, in parallel:**
