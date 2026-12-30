@@ -187,6 +187,9 @@ final _db = _Db();
 final _shown = StateProvider<bool>((_) => true);
 final _online = StateProvider<bool>((_) => true);
 
+/// Members online beside the photos' sender.
+final _others = StateProvider<Set<String>>((_) => const {});
+
 /// The channel's list on one of the two shells, inside an app that can close it.
 class _Surface {
   _Surface(this.name, {required this.phone});
@@ -227,7 +230,8 @@ class _Surface {
                 (serverId: kServerId1, channelId: kChannelId1),
             }),
         onlineMembersProvider(kServerId1).overrideWith(
-            (ref) => ref.watch(_online) ? {_peer} : const <String>{}),
+            (ref) =>
+                {if (ref.watch(_online)) _peer, ...ref.watch(_others)}),
       ]),
       child: MaterialApp(
           theme: HollowThemeData.dark(),
@@ -490,22 +494,59 @@ void main() {
         expect(_db.asked, _f([..._range(40, 50), ..._range(40, 50)]));
       });
 
-      for (final state in ['gone', 'cut']) {
-        testWidgets('a photo that ends "$state" half way is asked for on reopening',
-            (tester) async {
-          _db.photos(_range(40, 50));
-          final c = await s.pump(tester);
-          await s.idle(tester);
-          c.read(fileTransferProvider.notifier)
-            ..onFileProgress('f42', 1, 9)
-            ..onFileAvailability('f42', state, state == 'cut' ? '' : _peer);
-          await s.close(tester);
+      testWidgets('a photo cut half way is asked for on reopening',
+          (tester) async {
+        _db.photos(_range(40, 50));
+        final c = await s.pump(tester);
+        await s.idle(tester);
+        c.read(fileTransferProvider.notifier)
+          ..onFileProgress('f42', 1, 9)
+          ..onFileAvailability('f42', 'cut', '');
+        await s.close(tester);
+        _db.asked.clear();
+        await s.open(tester);
+        await s.idle(tester);
+        expect(_db.asked, _f(_range(40, 50)));
+      });
+
+      // #223: every visit asked everybody again for a file nobody has.
+      testWidgets('a photo nobody has is asked for again only of somebody new',
+          (tester) async {
+        _db.photos(_range(40, 50));
+        final c = await s.pump(tester, open: false);
+        // Its sender is away, and the member who is there has no copy.
+        c.read(_online.notifier).state = false;
+        c.read(_others.notifier).state = {kFriendPeerId2};
+        Future<List<String>> visit() async {
           _db.asked.clear();
           await s.open(tester);
           await s.idle(tester);
-          expect(_db.asked, _f(_range(40, 50)));
-        });
-      }
+          await s.close(tester);
+          return [..._db.asked];
+        }
+
+        void gone() => c
+            .read(fileTransferProvider.notifier)
+            .onFileAvailability('f42', 'gone', kFriendPeerId2);
+        final others = _f([40, 41, ..._range(43, 50)]);
+
+        expect(await visit(), contains('f42'));
+        gone();
+        expect(await visit(), others);
+        expect(await visit(), others);
+
+        c.read(_online.notifier).state = true;
+        expect(await visit(), contains('f42'), reason: 'the sender came back');
+        gone();
+        expect(await visit(), others);
+        c.read(_others.notifier).state = const {};
+        expect(await visit(), others, reason: 'fewer people know no more');
+
+        // A new post of it by its sender ends "gone", as a header does.
+        c.read(fileTransferProvider.notifier).onFileHeaderReceived(
+            fileId: 'f42', fileName: 'f42.png', sizeBytes: 10, isImage: true);
+        expect(await visit(), contains('f42'));
+      });
 
       testWidgets('a tap on a photo that was cut half way asks for it',
           (tester) async {

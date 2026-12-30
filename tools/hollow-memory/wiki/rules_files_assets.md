@@ -69,7 +69,9 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
   index"). Every photo passes the gates on its own: channel on screen (asked again before each
   ask), the server's auto-download setting and size, voice notes, vaulted files, expired,
   arriving or landed, and "Stop waiting" (`FileTransferNotifier.isStopped`, until the person
-  asks for the file or the app restarts). A pass runs 300 ms after the list last scrolled or
+  asks for the file or the app restarts), and "gone" (`_askedAmong`: asked for again only once a
+  member is online who was not there at an earlier ask, else every visit asked everybody, #223).
+  A pass runs 300 ms after the list last scrolled or
   was built again (the vendored list reports its positions on every build, so a seventh photo,
   which changes no tile, counts), and when the channel comes back on screen. It asks for 64 files at most; one that
   stopped there is followed by another 2 s later. Each file is asked for once a channel visit,
