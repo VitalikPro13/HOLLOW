@@ -42865,6 +42865,9 @@ async fn a_sibling_backfill_pages_each_conversation_once_past_a_live_dm() {
             .await
             .into_iter()
             .filter_map(|m| match m {
+                // Not the timer's probe below a conversation's oldest row (`open_dm_probes`):
+                // it asks for that one alone, whenever it comes due.
+                super::types::HavenMessage::DmSiblingSyncRequest { desc, .. } if !desc.is_empty() && desc.values().all(|c| c.since == -1) => None,
                 super::types::HavenMessage::DmSiblingSyncRequest { per_convo_since, .. } => Some(per_convo_since),
                 _ => None,
             })
@@ -65555,6 +65558,8 @@ async fn t14_deny_a_pending_join_stops_asking_and_keeps_its_row() {
     .await;
     assert!(told, "the joiner hears the server is unavailable");
     j.crdt_committed().await;
+    // A join that left just before the refusal may still be on its way.
+    expect_relay_drained(&relay, &j, "refused").await;
     let mark = relay.log_mark();
     relay.clear_scoped();
     // A new session joins every pending server again and reads its lock afresh; then
