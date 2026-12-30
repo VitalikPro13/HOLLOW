@@ -3,6 +3,7 @@
 /// the question about news and outage notices, and the wake-up service step.
 library;
 
+import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
@@ -43,6 +44,7 @@ import 'package:hollow/src/ui/settings/settings_kit.dart';
 import 'package:hollow/src/ui/shell/home_dashboard.dart' show homeShowsSetup;
 import 'package:hollow/src/ui/shell/home_inbox.dart';
 import 'package:hollow/src/ui/shell/system_status_banner.dart';
+import 'package:unifiedpush/unifiedpush.dart' show PushEndpoint, PushMessage;
 
 import '../helpers/test_app.dart';
 import '../helpers/test_data.dart';
@@ -172,6 +174,8 @@ void main() {
     UnifiedPushController.supportedForTest = true;
     UnifiedPushController.instance.worked.value = false;
     UnifiedPushController.instance.offerPick.value = false;
+    UnifiedPushController.instance.pickTurnedDown.value = false;
+    UnifiedPushController.instance.status.value = UnifiedPushStatus.off;
   });
   tearDown(() {
     UnifiedPushController.supportedForTest = null;
@@ -577,6 +581,17 @@ void main() {
       expect(find.text('Pick a service'), findsNothing);
     });
 
+    testWidgets('someone who said Off is not shown the step again',
+        (tester) async {
+      await pump(tester, const HomeSetupChecklist(), fdroid: true);
+      expect(step(), findsOneWidget, reason: 'never answered');
+      UnifiedPushController.instance.pickTurnedDown.value = true;
+      await tester.pump();
+      await tester.pump();
+      expect(step(), findsNothing);
+      expect(find.textContaining(' / 6'), findsOneWidget);
+    });
+
     testWidgets('the wake-up step opens Settings, Notifications',
         (tester) async {
       final opened = <String>[];
@@ -719,6 +734,165 @@ void main() {
       expect(api.settings.containsKey(kPickDeclinedSetting), isFalse);
     });
 
+    const waiting = UnifiedPushStatus(UnifiedPushPhase.active,
+        distributor: 'io.heckel.ntfy', waitsForTap: true);
+    final item = find.text("ntfy isn't connected yet");
+
+    for (final fdroid in [false, true]) {
+      testWidgets(
+          'a pick that waits is an item of its own, '
+          '${fdroid ? 'F-Droid' : 'ordinary'}', (tester) async {
+        push.status.value = waiting;
+        await home(tester, fdroid: fdroid);
+        expect(item, findsOneWidget);
+        expect(find.text('Connect ntfy'), findsOneWidget);
+
+        push.status.value = const UnifiedPushStatus(UnifiedPushPhase.active,
+            distributor: 'io.heckel.ntfy');
+        await tester.pump();
+        await tester.pump();
+        expect(item, findsNothing);
+      });
+
+      testWidgets(
+          'and beside the setup list it shows once, '
+          '${fdroid ? 'F-Droid' : 'ordinary'}', (tester) async {
+        push.status.value = waiting;
+        await home(tester, fdroid: fdroid, server: false);
+        expect(find.text('Get Set Up'), findsOneWidget);
+        expect(item, fdroid ? findsNothing : findsOneWidget);
+        expect(find.text('Connect ntfy'), findsOneWidget,
+            reason: fdroid ? 'the step' : "the item's button");
+        expect(offer(), findsNothing);
+      });
+    }
+
+    for (final (what, status) in [
+      (
+        'silent',
+        const UnifiedPushStatus(UnifiedPushPhase.failed,
+            distributor: 'io.heckel.ntfy', unanswered: true)
+      ),
+      (
+        'connecting',
+        const UnifiedPushStatus(UnifiedPushPhase.registering,
+            distributor: 'io.heckel.ntfy', waitsForTap: true)
+      ),
+      (
+        'broken',
+        const UnifiedPushStatus(UnifiedPushPhase.failed,
+            distributor: 'io.heckel.ntfy')
+      ),
+    ]) {
+      testWidgets('a $what pick is asked for once', (tester) async {
+        push.status.value = status;
+        push.needsAttention.value = status.phase == UnifiedPushPhase.failed;
+        addTearDown(() => push.needsAttention.value = false);
+        await home(tester, server: false);
+        expect(find.text('Get Set Up'), findsOneWidget);
+        expect(find.text('Connect ntfy'),
+            what == 'broken' ? findsNothing : findsOneWidget);
+        expect(find.text('Pick a wake-up service'),
+            what == 'broken' ? findsOneWidget : findsNothing);
+        expect(find.text('Notifications are off'), findsNothing);
+        expect(item, findsNothing);
+
+        // The list gone, the item asks, and alone too.
+        await tester.tap(find.text('Hide'));
+        await tester.pump();
+        await tester.pump();
+        expect(find.text('Pick a wake-up service'), findsNothing);
+        expect(find.text('Notifications are off'),
+            what == 'connecting' ? findsNothing : findsOneWidget);
+        expect(item, what == 'connecting' ? findsOneWidget : findsNothing);
+        expect(find.text('Connect ntfy'),
+            what == 'broken' ? findsNothing : findsOneWidget);
+        expect(api.settings.containsKey(kPickDeclinedSetting), what == 'broken');
+      });
+    }
+
+    testWidgets('no item before the setup list is known to be there',
+        (tester) async {
+      push.status.value = waiting;
+      await home(tester, server: false, loaded: false);
+      expect(item, findsNothing);
+      expect(find.text('Connect ntfy'), findsNothing);
+    });
+
+    testWidgets('the item says when Google wakes the phone meanwhile',
+        (tester) async {
+      push.status.value = waiting;
+      push.firebaseFallback.value = true;
+      addTearDown(() => push.firebaseFallback.value = null);
+      await home(tester, fdroid: false);
+      expect(item, findsOneWidget);
+      expect(find.text('Google wakes this phone until you connect it.'),
+          findsOneWidget);
+      push.firebaseFallback.value = false;
+      await tester.pump();
+      await tester.pump();
+      expect(
+          find.text(
+              'Until you connect it, messages may wait until you open Hollow.'),
+          findsOneWidget);
+    });
+
+    testWidgets("a silent pick's Connect that fails says so", (tester) async {
+      final link = Completer<bool>();
+      final open = Completer<bool>();
+      push.connector = const _Dead();
+      addTearDown(() => push.connector = const UnifiedPushConnector());
+      await push.use('io.heckel.ntfy');
+      push.connector = _Dead(link.future, open.future);
+      await tester.pump(kPushAnswerWait);
+      await tester.pump(kPushAttentionGrace);
+      await home(tester);
+      expect(find.text('Notifications are off'), findsOneWidget);
+      await tester.tap(find.text('Connect ntfy'));
+      await tester.pump();
+      expect(find.text('Notifications are off'), findsOneWidget);
+      link.complete(false);
+      for (var i = 0; i < 3; i++) {
+        await tester.pump();
+      }
+      expect(item, findsOneWidget, reason: 'the same row, connecting');
+      open.complete(false);
+      await tester.pump();
+      await tester.pump();
+      expect(find.textContaining("Couldn't reach ntfy."), findsOneWidget);
+      push.killForTest();
+      await tester.pump(const Duration(seconds: 10));
+    });
+
+    testWidgets('hiding the list over that step is no "No thanks"',
+        (tester) async {
+      push.status.value = waiting;
+      await home(tester, server: false);
+      await tester.tap(find.text('Hide'));
+      await tester.pump();
+      await tester.pump();
+      expect(api.settings.containsKey(kPickDeclinedSetting), isFalse);
+      expect(item, findsOneWidget);
+    });
+
+    testWidgets('the item says so when nothing could be connected',
+        (tester) async {
+      push.connector = const _Dead();
+      addTearDown(() => push.connector = const UnifiedPushConnector());
+      await push.use('io.heckel.ntfy');
+      push.status.value = waiting;
+      await home(tester);
+      await tester.tap(find.text('Connect ntfy'));
+      await tester.pump();
+      await tester.pump();
+      expect(
+          find.text("Couldn't reach ntfy. Check that it's still installed, "
+              'then try again.'),
+          findsOneWidget);
+      push.killForTest();
+      await tester.pump(const Duration(seconds: 10));
+    });
+
     testWidgets('comes before the question about news', (tester) async {
       push.offerPick.value = true;
       await home(tester, notices: NoticesChoice.unanswered);
@@ -745,6 +919,38 @@ void main() {
     }
     await tester.pump(const Duration(seconds: 10));
   });
+}
+
+/// A service that never answers, links or opens.
+class _Dead extends UnifiedPushConnector {
+  const _Dead([this.linked, this.opened]);
+
+  /// The link activity's answer; it closes unlinked at once without one.
+  final Future<bool>? linked;
+
+  /// Whether the app opened, refused at once without one.
+  final Future<bool>? opened;
+  @override
+  Future<void> initialize({
+    required void Function(PushEndpoint, String) onNewEndpoint,
+    required void Function(FailedReason, String) onRegistrationFailed,
+    required void Function(String) onUnregistered,
+    required void Function(PushMessage, String) onMessage,
+  }) async {}
+  @override
+  Future<String?> getDistributor() async => null;
+  @override
+  Future<List<String>> getDistributors() async => const ['io.heckel.ntfy'];
+  @override
+  Future<void> saveDistributor(String distributor) async {}
+  @override
+  Future<void> register() async {}
+  @override
+  Future<void> unregister() async {}
+  @override
+  Future<bool> link(String distributor) async => await linked ?? false;
+  @override
+  Future<bool> open(String distributor) async => await opened ?? false;
 }
 
 class _PhraseOpen extends HomeSetupNotifier {

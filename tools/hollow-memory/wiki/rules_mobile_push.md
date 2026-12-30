@@ -47,6 +47,9 @@ device, device targeting, channel push fan-out, the NSE) stay in CLAUDE.md; wiki
   before an identity, while a call rings in, and over a `ConnectionIndicatorCover` (DM call
   screen, fullscreen share: their own link state, the call rides peer to peer). A new
   full-screen call surface wraps itself in the cover; any other route needs nothing.
+- `windowFocusedProvider` is moved by desktop window events alone and stays true on a phone. What a
+  page must read again after the person was in another app listens to `appLifecycleProvider` there
+  (`_onReturn` in `notification_settings_section.dart`).
 - Mobile lifecycle (`RelayTriggers`, plan 3.8): away (hidden, paused, detached; `inactive` is
   still on screen) = `relay_set_background(true)` at once, `relay_suspend()` 10 s later unless
   `relayRealtimeProvider` (a call, voice channel, meeting, or a call ringing in) holds the
@@ -181,10 +184,19 @@ device, device targeting, channel push fan-out, the NSE) stay in CLAUDE.md; wiki
   app is opened once; a miss there loses every push in between. Guard `test/push_wake_seal_test.dart`.
 - The pick STICKS (AR-33, 0.12.1): `push_unifiedpush_distributor` is changed only by `use()` /
   `useFirebase()`, never by a failure; "Fall back to Google" (`push_firebase_fallback`, default
-  on) lets Google cover only WHILE the pick is broken, off = no Google token at the relay. The
+  on) lets Google cover only WHILE the pick is broken or waits for its tap, off = no Google token at
+  the relay. The
   controller heals itself (start, resume `_recheck`, `RelayTriggers.networkChanges`, backoff)
   and shows a Home Needs Attention item after 20 s; `UnregisterPushToken` also clears the
   node's held token, else a fresh session re-sends it.
+- A UnifiedPush service is registered only right after its link activity, from a tap (`use()`,
+  `connectPick()`): registered from the background ntfy answers but never listens. Any other new
+  registration sets `push_unifiedpush_waits`, and no text or step may call such a pick working. While it
+  waits Google keeps the relay's token where the fallback allows and Firebase has one; the endpoint is
+  held back. Only `_tellRelay()` decides which token goes. `use()`, `useFirebase()`, a start and a
+  retry look at `_turn` before each connector call that changes something: a later decision or a wipe
+  ends the earlier one. Wiki
+  `push_notifications` "A pick is put on screen BEFORE it is registered".
 - A wake with nothing new behind it never alerts, and anything new or unreadable still
   does: the push fetch drops a message the phone already holds (`FetchedDm.held`) and
   marks what it could not read (`FetchedDm.unread`); only an empty answer means nothing

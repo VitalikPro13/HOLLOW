@@ -152,9 +152,9 @@ UnifiedPush distributor (ntfy etc.) in Settings > Notifications > Push Delivery.
   self-hosted distributor's host names its owner). Firebase is
   optional (no service account = FCM/APNs answer 503); `firebase-admin` is an
   optionalDependency. Docker: `push` service, `network_mode: service:relay`.
-- **App** `lib/src/core/services/unified_push_service.dart`: source of truth for
-  the choice = the connector's saved distributor (`UnifiedPush.getDistributor()`),
-  no second setting. Registration without a Web Push key set is REFUSED (the push
+- **App** `lib/src/core/services/unified_push_service.dart`: the choice is our own setting
+  (`push_unifiedpush_distributor`); the connector (`UnifiedPush.getDistributor()`) names a
+  distributor only once it has ANSWERED and forgets one that is uninstalled. Registration without a Web Push key set is REFUSED (the push
   server would read the sender id). `_registerTokenWithRelay` (FCM) no-ops while
   `UnifiedPushController.isActive`.
 - **Delivery:** process alive → main isolate `onMessage` (ignored when resumed);
@@ -162,6 +162,65 @@ UnifiedPush distributor (ntfy etc.) in Settings > Notifications > Push Delivery.
   short-circuits to `runUnifiedPushBackground()` before any UI/lock/Rust init.
   Both call `handlePushWake(Map)`, the same handler the FCM background isolate
   uses. Undecrypted messages are dropped (the sidecar always encrypts).
+- **A pick is put on screen BEFORE it is registered (Dec 30, all Android builds)**: `use()` runs the
+  picked distributor's link activity (`unifiedpush://link`, explicit to that package, nothing about
+  the person in it; `DistributorLink.kt`, channel `hollow/distributor`), then registers. Android
+  refuses an app in the background its foreground listener, and ntfy asks for the listener only when
+  it takes a registration, in the background, about 20 ms after our broadcast. Registered plainly it
+  answers with an endpoint and never listens (`Background started FGS: Disallowed`), and neither a
+  restart of Hollow nor a second registration helps, because ntfy does nothing for a token it knows:
+  before Dec 30 the usual order (install ntfy, open it, go back, pick it) left ntfy deaf in 4 of 4 tries
+  while Settings said it worked. An activity that was just on screen lifts the ban
+  (`code:ACTIVITY_STARTER`, `BFGS denied: false`): ntfy 1.25.2 on API 37 listened in 4 of 4 with 1.5
+  to 9 s between link and registration, never opened by hand, and from inside Hollow in 7 of 7 picks
+  and connects over both flavours, each ending in a DM that woke the killed app. `kLinkHolds` (10 s)
+  is how long we count on it. ntfy's link activity draws nothing and closes at once (Hollow is paused
+  for about 0.2 s, never stopped); only a service with no process yet shows its white start window
+  for that long.
+  - Only a NEW registration starts ntfy's listener, so a pick made again is unregistered first, with
+    `kReregisterPause` (1 s) in between: ntfy settles its listener in a WorkManager job enqueued with
+    KEEP, so the stop still running for the old registration would swallow the start for the new one.
+    Without a link activity an existing registration is left alone.
+  - Once unregistered the old endpoint is dead: Google's token goes out first where it may cover, and a
+    distributor that then stays silent for `kPushAnswerWait` (every build, after a tap) or a step that
+    throws leaves the pick `failed`, so Google covers or the relay's token is dropped.
+  - `_turn` counts what the person decided (a pick, Google or Off, a wipe). `use()`, `useFirebase()`,
+    a start and a retry look at it before each connector call that changes something, and an earlier
+    decision stops there: the last tap wins. Both save the pick and the mark before their first await,
+    so a slow save never lands on a later one. While
+    `_switching` (up to our own `register()`) an endpoint or a refusal is about the registration being
+    left and is ignored. The silence timer is armed before `register()`, since ntfy can answer inside
+    the call. `forget()` (a wipe) ends every turn, clears every field and always unregisters: the
+    connector names a distributor only once it answered, so asking it first missed one on its way.
+  - A link activity that never closes is given up after `kLinkWait` (8 s), one that is missing or
+    throws at once; the pick then goes on without it and waits (next point). `DistributorLink.kt` gives
+    each ask its own launcher, so a result that comes late answers nobody (`LinkAsks`,
+    `LinkAsksTest.kt`).
+  - **Registered without a tap** (`push_unifiedpush_waits` = the pick, `UnifiedPushStatus.waitsForTap`):
+    nothing may open another app unasked, so a start that finds the connector without a registration (a
+    restored backup, a linked phone, a distributor uninstalled while Hollow looked) registers plainly
+    and says so. A distributor installed again behind Hollow's back keeps its place in the connector,
+    so the answer tells: an endpoint other than the last one (`push_unifiedpush_endpoint`, a digest;
+    none kept yet = an install from before, which counts as working) is a new registration too. A
+    distributor that changes its endpoints by itself costs one needless tap. The
+    mark is written before every new registration and cleared only by an answer within `kLinkHolds` of
+    the link activity (every answer in that time: some send a temporary endpoint first), by a wake the running app received, or by the return from the distributor when
+    it had to be opened instead. Settings then says who wakes the phone meanwhile, with
+    a Connect button (`connectPick()` = the same link and registration), Home has one item or, where
+    the setup list shows the F-Droid step, that step (a silent or broken pick the same way, never both:
+    `_setupAsksForWake`). An install whose pick already works has a
+    registration and no mark, so an update never asks. The mark and the digest travel in a backup, which
+    is harmless: the phone they land on has no registration and writes them anew (R-AR-12).
+  - **Who has the relay's one token meanwhile** (`_tellRelay()`, the only place that decides): while the
+    pick waits or is broken and "Fall back to Google" is on, Google's; the endpoint is held in the app
+    and goes out once the pick is connected. `googleAnswered()` (from `_startFirebase`) says whether
+    Firebase has a token at all: a phone without Play services never gets one, so there the endpoint goes
+    even while it waits, and until Firebase has answered nothing changes at the relay. With the fallback off, and on
+    F-Droid, the endpoint goes at once, since nothing better exists. The switch takes effect at once both ways.
+    A pick that says nothing at a start turns `failed` + `unanswered` after `kPushAnswerWait` in every
+    build, a working one too (its service may have been installed again and never opened); a late answer
+    with the same endpoint heals it and asks nothing. With the fallback off the relay keeps what it has
+    then, which may be a good endpoint.
 - **A build without Google (F-Droid, Dec 26)**: `UnifiedPushController.googlePush` is
   `fcmLink.available`. False = no "Google" chip (an "Off" chip stands there) and no "Fall back
   to Google" row; a broken pick ends in no push whatever `push_firebase_fallback` says (an
@@ -178,9 +237,11 @@ UnifiedPush distributor (ntfy etc.) in Settings > Notifications > Push Delivery.
   and the "No thanks" stay on their phone (`scrub_device_secrets`). The pick itself travels in link
   snapshots and backups: without it a restored phone would take Google's wake-ups without a word.
   A pick that says nothing for `kPushAnswerWait` is an outage there (failed + `unanswered`, retried,
-  on Home after the grace); an ordinary build keeps waiting in `registering`. `startGoogleOrAsk`: that build asks for the notification
+  on Home after the grace), as in an ordinary build, where Google may cover meanwhile.
+  `startGoogleOrAsk`: that build asks for the notification
   permission itself (Firebase does elsewhere). Home's setup list has "Pick a wake-up service" there
-  (`wakeServiceStepProvider`, null in a Google build), done once the pick answered with an endpoint
+  (`wakeServiceStepProvider`, null in a Google build and for someone who said no and has no pick,
+  `pickTurnedDown`), done once the pick answered with an endpoint and does not wait for a tap
   (`worked`, read from the mark so it shows done before push starts); Off or another
   pick starts it over, an outage does not (that is Home's own item). That list is gone once there
   is a friend and a server, so someone who installs this build over an ordinary one would lose
@@ -191,8 +252,9 @@ UnifiedPush distributor (ntfy etc.) in Settings > Notifications > Push Delivery.
   (`push_unifiedpush_declined`). Tests in `test/widget/push_firebase_fallback_test.dart` set `googlePushForTest`.
 - ntfy.sh answers 507 to a Web Push POST for a topic with no active subscriber,
   so it needs a phone subscribed through the ntfy app. An emulator does (Dec 26, API 37):
-  install ntfy's F-Droid APK, grant it notifications, `dumpsys deviceidle whitelist
-  +io.heckel.ntfy`, pick ntfy in Hollow, HOME, `am kill`; the wake starts the app through the
+  install ntfy's F-Droid APK, pick ntfy in Hollow (no battery exemption: it hides whether ntfy may
+  start its listener), check `dumpsys activity services io.heckel.ntfy` for `isForeground=true`,
+  HOME, `am kill`; the wake starts the app through the
   connector's `RaiseToForegroundService` and the banner came in 10 s. Use the real `lib/main.dart`
   APK: the probe's `main()` knows no `--unifiedpush-bg`.
 

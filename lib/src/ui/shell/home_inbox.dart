@@ -198,6 +198,7 @@ class _HomeAttentionState extends ConsumerState<HomeAttention> {
       ..._requestItems(),
       ..._phraseItems(),
       ..._wakeOfferItems(),
+      ..._wakeConnectItems(),
       ..._noticesItems(),
       ..._updateItems(),
       ..._pushItems(),
@@ -450,6 +451,36 @@ class _HomeAttentionState extends ConsumerState<HomeAttention> {
     ];
   }
 
+  /// Whether the setup list asks about the wake-up service, or may once Home
+  /// knows what is on it: then no item asks about the same pick.
+  bool _setupAsksForWake() =>
+      ref.watch(wakeServiceStepProvider) == false &&
+      (!ref.watch(homeSetupProvider.select((s) => s.loaded)) ||
+          !homeListsLoaded(ref) ||
+          homeShowsSetup(ref));
+
+  /// Only a tap makes sure the pick listens. A silent one is an outage and
+  /// waits for its grace ([_pushItems]).
+  List<_AttentionItem> _wakeConnectItems() {
+    final wake = ref.watch(wakeConnectProvider);
+    if (wake == null || wake.unanswered || _setupAsksForWake()) return const [];
+    final name = distributorLabel(wake.pick);
+    return [
+      _AttentionItem(
+        id: 'wake-connect:${wake.pick}',
+        leading: _GlyphTile(
+            wake.googleWakes ? LucideIcons.bell : LucideIcons.bellOff,
+            size: _leadingSize),
+        title: "$name isn't connected yet",
+        body: wake.googleWakes ? _kWakeConnectGoogleBody : _kWakeConnectBody,
+        wholeBody: true,
+        primaryLabel: 'Connect $name',
+        onPrimary: UnifiedPushController.instance.connectPick,
+        failure: connectFailedText(name),
+      ),
+    ];
+  }
+
   /// Asked once, in a build that fetches nothing before the person says yes.
   List<_AttentionItem> _noticesItems() {
     if (ref.watch(noticesChoiceProvider) != NoticesChoice.unanswered) {
@@ -553,11 +584,15 @@ class _HomeAttentionState extends ConsumerState<HomeAttention> {
   /// The chosen push service is broken past its grace; gone once it heals.
   List<_AttentionItem> _pushItems() {
     final push = ref.watch(pushAttentionProvider);
-    if (push == null) return const [];
+    if (push == null || _setupAsksForWake()) return const [];
     final name = distributorLabel(push.distributor);
     return [
       _AttentionItem(
-        id: 'push:${push.distributor}:${push.googleWakes}',
+        // The row a press on Connect turns it into, so that press can still say
+        // how it went.
+        id: push.unanswered
+            ? 'wake-connect:${push.distributor}'
+            : 'push:${push.distributor}:${push.googleWakes}',
         leading: _GlyphTile(
             push.googleWakes ? LucideIcons.bell : LucideIcons.bellOff,
             size: _leadingSize),
@@ -565,15 +600,19 @@ class _HomeAttentionState extends ConsumerState<HomeAttention> {
             ? 'Google is waking this phone'
             : 'Notifications are off',
         body: push.unanswered
-            ? "$name isn't answering yet. Open it once and Hollow picks it up."
+            ? "$name isn't answering yet. Connect it and it starts working."
             : push.googleWakes
             ? "$name isn't working right now, so Google wakes the phone "
                 "until it's back."
             : "$name isn't working right now, so nothing wakes the phone "
                 "until it's back.",
-        primaryLabel: 'Open settings',
-        onPrimary: () async => widget.actions.openNotificationSettings(context),
-        failure: "Couldn't open the settings",
+        primaryLabel: push.unanswered ? 'Connect $name' : 'Open settings',
+        onPrimary: push.unanswered
+            ? UnifiedPushController.instance.connectPick
+            : () async => widget.actions.openNotificationSettings(context),
+        failure: push.unanswered
+            ? connectFailedText(name)
+            : "Couldn't open the settings",
       ),
     ];
   }
@@ -592,6 +631,9 @@ const _kWakeTitle = 'Pick a wake-up service';
 const _kWakeBody = 'An app such as ntfy wakes Hollow when a message arrives. '
     'Without one, messages wait until you open Hollow.';
 const _kWakeAction = 'Pick a service';
+const _kWakeConnectBody =
+    'Until you connect it, messages may wait until you open Hollow.';
+const _kWakeConnectGoogleBody = 'Google wakes this phone until you connect it.';
 
 const double _kLeadingSize = 32;
 const double _kTouchLeadingSize = 40;
@@ -783,6 +825,7 @@ class _HomeSetupChecklistState extends ConsumerState<HomeSetupChecklist> {
             false);
 
     final wakeStep = ref.watch(wakeServiceStepProvider);
+    final connect = ref.watch(wakeConnectProvider);
 
     final steps = [
       _SetupStep(
@@ -799,7 +842,15 @@ class _HomeSetupChecklistState extends ConsumerState<HomeSetupChecklist> {
         action: 'Back up now',
         onAction: () => showRecoveryPhrase(context, ref),
       ),
-      if (wakeStep != null)
+      if (wakeStep == false && connect != null)
+        _SetupStep(
+          title: 'Connect ${distributorLabel(connect.pick)}',
+          body: _kWakeConnectBody,
+          done: false,
+          action: 'Connect',
+          onAction: () => _connectWake(distributorLabel(connect.pick)),
+        )
+      else if (wakeStep != null)
         _SetupStep(
           title: _kWakeTitle,
           body: _kWakeBody,
@@ -846,6 +897,7 @@ class _HomeSetupChecklistState extends ConsumerState<HomeSetupChecklist> {
     // Hiding the list over an open wake-up step answers it: Home would only ask
     // the same thing again.
     final hidesWakeStep = wakeStep == false &&
+        connect == null &&
         (!collapsed || steps[next].title == _kWakeTitle);
 
     return Padding(
@@ -888,6 +940,15 @@ class _HomeSetupChecklistState extends ConsumerState<HomeSetupChecklist> {
     );
   }
 
+  Future<void> _connectWake(String name) async {
+    try {
+      await UnifiedPushController.instance.connectPick();
+    } catch (_) {
+      if (!mounted) return;
+      HollowToast.show(context, connectFailedText(name),
+          type: HollowToastType.error);
+    }
+  }
 }
 
 /// The recovery phrase step: shown once while a new identity still holds it in
