@@ -78385,11 +78385,12 @@ async fn pr_f5_keyless(tags: [u8; 7]) -> PrF5 {
 }
 
 async fn pr_f5_keyless_with(tags: [u8; 7], j_mod: bool) -> PrF5 {
-    pr_f5_keyless_devs(tags, j_mod, None).await
+    pr_f5_keyless_devs(tags, j_mod.then_some(tags[1]), None).await
 }
 
-/// As `pr_f5_keyless_with`; `devs` = (J's, K's) device tags, so neither device is its master.
-async fn pr_f5_keyless_devs(tags: [u8; 7], j_mod: bool, devs: Option<(u8, u8)>) -> PrF5 {
+/// As `pr_f5_keyless_with`; `mod_by` = the tag of the owner device that makes J a
+/// moderator; `devs` = (J's, K's) device tags, so neither device is its master.
+async fn pr_f5_keyless_devs(tags: [u8; 7], mod_by: Option<u8>, devs: Option<(u8, u8)>) -> PrF5 {
     let [m_tag, d1_tag, d2_tag, r_tag, j_tag, k_tag, f_tag] = tags;
     early_off(&tag_kp(m_tag).peer_id(), true);
     early_off(&tag_kp(j_tag).peer_id(), true);
@@ -78406,8 +78407,11 @@ async fn pr_f5_keyless_devs(tags: [u8; 7], j_mod: bool, devs: Option<(u8, u8)>) 
     assert!(wait_until(30, async || has_k(&j).await && has_k(&k).await).await, "precondition: K joined");
     expect_mls_leaf(&j, &server_id, &k.device_id, 30).await;
     expect_mls_leaf(&k, &server_id, &j.device_id, 30).await;
-    if j_mod {
-        d1.cmd_tx.send(NodeCommand::ChangeRole { server_id: server_id.clone(), peer_id: j.master_id.clone(), new_role: "moderator".into() }).await.unwrap();
+    if let Some(by) = mod_by {
+        let by = if by == d2_tag { &d2 } else { &d1 };
+        let lists_j = async || by.live_server_state(&server_id).await.is_some_and(|s| s.is_member(&j.master_id));
+        assert!(wait_until(30, lists_j).await, "precondition: the appointing device lists J");
+        by.cmd_tx.send(NodeCommand::ChangeRole { server_id: server_id.clone(), peer_id: j.master_id.clone(), new_role: "moderator".into() }).await.unwrap();
         let is_mod = async |n: &TestNode| n.live_role(&server_id, &j.master_id).await == crate::crdt::operations::MemberRole::Moderator;
         assert!(wait_until(20, async || is_mod(&j).await && is_mod(&k).await).await, "precondition: J is a moderator");
     }
@@ -80320,7 +80324,7 @@ async fn a16_a_co_member_asked_recently_is_asked_again_by_the_sweep() {
 async fn a16_reentry(tags: [u8; 7], devs: (u8, u8), k_waits: bool) {
     use super::witness::Stage;
     let _g = test_guard();
-    let PrF5 { relay, master: _m, d1, j, k, f, server_id: sid, old_key: _old, _tmp } = pr_f5_keyless_devs(tags, false, Some(devs)).await;
+    let PrF5 { relay, master: _m, d1, j, k, f, server_id: sid, old_key: _old, _tmp } = pr_f5_keyless_devs(tags, None, Some(devs)).await;
     a16_set_name(&j, "member-j").await;
     a16_set_name(&k, "member-k").await;
     let (j_master, k_master) = (j.master_id.clone(), k.master_id.clone());
@@ -80406,7 +80410,7 @@ async fn a16_a_second_friend_request_in_a_row_reaches_its_target() {
 #[allow(clippy::await_holding_lock)]
 async fn a16_a_re_added_friend_s_name_reaches_the_fresh_device() {
     let _g = test_guard();
-    let PrF5 { relay: _relay, master: _m, d1, j, k, f, server_id: _sid, old_key: _old, _tmp } = pr_f5_keyless_devs([211, 212, 213, 214, 215, 216, 217], false, Some((218, 219))).await;
+    let PrF5 { relay: _relay, master: _m, d1, j, k, f, server_id: _sid, old_key: _old, _tmp } = pr_f5_keyless_devs([211, 212, 213, 214, 215, 216, 217], None, Some((218, 219))).await;
     a16_set_name(&j, "member-j").await;
     let j_master = j.master_id.clone();
     super::resolver::blind_until_roster_for_test(&f.device_id, &j.device_id);
@@ -95718,4 +95722,273 @@ async fn cards_a_photo_cut_for_good_says_so() {
         assert_eq!(cards_cut_half_way(false, session_lost, seed).await, (true, false), "off screen, session lost {session_lost}: told, came");
         assert_eq!(cards_cut_half_way(true, session_lost, seed + 4).await, (false, true), "on screen, session lost {session_lost}: told, came");
     }
+}
+
+// a-hold
+/// The owner's second device was lost too, and all it did in the server was an op the
+/// fresh install's fold refuses until the restore seats the members (it made J a
+/// moderator), so F holds that op in memory only. F's settling drops that device as well:
+/// J and K end their hold, and F owes the server nothing more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn pr_f5_the_settling_drops_a_lost_device_known_only_by_an_op_held_unstored() {
+    let _g = test_guard();
+    let (d1_tag, d2_tag) = (152u8, 153u8);
+    let PrF5 { relay: _r, master, d1, j, k, f, server_id: sid, old_key: _o, _tmp } = pr_f5_keyless_devs([151, d1_tag, d2_tag, 154, 155, 156, 157], Some(d2_tag), None).await;
+    let (m_id, d1_id, d2_id) = (master.peer_id(), tag_kp(d1_tag).peer_id(), tag_kp(d2_tag).peer_id());
+    let (j_master, k_master) = (j.master_id.clone(), k.master_id.clone());
+    pr_f5_readd(&f, &[&j_master, &k_master]).await;
+    let holds_for_both = async |n: &TestNode| {
+        n.live_server_state(&sid).await.and_then(|s| s.recovery.clone()).is_some_and(|r| [&d1_id, &d2_id].iter().all(|d| r.dropped.iter().any(|(_, x)| x == *d)))
+    };
+    assert!(wait_until(40, async || holds_for_both(&j).await && holds_for_both(&k).await).await, "precondition: J and K hold for both lost devices");
+    let in_memory_only = async || {
+        f.live_server_state(&sid).await.is_some_and(|s| {
+            let of_d2 = |o: &crate::crdt::operations::CrdtOp| o.proven_device() == Some(d2_id.as_str());
+            s.held_ops().any(of_d2) && !s.op_log.iter().chain(s.stored.iter().map(|(o, _)| o)).any(of_d2)
+        })
+    };
+    assert!(wait_until(40, in_memory_only).await, "precondition: F holds the second device's op unstored");
+
+    pr_f5_choose_pick(&f, &sid, 90).await;
+    let both = [j_master.as_str(), k_master.as_str()];
+    let settled = wait_until(40, async || pr_f5_settled(&j, &sid, &both).await && pr_f5_settled(&k, &sid, &both).await).await;
+    let fs = f.live_server_state(&sid).await.expect("F holds the server");
+    let named = fs.base.as_ref().and_then(|b| b.state.cp_settles.clone()).map(|st| st.devices);
+    assert!(settled, "J and K still hold after the settling, which dropped {named:?} of {d1_id} and {d2_id}");
+    assert!(!fs.settle_owed(&m_id), "F still owes the server a settling: no checkpoint and no leaf ask ever again");
+    assert_eq!(fs.get_role(&j_master), crate::crdt::operations::MemberRole::Moderator, "the witnessed record's role is lost");
+    expect_mls_leaf(&f, &sid, &j.device_id, 60).await;
+    drop((d1, j, k, f));
+}
+
+/// Whoever took the owner's devices holds the master key and signs ops from any number of
+/// made-up devices. Past what one settling may drop, the devices the chosen point rests
+/// on stay named: the restore is written and both members end their hold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn pr_f5_made_up_devices_never_push_a_lost_device_out_of_the_settling() {
+    use crate::crdt::operations::{CrdtPayload as P, MemberRole, MAX_SETTLE_DEVICES};
+    let _g = test_guard();
+    let d2_tag = 163u8;
+    let PrF5 { relay: _r, master, d1, j, k, f, server_id: sid, old_key: _o, _tmp } = pr_f5_keyless_devs([161, 162, d2_tag, 164, 165, 166, 167], Some(d2_tag), None).await;
+    let d2_id = tag_kp(d2_tag).peer_id();
+    let (j_master, k_master) = (j.master_id.clone(), k.master_id.clone());
+    pr_f5_readd(&f, &[&j_master, &k_master]).await;
+    assert!(wait_until(40, async || f.live_server_state(&sid).await.is_some_and(|s| s.held_ops().any(|o| o.proven_device() == Some(d2_id.as_str())))).await, "precondition: F holds the second device's op");
+    // Lower ids than the lost device's, so it is the first to give way by id alone.
+    let made_up: Vec<NativeKeypair> = (0u16..).map(|i| NativeKeypair::from_secret_bytes(&{ let mut b = [0xa7u8; 32]; b[..2].copy_from_slice(&i.to_be_bytes()); b })).filter(|d| d.peer_id() < d2_id).take(MAX_SETTLE_DEVICES + 1).collect();
+    for d in &made_up {
+        let op = w3c1_device_op(&sid, &master, d, P::RoleChanged { peer_id: j_master.clone(), role: MemberRole::Member, priority: 0 }, 0);
+        carry_as(&j, &f, crdt_broadcast(&sid, &op)).await;
+    }
+    let holds_all = async || f.live_server_state(&sid).await.is_some_and(|s| made_up.iter().all(|d| s.held_ops().any(|o| o.proven_device() == Some(d.peer_id().as_str()))));
+    assert!(wait_until(30, holds_all).await, "precondition: F holds an op of every made-up device");
+
+    pr_f5_choose_pick(&f, &sid, 90).await;
+    let both = [j_master.as_str(), k_master.as_str()];
+    let settled = wait_until(40, async || pr_f5_settled(&j, &sid, &both).await && pr_f5_settled(&k, &sid, &both).await).await;
+    let named = f.live_server_state(&sid).await.and_then(|s| s.base.as_ref().and_then(|b| b.state.cp_settles.clone())).map(|st| st.devices);
+    assert!(named.as_ref().is_some_and(|n| n.len() == MAX_SETTLE_DEVICES && n.contains(&d2_id)), "the settling dropped {named:?}, not {d2_id}");
+    assert!(settled, "J and K still hold after the settling");
+    drop((d1, j, k, f));
+}
+
+/// A server left stuck by the builds up to 0.15.3: the restore left the owner's second
+/// lost device out, so J and K hold for it and F owes a settling for good. F starts again
+/// with this build: nothing is written while no member has answered; then one further
+/// settling frees all three and F gets its leaf. An op of a made-up device after that
+/// brings no second one within the hour.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn pr_f5_a_server_stuck_by_a_shipped_restore_heals_when_the_owners_app_starts() {
+    use crate::crdt::operations::CrdtPayload as P;
+    let _g = test_guard();
+    let (d1_tag, d2_tag, f_tag) = (172u8, 173u8, 177u8);
+    let PrF5 { relay, master, d1, j, k, f, server_id: sid, old_key: _o, _tmp } = pr_f5_keyless_devs([171, d1_tag, d2_tag, 174, 175, 176, f_tag], Some(d2_tag), None).await;
+    let (m_id, d2_id) = (master.peer_id(), tag_kp(d2_tag).peer_id());
+    super::restore_flow::LEFT_OUT.lock().unwrap().insert(d2_id.clone());
+    super::restore_flow::GAPS_OFF.lock().unwrap().insert(m_id.clone());
+    let (j_master, k_master) = (j.master_id.clone(), k.master_id.clone());
+    pr_f5_readd(&f, &[&j_master, &k_master]).await;
+    assert!(wait_until(40, async || f.live_server_state(&sid).await.is_some_and(|s| s.held_ops().any(|o| o.proven_device() == Some(d2_id.as_str())))).await, "precondition: F holds the second device's op");
+    pr_f5_choose_pick(&f, &sid, 90).await;
+    let settled_base = async |n: &TestNode| n.live_server_state(&sid).await.and_then(|s| s.base.as_ref().filter(|b| b.state.cp_settles.is_some()).map(|b| b.hash_hex()));
+    assert!(wait_until(40, async || settled_base(&f).await.is_some() && settled_base(&j).await == settled_base(&f).await && settled_base(&k).await == settled_base(&f).await).await, "precondition: the members take the restore");
+    let holds = async |n: &TestNode| n.live_server_state(&sid).await.is_some_and(|s| s.recovery.as_ref().is_some_and(|r| r.dropped.iter().any(|(_, d)| *d == d2_id)));
+    let owes = async || f.live_server_state(&sid).await.is_some_and(|s| !s.unsettled_devices(&m_id).is_empty());
+    assert!(holds(&j).await && holds(&k).await && owes().await, "precondition: J, K and F are stuck, as with the shipped rule");
+    let stuck_on = settled_base(&f).await;
+
+    relay.set_online(&j.device_id, false);
+    relay.set_online(&k.device_id, false);
+    super::restore_flow::GAPS_OFF.lock().unwrap().remove(&m_id);
+    let f = restart_node(&relay, f, 171, f_tag).await;
+    sleep_ms(12_000).await;
+    assert_eq!(settled_base(&f).await, stuck_on, "a further settling was written before any member answered");
+    // A removal of ours still waits for its own settling: nothing further goes first.
+    super::settle_owed::note(&f.store(), "lost:waits", &crate::identity::roster::Roster::new(&m_id), Some(1));
+    relay.set_online(&j.device_id, true);
+    relay.set_online(&k.device_id, true);
+    sleep_ms(20_000).await;
+    assert_eq!(settled_base(&f).await, stuck_on, "a further settling went ahead of a removal's own");
+    super::settle_owed::forget(&f.store(), "lost:waits");
+    let both = [j_master.as_str(), k_master.as_str()];
+    let healed = wait_until(60, async || pr_f5_settled(&j, &sid, &both).await && pr_f5_settled(&k, &sid, &both).await).await;
+    let fs = f.live_server_state(&sid).await.expect("F holds the server");
+    assert!(healed, "J and K still hold; F's base drops {:?}", fs.base.as_ref().and_then(|b| b.state.cp_settles.clone()).map(|s| s.devices));
+    assert!(!fs.settle_owed(&m_id), "F still owes the server a settling");
+    expect_mls_leaf(&f, &sid, &j.device_id, 60).await;
+
+    // Whoever holds the master key goes on: no second settling within the hour.
+    let healed_on = settled_base(&f).await;
+    let made_up = w3c1_device_op(&sid, &master, &tag_kp(178), P::ServerRenamed { new_name: "made up".into() }, 0);
+    carry_as(&j, &f, crdt_broadcast(&sid, &made_up)).await;
+    assert!(wait_until(20, async || f.live_server_state(&sid).await.is_some_and(|s| !s.unsettled_devices(&m_id).is_empty())).await, "precondition: F holds the made-up device's op");
+    sleep_ms(12_000).await;
+    assert_eq!(settled_base(&f).await, healed_on, "a made-up device brought another settling within the hour");
+    super::restore_flow::LEFT_OUT.lock().unwrap().remove(&d2_id);
+    drop((d1, j, k, f));
+}
+
+/// An owner retires the phone that founded the server, the ordinary way, and goes on on
+/// the laptop. Two checkpoints later the retire has left the log, and when the laptop
+/// starts again a month on its own copy of it goes too, while the phone's founding op
+/// stays. The laptop still checkpoints, and a device the owner links then gets its leaf and owes nothing either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn retire_a_month_ago_stops_neither_checkpoints_nor_a_new_devices_leaf() {
+    use crate::crdt::operations::CrdtPayload as P;
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let clock = crate::crdt::hlc::ClockAhead;
+    let relay = MockRelay::new();
+    const HOUR: u64 = 60 * 60 * 1000;
+    let (o_tag, phone_tag, laptop_tag, new_tag, c_tag, c_dev) = (221u8, 222u8, 223u8, 224u8, 225u8, 226u8);
+    let (o_master, c_master) = (tag_kp(o_tag).peer_id(), tag_kp(c_tag).peer_id());
+    let at = super::roster_book::now_ms() - 60_000;
+    let roster = protected_roster(o_tag, &[phone_tag, laptop_tag, new_tag], at);
+    let mut phone = spawn_node_seeded(&relay, o_tag, phone_tag, &[&c_master], Some(roster.clone())).await;
+    let mut c = spawn_node_seeded(&relay, c_tag, c_dev, &[&o_master], Some(protected_roster(c_tag, &[c_dev], at))).await;
+    let sid = create_server_and_wait(&mut phone, "Phone").await;
+    join_and_wait(&mut c, &sid).await;
+    let laptop = spawn_node_seeded(&relay, o_tag, laptop_tag, &[&c_master], Some(roster.clone())).await;
+    expect_mls_leaf(&c, &sid, &laptop.device_id, 60).await;
+    ar41_retire(&laptop, &c, &[&sid], &o_master, &phone.device_id).await;
+    let phone_id = phone.device_id.clone();
+    drop(phone);
+
+    let base = async |n: &TestNode| n.live_server_state(&sid).await.and_then(|s| s.base.as_ref().map(|b| b.hash_hex()));
+    let retire = |o: &crate::crdt::operations::CrdtOp| matches!(o.payload, P::DeviceRetired { .. });
+    let retire_held = async |n: &TestNode| n.live_server_state(&sid).await.is_some_and(|s| s.held_ops().any(retire));
+    // A change, and the next hourly checkpoint.
+    let checkpointed = async |laptop: &TestNode, name: &str| {
+        let before = base(laptop).await;
+        clock.pass(2 * HOUR);
+        laptop.cmd_tx.send(NodeCommand::RenameServer { server_id: sid.clone(), new_name: name.into() }).await.unwrap();
+        wait_until(60, async || {
+            let now = base(laptop).await;
+            now.is_some() && now != before && base(&c).await == now
+        })
+        .await
+    };
+    let own_copy = async || laptop.live_server_state(&sid).await.is_some_and(|s| s.stored.iter().any(|(o, k)| retire(o) && *k == crate::crdt::fold::RowKind::Own));
+    for i in 0..3 {
+        if !own_copy().await {
+            assert!(checkpointed(&laptop, &format!("n{i}")).await, "precondition: the laptop checkpoints while its retire is held");
+        }
+    }
+    assert!(own_copy().await && !retire_held(&c).await, "precondition: two checkpoints on, only the laptop's own copy is left");
+    clock.pass(31 * 24 * HOUR);
+    let laptop = restart_node(&relay, laptop, o_tag, laptop_tag).await;
+    assert!(wait_until(30, async || laptop.live_server_state(&sid).await.is_some_and(|s| s.base.is_some())).await, "precondition: the laptop starts again");
+    assert!(!retire_held(&laptop).await && !retire_held(&c).await, "precondition: the retire aged out");
+    let s = laptop.live_server_state(&sid).await.expect("the server");
+    assert!(s.held_ops().any(|o| o.proven_device() == Some(phone_id.as_str())) && !s.authority.counts(&o_master, &phone_id), "precondition: an op of the retired phone stays");
+    assert!(!s.settle_owed(&o_master), "the laptop waits for a settling nobody owes");
+    assert!(checkpointed(&laptop, "later").await, "the laptop checkpoints no more");
+
+    let new = spawn_node_seeded(&relay, o_tag, new_tag, &[&c_master], Some(roster)).await;
+    assert!(wait_until(60, async || new.live_server_state(&sid).await.is_some_and(|s| s.base.is_some() && !s.authority.counts(&o_master, &phone_id))).await, "precondition: the new device holds the server and the removal");
+    assert!(!new.live_server_state(&sid).await.expect("the server").settle_owed(&o_master), "the new device waits for a settling nobody owes");
+    expect_mls_leaf(&c, &sid, &new.device_id, 60).await;
+    expect_mls_leaf(&laptop, &sid, &new.device_id, 60).await;
+    drop((laptop, c, new));
+}
+
+/// The stuck server of `pr_f5_a_server_stuck_by_a_shipped_restore_*`, with two more devices
+/// of the owner: R, which linked after the tablet T was last seen, removes T as lost. It
+/// holds nothing from before T, so it restores from the members and waits for the person's
+/// choice. F has no row of that wait: it writes no further settling for the device the
+/// restore left out until R's settling is here, and J admits nobody on the key T knew. Then
+/// one further settling frees J and K.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a_further_settling_waits_for_the_remover_of_another_lost_device() {
+    use crate::crdt::operations::CrdtPayload as P;
+    use crate::identity::roster::{sign_consent, sign_vouch};
+    let _g = test_guard();
+    let (d1_tag, d2_tag, f_tag, t_tag) = (182u8, 183u8, 187u8, 188u8);
+    let PrF5 { relay, master, d1, j, k, f, server_id: sid, old_key: _o, _tmp } = pr_f5_keyless_devs([181, d1_tag, d2_tag, 184, 185, 186, f_tag], Some(d2_tag), None).await;
+    let (m_id, d2_id, t_id) = (master.peer_id(), tag_kp(d2_tag).peer_id(), tag_kp(t_tag).peer_id());
+    // F, not R, is the device that writes for the owner.
+    let r_tag = (189u8..=220).find(|t| tag_kp(*t).peer_id() > f.device_id).expect("a higher id");
+    super::restore_flow::LEFT_OUT.lock().unwrap().insert(d2_id.clone());
+    super::restore_flow::GAPS_OFF.lock().unwrap().insert(m_id.clone());
+    let (j_master, k_master) = (j.master_id.clone(), k.master_id.clone());
+    pr_f5_readd(&f, &[&j_master, &k_master]).await;
+    assert!(wait_until(40, async || f.live_server_state(&sid).await.is_some_and(|s| s.held_ops().any(|o| o.proven_device() == Some(d2_id.as_str())))).await, "precondition: F holds the second device's op");
+    pr_f5_choose_pick(&f, &sid, 90).await;
+    let settled_base = async |n: &TestNode| n.live_server_state(&sid).await.and_then(|s| s.base.as_ref().filter(|b| b.state.cp_settles.is_some()).map(|b| b.hash_hex()));
+    let same_base = async || {
+        let on = settled_base(&f).await;
+        on.is_some() && settled_base(&j).await == on && settled_base(&k).await == on
+    };
+    assert!(wait_until(40, same_base).await, "precondition: the members take the restore");
+    let holds = async |n: &TestNode, d: &str| n.live_server_state(&sid).await.is_some_and(|s| s.recovery.as_ref().is_some_and(|r| r.dropped.iter().any(|(_, x)| x == d)));
+    assert!(holds(&j, &d2_id).await && holds(&k, &d2_id).await, "precondition: J and K are stuck, as with the shipped rule");
+
+    // F approves T and R; T works, is lost, and only then R holds the server.
+    let mut roster = f.store().load_roster(&m_id).unwrap().expect("the identity's roster");
+    for tag in [t_tag, r_tag] {
+        roster.add_vouch(sign_vouch(&tag_kp(f_tag), &m_id, &roster.base(), &tag_kp(tag).peer_id()));
+        roster.add_consent(sign_consent(&tag_kp(tag), &m_id));
+    }
+    for n in [&f, &j, &k] {
+        super::roster_book::merge_for_test(&n.store(), &roster, &m_id, &n.device_id);
+        n.cmd_tx.send(NodeCommand::RosterChanged { newly_revoked: Vec::new() }).await.unwrap();
+    }
+    let counts_t = async |n: &TestNode| n.live_server_state(&sid).await.is_some_and(|s| s.authority.counts(&m_id, &t_id));
+    assert!(wait_until(30, async || counts_t(&f).await && counts_t(&j).await && counts_t(&k).await).await, "precondition: T counts");
+    let work = w3c1_device_op(&sid, &master, &tag_kp(t_tag), P::ServerRenamed { new_name: "work of T".into() }, 0);
+    let t_ms = crate::crdt::hlc::wall_clock_ms() as i64 - 1;
+    for (from, to) in [(&j, &f), (&k, &j), (&j, &k)] {
+        carry_as(from, to, crdt_broadcast(&sid, &work)).await;
+    }
+    let named = async |n: &TestNode| n.live_server_state(&sid).await.is_some_and(|s| s.name.read() == "work of T");
+    assert!(wait_until(30, async || named(&f).await && named(&j).await && named(&k).await).await, "precondition: T's work folds");
+    sleep_ms(1500).await;
+    let r = spawn_node_seeded(&relay, 181, r_tag, &[&j_master, &k_master], Some(roster)).await;
+    assert!(wait_until(60, async || settled_base(&r).await.is_some() && named(&r).await).await, "precondition: R holds the server");
+    r.cmd_tx.send(NodeCommand::RevokeDevice { device_peer_id: t_id.clone(), mode: super::roster_book::RemoveMode::Lost { t_ms }, with_dependents: false }).await.unwrap();
+    assert!(wait_until(60, async || holds(&j, &t_id).await && holds(&k, &t_id).await && !counts_t(&f).await).await, "precondition: everybody heard of the removal");
+    assert!(r.store().load_setting(&format!("{}{sid}", super::restore_flow::LOST_RESTORE)).unwrap().is_some(), "precondition: R has no record from before T");
+
+    super::restore_flow::GAPS_OFF.lock().unwrap().remove(&m_id);
+    let stuck_on = settled_base(&f).await;
+    let open = async || f.live_server_state(&sid).await.map(|s| s.open_devices(&m_id)).unwrap_or_default();
+    assert!(open().await.contains(&d2_id), "precondition: F finds the left out device");
+    sleep_ms(20_000).await;
+    assert_eq!(settled_base(&f).await, stuck_on, "F's further settling went ahead of the settling T's removal owes");
+    assert!(named(&j).await && holds(&j, &t_id).await, "J keeps what T did until the owner decided");
+    assert!(j.live_server_state(&sid).await.is_some_and(|s| s.join_key_admits_nobody()), "J admits on a key T knew");
+
+    pr_f5_choose_pick(&r, &sid, 90).await;
+    let free = async |n: &TestNode| n.live_server_state(&sid).await.is_some_and(|s| !s.in_recovery() && s.is_member(&j_master) && s.is_member(&k_master));
+    let healed = wait_until(90, async || free(&j).await && free(&k).await).await;
+    assert!(healed, "J and K still hold after R's settling; F finds {:?} open", open().await);
+    assert!(f.live_server_state(&sid).await.is_some_and(|s| !s.settle_owed(&m_id)), "F still owes the server a settling");
+    super::restore_flow::LEFT_OUT.lock().unwrap().remove(&d2_id);
+    drop((d1, j, k, f, r));
 }

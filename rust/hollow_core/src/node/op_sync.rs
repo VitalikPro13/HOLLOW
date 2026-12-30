@@ -488,6 +488,12 @@ impl OpSync {
         self.witnesses.get(server).cloned().unwrap_or_default()
     }
 
+    /// TEST-ONLY: `identity`'s digest round on `server` ended on this connection.
+    #[cfg(test)]
+    pub(crate) fn witness_for_test(&mut self, server: &str, identity: &str) {
+        self.witnesses.entry(server.to_string()).or_default().insert(identity.to_string());
+    }
+
     /// The identities whose digest round on `server` ended at or after `since`.
     pub(crate) fn ended_since(&self, server: &str, since: Instant) -> std::collections::HashSet<String> {
         self.ended_at.iter().filter(|((s, _), at)| s == server && **at >= since).map(|((_, id), _)| id.clone()).collect()

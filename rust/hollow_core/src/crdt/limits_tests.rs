@@ -13,7 +13,7 @@ use crate::crdt::hlc::HlcTimestamp;
 use crate::crdt::lock_state::{JoinLockState, GRANTS_PER_KEY, KEPT_CHANGES, MAX_GRANT_KEYS, OWNER_GRANTS_PER_KEY};
 use crate::crdt::members::MemberEvent;
 use crate::crdt::operations::{
-    Endorsement, JoinSecret, MemberRole, OpRef, PostsUntil, SettleStamp, MAX_ENDORSED_REFS, MAX_POSTS_UNTIL,
+    DecidedDevice, Endorsement, JoinSecret, MemberRole, OpRef, PostsUntil, SettleStamp, MAX_DECIDED_DEVICES, MAX_DECIDED_ON, MAX_ENDORSED_REFS, MAX_POSTS_UNTIL,
     MAX_POSTS_UNTIL_PER_AUTHOR, MAX_SETTLE_DEVICES,
 };
 use crate::crdt::refold::{ElementKey, RefoldAnswer, RefoldItem, Refolded, MAX_ANSWERED, MAX_ANSWER_KEYS, MAX_LISTED, MAX_REVIEW, MAX_UNANSWERED};
@@ -58,21 +58,21 @@ const FAMILIES: &[(&str, f64, Owner, &[&str])] = &[
     ("layout", 0.3, Owner::Here, &["channel_layout", "stamps.layout"]),
     ("pins", 1.31, Owner::Here, &["pinned_messages", "pinned_by", "pinned_post_author", "stamps.pins", "stamps.pin_floor"]),
     ("grants", 0.5, Owner::Here, &["channel_grants"]),
-    ("labels and assignments", 1.76, Owner::Here, &["labels", "label_assignments", "stamps.labels", "stamps.assigned"]),
+    ("labels and assignments", 1.754, Owner::Here, &["labels", "label_assignments", "stamps.labels", "stamps.assigned"]),
     (
         "emotes and stickers",
-        0.09,
+        0.081,
         Owner::Here,
         &["emotes", "stickers", "stamps.emotes", "stamps.stickers", "stamps.emote_floor", "stamps.sticker_floor"],
     ),
-    ("settings", 0.41, Owner::Here, &["settings"]),
+    ("settings", 0.405, Owner::Here, &["settings"]),
     (
         "512 live members and records",
-        2.46,
+        2.452,
         Owner::Here,
         &["members", "roles", "nicknames", "twitch_usernames", "storage_pledges", "muted_members", "member_record", "member_events"],
     ),
-    ("bans", 0.57, Owner::Here, &["banned_members"]),
+    ("bans", 0.564, Owner::Here, &["banned_members"]),
     ("withdrawn asks", 0.28, Owner::Here, &["stamps.withdrawn"]),
     (
         "server name and lineage",
@@ -80,11 +80,12 @@ const FAMILIES: &[(&str, f64, Owner, &[&str])] = &[
         Owner::Here,
         &[
             "server_id", "name", "role_permissions", "deleted", "owner_pin", "checkpoint_hlc", "retained_print", "cp_generation",
-            "cp_parent", "cp_stamped", "cp_floor", "cp_elem_floor", "cp_lineage", "cp_cut", "cp_settled",
+            "cp_parent", "cp_stamped", "cp_floor", "cp_elem_floor", "cp_lineage", "cp_cut", "cp_settled", "owner_mark",
         ],
     ),
-    ("join key and lock", 0.42, Owner::SessionA, &["join_secret", "join_secrets_retired", "join_lock"]),
+    ("join key and lock", 0.41, Owner::SessionA, &["join_secret", "join_secrets_retired", "join_lock"]),
     ("carried retires and re-folds", 1.37, Owner::SessionA, &["cp_retired", "cp_endorsed", "cp_posts_until", "cp_refolded"]),
+    ("decided devices", 0.044, Owner::SessionA, &["cp_decided"]),
     ("the settling", 0.27, Owner::SessionA, &["cp_settles", "cp_roster"]),
     // Never in the state JSON (`skip_serializing`): its rows live in `crdt_ops`.
     ("op log", 0.0, Owner::Here, &["op_log"]),
@@ -531,6 +532,9 @@ fn state_at_every_cap() -> ServerState {
     st.cp_posts_until = (0..MAX_POSTS_UNTIL)
         .map(|i| PostsUntil { author: member(i / MAX_POSTS_UNTIL_PER_AUTHOR), device: long_device(i), until_ms: i64::MAX, dr: hex64(6, i), by: ident(T_DEVICE, i) })
         .collect();
+    st.cp_decided = (0..MAX_DECIDED_DEVICES)
+        .map(|i| DecidedDevice { device: long_device(i), id: hex64(7, i), on: (0..MAX_DECIDED_ON).map(|d| ident(T_DEVICE, d)).collect() })
+        .collect();
     // Re-folds: the listed entries with full pages, the rest of the unanswered waiting
     // (no `opened`, one item: where a continuation's page starts inside its `below`
     // stamp's group), and the answered ones with every answer key the budget leaves;
@@ -646,7 +650,8 @@ fn the_state_at_every_cap_fits_one_checkpoint_and_one_settling() {
 
 /// The whole state, session A's families included, at the 12.5 MiB budget. Measured Dec 6
 /// with session A's caps after its review fixes: join key and lock 0.407, carried retires
-/// and re-folds 1.367, the settling 0.266 MiB; the whole state 12.299 MiB (12.415 with the NSFW marks).
+/// and re-folds 1.367, the settling 0.266 MiB; the whole state 12.299 MiB (12.415 with the
+/// NSFW marks, 12.457 with the decided devices).
 #[test]
 fn the_whole_state_at_every_cap_fits_the_budget() {
     let m = measure();

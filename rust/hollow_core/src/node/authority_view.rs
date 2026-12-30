@@ -735,6 +735,7 @@ mod tests {
             dropped: Vec::new(),
             kept: Default::default(),
             owner_at: Some(1),
+            known: Default::default(),
         }));
         let mut states: HashMap<String, ServerState> = [("h".to_string(), s)].into_iter().collect();
         let mut dirty = ViewDirty::default();

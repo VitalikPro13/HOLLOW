@@ -46,6 +46,8 @@ pub(crate) enum SettleOn {
     /// A witnessed record (HOL-SEC-230 part B): a child of our base folding the founding
     /// op, what we count, and the record's ops (by content id) inside the record scope.
     Record(std::collections::BTreeSet<[u8; 32]>),
+    /// A further settling: a child of our base folding that base and what we count.
+    OurBase,
 }
 
 /// Whether `settled` holds the fresh key `op` sets as the key in force.
@@ -200,6 +202,16 @@ impl ServerState {
         })
     }
 
+    /// The key rule for a further settling: with the member list unchanged nobody it drops
+    /// holds the key as a member, so a key set after the named devices were cut off stays
+    /// in force. A fresh one would end every open invite link for nothing.
+    fn key_outlives(&self, settled: &ServerState, after_ms: Option<u64>) -> bool {
+        let (Some(reg), Some(after)) = (settled.join_secret.as_ref(), after_ms) else { return false };
+        settled.members.len() == self.members.len()
+            && settled.members.keys().all(|m| self.members.contains_key(m))
+            && super::server_state::join_key_text(reg.read()).is_some_and(|key| self.keys_set_after(after).contains(&key))
+    }
+
     #[cfg(test)]
     pub(crate) fn key_from_settling_for_test(settled: &ServerState, on: &super::fold::Base) -> bool {
         key_from_settling(settled, on)
@@ -223,6 +235,7 @@ impl ServerState {
             SettleOn::Restore => (self.base.as_ref().map(|b| Box::new(super::fold::Base::clone(b)))?, self.restore_for(s.t_ms)),
             SettleOn::Witnessed(x) => (Box::new(self.base_of_content(x)?), Some(CrdtOp::clone(x))),
             SettleOn::Rollback => (self.base.as_ref().map(|b| Box::new(super::fold::Base::clone(b)))?, self.rollback_point(me)),
+            SettleOn::OurBase => (self.base.as_ref().map(|b| Box::new(super::fold::Base::clone(b)))?, Some(self.base_op()?)),
             SettleOn::Record(_) => (self.base.as_ref().map(|b| Box::new(super::fold::Base::clone(b)))?, None),
         };
         let record = match on {
@@ -241,7 +254,7 @@ impl ServerState {
         }
         // The key and the lock move inside the settled state itself (item 12): no member
         // folding the settling holds a key from before it.
-        let stands = self.key_stands(&scratch, me, s.keys_after_ms) && key_from_settling(&scratch, &current);
+        let stands = (self.key_stands(&scratch, me, s.keys_after_ms) && key_from_settling(&scratch, &current)) || (matches!(on, SettleOn::OurBase) && self.key_outlives(&scratch, s.keys_after_ms));
         let key = if self.anchor_owner().as_deref() == Some(me) && !stands {
             let mut secret = [0u8; 32];
             getrandom::fill(&mut secret).ok()?;
@@ -283,6 +296,8 @@ impl ServerState {
             }
         }
         state.cp_endorsed.retain(|e| !e.refs.is_empty());
+        state.cp_decided = self.decided_words(me);
+        state.cp_decided.retain(|w| !w.on.iter().any(|d| stamp.devices.contains(d)));
         // Rule 4 for post windows: none signed by a dropped device, and T for each one.
         state.cp_posts_until.retain(|p| !stamp.devices.contains(&p.by) && !(p.author == me && stamp.devices.contains(&p.device)));
         let settle_id = stamp.id();
@@ -352,6 +367,69 @@ impl ServerState {
         Some((ops, changed))
     }
 
+    /// What a further settling of ours, a child of our base, still has to name, with the T
+    /// to name it by: devices of `me` our view does not count, proven by an op we hold, that
+    /// nothing decides (`open_devices`).
+    ///
+    /// First those the settling of our current recovery (`recovery` = its base id) left out,
+    /// by that settling's T; `finished` = this device wrote it. Then a device removed long
+    /// ago (`removed_since` = since when, once it is long): by the window the base holds for
+    /// it, never past its removal, else by T = 0.
+    ///
+    /// A device our roster removed is named only once our base decides every op of it we
+    /// hold (`base_decides_all_of`): its remover may still wait for witnesses or a person's
+    /// choice, and what members keep of it meanwhile would fall out.
+    ///
+    /// None at all while another device waits for a settling of its own: a further one is a
+    /// checkpoint too, so it would bake the step back in, and signed under a roster listing
+    /// that removal it would let a join key that device knew admit again.
+    pub(crate) fn settling_gaps(&self, me: &str, recovery: &str, finished: bool, removed_since: &dyn Fn(&str) -> Option<i64>) -> Option<(Vec<String>, u64)> {
+        let base = self.base.as_ref()?;
+        let line = [&self.base, &self.parent].into_iter().flatten().filter_map(|b| b.state.cp_roster.as_ref()).filter(|r| r.master == me);
+        let then: Vec<crate::identity::roster::Authority> = line.map(Roster::reverified).filter(|r| r.base() == recovery).map(|r| r.authority()).collect();
+        let settled = self.recovery_settled(me, recovery).is_some();
+        let removed = |d: &str| self.authority.entry(me).and_then(|e| e.auth.as_ref()).is_some_and(|a| a.removed.contains_key(d));
+        let windows = self.post_windows();
+        let dated = |d: &str| windows.get(&(me.to_string(), d.to_string())).copied().zip(removed_since(d)).map_or(0, |(until, gone)| until.min(gone));
+        let decided = |d: &str| self.base_decides_all_of(base, me, d);
+        // One a retire dated long ago keeps that date.
+        let (left_out, rest): (Vec<String>, Vec<String>) = self.open_devices(me).into_iter().partition(|d| {
+            (settled || !then.is_empty() || finished) && dated(d) == 0 && (!(removed(d) || self.owner_mark.knew(d)) || then.iter().any(|a| !a.counts(d))) && (!removed(d) || decided(d))
+        });
+        let (old, open): (Vec<String>, Vec<String>) = rest.into_iter().partition(|d| removed_since(d).is_some() && decided(d));
+        if open.iter().any(|d| self.may_owe(me, d)) {
+            return None;
+        }
+        if !left_out.is_empty() {
+            let t = self.recovery_settled_t(me, recovery).or_else(|| self.recovery_settling_t(me)).unwrap_or(0);
+            return Some((left_out, u64::try_from(t).unwrap_or(0)));
+        }
+        // One stamp has one T, so those of another date wait for the next.
+        let t = old.iter().map(|d| dated(d)).min()?;
+        Some((old.into_iter().filter(|d| dated(d) == t).collect(), u64::try_from(t).unwrap_or(0)))
+    }
+
+    /// Whether `base` decides every op of ours `device` proved that we hold, the founding op
+    /// aside: a settling folding `base` then changes nothing the device did.
+    fn base_decides_all_of(&self, base: &super::fold::Base, me: &str, device: &str) -> bool {
+        let genesis = super::anchor::is_genesis_id(&self.server_id);
+        self.held_ops().filter(|o| o.author == me && o.proven_device() == Some(device)).all(|o| match &o.payload {
+            CrdtPayload::ServerCreated { .. } | CrdtPayload::SettleSign { .. } | CrdtPayload::FloorMark { .. } => true,
+            // One older than the lineage reaches is the cut's mark or an old restore point.
+            CrdtPayload::ServerCheckpoint { .. } => {
+                base.state.cp_lineage.contains(&hex::encode(self.content_of(o)))
+                    || self.base_of_content(o).is_some_and(|c| c.generation.saturating_add(super::fold::LINEAGE as u64) < base.generation)
+            }
+            _ => base.judge().dominates(o, genesis),
+        })
+    }
+
+    /// Our current base as the checkpoint op a settling may stand on.
+    pub(crate) fn base_op(&self) -> Option<CrdtOp> {
+        let b = self.base.as_ref()?;
+        self.op_log.iter().find(|o| is_checkpoint(o) && self.content_of(o) == b.hash).cloned()
+    }
+
     /// Section 8.3, two settlings at once: what the settling a child of the winner
     /// drops (both device sets) and its T (the earlier one), when a rival names a device
     /// our base's settling does not.
@@ -360,13 +438,21 @@ impl ServerState {
         if rivals.is_empty() {
             return None;
         }
-        let own = self.base.as_ref().and_then(|b| b.state.cp_settles.clone());
-        let stamps = || own.iter().chain(rivals.iter());
         let owner = self.anchor_owner()?;
-        let mut devices: Vec<String> = stamps().flat_map(|st| st.devices.iter().cloned()).filter(|d| !self.authority.counts(&owner, d)).collect();
+        let own = self.base.as_ref().and_then(|b| b.state.cp_settles.as_ref());
+        // What an earlier settling on our line dropped stays out: the merge counts what it
+        // drops again up to its one T, later than that device's own.
+        let earlier = self.settled_before_base(&owner);
+        let open = |st: &SettleStamp| -> Vec<String> { st.devices.iter().filter(|d| !self.authority.counts(&owner, d) && !earlier.contains(*d)).cloned().collect() };
+        let theirs: Vec<(Vec<String>, i64)> = rivals.iter().map(|st| (open(st), st.t_ms)).filter(|(d, _)| !d.is_empty()).collect();
+        if theirs.is_empty() {
+            return None;
+        }
+        let both = || own.map(|st| (open(st), st.t_ms)).into_iter().chain(theirs.iter().cloned());
+        let mut devices: Vec<String> = both().flat_map(|(d, _)| d).collect();
         devices.sort();
         devices.dedup();
-        let t = stamps().map(|st| st.t_ms).min().and_then(|t| u64::try_from(t).ok())?;
+        let t = both().map(|(_, t)| t).min().and_then(|t| u64::try_from(t).ok())?;
         Some((devices, t))
     }
 

@@ -8,6 +8,7 @@ use super::types::{EventTx, ServerStates, WsCmdTx, WsRoomPeers};
 use super::witness::{CpFacts, Seen, Stage, WitnessDesk};
 use crate::crdt::operations::CrdtOp;
 use crate::crdt::server_state::ServerState;
+use crate::crdt::settle::SettleOn;
 use crate::storage::messages::MessageStore;
 
 /// How often the server list is checked for servers to restore.
@@ -675,21 +676,25 @@ pub(crate) fn choose(
     Ok(())
 }
 
-/// The devices of ours whose ops or checkpoints the server holds and our view no longer
-/// counts: what the settling drops.
-fn dropped_devices(state: &ServerState, x: Option<&CrdtOp>, me: &str) -> Vec<String> {
-    let mut out: Vec<String> = state
-        .op_log
-        .iter()
-        .chain(state.stored.iter().map(|(o, _)| o))
-        .chain(x)
-        .filter(|o| o.author == me)
-        .filter_map(|o| o.proven_device())
-        .filter(|d| !state.authority.counts(me, d))
-        .map(str::to_string)
-        .collect();
+/// The devices of ours that our view no longer counts and that wrote an op we hold or the
+/// checkpoint the settling stands on: what the settling drops. An op our fold refuses and
+/// holds in memory names its device too, since members that folded it hold for that device
+/// until a settling drops it. The master key signs for made-up devices, so past what one
+/// stamp may name, the writers of what the settling stands on stay.
+fn dropped_devices(state: &ServerState, on: &SettleOn, me: &str) -> Vec<String> {
+    let x = if let SettleOn::Witnessed(x) = on { Some(&**x) } else { None };
+    // Device -> whether the settling stands on something it wrote.
+    let mut writers: std::collections::BTreeMap<&str, bool> = Default::default();
+    for (op, chosen) in state.held_ops().map(|o| (o, false)).chain(x.map(|o| (o, true))) {
+        let Some(device) = op.proven_device().filter(|d| op.author == me && !state.authority.counts(me, d)) else { continue };
+        *writers.entry(device).or_default() |= chosen || matches!(on, SettleOn::Record(ids) if ids.contains(&op.content_hash()));
+    }
+    #[cfg(test)]
+    writers.retain(|d, _| !LEFT_OUT.lock().unwrap_or_else(|e| e.into_inner()).contains(*d));
+    let mut ranked: Vec<(&str, bool)> = writers.into_iter().collect();
+    ranked.sort_by_key(|(_, stands)| !stands);
+    let mut out: Vec<String> = ranked.into_iter().take(crate::crdt::operations::MAX_SETTLE_DEVICES).map(|(d, _)| d.to_string()).collect();
     out.sort();
-    out.dedup();
     out
 }
 
@@ -723,45 +728,34 @@ fn settle(
         ids.iter().filter_map(|i| <[u8; 32]>::try_from(hex::decode(i).ok()?.as_slice()).ok()).collect::<std::collections::BTreeSet<[u8; 32]>>()
     });
     let on = match (&x, record) {
-        (Some(x), _) => crate::crdt::settle::SettleOn::Witnessed(Box::new(x.clone())),
-        (None, Some(ids)) => crate::crdt::settle::SettleOn::Record(ids),
+        (Some(x), _) => SettleOn::Witnessed(Box::new(x.clone())),
+        (None, Some(ids)) => SettleOn::Record(ids),
         (None, None) if choice.is_some() => {
             desk.unchoose(server_id);
             return;
         }
-        (None, None) => crate::crdt::settle::SettleOn::Rollback,
+        (None, None) => SettleOn::Rollback,
     };
-    let dropped = dropped_devices(state, x.as_ref(), local_master);
+    let dropped = dropped_devices(state, &on, local_master);
     let seen = store.op_seen_ms(server_id).unwrap_or_default();
     let keys_after_ms = super::roster_book::keys_after_ms(store, &roster, &dropped);
     let s = crate::crdt::settle::Settling { before: state.authority.clone(), dropped: &dropped, t_ms: t_ms.max(0) as u64, seen: &seen, roster, home: super::ws_client::relay_home(), keys_after_ms };
-    let counted = super::floor::counted_members(state);
-    let members_before = super::settled_out::members_of_hold(state);
-    let Some((ops, ingested)) = state.author_settling_on(local_master, &s, device, &on) else {
+    if !write(
+        crdt_resync, server_states, mls, gossip_overlays, ws_cmd_tx, ws_room_peers, event_tx, store, local_master, device, crypto_store, crdt_store,
+        server_id, &s, &on,
+    ) {
         hollow_log!("[HOLLOW-CRDT] Could not write the restore of {server_id}: choose again");
-        desk.unchoose(server_id);
+        crdt_resync.witness.unchoose(server_id);
         return;
-    };
-    for i in &ingested {
-        crdt_store.persist(i.delta(server_id));
     }
-    crdt_store.save_state_snapshot(server_id.to_string(), state);
-    // Members may have dropped X, and a settling needs its parent held.
-    for op in x.iter().chain(ops.iter()) {
-        super::sync_handler::broadcast_op_mls_first(mls, ws_cmd_tx, ws_room_peers, gossip_overlays, event_tx, state, local_master, server_id, op, crypto_store);
-    }
-    desk.finish(server_id);
+    crdt_resync.witness.finish(server_id);
     forget_kept(store, server_id);
-    // HOL-SEC-286: the members this settling drops hear it from us.
-    crdt_resync.settled.after_settling(server_id, &members_before, state, device, &|m| super::settled_out::roster_devices(store, m));
-    let back = super::floor::settled_newcomers(&counted, state, local_master);
-    crdt_resync.floor.note_settled(server_id, back, x.iter().chain(ops.iter()).cloned().collect(), std::time::Instant::now());
     if let Some((base, _, _)) = recovery(store, local_master) {
         let _ = store.save_setting(&done_key(server_id, &base), "1");
     }
     let _ = store.delete_setting(&format!("{LOST_RESTORE}{server_id}"));
-    let _ = event_tx.try_send(super::types::NetworkEvent::ServerUpdated { server_id: server_id.to_string() });
     hollow_log!("[HOLLOW-CRDT] Restored {server_id} from members' witnesses ({})", if choice.is_some() { "a named point" } else { "rolled back" });
+    let Some(state) = server_states.get(server_id) else { return };
     // Until now our fold seated no member, so their profiles were dropped on arrival and
     // nothing announces again to a device already met.
     let room: Vec<String> = ws_room_peers.get(server_id).map(|p| p.iter().cloned().collect()).unwrap_or_default();
@@ -770,6 +764,262 @@ fn settle(
     let among = super::name_asks::Among::Server { id: server_id.to_string(), members, seated };
     super::name_asks::ask_in_background(ws_cmd_tx, db_path, db_passphrase, room, among, local_master, &device.peer_id());
 }
+
+/// Write settling `s` of `server_id` standing where `on` says, persist and publish it, and
+/// tell the members it drops. False when it could not be written.
+#[allow(clippy::too_many_arguments)]
+fn write(
+    crdt_resync: &mut super::crdt_resync::CrdtResync,
+    server_states: &mut ServerStates,
+    mls: &mut Option<crate::crypto::MlsManager>,
+    gossip_overlays: &mut super::types::GossipOverlays,
+    ws_cmd_tx: &WsCmdTx,
+    ws_room_peers: &WsRoomPeers,
+    event_tx: &EventTx,
+    store: &MessageStore,
+    local_master: &str,
+    device: &crate::identity::native_identity::NativeKeypair,
+    crypto_store: &crate::crypto::CryptoStore,
+    crdt_store: &super::crdt_store::CrdtStore,
+    server_id: &str,
+    s: &crate::crdt::settle::Settling<'_>,
+    on: &SettleOn,
+) -> bool {
+    let Some(state) = server_states.get_mut(server_id) else { return false };
+    let counted = super::floor::counted_members(state);
+    let members_before = super::settled_out::members_of_hold(state);
+    let parent = state.base_op();
+    let Some((ops, ingested)) = state.author_settling_on(local_master, s, device, on) else { return false };
+    for i in &ingested {
+        crdt_store.persist(i.delta(server_id));
+    }
+    crdt_store.save_state_snapshot(server_id.to_string(), state);
+    // Members may have dropped X, and a settling needs its parent held.
+    let x = match on {
+        SettleOn::Witnessed(x) => Some((**x).clone()),
+        SettleOn::OurBase => parent,
+        _ => None,
+    };
+    let x = x.as_ref();
+    for op in x.into_iter().chain(ops.iter()) {
+        super::sync_handler::broadcast_op_mls_first(mls, ws_cmd_tx, ws_room_peers, gossip_overlays, event_tx, state, local_master, server_id, op, crypto_store);
+    }
+    // HOL-SEC-286: the members this settling drops hear it from us.
+    crdt_resync.settled.after_settling(server_id, &members_before, state, device, &|m| super::settled_out::roster_devices(store, m));
+    let back = super::floor::settled_newcomers(&counted, state, local_master);
+    crdt_resync.floor.note_settled(server_id, back, x.into_iter().chain(ops.iter()).cloned().collect(), std::time::Instant::now());
+    let _ = event_tx.try_send(super::types::NetworkEvent::ServerUpdated { server_id: server_id.to_string() });
+    true
+}
+
+/// `app_settings` prefix of the further settlings a server took under one recovery
+/// (`settle_gaps`): `settle_gap:{sid}`.
+const GAP_SETTLED: &str = "settle_gap:";
+/// Further settlings per server and recovery, and the least time between two: whoever
+/// holds the master key signs ops of made-up devices for free, so what is missing never
+/// ends while they go on.
+const GAP_SETTLES_MAX: u32 = 3;
+const GAP_SETTLE_EVERY_MS: i64 = 60 * 60 * 1000;
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct GapRow {
+    /// The recovery the count is for (its base id).
+    recovery: String,
+    n: u32,
+    at_ms: i64,
+    /// The bound was logged.
+    #[serde(default)]
+    told: bool,
+}
+
+/// Whether a further settling of `server_id` may go now, counted before it is written so
+/// a stop in between spends it.
+fn take_gap_settling(store: &MessageStore, server_id: &str, recovery: &str, now_ms: i64) -> bool {
+    let key = format!("{GAP_SETTLED}{server_id}");
+    // An unreadable count writes nothing.
+    let Ok(held) = store.load_setting(&key) else { return false };
+    let mut row = match held.as_deref().map(serde_json::from_str::<GapRow>) {
+        Some(Err(_)) => return false,
+        Some(Ok(row)) if row.recovery == recovery => row,
+        _ => GapRow { recovery: recovery.to_string(), ..Default::default() },
+    };
+    let save = |row: &GapRow| serde_json::to_string(row).is_ok_and(|j| store.save_setting(&key, &j).is_ok());
+    if row.n >= GAP_SETTLES_MAX {
+        if !row.told {
+            hollow_log!("[HOLLOW-CRDT] {server_id} still misses devices after {GAP_SETTLES_MAX} further settlings: no more under this recovery");
+            row.told = true;
+            save(&row);
+        }
+        return false;
+    }
+    // A clock set back past the last one's date does not wait: the count still ends it.
+    if row.at_ms > 0 && (0..GAP_SETTLE_EVERY_MS).contains(&now_ms.saturating_sub(row.at_ms)) {
+        return false;
+    }
+    row.n += 1;
+    row.at_ms = now_ms;
+    save(&row)
+}
+
+/// The further settling [`take_gap_settling`] counted could not be written: it spends no
+/// try, and the next one still waits its hour.
+fn untake_gap_settling(store: &MessageStore, server_id: &str) {
+    let key = format!("{GAP_SETTLED}{server_id}");
+    let Some(mut row) = store.load_setting(&key).ok().flatten().and_then(|j| serde_json::from_str::<GapRow>(&j).ok()) else { return };
+    row.n = row.n.saturating_sub(1);
+    if let Ok(json) = serde_json::to_string(&row) {
+        let _ = store.save_setting(&key, &json);
+    }
+}
+
+/// How long a removed device of ours waits for a settling of its own before a further one
+/// names it. The remover writes its settling before it tells anybody of the removal, so
+/// this only spares one that stopped in between and is not back yet.
+const REMOVED_WAIT_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+
+/// Since when this device has known a counting removal of `device`, once that is
+/// `REMOVED_WAIT_MS` ago.
+fn removed_long_ago(store: &MessageStore, state: &ServerState, me: &str, device: &str, now_ms: i64) -> Option<i64> {
+    let auth = state.authority.entry(me)?.auth.as_ref()?;
+    let seen = auth.counted_removals.iter().filter(|r| r.device == device).filter_map(|r| store.roster_statement_first_seen(me, &crate::identity::roster::removal_seen_key(r)));
+    seen.min().filter(|at| now_ms.saturating_sub(*at) >= REMOVED_WAIT_MS)
+}
+
+/// Since when a join key of `state` is one no device still open there knew: a further
+/// settling lists every removal in its roster, so a key it leaves in force admits again,
+/// known to a device it does not name or not.
+fn open_keys_after_ms(store: &MessageStore, roster: &crate::identity::roster::Roster, state: &ServerState, me: &str) -> Option<u64> {
+    super::roster_book::keys_after_ms(store, roster, &state.open_devices(me))
+}
+
+/// Whether a recovery, a lost removal or a restore choice still waits to settle `state`:
+/// that settling names what it drops itself.
+fn settling_pending(store: &MessageStore, state: &ServerState, local_master: &str) -> bool {
+    !super::settle_owed::load(store).is_empty()
+        || lost_restore(store, &state.server_id).is_some()
+        || recovery(store, local_master).is_some_and(|(base, t_ms, at)| {
+            !recovery_settles_here(store, state, t_ms, at) && store.load_setting(&done_key(&state.server_id, &base)).ok().flatten().is_none()
+        })
+}
+
+/// Of `gaps`, what one further settling names: those whose op we stored first come first
+/// (a flood of made-up devices comes after).
+fn gaps_named(state: &ServerState, gaps: Vec<String>, seen: &crate::crdt::settle::SeenAt, me: &str) -> Vec<String> {
+    let mut first: HashMap<&str, u64> = HashMap::new();
+    for o in state.held_ops().filter(|o| o.author == me) {
+        let Some(d) = o.proven_device() else { continue };
+        let at = seen.get(&(o.author.clone(), o.hlc.physical_ms, o.hlc.counter)).copied().unwrap_or(u64::MAX);
+        let e = first.entry(d).or_insert(at);
+        *e = at.min(*e);
+    }
+    let mut gaps: Vec<(u64, String)> = gaps.into_iter().map(|d| (first.get(d.as_str()).copied().unwrap_or(u64::MAX), d)).collect();
+    gaps.sort();
+    gaps.truncate(crate::crdt::operations::MAX_SETTLE_DEVICES);
+    gaps.into_iter().map(|(_, d)| d).collect()
+}
+
+/// What this device knows of a server when it looks for a settling's gaps.
+struct GapFacts<'a> {
+    me: &'a str,
+    /// A witness restore of it runs here.
+    restoring: bool,
+    /// The newest link of the relay's lock, once read: its number and door.
+    tip: Option<(u64, String)>,
+    /// The identities whose digest round ended on this connection.
+    heard: std::collections::HashSet<String>,
+}
+
+/// Whether `state` is ours, checkpointed, its restore over and caught up, and still
+/// misses a device.
+fn gap_open(state: &ServerState, f: &GapFacts<'_>) -> bool {
+    state.cut
+        && state.base.is_some()
+        && state.current_owner().as_deref() == Some(f.me)
+        && !super::conference::is_conference_sid(&state.server_id)
+        && !state.is_deleted()
+        && !f.restoring
+        && f.tip.as_ref().is_some_and(|(n, door)| state.join_lock.newest_door_id() == Some((*n, door.as_str())))
+        && f.heard.iter().any(|m| m != f.me && state.is_member(m))
+        && !state.open_devices(f.me).is_empty()
+}
+
+/// A device of ours that nothing decides keeps members holding for it for good: one a
+/// settling left out, or one retired long ago that nothing speaks for any more. On each
+/// server we own whose restore is over, the one caught-up device of ours names what is
+/// missing in one further settling on our base, with nothing the missing devices wrote.
+/// Caught up = our lock is the relay's newest and a member's digest round ended on this
+/// connection.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn settle_gaps(
+    crdt_resync: &mut super::crdt_resync::CrdtResync,
+    server_states: &mut ServerStates,
+    mls: &mut Option<crate::crypto::MlsManager>,
+    gossip_overlays: &mut super::types::GossipOverlays,
+    ws_cmd_tx: &WsCmdTx,
+    ws_room_peers: &WsRoomPeers,
+    event_tx: &EventTx,
+    local_master: &str,
+    device: &crate::identity::native_identity::NativeKeypair,
+    crypto_store: &crate::crypto::CryptoStore,
+    crdt_store: &super::crdt_store::CrdtStore,
+    join_hold: &super::join_hold::JoinHold,
+    pending_server_joins: &HashMap<String, super::types::PendingJoin>,
+    relay_tip: &dyn Fn(&str) -> Option<(u64, String)>,
+    db_path: &str,
+    db_passphrase: &str,
+) {
+    let now_ms = super::types::now_ms();
+    if now_ms < crdt_resync.gaps_next_ms && crdt_resync.gaps_next_ms - now_ms <= REGISTER_EVERY_MS {
+        return;
+    }
+    crdt_resync.gaps_next_ms = now_ms + REGISTER_EVERY_MS;
+    #[cfg(test)]
+    if GAPS_OFF.lock().unwrap_or_else(|e| e.into_inner()).contains(local_master) {
+        return;
+    }
+    let device_id = device.peer_id();
+    let due: Vec<String> = server_states
+        .iter()
+        .filter(|(sid, s)| {
+            gap_open(s, &GapFacts { me: local_master, restoring: crdt_resync.witness.is_restoring(sid), tip: relay_tip(sid), heard: crdt_resync.op_sync.witnesses(sid) })
+        })
+        .map(|(sid, _)| sid.clone())
+        .filter(|sid| super::sync_handler::our_caught_up_device(sid, join_hold, pending_server_joins, crdt_resync, server_states, ws_room_peers, local_master, &device_id))
+        .collect();
+    if due.is_empty() {
+        return;
+    }
+    let Ok(store) = MessageStore::lease(db_path, db_passphrase) else { return };
+    let Some(roster) = store.load_roster(local_master).ok().flatten() else { return };
+    for sid in due {
+        let Some(state) = server_states.get(&sid) else { continue };
+        let finished = store.load_setting(&done_key(&sid, &roster.base())).ok().flatten().is_some();
+        let removed_since = |d: &str| removed_long_ago(&store, state, local_master, d, now_ms);
+        let Some((gaps, t_ms)) = state.settling_gaps(local_master, &roster.base(), finished, &removed_since) else { continue };
+        if settling_pending(&store, state, local_master) || !take_gap_settling(&store, &sid, &roster.base(), now_ms) {
+            continue;
+        }
+        let seen = store.op_seen_ms(&sid).unwrap_or_default();
+        let dropped = gaps_named(state, gaps, &seen, local_master);
+        let keys_after_ms = open_keys_after_ms(&store, &roster, state, local_master);
+        let s = crate::crdt::settle::Settling { before: state.authority.clone(), dropped: &dropped, t_ms, seen: &seen, roster: roster.clone(), home: super::ws_client::relay_home(), keys_after_ms };
+        let written = write(
+            crdt_resync, server_states, mls, gossip_overlays, ws_cmd_tx, ws_room_peers, event_tx, &store, local_master, device, crypto_store,
+            crdt_store, &sid, &s, &SettleOn::OurBase,
+        );
+        if !written {
+            untake_gap_settling(&store, &sid);
+        }
+        hollow_log!("[HOLLOW-CRDT] {sid}: a further settling for {} device(s) the restore left out{}", dropped.len(), if written { "" } else { " could not be written" });
+    }
+}
+
+/// Harness: owners whose devices write no further settling, and lost devices a restore
+/// leaves out, as the builds up to 0.15.3 did.
+#[cfg(test)]
+pub(crate) static GAPS_OFF: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::LazyLock::new(Default::default);
+#[cfg(test)]
+pub(crate) static LEFT_OUT: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::LazyLock::new(Default::default);
 
 /// The chooser's view of every restore (appendix A), for `api::device_proof`.
 #[derive(Debug, Clone)]
@@ -865,6 +1115,8 @@ pub(crate) fn forget_for_test(device_id: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crdt::hold::tests::{baseless_replica, baseless_world, view_after, LAPTOP, MOD, OWNER, PHONE};
+    use crate::crdt::testkeys::keys;
     use crate::identity::native_identity::NativeKeypair;
     use crate::identity::roster::Roster;
 
@@ -1259,6 +1511,331 @@ mod tests {
         assert_eq!(t_ms, t as u64);
         assert!(views.contains_key("before_t"));
         assert!(!views.contains_key("between"), "a server first held after T was settled from our records");
+    }
+
+    /// The devices a restore's settling drops include one known only by an op our fold
+    /// refuses and holds in memory: members that folded it hold for that device too, and
+    /// only a settling naming it ends their hold.
+    #[test]
+    fn a_restore_drops_a_device_known_only_by_an_op_held_unstored() {
+        let (f, op) = fresh_install_holding_an_op_of(TABLET);
+        assert!(f.held_ops().any(|o| o.hlc == op.hlc), "precondition: the tablet's op is held");
+        assert!(!f.op_log.iter().chain(f.stored.iter().map(|(o, _)| o)).any(|o| o.hlc == op.hlc), "precondition: and in no row");
+        let me = keys(OWNER).1;
+        let mut want = vec![keys(PHONE).1, keys(TABLET).1];
+        want.sort();
+        let laptop = keys(LAPTOP).1;
+        assert!(f.held_ops().any(|o| o.author != me) && f.held_ops().any(|o| o.proven_device() == Some(laptop.as_str())), "precondition: another identity's op and one of the counted laptop's are held");
+        assert_eq!(dropped_devices(&f, &SettleOn::Rollback, &me), want, "exactly our lost devices");
+        let x = op_of(98, &f);
+        assert!(!f.held_ops().any(|o| o.hlc == x.hlc), "precondition: a chosen checkpoint we do not hold yet");
+        want.push(keys(98).1);
+        want.sort();
+        assert_eq!(dropped_devices(&f, &SettleOn::Witnessed(Box::new(x)), &me), want, "its writer is dropped too");
+    }
+
+    /// The master key signs ops for any number of made-up devices: a settling still drops
+    /// at most what a stamp may name, the devices the chosen point rests on first.
+    #[test]
+    fn made_up_devices_never_make_a_restore_unwritable() {
+        use crate::crdt::operations::MAX_SETTLE_DEVICES;
+        let tags = TABLET..=TABLET + MAX_SETTLE_DEVICES as u8;
+        let (mut f, _) = fresh_install_holding_an_op_of(TABLET);
+        let me = keys(OWNER).1;
+        let junk: Vec<CrdtOp> = tags.clone().map(|t| op_of(t, &f)).collect();
+        // The greatest id: the first to give way were it no part of the chosen point.
+        let last = tags.max_by_key(|t| keys(*t).1).expect("a device");
+        let (chosen, later) = (op_of(last, &f), op_of(last, &f));
+        f.ingest_remote(&junk);
+        f.ingest_remote(&[chosen.clone(), later.clone()]);
+        assert!(junk.iter().chain([&chosen, &later]).all(|j| f.held_ops().any(|o| o.hlc == j.hlc)), "precondition: our replica holds every op");
+        assert_eq!(dropped_devices(&f, &SettleOn::Rollback, &me).len(), MAX_SETTLE_DEVICES, "more devices than one stamp may name");
+        for on in [SettleOn::Record([chosen.content_hash()].into()), SettleOn::Witnessed(Box::new(chosen.clone()))] {
+            let named = dropped_devices(&f, &on, &me);
+            assert!(named.len() == MAX_SETTLE_DEVICES && named.windows(2).all(|w| w[0] < w[1]), "a shape no stamp takes");
+            assert!(named.contains(&keys(last).1), "a made-up device took the place of one the chosen point rests on");
+        }
+    }
+
+    /// However many made-up devices keep something missing: a few further settlings per
+    /// recovery and server, an hour apart, the count kept on disk; an unreadable count
+    /// writes nothing.
+    #[test]
+    fn further_settlings_are_bounded_per_recovery_and_an_hour_apart() {
+        let store = MessageStore::open(":memory:", &"ab".repeat(32)).unwrap();
+        let hour = GAP_SETTLE_EVERY_MS;
+        let mut now = 1_700_000_000_000i64;
+        let mut taken = 0;
+        for _ in 0..200 {
+            if take_gap_settling(&store, "s", "r1", now) {
+                taken += 1;
+                assert!(!take_gap_settling(&store, "s", "r1", now) && !take_gap_settling(&store, "s", "r1", now + hour - 1), "two within the hour");
+            }
+            now += hour;
+        }
+        assert_eq!(taken, GAP_SETTLES_MAX, "bounded");
+        let row: GapRow = serde_json::from_str(&store.load_setting("settle_gap:s").unwrap().unwrap()).unwrap();
+        assert!(row.told && row.n == GAP_SETTLES_MAX, "the end is logged once, on disk");
+        assert!(take_gap_settling(&store, "other", "r1", now), "another server has its own");
+        assert!(take_gap_settling(&store, "s", "r2", now), "a new recovery starts over");
+        assert!(take_gap_settling(&store, "s", "r2", now - 5 * hour), "a clock set back is no wait without end");
+        store.save_setting("settle_gap:s", "not a row").unwrap();
+        assert!(!take_gap_settling(&store, "s", "r3", now), "an unreadable count");
+    }
+
+    /// A further settling that could not be written spends no try, however often that
+    /// happens, and the next one still waits its hour.
+    #[test]
+    fn a_further_settling_that_was_not_written_spends_no_try() {
+        let store = MessageStore::open(":memory:", &"ab".repeat(32)).unwrap();
+        let hour = GAP_SETTLE_EVERY_MS;
+        let mut now = 1_700_000_000_000i64;
+        for _ in 0..3 * GAP_SETTLES_MAX {
+            assert!(take_gap_settling(&store, "s", "r1", now), "failed writes used up the tries");
+            untake_gap_settling(&store, "s");
+            assert!(!take_gap_settling(&store, "s", "r1", now + hour - 1), "tried again within the hour");
+            now += hour;
+        }
+        let taken = (0..50).filter(|i| take_gap_settling(&store, "s", "r1", now + i * hour)).count();
+        assert_eq!(taken, GAP_SETTLES_MAX as usize, "the bound still holds after them");
+    }
+
+    /// A removed device no settling is due for any more: this device has known a removal of
+    /// it that counts for a week.
+    #[test]
+    fn a_removal_is_old_once_this_device_knew_it_for_a_week() {
+        use crate::identity::roster::{removal_seen_key, sign_removal};
+        let (mut f, _) = fresh_install_holding_an_op_of(TABLET);
+        let store = MessageStore::open(":memory:", &"ab".repeat(32)).unwrap();
+        let (me, phone, now) = (keys(OWNER).1, keys(PHONE).1, 1_700_000_000_000i64);
+        let (mut r, _) = crate::crdt::hold::tests::owner_rosters();
+        let removal = sign_removal(&keys(LAPTOP).0, &me, &r.base(), &phone, &[keys(LAPTOP).1]);
+        r.add_removal(removal.clone());
+        let old = |f: &ServerState| removed_long_ago(&store, f, &me, &phone, now).is_some();
+        let before = f.authority.clone();
+        f.authority = crate::crdt::hold::tests::view(&r);
+        assert!(!old(&f), "a removal this device never dated");
+        store.set_roster_statement_first_seen(&me, &removal_seen_key(&removal), now - REMOVED_WAIT_MS + 1).unwrap();
+        assert!(!old(&f), "a removal known for less than a week");
+        store.set_roster_statement_first_seen(&me, &removal_seen_key(&removal), now - REMOVED_WAIT_MS).unwrap();
+        assert!(old(&f) && removed_long_ago(&store, &f, &me, &keys(TABLET).1, now).is_none(), "the phone alone");
+        f.authority = before;
+        assert!(!old(&f), "a removal that does not count");
+    }
+
+    /// Nothing further is written while a recovery, a removal or a restore choice waits
+    /// for its own settling.
+    #[test]
+    fn a_further_settling_waits_for_an_open_recovery_removal_or_choice() {
+        let (f, _) = fresh_install_holding_an_op_of(TABLET);
+        let store = MessageStore::open(":memory:", &"ab".repeat(32)).unwrap();
+        let me = keys(OWNER).1;
+        let pending = || settling_pending(&store, &f, &me);
+        assert!(!pending(), "control: nothing waits");
+        super::super::settle_owed::note(&store, "lost:x", &Roster::new(&me), Some(1));
+        assert!(pending(), "a removal owed since the last stop");
+        super::super::settle_owed::forget(&store, "lost:x");
+        note_lost_restore(&store, &f, &me, 5);
+        assert!(pending(), "a removal that restores from witnesses");
+        store.delete_setting(&format!("{LOST_RESTORE}{}", f.server_id)).unwrap();
+        assert!(!pending(), "control");
+        let (_, after) = crate::crdt::hold::tests::owner_rosters();
+        super::super::roster_book::merge_for_test(&store, &after, &me, &keys(LAPTOP).1);
+        super::super::roster_book::note_recovery_lost_since(&store, &after.base(), 1).unwrap();
+        assert!(pending(), "a phrase recovery this server is not restored from yet");
+        store.save_setting(&done_key(&f.server_id, &after.base()), "1").unwrap();
+        assert!(!pending(), "restored: the restore is over");
+    }
+
+    /// Past what one stamp names, the device whose op we stored first goes in: a flood of
+    /// made-up devices comes after it.
+    #[test]
+    fn a_flood_never_pushes_the_first_seen_device_out_of_a_further_settling() {
+        use crate::crdt::operations::MAX_SETTLE_DEVICES;
+        let (mut f, op) = fresh_install_holding_an_op_of(TABLET);
+        let me = keys(OWNER).1;
+        let junk: Vec<CrdtOp> = (TABLET + 1..=TABLET + MAX_SETTLE_DEVICES as u8 + 5).map(|t| op_of(t, &f)).collect();
+        f.ingest_remote(&junk);
+        let at = |o: &CrdtOp, ms: u64| ((o.author.clone(), o.hlc.physical_ms, o.hlc.counter), ms);
+        let seen: crate::crdt::settle::SeenAt = junk.iter().map(|o| at(o, 2_000)).chain([at(&op, 1_000)]).collect();
+        let gaps: Vec<String> = f.unsettled_devices(&me).into_iter().rev().collect();
+        assert!(gaps.len() > MAX_SETTLE_DEVICES, "precondition: more than one stamp names");
+        let named = gaps_named(&f, gaps, &seen, &me);
+        assert_eq!((named.len(), named.first()), (MAX_SETTLE_DEVICES, Some(&keys(TABLET).1)), "the first seen first");
+    }
+
+    /// The gate of a further settling, each fact alone: a server we own past the cut that
+    /// has a base, no restore running, our door the relay's newest, a member (not only a
+    /// device of ours) heard on this connection, and something missing.
+    #[test]
+    fn a_further_settling_waits_until_this_device_is_caught_up() {
+        use crate::crdt::hold::tests::{owner_rosters, MEMBER};
+        use crate::crdt::operations::{CrdtPayload as P, JoinSecret};
+        let (mut f, _) = fresh_install_holding_an_op_of(TABLET);
+        let me = keys(OWNER).1;
+        let nonce = f.founding_nonce().expect("a founding nonce");
+        let lock = crate::node::join_lock::mint_owner_base(&f.server_id, 1, &keys(OWNER).0, Some(&nonce), &keys(LAPTOP).0).expect("a lock");
+        let door = Some(JoinSecret(hex::encode(lock.door.as_slice())));
+        f.author_checked(P::JoinLock { link: lock.link.clone(), door, grants: Default::default() }).expect("our lock");
+        let tip = f.join_lock.newest_door_id().map(|(n, d)| (n, d.to_string()));
+        assert!(tip.is_some(), "precondition: we hold a door");
+        let facts = || GapFacts { me: &me, restoring: false, tip: tip.clone(), heard: [me.clone(), keys(MEMBER).1].into() };
+        assert!(!gap_open(&f, &facts()), "before any settling the restore itself is due");
+        let seen = Default::default();
+        let ids = f.held_ops().filter(|o| o.proven_device() == Some(keys(PHONE).1.as_str())).map(CrdtOp::content_hash).collect();
+        let dropped = [keys(PHONE).1];
+        let s = crate::crdt::settle::Settling { before: f.authority.clone(), dropped: &dropped, t_ms: 1_000, seen: &seen, roster: owner_rosters().1, home: None, keys_after_ms: None };
+        f.author_settling_on(&me, &s, &keys(LAPTOP).0, &SettleOn::Record(ids)).expect("the settling, the tablet left out");
+        assert!(f.is_member(&keys(MEMBER).1), "precondition: the member is back");
+        assert!(gap_open(&f, &facts()), "control: caught up, the tablet missing");
+        assert!(!gap_open(&f, &GapFacts { restoring: true, ..facts() }), "a restore runs");
+        assert!(!gap_open(&f, &GapFacts { tip: None, ..facts() }), "the relay's lock was not read yet");
+        let (n, d) = tip.clone().unwrap();
+        for tip in [(n + 1, d), (n, "another door".to_string())] {
+            assert!(!gap_open(&f, &GapFacts { tip: Some(tip), ..facts() }), "the relay's lock moved past ours");
+        }
+        for heard in [vec![], vec![me.clone()], vec![keys(77).1]] {
+            assert!(!gap_open(&f, &GapFacts { heard: heard.into_iter().collect(), ..facts() }), "no member heard on this connection");
+        }
+        // Another identity whose own lost device left an op here: not its server to settle.
+        let mut theirs = f.clone();
+        theirs.authority = view_after(true);
+        let other = keys(MOD).1;
+        assert!(!theirs.unsettled_devices(&other).is_empty(), "precondition: something of theirs is undecided");
+        assert!(!gap_open(&theirs, &GapFacts { me: &other, ..facts() }), "a server we do not own");
+        let mut unsettled = f.clone();
+        unsettled.base = None;
+        assert!(!gap_open(&unsettled, &facts()), "a server without a base");
+        let mut uncut = f.clone();
+        uncut.cut = false;
+        assert!(!gap_open(&uncut, &facts()), "a server not past the cut");
+        let mut gone = f.clone();
+        gone.deleted = true;
+        assert!(!gap_open(&gone, &facts()), "a deleted server");
+        let mut whole = f.clone();
+        whole.authority = Default::default();
+        assert!(!gap_open(&whole, &facts()), "nothing missing");
+    }
+
+    /// One device of ours writes a further settling: never while the relay shows us a
+    /// lower one in the room, whether or not that one writes, nor before a member's answer
+    /// landed on this connection; alone in the room, this device does.
+    #[tokio::test]
+    async fn only_our_one_caught_up_device_writes_a_further_settling() {
+        use crate::crdt::hold::tests::{owner_rosters, MEMBER};
+        use crate::crdt::operations::{CrdtPayload as P, JoinSecret};
+        let (mut f, _) = fresh_install_holding_an_op_of(TABLET);
+        let (me, laptop, member) = (keys(OWNER).1, keys(LAPTOP).1, keys(MEMBER).1);
+        let nonce = f.founding_nonce().expect("a founding nonce");
+        let lock = crate::node::join_lock::mint_owner_base(&f.server_id, 1, &keys(OWNER).0, Some(&nonce), &keys(LAPTOP).0).expect("a lock");
+        let door = Some(JoinSecret(hex::encode(lock.door.as_slice())));
+        f.author_checked(P::JoinLock { link: lock.link.clone(), door, grants: Default::default() }).expect("our lock");
+        let seen = Default::default();
+        let ids = f.held_ops().filter(|o| o.proven_device() == Some(keys(PHONE).1.as_str())).map(CrdtOp::content_hash).collect();
+        let (roster, dropped) = (owner_rosters().1, [keys(PHONE).1]);
+        let s = crate::crdt::settle::Settling { before: f.authority.clone(), dropped: &dropped, t_ms: 1_000, seen: &seen, roster: roster.clone(), home: None, keys_after_ms: None };
+        f.author_settling_on(&me, &s, &keys(LAPTOP).0, &SettleOn::Record(ids)).expect("the settling, the tablet left out");
+        assert_eq!(f.unsettled_devices(&me), vec![keys(TABLET).1], "precondition: the tablet is missing");
+
+        let tmp = crate::test_tmp::tempdir().expect("tempdir");
+        let (db, pass) = (tmp.path().join("messages.db").to_str().unwrap().to_string(), "ab".repeat(32));
+        let store = MessageStore::open(&db, &pass).unwrap();
+        super::super::roster_book::merge_for_test(&store, &roster, &me, &laptop);
+        let crypto_store = crate::crypto::CryptoStore::open(db.clone(), pass.clone()).unwrap();
+        let crdt_store = super::super::crdt_store::CrdtStore::open(db.clone(), pass.clone()).unwrap();
+        let (ws_tx, _ws_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (ev_tx, _ev_rx) = tokio::sync::mpsc::channel(256);
+        let lower = (100u8..=255).map(|t| keys(t).1).find(|d| *d < laptop).expect("a lower id");
+        super::super::resolver::seed_self(&me, &[laptop.clone(), lower.clone()]);
+
+        let sid = f.server_id.clone();
+        let tip = f.join_lock.newest_door_id().map(|(n, d)| (n, d.to_string()));
+        let mut states: ServerStates = [(sid.clone(), f)].into();
+        let mut resync = super::super::crdt_resync::CrdtResync::for_test();
+        resync.op_sync.witness_for_test(&sid, &member);
+        let base = |s: &ServerStates| s[&sid].base.as_ref().map(|b| b.hash_hex());
+        let before = base(&states);
+        let mut hold = super::super::join_hold::JoinHold::default();
+        let mut run = |states: &mut ServerStates, hold: &super::super::join_hold::JoinHold, room: &[&String]| {
+            resync.gaps_next_ms = 0;
+            let peers: WsRoomPeers = [(sid.clone(), room.iter().map(|d| d.to_string()).collect())].into();
+            settle_gaps(
+                &mut resync, states, &mut None, &mut Default::default(), &ws_tx, &peers, &ev_tx, &me, &keys(LAPTOP).0, &crypto_store, &crdt_store,
+                hold, &Default::default(), &|_| tip.clone(), &db, &pass,
+            );
+        };
+        run(&mut states, &hold, &[&laptop, &member]);
+        assert_eq!(base(&states), before, "written before the relay showed us the room");
+        hold.joined(&sid, false);
+        run(&mut states, &hold, &[&laptop, &member]);
+        assert_eq!(base(&states), before, "written before a member's answer landed");
+        hold.synced(Some((sid.clone(), member.clone())));
+        run(&mut states, &hold, &[&laptop, &lower, &member]);
+        assert_eq!(base(&states), before, "written beside a lower device of ours");
+        assert!(store.load_setting(&format!("{GAP_SETTLED}{sid}")).unwrap().is_none(), "and nothing was counted for it");
+        // Without its base's own op the settling cannot be written.
+        let whole = states[&sid].clone();
+        let torn = states.get_mut(&sid).unwrap();
+        torn.op_log.retain(|o| !matches!(o.payload, P::ServerCheckpoint { .. }));
+        run(&mut states, &hold, &[&laptop, &member]);
+        let row: GapRow = serde_json::from_str(&store.load_setting(&format!("{GAP_SETTLED}{sid}")).unwrap().expect("a try was counted")).unwrap();
+        assert_eq!((base(&states), row.n), (before.clone(), 0), "a settling that was not written spent a try");
+        store.delete_setting(&format!("{GAP_SETTLED}{sid}")).unwrap();
+        states.insert(sid.clone(), whole);
+        run(&mut states, &hold, &[&laptop, &member]);
+        assert_ne!(base(&states), before, "control: the one device there writes");
+        assert!(states[&sid].unsettled_devices(&me).is_empty(), "control: and nothing is missing");
+    }
+
+    /// The key a further settling leaves in force is dated by every device still open, not by
+    /// those it names alone.
+    #[test]
+    fn a_further_settlings_key_is_dated_by_every_open_device() {
+        use crate::crdt::hold::tests::owner_rosters;
+        let (mut f, _) = fresh_install_holding_an_op_of(TABLET);
+        let me = keys(OWNER).1;
+        let other = op_of(98, &f);
+        f.ingest_remote(std::slice::from_ref(&other));
+        let mut open = f.open_devices(&me);
+        let mut want = vec![keys(PHONE).1, keys(TABLET).1, keys(98).1];
+        open.sort();
+        want.sort();
+        assert_eq!(open, want, "precondition");
+        let tmp = crate::test_tmp::tempdir().expect("tempdir");
+        let store = MessageStore::open(tmp.path().join("messages.db").to_str().unwrap(), &"ab".repeat(32)).unwrap();
+        let roster = owner_rosters().1;
+        let cut = |d: u8, at: i64| super::super::roster_book::note_cut_for_test(&store, &roster.base(), &keys(d).1, at);
+        cut(PHONE, 2_000);
+        cut(TABLET, 3_000);
+        assert_eq!(open_keys_after_ms(&store, &roster, &f, &me), None, "one whose cut nobody recorded may know any key");
+        cut(98, 4_000);
+        assert_eq!(open_keys_after_ms(&store, &roster, &f, &me), Some(4_000), "the latest cut");
+    }
+
+    const TABLET: u8 = 99;
+
+    /// An op of ours proven by `device` that makes MOD a plain member: refused by a fold
+    /// that seats no MOD.
+    fn op_of(device: u8, of: &ServerState) -> CrdtOp {
+        use crate::crdt::operations::{CrdtPayload as P, MemberRole};
+        let founding: Vec<CrdtOp> = of.held_ops().filter(|o| matches!(o.payload, P::ServerCreated { .. })).cloned().collect();
+        baseless_replica(&founding, OWNER, device, true).create_op(P::RoleChanged { peer_id: keys(MOD).1, role: MemberRole::Member, priority: 0 })
+    }
+
+    /// The owner's fresh install after a recovery that kept only the laptop, holding the
+    /// lost phone's ops, one of the laptop's own and one of `device`'s.
+    fn fresh_install_holding_an_op_of(device: u8) -> (ServerState, CrdtOp) {
+        use crate::crdt::operations::{CrdtPayload as P, JoinSecret};
+        let (_, log) = baseless_world();
+        let founding: Vec<CrdtOp> = log.iter().filter(|o| matches!(o.payload, P::ServerCreated { .. })).cloned().collect();
+        let mut f = baseless_replica(&founding, OWNER, LAPTOP, true);
+        f.authority = view_after(false);
+        let _ = f.rebuild_now();
+        f.ingest_remote(&log);
+        f.author_checked(P::JoinKeySet { secret: JoinSecret(hex::encode([7u8; 32])) }).expect("the laptop writes");
+        let op = op_of(device, &f);
+        f.ingest_remote(std::slice::from_ref(&op));
+        (f, op)
     }
 }
 
