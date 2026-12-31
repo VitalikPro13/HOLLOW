@@ -13,7 +13,7 @@ Boundary:    TB-1
 Traces to:   R-RS-24, R-ID-05
 Attacker:    whoever holds the lost or stolen device; no action of theirs is needed
 Found:       2026-12-21 (work on the relay's client floor for 0.16)
-Affected:    relay 0.15.0 to 0.15.2, the official relay included
+Affected:    relay 0.15.0 to 0.15.3, the official relay included
 Fix commit:  47c416cb (0.16.0)
 Disclosure:  published with 0.16.0
 ```

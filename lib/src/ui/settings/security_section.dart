@@ -454,14 +454,15 @@ Future<void> _offerRestart(
 
 @visibleForTesting
 const kAlwaysRelaySubtitle =
-    'Nobody you talk to sees your IP address, friends included. Quality may '
-    'drop a little.';
+    'Nobody you talk to sees your IP address, except a friend whose storage '
+    'box you use. Quality may drop a little.';
 
 @visibleForTesting
 const kAlwaysRelayInfo =
     'Calls, video, screen shares and files go through the relay instead of '
     "straight to the other person. They stay end-to-end encrypted, so the relay "
-    "can't see or hear them. A call already open keeps its route until Hollow "
+    "can't see or hear them. Files on a friend's storage box still come "
+    'straight from the box. A call already open keeps its route until Hollow '
     'restarts.';
 
 @visibleForTesting

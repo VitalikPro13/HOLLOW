@@ -67,9 +67,10 @@ const RESIGN_GAP: Duration = Duration::from_secs(600);
 const NOTED_MAX: usize = 4096;
 /// A door set before this moves once more where a member lost a device: the builds before
 /// kept no due move over a stop, and nothing stored tells which servers that hit. The
-/// release date of the first build that keeps them (2027-01-15, set at the release).
+/// first day after the release of 0.16, the first build that keeps them (2027-01-02 UTC). Not
+/// before the release: too early leaves servers out, too late costs one needless move.
 #[cfg_attr(test, allow(dead_code))]
-const ONCE_FROM_MS: u64 = 1_799_971_200_000;
+const ONCE_FROM_MS: u64 = 1_798_848_000_000;
 /// The staff apps of one server spread that move over this, so one of them makes it.
 #[cfg(not(test))]
 const ONCE_SPREAD: Duration = Duration::from_secs(1800);
