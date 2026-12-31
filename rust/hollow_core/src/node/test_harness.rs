@@ -95410,9 +95410,9 @@ async fn e16cu_offers_and_answers_wake_a_phone_health_and_own_statements_do_not(
     unsafe { std::env::set_var("HOLLOW_DATA_DIR", tmp.path()); }
     let relay = MockRelay::new();
     let (o_master, b_master) = (tag_kp(241).peer_id(), tag_kp(244).peer_id());
-    let o1 = spawn_node_full(&relay, 241, 242, &[&b_master], Some(&[242, 243])).await;
+    let mut o1 = spawn_node_full(&relay, 241, 242, &[&b_master], Some(&[242, 243])).await;
     let o2 = spawn_node_full(&relay, 241, 243, &[&b_master], Some(&[242, 243])).await;
-    let b = spawn_node_with_friends(&relay, 244, 245, &[&o_master]).await;
+    let mut b = spawn_node_with_friends(&relay, 244, 245, &[&o_master]).await;
     expect_siblings_ready(&relay, &o1, &o2, 20).await;
     expect_dm_pair_ready(&relay, &o1, &b, 20).await;
     assert!(wait_until(20, async || o1.known_devices(&b_master).contains(&b.device_id) && b.known_devices(&o_master).contains(&o1.device_id)).await);
@@ -95459,6 +95459,10 @@ async fn e16cu_offers_and_answers_wake_a_phone_health_and_own_statements_do_not(
     let accepted = async || o1.store().node_out_get(&b_master).and_then(|r| r.choice()).is_some_and(|c| c.accept);
     assert!(wait_until(30, accepted).await, "the parked answer lands");
     expect_dm_pair_ready(&relay, &o1, &b, 20).await;
+
+    // What our own return still had on its way to the friend would park after the cut too.
+    settle_dm_asks(&relay, &mut o1, &mut b).await;
+    settle_round_trip(&relay, &mut o1, &mut b, "returned").await;
 
     // The friend's phone just died: we still see it, so the health note goes out to it.
     relay.inner.lock().unwrap().conns.get_mut(&b.device_id).expect("b's socket").online = false;
