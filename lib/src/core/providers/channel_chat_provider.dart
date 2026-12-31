@@ -358,6 +358,11 @@ class ChannelChatNotifier
   /// Arrivals held while the pane's newest rows are let go (see [ChannelWindow.detached]).
   static const heldCap = 200;
 
+  /// How far behind a later post of its sender a late one still goes above it. A burst
+  /// waits under a minute in the node (`frame_hold.rs`); a file that took longer would
+  /// land above the screen with nobody told.
+  static const lateWithin = Duration(minutes: 2);
+
   /// A time later than every row's.
   static const _afterAll = 1 << 53;
 
@@ -1724,19 +1729,40 @@ class ChannelChatNotifier
       if (!persisted) resetToNewest(serverId, channelId).catchError((_) {});
       return;
     }
-    // Plain append in ARRIVAL order — do NOT sort by sender wall-clock timestamp
-    // (cross-machine clock skew would reorder the live conversation). Correct
-    // ordering for synced/out-of-order arrivals comes from the loadHistory resort.
     // A channel no pane shows keeps the old bound; an open one, what paging may hold.
     final cap = _openPanes.containsKey(key) ? hardCap : firstLoad;
     final past = current.length + 1 - cap;
     if (past > 0) _moreAbove.add(key);
-    final updated = Map.of(state);
-    updated[key] = [
-      ...past > 0 ? _withoutOldest(current, past) : current,
-      message,
-    ];
-    state = updated;
+    final rows = [...past > 0 ? _withoutOldest(current, past) : current];
+    rows.insert(persisted ? _placeOf(rows, message) : rows.length, message);
+    state = {...state, key: rows};
+  }
+
+  /// Where a received [message] goes in [rows]: at the end, as it arrived, unless later
+  /// posts of its sender got here first (a catch-up overtook a burst). Only one person's
+  /// stamps decide that, as two people's clocks may differ; it then goes by time among
+  /// the posts of others just above theirs, where a reload puts it.
+  static int _placeOf(
+      List<ChannelChatMessage> rows, ChannelChatMessage message) {
+    bool isLater(ChannelChatMessage m) =>
+        m.timestamp.isAfter(message.timestamp);
+    int? place;
+    for (var i = rows.length - 1; i >= 0; i--) {
+      final m = rows[i];
+      if (m.senderId != message.senderId) continue;
+      if (!isLater(m) ||
+          m.timestamp.difference(message.timestamp) > lateWithin) {
+        break;
+      }
+      place = i;
+    }
+    if (place == null) return rows.length;
+    while (place! > 0 &&
+        rows[place - 1].senderId != message.senderId &&
+        isLater(rows[place - 1])) {
+      place--;
+    }
+    return place;
   }
 
   /// An arrival while the window is away from the live end, kept for when it returns.

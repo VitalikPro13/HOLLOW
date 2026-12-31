@@ -341,16 +341,35 @@ Returns `'$serverId:$channelId'` — the composite key for state lookup.
 
 ### _addMessage(serverId, channelId, message, {persisted})
 
-Plain append in ARRIVAL order (never sorted by the sender's clock), deduped by message id
-first (`receiveMessage` refuses a late post above the rows an open pane read, `_isAbove` and
-`_moreAbove`, as the DM does; it counts and alerts all the same), trimmed past `hardCap`
-(open pane) or `firstLoad` (no pane), oldest by time first. While the window is
-`detached` nothing is appended (it would sit after a gap): the row is held (`_hold`,
-`heldCap`; rows the node already stored, `persisted`, are dropped first; an own unsent post
-never), and an own post (`persisted: false`) resets the window to the newest so the sender
-sees it. `applyDelete` removes a held row too. An arrival from a sender whose clock is
-behind sits at the bottom in arrival order but older in the DB: if a trim lets it go, no
-forward page reads it again (it is below the cursor); the range merge at the live end does.
+ARRIVAL order (never sorted by the sender's clock), but for a late post of a sender whose
+later posts are here already (below); deduped by message id first (`receiveMessage` refuses
+a late post above the rows an open pane read, `_isAbove` and `_moreAbove`, as the DM does;
+it counts and alerts all the same), trimmed past `hardCap` (open pane) or `firstLoad` (no
+pane), oldest by time first. While the window is `detached` nothing is appended (it would
+sit after a gap): the row is held (`_hold`, `heldCap`; rows the node already stored,
+`persisted`, are dropped first; an own unsent post never), and an own post (`persisted:
+false`) resets the window to the newest so the sender sees it. `applyDelete` removes a held
+row too. An arrival from a sender whose clock is behind sits at the bottom in arrival order
+but older in the DB: if a trim lets it go, no forward page reads it again (it is below the
+cursor); the range merge at the live end does.
+
+**A late post takes its place among its sender's own (`_placeOf`, 0.16).** Over about 50 posts
+at once wait in the node and come in at 10 a second (`frame_hold.rs`), and a catch-up in those
+seconds brings the newest 30 first, so the rest was appended below them until the channel was
+opened again. A received post now goes above its SENDER's later posts, and among other people's
+posts directly above those by time, which is where a reload puts it. Only one sender's stamps
+decide whether it is late (two people's clocks may differ; one person's devices follow each
+other's stamps, `chat_clock.rs`). Equal milliseconds keep the order of arrival. More than
+`lateWithin` (2 minutes) behind a later post of its sender it stays at the end as before: a file
+that took long would land above the screen with nobody told, since channels have no `Arrival`.
+Our own sends always go to the end. So the last row is NOT always the newest arrival: an event
+handler that needs the row read last asks `latestIdOf`, never the id that just came (the channel
+arm of `event_provider`: a late post never becomes the read marker or `channelLatestId`, and our
+own late post from another device marks nothing read). Still in order of arrival until the next
+merge or reopening: a late post with no later one of its sender in memory (two people's bursts at
+once, a page full of other people's posts), and the one post at the seam that shares its
+millisecond with the page's first. Tests `test/channel_late_post_test.dart`,
+`channel_scroll_up_paging_test` "a late post among later ones moves nothing on screen".
 
 ### sendMessage(serverId, channelId, text, {replyToMid?, linkPreview?})
 
@@ -367,7 +386,7 @@ Called from the `ChannelMessage` event handler.
 1. Converts `timestampMs` to DateTime.
 2. **Deduplication by message id only** (HOL-SEC-300 Q3): a row whose `messageId` is already in the list is skipped; content (sender, text, time) never dedups, so two posts with the same words in one millisecond both show.
 3. Empty strings for `messageId`/`replyToMid` are converted to null.
-4. Calls `_addMessage()`. No DB save — Rust already persisted.
+4. Calls `_addMessage(persisted: true)`, which finds its place. No DB save — Rust already persisted.
 
 ### hydrateSignature(serverId, channelId, messageId, timestampMs, signature?, publicKey?)
 

@@ -937,7 +937,7 @@ void main() {
         id: 30000,
         serverId: kServerId1,
         channelId: kChannelId1,
-        senderId: 'peer1',
+        senderId: 'behind',
         text: 'late',
         isMine: false,
         timestamp: _t0 + 2805 * 1000 + 500,
@@ -955,6 +955,59 @@ void main() {
       expect(_rows(c).where((m) => m.messageId == 'late').length, 1,
           reason: 'the late arrival never came back');
       _expectEachOnce(_rows(c));
+    });
+
+    testWidgets('$where: a late post among later ones moves nothing on screen',
+        (tester) async {
+      _db.fill(700, sender: (_) => 'peer1');
+      final c = await _pump(tester, phone: phone);
+      final chats = c.read(channelChatProvider.notifier);
+      // [n] rows above the newest, stored and then announced.
+      void lands(int n, int j) {
+        final at = _db.rows.length - n;
+        final r = storage_api.StoredChannelMessage(
+          id: 40000 + j,
+          serverId: kServerId1,
+          channelId: kChannelId1,
+          senderId: 'peer1',
+          text: 'late$j',
+          isMine: false,
+          timestamp: _db.rows[at - 1].timestamp + 1,
+          messageId: 'late$j',
+        );
+        _db.rows.insert(at, r);
+        chats.receiveMessage(kServerId1, kChannelId1, r.senderId, r.text,
+            r.timestamp, r.messageId!, '');
+      }
+
+      // At the bottom, above the screen.
+      final newest = tester.getTopLeft(_row('mid699').first);
+      for (var j = 0; j < 5; j++) {
+        lands(60, j);
+        await tester.pump();
+        expect(tester.getTopLeft(_row('mid699').first), newest);
+      }
+      await _settle(tester);
+      expect(tester.getTopLeft(_row('mid699').first), newest);
+      expect(find.textContaining('new message'), findsNothing);
+
+      // Scrolled up: above the screen, then between it and the newest.
+      await _holdDrag(tester, 1500);
+      await _settle(tester);
+      final target = _visibleRow(tester);
+      final before = tester.getTopLeft(_row(target).first);
+      final below = _db.rows.length -
+          1 -
+          _db.rows.indexWhere((r) => r.messageId == target);
+      expect(below, greaterThan(5), reason: 'precondition: scrolled up');
+      for (final n in [below + 40, 3]) {
+        lands(n, 10 + n);
+        await tester.pump();
+        expect(tester.getTopLeft(_row(target).first), before,
+            reason: 'a post $n above the newest moved $target');
+      }
+      expect([for (final m in _rows(c)) m.messageId],
+          [for (final r in _db.rows.skip(_db.rows.length - _rows(c).length)) r.messageId]);
     });
 
     testWidgets('$where: a page in flight when the pane closes lands nowhere',

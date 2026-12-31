@@ -691,7 +691,7 @@ Takes a map of `serverId -> List<channelId>` and a list of DM peer IDs. For each
 
 **`onChannelMessage(serverId, channelId, messageId, isCurrentlyViewing)`**:
 - If `isCurrentlyViewing` is `true`, immediately calls `markChannelSeen()` (user is looking at this channel).
-- Otherwise, increments `channelUnreadCounts[key]` by 1 and updates `channelLatestId[key]`.
+- Otherwise, increments `channelUnreadCounts[key]` by 1 and updates `channelLatestId[key]` (not for a late post that took its place above the newest row, `above: true`). While viewing, the event arm passes the newest row's id, not the late one's.
 
 **`onDmMessage(peerId, messageId, isCurrentlyViewing)`**:
 - Same pattern: auto-mark-seen if viewing, otherwise increment count. `at:` = when it was written: `dmLatestId` takes only a newer one, and a late one is kept apart (`_lateDms`, wiki `providers_chat`).
