@@ -45,7 +45,9 @@ class AudioplayersWindowsPlugin : public Plugin {
   virtual ~AudioplayersWindowsPlugin();
 
  private:
-  std::map<std::string, std::unique_ptr<AudioPlayer>> audioPlayers;
+  // Hollow fork: shared, because a source loads on a thread of its own, and
+  // "dispose" may come before it is done (a call answered at the first ring).
+  std::map<std::string, std::shared_ptr<AudioPlayer>> audioPlayers;
 
   static inline BinaryMessenger* binaryMessenger;
   static inline std::unique_ptr<MethodChannel<EncodableValue>> methods{};
@@ -62,7 +64,7 @@ class AudioplayersWindowsPlugin : public Plugin {
 
   void CreatePlayer(std::string playerId);
 
-  AudioPlayer* GetPlayer(std::string playerId);
+  std::shared_ptr<AudioPlayer> GetPlayer(std::string playerId);
 
   void OnGlobalLog(const std::string& message);
 };
@@ -276,16 +278,17 @@ void AudioplayersWindowsPlugin::CreatePlayer(std::string playerId) {
   eventChannel->SetStreamHandler(std::move(_ptr));
 
   auto player =
-      std::make_unique<AudioPlayer>(playerId, methods.get(), eventHandler);
+      std::make_shared<AudioPlayer>(playerId, methods.get(), eventHandler);
   audioPlayers.insert(std::make_pair(playerId, std::move(player)));
 }
 
-AudioPlayer* AudioplayersWindowsPlugin::GetPlayer(std::string playerId) {
+std::shared_ptr<AudioPlayer> AudioplayersWindowsPlugin::GetPlayer(
+    std::string playerId) {
   auto searchPlayer = audioPlayers.find(playerId);
   if (searchPlayer == audioPlayers.end()) {
     return nullptr;
   }
-  return searchPlayer->second.get();
+  return searchPlayer->second;
 }
 
 void AudioplayersWindowsPlugin::OnGlobalLog(const std::string& message) {

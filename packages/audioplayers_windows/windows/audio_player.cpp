@@ -48,8 +48,13 @@ AudioPlayer::~AudioPlayer() {}
 
 // This method should be called asynchronously, to avoid freezing UI
 void AudioPlayer::SetSourceUrl(std::string url) {
-  if (_url != url) {
-    _url = url;
+  bool isNew;
+  {
+    std::lock_guard<std::mutex> lock(_urlLock);
+    isNew = _url != url;
+    if (isNew) _url = url;
+  }
+  if (isNew) {
     _isInitialized = false;
 
     try {
@@ -70,6 +75,11 @@ void AudioPlayer::SetSourceUrl(std::string url) {
           winrt::to_hstring(url).c_str(), sourceResolutionFlags, nullptr,
           &objectType, reinterpret_cast<IUnknown**>(mediaSource.put_void())));
 
+      // Hollow fork: the player went while its source loaded.
+      if (_disposed) {
+        mediaSource->Shutdown();
+        return;
+      }
       m_mediaEngineWrapper->SetMediaSource(mediaSource.get());
     } catch (const std::exception& ex) {
       this->OnError("WindowsAudioError",
@@ -91,7 +101,10 @@ void AudioPlayer::SetSourceUrl(std::string url) {
 
 void AudioPlayer::SetSourceBytes(std::vector<uint8_t> bytes) {
   _isInitialized = false;
-  _url.clear();
+  {
+    std::lock_guard<std::mutex> lock(_urlLock);
+    _url.clear();
+  }
   size_t size = bytes.size();
 
   try {
@@ -108,11 +121,17 @@ void AudioPlayer::SetSourceBytes(std::vector<uint8_t> bytes) {
     IStream* pstm =
         SHCreateMemStream(bytes.data(), static_cast<unsigned int>(size));
     IMFByteStream* stream = NULL;
-    MFCreateMFByteStreamOnStream(pstm, &stream);
+    // Hollow fork: both unchecked, bytes that are no sound left no source, and
+    // using it ended the process (a received file somebody pressed play on).
+    THROW_IF_FAILED(MFCreateMFByteStreamOnStream(pstm, &stream));
 
-    sourceResolver->CreateObjectFromByteStream(
+    THROW_IF_FAILED(sourceResolver->CreateObjectFromByteStream(
         stream, nullptr, sourceResolutionFlags, nullptr, &objectType,
-        reinterpret_cast<IUnknown**>(mediaSource.put_void()));
+        reinterpret_cast<IUnknown**>(mediaSource.put_void())));
+    if (_disposed) {
+      mediaSource->Shutdown();
+      return;
+    }
     m_mediaEngineWrapper->SetMediaSource(mediaSource.get());
   } catch (...) {
     // Forward errors to event stream, as this is called asynchronously
@@ -142,8 +161,8 @@ void AudioPlayer::OnMediaError(MF_MEDIA_ENGINE_ERR error, HRESULT hr) {
 void AudioPlayer::OnError(const std::string& code,
                           const std::string& message,
                           const flutter::EncodableValue& details) {
-  if (this->_eventHandler) {
-    this->_eventHandler->Error(code, message, details);
+  if (auto* handler = this->_eventHandler.load()) {
+    handler->Error(code, message, details);
   }
 }
 
@@ -156,8 +175,8 @@ void AudioPlayer::OnMediaStateChange(
 }
 
 void AudioPlayer::OnPrepared(bool isPrepared) {
-  if (this->_eventHandler) {
-    this->_eventHandler->Success(std::make_unique<flutter::EncodableValue>(
+  if (auto* handler = this->_eventHandler.load()) {
+    handler->Success(std::make_unique<flutter::EncodableValue>(
         flutter::EncodableMap({{flutter::EncodableValue("event"),
                                 flutter::EncodableValue("audio.onPrepared")},
                                {flutter::EncodableValue("value"),
@@ -166,8 +185,8 @@ void AudioPlayer::OnPrepared(bool isPrepared) {
 }
 
 void AudioPlayer::OnPlaybackEnded() {
-  if (this->_eventHandler) {
-    this->_eventHandler->Success(std::make_unique<flutter::EncodableValue>(
+  if (auto* handler = this->_eventHandler.load()) {
+    handler->Success(std::make_unique<flutter::EncodableValue>(
         flutter::EncodableMap({{flutter::EncodableValue("event"),
                                 flutter::EncodableValue("audio.onComplete")},
                                {flutter::EncodableValue("value"),
@@ -182,8 +201,8 @@ void AudioPlayer::OnPlaybackEnded() {
 
 void AudioPlayer::OnDurationUpdate() {
   auto duration = m_mediaEngineWrapper->GetDuration();
-  if (this->_eventHandler) {
-    this->_eventHandler->Success(
+  if (auto* handler = this->_eventHandler.load()) {
+    handler->Success(
         std::make_unique<flutter::EncodableValue>(flutter::EncodableMap(
             {{flutter::EncodableValue("event"),
               flutter::EncodableValue("audio.onDuration")},
@@ -195,8 +214,8 @@ void AudioPlayer::OnDurationUpdate() {
 }
 
 void AudioPlayer::OnSeekCompleted() {
-  if (this->_eventHandler) {
-    this->_eventHandler->Success(
+  if (auto* handler = this->_eventHandler.load()) {
+    handler->Success(
         std::make_unique<flutter::EncodableValue>(flutter::EncodableMap(
             {{flutter::EncodableValue("event"),
               flutter::EncodableValue("audio.onSeekComplete")},
@@ -206,7 +225,9 @@ void AudioPlayer::OnSeekCompleted() {
 }
 
 void AudioPlayer::OnLog(const std::string& message) {
-  this->_eventHandler->Success(std::make_unique<flutter::EncodableValue>(
+  auto* handler = this->_eventHandler.load();
+  if (!handler) return;
+  handler->Success(std::make_unique<flutter::EncodableValue>(
       flutter::EncodableMap({{flutter::EncodableValue("event"),
                               flutter::EncodableValue("audio.onLog")},
                              {flutter::EncodableValue("value"),
@@ -226,15 +247,22 @@ void AudioPlayer::ReleaseMediaSource() {
     m_mediaEngineWrapper->Pause();
   }
   m_mediaEngineWrapper->ReleaseMediaSource();
-  _url.clear();
+  {
+    std::lock_guard<std::mutex> lock(_urlLock);
+    _url.clear();
+  }
   _isInitialized = false;
 }
 
 void AudioPlayer::Dispose() {
+  // Hollow fork: both first and whatever else fails, so nothing still under way
+  // reaches a player that is about to go.
+  _disposed = true;
+  _eventHandler = nullptr;
+  m_mediaEngineWrapper->DetachCallbacks();
   ReleaseMediaSource();
   m_mediaEngineWrapper->Shutdown();
   _methodChannel = nullptr;
-  _eventHandler = nullptr;
 }
 
 void AudioPlayer::SetReleaseMode(ReleaseMode releaseMode) {

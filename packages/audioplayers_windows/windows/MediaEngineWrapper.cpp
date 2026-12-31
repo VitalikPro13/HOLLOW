@@ -133,6 +133,13 @@ void MediaEngineWrapper::Shutdown() {
   });
 }
 
+void MediaEngineWrapper::DetachCallbacks() {
+  if (m_callbackHelper) {
+    static_cast<MediaEngineCallbackHelper*>(m_callbackHelper.get())
+        ->DetachParent();
+  }
+}
+
 void MediaEngineWrapper::StartPlayingFrom(double timestampInSeconds) {
   RunSyncInMTA([&]() {
     auto lock = m_lock.lock();

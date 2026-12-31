@@ -3,6 +3,8 @@
 * Both method-channel handlers catch every C++ exception and answer with an error, since one escaping a handler ends the process.
 * `RunSyncInMTA` rethrows a failure of its work item on the waiting thread instead of leaving it waiting forever.
 * `MFPlatformRef` never throws from its destructor.
+* A source that loads on its own thread keeps its player alive, and `dispose` ends the engine's callbacks first. The player used to be freed under the loader.
+* `setSourceBytes` reports bytes Media Foundation cannot read as an error instead of using a missing source.
 
 ## 4.3.0
 
