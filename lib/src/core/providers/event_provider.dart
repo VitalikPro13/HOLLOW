@@ -707,20 +707,26 @@ class EventStreamNotifier extends Notifier<bool> {
       case NetworkEvent_ChannelMessageReceived(
             :final serverId, :final channelId, :final fromPeer, :final text, :final timestamp, :final messageId, :final replyToMid, :final linkPreview, :final signature, :final publicKey, :final mentionsMe, :final duplicate, :final isOwn, :final albumId):
         // See the DM arm above.
-        final shown = ref.read(channelChatProvider.notifier).receiveMessage(
+        final chats = ref.read(channelChatProvider.notifier);
+        final shown = chats.receiveMessage(
               serverId, channelId, fromPeer, text, timestamp, messageId, replyToMid,
               linkPreview: linkPreview,
               signature: signature,
               publicKey: publicKey,
               albumId: albumId,
             );
+        // A late one takes its place above later ones, and those are what a reader at
+        // the bottom read last.
+        final newestId =
+            (shown ? chats.latestIdOf(serverId, channelId) : null) ?? messageId;
+        final isNewest = shown && newestId == messageId;
         ref.read(typingProvider.notifier).clearTyping('$serverId:$channelId', fromPeer);
         if (_ageHidden(serverId)) break;
         // Our own post from another device (#80): being last to speak reads the
         // channel, so it must never count unread, notify, or feed the hint path.
         if (isOwn) {
           if (messageId.isNotEmpty) _processedChannelMessageIds.add(messageId);
-          if (shown) {
+          if (isNewest) {
             ref.read(unreadProvider.notifier).markChannelSeen(
                 serverId, channelId, messageId.isNotEmpty ? messageId : null);
           }
@@ -782,8 +788,12 @@ class EventStreamNotifier extends Notifier<bool> {
         if (!unreadFiltered && !senderMasterBlocked) {
           if (!hintCounted) {
             ref.read(unreadProvider.notifier).onChannelMessage(
-                serverId, channelId, messageId, isViewingChannel,
-                isMention: mentionsMe, above: !shown);
+                serverId,
+                channelId,
+                isViewingChannel ? newestId : messageId,
+                isViewingChannel,
+                isMention: mentionsMe,
+                above: !isNewest);
           }
           // The hint carries no text, so a live post records the preview even
           // when its hint already counted it.
