@@ -870,6 +870,7 @@ void main() {
       await send(recording(), voice: true);
       await settle();
       await relaunch();
+      await gone(orphan.path);
       expect(orphan.existsSync(), isFalse);
       expect(File(c.read(unsentFilesProvider)['m1']!.path).existsSync(), isTrue);
     });
