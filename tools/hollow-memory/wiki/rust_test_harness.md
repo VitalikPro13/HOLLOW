@@ -83,7 +83,17 @@ ordering lives in the nodes):
   refilling in every node, so a node takes exactly one bucket however slowly the machine runs
   it (a debug node consuming slower than 20 frames a second otherwise never drops at all);
   release it before anything that must find a full bucket. `TestNode::rate_dropped_from(dev)`
-  counts what the limiter dropped (`None` when the loop did not answer). Helpers:
+  counts what the limiter dropped (`None` when the loop did not answer). A broadcast past the
+  bucket WAITS (`frame_hold`), so a channel burst drops nothing below about 1,100 frames:
+  `frame_hold::hold_at_most(n)` lets one person have only `n` waiting until its guard drops (0 =
+  the bucket drops as it did). `flush_frames` says every frame was TAKEN, not that a waiting one was
+  handled. The burst tests live in `node/bulk_drop_tests.rs`, a child of the harness. One that
+  counts asks, or needs posts to come live and not by a page, first waits with `bulk_rounds_over`:
+  the last leaf in the MLS group is NOT the end of a join. A channel taken from the top still
+  asks its holders (`DebugSnapshotReply::channel_fills`; an answer lost to a suspend is asked for
+  again on the return, and its page overtakes the waiting posts), and the join's second server
+  sync goes out seconds later (`digest_busy`). Rows a page brings emit no `ChannelMessageReceived`:
+  look for them in the store. Helpers:
   `send_dms`/`expect_dms`/`drain_and_settle` empty the 256-slot event channels while a
   burst runs (a full one stalls the node), `settle_round_trip` settles one ask and its answer
   both ways. Tests `a_friend_back_past_grace_*`, `kept_dm_copies_*`, `a_burst_past_the_bucket_*`,

@@ -1,5 +1,6 @@
-// A post that arrives long after it was written (a text or a photo queued on a
-// device that was offline) into a conversation held open:
+// A post that arrives long after it was written (a large file our node took hours
+// for, a text or a photo queued on a device that was offline) into a conversation
+// held open:
 // it stands where scrolling up finds it, with its card, and is still news.
 import 'dart:async';
 import 'dart:math';
@@ -26,8 +27,10 @@ import 'package:hollow/src/core/providers/unread_provider.dart';
 import 'package:hollow/src/core/providers/unsent_files_provider.dart';
 import 'package:hollow/src/rust/api/network.dart';
 import 'package:hollow/src/rust/api/storage.dart' as storage_api;
+import 'package:hollow/src/rust/api/storage_node.dart' as node_api;
 import 'package:hollow/src/rust/frb_generated.dart';
 
+import 'helpers/large_send_rows.dart';
 import 'helpers/test_app.dart';
 import 'helpers/test_data.dart';
 
@@ -37,12 +40,13 @@ const _channelKey = '$kServerId1:$kChannelId1';
 
 /// One conversation as this device stores it, oldest first, in the DM and in the
 /// channel alike.
-class _Db implements RustLibApi {
+class _Db with LargeSendRows implements RustLibApi {
   final rows = <storage_api.StoredMessage>[];
 
   /// Files whose card is stored.
   final cards = <String>{};
   int? expiredAt;
+  int? evictedAt;
   String? seen;
 
   /// While set, a page read answers only after it, with the rows as they were.
@@ -198,20 +202,20 @@ class _Db implements RustLibApi {
       isMine: false,
       createdAt: 1,
       expiredAt: expiredAt,
-      nodePinned: false,
+      evictedAt: evictedAt,
     );
   }
 
   bool channel = false;
 
-  /// As Rust counts them: newer than the row the marker names.
+  /// As Rust counts them: newer than the row the marker names and than our own last.
   @override
   Future<int> crateApiStorageCountUnreadDm(
       {required String peerId, required String lastSeenMessageId}) async {
     final at = rows
-        .where((r) => r.messageId == lastSeenMessageId)
+        .where((r) => r.isMine || r.messageId == lastSeenMessageId)
         .map((r) => r.timestamp)
-        .firstOrNull;
+        .lastOrNull;
     final count = at == null
         ? 0
         : rows.where((r) => !r.isMine && r.timestamp > at).length;
@@ -220,14 +224,33 @@ class _Db implements RustLibApi {
   }
 
   @override
-  Future<void> crateApiStorageSaveSetting(
-      {required String key, required String value}) async {
-    if (key == 'seen:dm:$_peer') seen = value;
-  }
+  Future<int> crateApiStorageCountAllUnreadDm({required String peerId}) async =>
+      rows.where((r) => !r.isMine).length;
 
   @override
-  Future<String?> crateApiStorageLoadSetting({required String key}) async =>
-      null;
+  Future<void> crateApiStorageSaveSetting(
+      {required String key, required String value}) async {
+    if (key != 'seen:dm:$_peer') return;
+    final held = _at(seen), at = _at(value);
+    if (held == null || at == null || at >= held) seen = value;
+  }
+
+  int? _at(String? mid) =>
+      rows.where((r) => r.messageId == mid).firstOrNull?.timestamp;
+
+  /// Holds back the reads of a setting while set.
+  Completer<void>? settingGate;
+
+  /// `seen_ts:` answers how far this conversation is read, as Rust does.
+  @override
+  Future<String?> crateApiStorageLoadSetting({required String key}) async {
+    if (settingGate != null) await settingGate!.future;
+    return switch (key) {
+      'seen:dm:$_peer' => seen,
+      'seen_ts:dm:$_peer' => _at(seen)?.toString(),
+      _ => null,
+    };
+  }
 
   @override
   String crateApiNetworkMintDmMessageId({required String peerId}) => 'reply';
@@ -249,6 +272,9 @@ class _Db implements RustLibApi {
   Future<PushProfile?> crateApiNetworkGetPushProfile(
           {required String peerId, required bool withAvatar}) async =>
       null;
+
+  @override
+  bool postStored(String messageId) => rows.any((r) => r.messageId == messageId);
 
   @override
   dynamic noSuchMethod(Invocation invocation) => Completer<Never>().future;
@@ -388,13 +414,52 @@ const _onItsWay = FileAttachment(
     isComplete: true,
     diskPath: '/tmp/a.txt');
 
-/// Puts the card of a file of ours without a post, picked at [at], above the
-/// rows in memory: one that was not [sent], or one still on its way. The first is
-/// drawn without its file, so that only the list of unsent files names it.
-void _putCard(ProviderContainer c, num at,
-    {required bool sent, bool dm = true, bool alone = false}) {
+/// The files of ours without a post. The last four are a DM's alone: one waiting for
+/// its turn, and the large sends through our storage node that Rust holds.
+enum _Card {
+  notSent('not sent'),
+  onItsWay('on its way'),
+  queued('waiting for its turn'),
+  preparing('being prepared for our node'),
+  waiting('waiting for the connection'),
+  failed('our node never got');
+
+  final String label;
+  const _Card(this.label);
+
+  static const inChannels = [notSent, onItsWay];
+
+  /// Those with a row in Rust.
+  bool get large => index >= preparing.index;
+}
+
+/// Puts the card of such a file, picked at [at], above the rows in memory. One that
+/// was not sent is drawn without its file, so that only the list of unsent files
+/// names it.
+void _putCard(ProviderContainer c, num at, _Card kind,
+    {bool dm = true, bool alone = false}) {
+  final sent = kind != _Card.notSent;
   if (!sent) {
     c.read(unsentFilesProvider.notifier).state = {'card': _unsentAt(at, dm: dm)};
+  }
+  if (kind == _Card.queued) {
+    c.read(fileTransferProvider.notifier).queueSend('card', 'a.txt');
+  }
+  if (kind.large) {
+    final row = _db.large['card'] = node_api.LargeSendFfi(
+        messageId: 'card',
+        peerId: _peer,
+        text: '',
+        fileName: 'a.txt',
+        fileExt: 'txt',
+        isImage: false,
+        sizeBytes: BigInt.one,
+        timestamp: _at(at).millisecondsSinceEpoch,
+        path: '/tmp/a.txt',
+        failed: kind == _Card.failed ? 'storage_node:too_old' : null,
+        running: kind == _Card.preparing,
+        previewDue: false);
+    c.read(fileTransferProvider.notifier).restoreSend(row);
   }
   if (dm) {
     c.read(chatProvider.notifier).state = {
@@ -442,10 +507,13 @@ void main() {
       ..rows.clear()
       ..cards.clear()
       ..expiredAt = null
+      ..evictedAt = null
+      ..forgetLarge()
       ..seen = null
       ..gate = null
       ..newestGate = null
       ..countGate = null
+      ..settingGate = null
       ..failures = 0
       ..onChannelPage = null
       ..channel = false;
@@ -704,15 +772,309 @@ void main() {
       final late = _rows(c).singleWhere((m) => m.messageId == 'late');
       expect(late.fileAttachment?.fileName, 'takes.zip');
       // Its card moves with the file from then on.
-      _db.expiredAt = 1764000000000;
-      c.read(eventStreamProvider.notifier).debugDispatch(
-          const NetworkEvent.fileAvailability(
-              fileId: 'f1',
-              state: FileAvailabilityState.expired,
-              peerId: _peer));
+      FileAttachment gone() =>
+          _rows(c).singleWhere((m) => m.messageId == 'late').fileAttachment!;
+      final events = c.read(eventStreamProvider.notifier);
+      _db.evictedAt = 1764000000000;
+      events.debugDispatch(const NetworkEvent.mediaEvicted(fileIds: ['f1']));
       await _settle(tester);
-      final gone = _rows(c).singleWhere((m) => m.messageId == 'late');
-      expect(gone.fileAttachment!.isExpired, isTrue);
+      expect(gone().isEvicted, isTrue);
+      _db.expiredAt = 1764000000000;
+      events.debugDispatch(const NetworkEvent.fileAvailability(
+          fileId: 'f1', state: FileAvailabilityState.expired, peerId: _peer));
+      await _settle(tester);
+      expect(gone().isExpired, isTrue);
+    });
+
+    _test('one among the rows on screen takes no word back', (tester) async {
+      _db.fill(0, 100);
+      final c = await _open(tester);
+      await _arrives(tester, c, _db.row(96.5, 'late', file: 'f1'));
+      expect(_news(c), '0 []', reason: 'it landed in front of them');
+      expect(c.read(unreadProvider).dmLastSeen[_peer], 'm99');
+      // A sync's recount goes by the marker's time.
+      await c.read(unreadProvider.notifier).recomputeDmUnread(_peer);
+      expect(_unread(c), 0);
+      await _arrives(tester, c, _db.row(100, 'next'));
+      expect(_db.seen, 'next');
+    });
+
+    _test('one that crossed ours is live, whatever fills the screen',
+        (tester) async {
+      _db.fill(0, 100);
+      final now = (DateTime.now().millisecondsSinceEpoch - _t0) / 1000;
+      _db.put(_db.row(now, 'ours', mine: true));
+      final c = await _open(tester);
+      c
+          .read(chatProvider.notifier)
+          .paneOpened(_peer, () => false, shows: (_) => false);
+      await _arrives(tester, c, _db.row(now - 2, 'theirs'));
+      expect(_news(c), '0 []');
+      expect(_ids(c).last, 'theirs', reason: 'at the bottom, as it came');
+    });
+
+    _test('one of ours out of sight reads nothing of theirs', (tester) async {
+      _db.fill(0, 100);
+      final c = await _open(tester);
+      c
+          .read(chatProvider.notifier)
+          .paneOpened(_peer, () => false, shows: (_) => false);
+      c.read(windowFocusedProvider.notifier).state = false;
+      await _arrives(tester, c, _db.row(100, 'theirs'));
+      expect(_unread(c), 1, reason: 'premise');
+      await _arrives(tester, c, _db.row(20.5, 'ours', mine: true), own: true);
+      expect(_unread(c), 1);
+      expect(c.read(unreadProvider).dmLastSeen[_peer], 'm99');
+    });
+
+    _test('a recount counts one out of sight once', (tester) async {
+      _db.fill(0, 100);
+      final c = await _open(tester);
+      final unread = c.read(unreadProvider.notifier);
+      c
+          .read(chatProvider.notifier)
+          .paneOpened(_peer, () => false, shows: (_) => false);
+      // Written before what was read last: only we know of it.
+      await _arrives(tester, c, _db.row(20.5, 'late'));
+      await unread.recomputeDmUnread(_peer);
+      expect(_unread(c), 1);
+      // Among those that came while they were away, the count knows it too.
+      c.read(windowFocusedProvider.notifier).state = false;
+      _db.fill(100, 360);
+      c.read(eventStreamProvider.notifier).debugDispatch(
+          const NetworkEvent.dmSyncCompleted(
+              peerId: _peer, newMessageCount: 260));
+      await _settle(tester);
+      expect(_unread(c), 1 + 260);
+      expect(_ids(c), isNot(contains('m99')), reason: 'premise');
+      await _arrives(tester, c, _db.row(340.5, 'later'));
+      expect(_ids(c), contains('later'), reason: 'premise');
+      expect(_unread(c), 1 + 261);
+      await unread.recomputeDmUnread(_peer);
+      expect(_unread(c), 1 + 261);
+    });
+
+    _test('a recount knows of one above our own last word', (tester) async {
+      _db.fill(0, 100);
+      final c = await _open(tester);
+      c
+          .read(chatProvider.notifier)
+          .paneOpened(_peer, () => false, shows: (_) => false);
+      c.read(windowFocusedProvider.notifier).state = false;
+      _db
+        ..fill(100, 105)
+        ..put(_db.row(105, 'ours', mine: true))
+        ..fill(106, 110);
+      c.read(eventStreamProvider.notifier).debugDispatch(
+          const NetworkEvent.dmSyncCompleted(
+              peerId: _peer, newMessageCount: 10));
+      await _settle(tester);
+      expect(_unread(c), 4, reason: 'premise');
+      await _arrives(tester, c, _db.row(102.5, 'late'));
+      await c.read(unreadProvider.notifier).recomputeDmUnread(_peer);
+      expect(_unread(c), 5);
+    });
+
+    _test('nor twice in a chat never read', (tester) async {
+      _db.fill(0, 50);
+      final c = await _open(tester, load: false);
+      final chats = c.read(chatProvider.notifier);
+      await chats.loadHistory(_peer);
+      chats.paneOpened(_peer, () => false, shows: (_) => false);
+      await _arrives(tester, c, _db.row(20.5, 'late'));
+      await c.read(unreadProvider.notifier).recomputeDmUnread(_peer);
+      expect(_unread(c), 51);
+    });
+
+    _test('our own late post moves no marker back in a chat not opened yet',
+        (tester) async {
+      _db.fill(0, 100);
+      final c = await _open(tester, viewed: false, load: false);
+      await c.read(unreadProvider.notifier).markDmSeen(_peer, 'm99');
+      expect(_db.seen, 'm99', reason: 'premise');
+      await _arrives(tester, c, _db.row(20.5, 'ours', mine: true), own: true);
+      expect(_db.seen, 'm99', reason: 'the read marker never moves back');
+      await c.read(unreadProvider.notifier).recomputeDmUnread(_peer);
+      expect(_unread(c), 0);
+    });
+
+    _test('one that comes while the chat is closed outlives a recount',
+        (tester) async {
+      _db.fill(0, 100);
+      final c = await _open(tester);
+      // Read, then the person goes elsewhere.
+      c.read(selectedPeerProvider.notifier).state = null;
+      await _arrives(tester, c, _db.row(20.5, 'late'));
+      expect(_unread(c), 1, reason: 'premise');
+      expect(_alerts(c), hasLength(1), reason: 'premise');
+      await c.read(unreadProvider.notifier).recomputeDmUnread(_peer);
+      expect(_unread(c), 1, reason: 'nobody saw it');
+    });
+
+    _test('so does one that comes behind another window', (tester) async {
+      _db.fill(0, 100);
+      final c = await _open(tester);
+      c
+          .read(chatProvider.notifier)
+          .paneOpened(_peer, () => false, shows: (_) => true);
+      c.read(windowFocusedProvider.notifier).state = false;
+      await _arrives(tester, c, _db.row(96.5, 'late'));
+      expect(_unread(c), 1, reason: 'premise');
+      await c.read(unreadProvider.notifier).recomputeDmUnread(_peer);
+      expect(_unread(c), 1, reason: 'nobody saw it');
+    });
+
+    for (final (at, mine) in [(20.5, false), (20.5, true), (99.5, false), (99.5, true)]) {
+      _test('one in sight further up reads nothing below it, at $at, ours: $mine',
+          (tester) async {
+        _db.fill(0, 100);
+        final c = await _open(tester);
+        c.read(chatProvider.notifier).paneOpened(_peer, () => true,
+            shows: (at) => at.isBefore(_at(99.9)) ? true : null);
+        c.read(chatAtBottomProvider.notifier).state = false;
+        await _arrives(tester, c, _db.row(100, 'n1'));
+        await _arrives(tester, c, _db.row(101, 'n2'));
+        expect(_unread(c), 2, reason: 'premise');
+        final alerts = _alerts(c);
+        await _arrives(tester, c, _db.row(at, 'here', mine: mine), own: mine);
+        expect(_unread(c), 2);
+        expect(_alerts(c), alerts, reason: 'they saw it come');
+        expect(_db.seen, 'm99');
+      });
+    }
+
+    _test('Mark as read goes by time among texts written just now',
+        (tester) async {
+      _db.fill(0, 100);
+      final c = await _open(tester);
+      c.read(selectedPeerProvider.notifier).state = null;
+      final now = (DateTime.now().millisecondsSinceEpoch - _t0) / 1000;
+      await _arrives(tester, c, _db.row(now, 'n1'));
+      await _arrives(tester, c, _db.row(99.5, 'late'));
+      expect(c.read(unreadProvider).dmLatestId[_peer], 'n1');
+      await c.read(unreadProvider.notifier).markDmSeenLatest(_peer);
+      await c.read(unreadProvider.notifier).recomputeDmUnread(_peer);
+      expect(_unread(c), 0);
+    });
+
+    _test('Mark as read reads the texts below one that came last',
+        (tester) async {
+      _db.fill(0, 100);
+      final c = await _open(tester);
+      c.read(selectedPeerProvider.notifier).state = null;
+      await _arrives(tester, c, _db.row(100, 'n1'));
+      await _arrives(tester, c, _db.row(101, 'n2'));
+      await _arrives(tester, c, _db.row(99.5, 'late'));
+      expect(_unread(c), 3, reason: 'premise');
+      await c.read(unreadProvider.notifier).markDmSeenLatest(_peer);
+      expect(_unread(c), 0, reason: 'premise');
+      await c.read(unreadProvider.notifier).recomputeDmUnread(_peer);
+      expect(_unread(c), 0);
+    });
+
+    _test('Mark as read moves no marker back in a chat not opened yet',
+        (tester) async {
+      _db.fill(0, 100);
+      final c = await _open(tester, viewed: false, load: false);
+      await c.read(unreadProvider.notifier).markDmSeen(_peer, 'm99');
+      await _arrives(tester, c, _db.row(20.5, 'late'));
+      expect(_unread(c), 1, reason: 'premise');
+      await c.read(unreadProvider.notifier).markDmSeenLatest(_peer);
+      expect(_db.seen, 'm99', reason: 'the read marker never moves back');
+      await c.read(unreadProvider.notifier).recomputeDmUnread(_peer);
+      expect(_unread(c), 0);
+    });
+
+    _test('Mark as read reads what the app had not loaded either',
+        (tester) async {
+      _db.fill(0, 100);
+      final c = await _open(tester, viewed: false, load: false);
+      final unread = c.read(unreadProvider.notifier);
+      await unread.markDmSeen(_peer, 'm94');
+      await unread.recomputeDmUnread(_peer);
+      expect(_unread(c), 5, reason: 'premise');
+      await _arrives(tester, c, _db.row(20.5, 'late'));
+      expect(_unread(c), 6, reason: 'premise');
+      await unread.markDmSeenLatest(_peer);
+      expect(_db.seen, 'm99');
+      await unread.recomputeDmUnread(_peer);
+      expect(_unread(c), 0);
+    });
+
+    _test('our own late post reads nothing below it in a chat not opened yet',
+        (tester) async {
+      _db.fill(0, 100);
+      final c = await _open(tester, viewed: false, load: false);
+      final unread = c.read(unreadProvider.notifier);
+      await unread.markDmSeen(_peer, 'm94');
+      await unread.recomputeDmUnread(_peer);
+      await _arrives(tester, c, _db.row(20.5, 'ours', mine: true), own: true);
+      expect(_db.seen, 'm94');
+      expect(_unread(c), 5);
+    });
+
+    _test('one that came to a chat not opened yet is counted once',
+        (tester) async {
+      _db.fill(0, 100);
+      final c = await _open(tester, viewed: false, load: false);
+      final unread = c.read(unreadProvider.notifier);
+      await unread.markDmSeen(_peer, 'm94');
+      await unread.recomputeDmUnread(_peer);
+      // Above the marker, where the database counts nothing, and below it.
+      await _arrives(tester, c, _db.row(20.5, 'late'));
+      await _arrives(tester, c, _db.row(97.5, 'later'));
+      expect(_unread(c), 7);
+      await unread.recomputeDmUnread(_peer);
+      expect(_unread(c), 7);
+      // Our answer from another device reads all but the one far above it.
+      await _arrives(tester, c, _db.row(100, 'ours', mine: true), own: true);
+      expect(_unread(c), 1);
+      await unread.recomputeDmUnread(_peer);
+      expect(_unread(c), 1);
+      await unread.markDmSeen(_peer, 'ours');
+      await unread.recomputeDmUnread(_peer);
+      expect(_unread(c), 0);
+    });
+
+    _test('our own late post reads nothing below it with the chat closed',
+        (tester) async {
+      _db.fill(0, 100);
+      final c = await _open(tester);
+      c.read(selectedPeerProvider.notifier).state = null;
+      await _arrives(tester, c, _db.row(100, 'theirs'));
+      expect(_unread(c), 1, reason: 'premise');
+      await _arrives(tester, c, _db.row(20.5, 'ours', mine: true), own: true);
+      expect(_unread(c), 1);
+      expect(_db.seen, 'm99');
+    });
+
+    _test('one is still counted once what was read last is gone',
+        (tester) async {
+      _db.fill(0, 100);
+      final c = await _open(tester, viewed: false, load: false);
+      final unread = c.read(unreadProvider.notifier);
+      await unread.markDmSeen(_peer, 'm99');
+      _db.rows.removeWhere((r) => r.messageId == 'm99');
+      await _arrives(tester, c, _db.row(20.5, 'late'));
+      await unread.recomputeDmUnread(_peer);
+      expect(_unread(c), 1, reason: 'the database counts nothing then');
+    });
+
+    _test('one read before the app knew it was late stays read',
+        (tester) async {
+      _db.fill(0, 100);
+      final c = await _open(tester);
+      c.read(selectedPeerProvider.notifier).state = null;
+      _db.settingGate = Completer();
+      await _arrives(tester, c, _db.row(20.5, 'late'));
+      expect(_unread(c), 1, reason: 'premise');
+      final unread = c.read(unreadProvider.notifier);
+      unread.markDmSeen(_peer, 'm99').ignore();
+      _db.settingGate!.complete();
+      _db.settingGate = null;
+      await _settle(tester);
+      await unread.recomputeDmUnread(_peer);
+      expect(_unread(c), 0);
     });
 
     _test('edits, reactions and deletes reach it', (tester) async {
@@ -979,7 +1341,11 @@ void main() {
       _db.newestGate = null;
       await load;
       await _toTop(c);
-      expect(_ids(c), contains('late'));
+      // The read that finds it runs on after the answer, asking Rust for our large
+      // sends first.
+      await _settle(tester);
+      final stored = [for (final r in _db.rows) r.messageId];
+      expect(_ids(c).where(stored.contains), stored);
     });
 
     _test('a closed pane keeps no rows from a scroll-up', (tester) async {
@@ -1065,8 +1431,8 @@ void main() {
       expect(_ids(c), [for (final r in _db.rows) r.messageId]);
     });
 
-    for (final sent in [false, true]) {
-      final card = 'a card of a file ${sent ? 'on its way' : 'not sent'}';
+    for (final kind in _Card.values) {
+      final card = 'a card of a file ${kind.label}';
       Matcher everyRowAnd(String card) =>
           equals({card, for (final r in _db.rows) r.messageId});
 
@@ -1074,7 +1440,7 @@ void main() {
         _db.fill(0, 450);
         final c = await _open(tester);
         // Picked long ago, on a clock behind: it stands above every row held.
-        _putCard(c, 40.5, sent: sent);
+        _putCard(c, 40.5, kind);
         await _toTop(c);
         expect(_ids(c).toSet(), everyRowAnd('card'));
         expect(_ids(c), hasLength(451));
@@ -1084,7 +1450,7 @@ void main() {
       _test('$card alone in memory hides nothing', (tester) async {
         _db.fill(0, 450);
         final c = await _open(tester);
-        _putCard(c, 40.5, sent: sent, alone: true);
+        _putCard(c, 40.5, kind, alone: true);
         await _toTop(c);
         expect(_ids(c).toSet(), everyRowAnd('card'));
       });
@@ -1094,7 +1460,7 @@ void main() {
         final c = await _open(tester);
         final chats = c.read(chatProvider.notifier);
         await chats.loadOlder(_peer);
-        _putCard(c, 40.5, sent: sent);
+        _putCard(c, 40.5, kind);
         await chats.loadHistory(_peer);
         expect(_ids(c).where((id) => id != 'card').first, 'm150');
         await _toTop(c);
@@ -1102,23 +1468,25 @@ void main() {
       });
     }
 
-    _test('a card of a file on its way stays', (tester) async {
-      _db.fill(0, 450);
-      final c = await _open(tester);
-      final chats = c.read(chatProvider.notifier);
-      _putCard(c, 240.5, sent: true);
-      _db.fill(450, 750);
-      await chats.loadHistory(_peer);
-      expect(_ids(c), ['card', for (var i = 550; i < 750; i++) 'm$i']);
-      await _arrives(tester, c, _db.row(750, 'm750'));
-      expect(_ids(c), contains('card'));
-      await chats.loadOlder(_peer);
-      chats.trimOlder(_peer, 20);
-      expect(_ids(c), contains('card'));
-      await _toTop(c);
-      expect(_ids(c).sublist(239, 243), ['m239', 'm240', 'card', 'm241']);
-      expect(_ids(c), hasLength(752));
-    });
+    for (final kind in _Card.values.skip(1)) {
+      _test('a card of a file ${kind.label} stays', (tester) async {
+        _db.fill(0, 450);
+        final c = await _open(tester);
+        final chats = c.read(chatProvider.notifier);
+        _putCard(c, 240.5, kind);
+        _db.fill(450, 750);
+        await chats.loadHistory(_peer);
+        expect(_ids(c), ['card', for (var i = 550; i < 750; i++) 'm$i']);
+        await _arrives(tester, c, _db.row(750, 'm750'));
+        expect(_ids(c), contains('card'));
+        await chats.loadOlder(_peer);
+        chats.trimOlder(_peer, 20);
+        expect(_ids(c), contains('card'));
+        await _toTop(c);
+        expect(_ids(c).sublist(239, 243), ['m239', 'm240', 'card', 'm241']);
+        expect(_ids(c), hasLength(752));
+      });
+    }
 
     _test('one not sent waits for its page', (tester) async {
       _db.fill(0, 1450);
@@ -1136,35 +1504,141 @@ void main() {
       expect(_ids(c).sublist(40, 43), ['m40', 'card', 'm41']);
     });
 
-    _test('its post takes its place', (tester) async {
+    for (final kind in _Card.values.where(
+        (k) => k != _Card.notSent && k != _Card.failed)) {
+      void posted() {
+        _db
+          ..large.clear()
+          ..put(_db.row(40.5, 'card', file: 'f1', mine: true))
+          ..cards.add('f1');
+      }
+
+      void onlyItsPost(ProviderContainer c) {
+        expect(_ids(c), [for (final r in _db.rows) r.messageId]);
+        expect(
+            _rows(c)
+                .singleWhere((m) => m.messageId == 'card')
+                .fileAttachment
+                ?.fileId,
+            'f1');
+      }
+
+      _test('the post of one ${kind.label} takes its place', (tester) async {
+        _db.fill(0, 450);
+        final c = await _open(tester);
+        _putCard(c, 40.5, kind);
+        posted();
+        c.read(eventStreamProvider.notifier).debugDispatch(
+            const NetworkEvent.fileCompleted(fileId: 'f1', diskPath: '/f1'));
+        await _settle(tester);
+        await _toTop(c);
+        onlyItsPost(c);
+        await c.read(chatProvider.notifier).loadHistory(_peer);
+        onlyItsPost(c);
+      });
+
+      _test('and so it does when a scroll-up reads it first: ${kind.label}',
+          (tester) async {
+        _db.fill(0, 450);
+        final c = await _open(tester);
+        _putCard(c, 40.5, kind);
+        posted();
+        await _toTop(c);
+        onlyItsPost(c);
+        await c.read(chatProvider.notifier).loadHistory(_peer);
+        onlyItsPost(c);
+        if (kind.large) {
+          expect(c.read(fileTransferProvider)['card'], isNull,
+              reason: 'the send is over');
+        }
+      });
+    }
+
+    for (final kind in _Card.values.where((k) => k.large)) {
+      _test('one ${kind.label} comes back from Rust, once', (tester) async {
+        _db.fill(0, 450);
+        final c = await _open(tester);
+        _putCard(c, 40.5, kind);
+        // As after a restart: memory knows nothing of it.
+        c.read(chatProvider.notifier).clearPeerCache(_peer);
+        c.invalidate(fileTransferProvider);
+        await c.read(chatProvider.notifier).loadHistory(_peer);
+        expect(_ids(c), ['card', for (var i = 250; i < 450; i++) 'm$i']);
+        await c.read(chatProvider.notifier).loadHistory(_peer);
+        await _toTop(c);
+        expect(_ids(c), hasLength(451));
+        expect(_ids(c).sublist(40, 43), ['m40', 'card', 'm41']);
+      });
+    }
+
+    _test('an album keeps its order while its files become posts',
+        (tester) async {
       _db.fill(0, 450);
       final c = await _open(tester);
-      _putCard(c, 40.5, sent: true);
-      _db
-        ..put(_db.row(40.5, 'card', file: 'f1', mine: true))
-        ..cards.add('f1');
+      final chats = c.read(chatProvider.notifier);
+      const album = ['a', 'b', 'c'];
+      for (final id in album) {
+        chats.addFileMessage(_peer, id, '$id.png', 1, 'png', true, '/$id.png',
+            albumId: 'al');
+      }
+      List<String?> last(int n) => _ids(c).sublist(_ids(c).length - n);
+      expect(last(3), album, reason: 'premise');
+      // The node has the first two and dates the first as it takes it; the third
+      // waits for its turn.
+      c.invalidate(fileTransferProvider);
+      c.read(fileTransferProvider.notifier).queueSend('c', 'c.png');
+      final at = DateTime.now().millisecondsSinceEpoch + 5000;
+      final seconds = (at - _t0) / 1000;
       c.read(eventStreamProvider.notifier).debugDispatch(
-          const NetworkEvent.fileCompleted(fileId: 'f1', diskPath: '/f1'));
+          NetworkEvent.messageSent(
+              toPeer: _peer, messageId: 'a', timestamp: at));
       await _settle(tester);
-      await _toTop(c);
-      expect(_ids(c), [for (final r in _db.rows) r.messageId]);
-      expect(
-          _rows(c).singleWhere((m) => m.messageId == 'card').fileAttachment?.fileId,
-          'f1');
+      await chats.loadHistory(_peer);
+      expect(last(3), album, reason: 'dated by its event');
+      _db.put(_db.row(seconds + 1, 'a', file: 'fa', mine: true));
+      await chats.loadHistory(_peer);
+      expect(last(3), album, reason: 'dated by its row');
+      _db.put(_db.row(seconds + 2, 'b', file: 'fb', mine: true));
+      await chats.loadHistory(_peer);
+      expect(last(3), album);
     });
 
-    _test('its post read by a scroll-up takes its place', (tester) async {
+    _test('no read marker names a card nobody else knows', (tester) async {
       _db.fill(0, 450);
       final c = await _open(tester);
-      _putCard(c, 40.5, sent: true);
-      _db
-        ..put(_db.row(40.5, 'card', file: 'f1', mine: true))
-        ..cards.add('f1');
+      final unread = c.read(unreadProvider.notifier);
+      for (final kind in _Card.values) {
+        _putCard(c, 460, kind);
+        final chats = c.read(chatProvider.notifier);
+        chats.state = {
+          _peer: [..._rows(c).skip(1), _rows(c).first]
+        };
+        await unread.markDmSeen(_peer, 'card');
+        // The node has an ordinary file: it counts as sent until it is refused.
+        expect(_db.seen, kind == _Card.onItsWay ? 'card' : 'm449',
+            reason: kind.label);
+        await unread.markDmSeen(_peer, 'm449');
+        chats.state = {
+          _peer: [
+            for (final m in _rows(c))
+              if (m.messageId != 'card') m
+          ]
+        };
+        _db.forgetLarge();
+        c.invalidate(unsentFilesProvider);
+        c.invalidate(fileTransferProvider);
+      }
+    });
+
+    _test('nor beside its card when the node dates the post before it',
+        (tester) async {
+      _db.fill(0, 450);
+      final c = await _open(tester);
+      // Our clock was set back between the pick and the send.
+      _putCard(c, 460, _Card.onItsWay);
+      _db.put(_db.row(40.5, 'card', file: 'f1', mine: true));
       await _toTop(c);
       expect(_ids(c), [for (final r in _db.rows) r.messageId]);
-      expect(
-          _rows(c).singleWhere((m) => m.messageId == 'card').fileAttachment?.fileId,
-          'f1');
     });
 
     _test('one heard before the conversation was opened', (tester) async {
@@ -1434,7 +1908,7 @@ void main() {
         (tester) async {
       _db.fill(0, 450);
       final c = await open(tester);
-      _putCard(c, 40.5, sent: false, dm: false, alone: true);
+      _putCard(c, 40.5, _Card.notSent, dm: false, alone: true);
       final gate = _db.newestGate = Completer();
       final merge = synced(c);
       await _settle(tester);
@@ -1515,7 +1989,7 @@ void main() {
         if (last.startsWith('a post')) {
           await arrives(tester, c, _db.row(at!, 'behind'));
         } else if (at != null) {
-          _putCard(c, at, sent: false, dm: false);
+          _putCard(c, at, _Card.notSent, dm: false);
           final rows = c.read(channelChatProvider)[_channelKey]!;
           c.read(channelChatProvider.notifier).state = {
             _channelKey: [...rows.skip(1), rows.first]
@@ -1617,15 +2091,47 @@ void main() {
       expect(ids(c), [for (final r in _db.rows) r.messageId]);
     });
 
-    for (final sent in [false, true]) {
-      final card = 'a card of a file ${sent ? 'on its way' : 'not sent'}';
+    _test('a trim and a closing pane leave a card on its way', (tester) async {
+      _db.fill(0, 450);
+      final c = await open(tester);
+      final chats = c.read(channelChatProvider.notifier);
+      await toTop(c);
+      _putCard(c, 40.5, _Card.onItsWay, dm: false);
+      chats.trim(kServerId1, kChannelId1, 100, ids(c).length);
+      expect(ids(c), ['card', for (var i = 100; i < 450; i++) 'm$i']);
+      chats.paneClosed(kServerId1, kChannelId1);
+      await _settle(tester);
+      expect(ids(c), contains('card'));
+      expect(ids(c), hasLength(lessThan(300)));
+    });
+
+    _test('its card follows the media budget too', (tester) async {
+      _db.fill(0, 450);
+      final c = await open(tester);
+      await toTop(c);
+      await arrives(tester, c, _db.row(40.5, 'late', file: 'f1'));
+      _db.evictedAt = 1764000000000;
+      c.read(eventStreamProvider.notifier).debugDispatch(
+          const NetworkEvent.mediaEvicted(fileIds: ['f1']));
+      await _settle(tester);
+      expect(
+          c
+              .read(channelChatProvider)[_channelKey]!
+              .singleWhere((m) => m.messageId == 'late')
+              .fileAttachment!
+              .isEvicted,
+          isTrue);
+    });
+
+    for (final kind in _Card.inChannels) {
+      final card = 'a card of a file ${kind.label}';
       Matcher everyRowAnd(String card) =>
           equals({card, for (final r in _db.rows) r.messageId});
 
       _test('$card is never read on from', (tester) async {
         _db.fill(0, 450);
         final c = await open(tester);
-        _putCard(c, 40.5, sent: sent, dm: false);
+        _putCard(c, 40.5, kind, dm: false);
         await toTop(c);
         expect(ids(c).toSet(), everyRowAnd('card'));
         expect(ids(c), hasLength(451));
@@ -1635,7 +2141,7 @@ void main() {
       _test('$card alone in memory hides nothing', (tester) async {
         _db.fill(0, 450);
         final c = await open(tester);
-        _putCard(c, 40.5, sent: sent, dm: false, alone: true);
+        _putCard(c, 40.5, kind, dm: false, alone: true);
         await toTop(c);
         expect(ids(c).toSet(), everyRowAnd('card'));
       });
@@ -1643,7 +2149,7 @@ void main() {
       _test('$card is not how far up a merge reads', (tester) async {
         _db.fill(0, 450);
         final c = await open(tester);
-        _putCard(c, 40.5, sent: sent, dm: false);
+        _putCard(c, 40.5, kind, dm: false);
         await synced(c);
         expect(ids(c).where((id) => id != 'card').first, 'm250');
         await toTop(c);
@@ -1656,7 +2162,7 @@ void main() {
         final chats = c.read(channelChatProvider.notifier);
         // The newest rows let go, and a card dated after every post.
         chats.trim(kServerId1, kChannelId1, 0, 100);
-        _putCard(c, 900, sent: sent, dm: false);
+        _putCard(c, 900, kind, dm: false);
         while (await chats.loadNewer(kServerId1, kChannelId1) > 0) {}
         await _settle(tester);
         expect(ids(c).toSet(),
@@ -1668,7 +2174,7 @@ void main() {
       _db.fill(0, 1450);
       final c = await open(tester);
       final chats = c.read(channelChatProvider.notifier);
-      _putCard(c, 40.5, sent: true, dm: false);
+      _putCard(c, 40.5, _Card.onItsWay, dm: false);
       _db.fill(1450, 1750);
       // A file landing, the end of a sync and a pane opening each read again.
       await chats.loadHistory(kServerId1, kChannelId1, sync: false);
@@ -1712,7 +2218,7 @@ void main() {
     _test('its post takes its place', (tester) async {
       _db.fill(0, 450);
       final c = await open(tester);
-      _putCard(c, 40.5, sent: true, dm: false);
+      _putCard(c, 40.5, _Card.onItsWay, dm: false);
       _db
         ..put(_db.row(40.5, 'card', file: 'f1', mine: true))
         ..cards.add('f1');
@@ -1733,7 +2239,7 @@ void main() {
     _test('posts landing in a channel that held only such a card show',
         (tester) async {
       final c = await open(tester);
-      _putCard(c, 100, sent: false, dm: false);
+      _putCard(c, 100, _Card.notSent, dm: false);
       _db.fill(0, 30);
       await synced(c);
       expect(ids(c), [for (final r in _db.rows) r.messageId, 'card']);

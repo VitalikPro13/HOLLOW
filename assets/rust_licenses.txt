@@ -4841,7 +4841,7 @@ DEALINGS IN THE SOFTWARE.
 ====LICENSE_START====
 License: MIT License
 Used by:
-  tokio-rustls 0.26.4
+  tokio-rustls 0.26.6
 ---TEXT---
 Copyright (c) 2017 quininer kel
 
@@ -6919,7 +6919,7 @@ DEALINGS IN THE SOFTWARE.
 ====LICENSE_START====
 License: MIT License
 Used by:
-  rustls-pki-types 1.15.1
+  rustls-pki-types 1.16.0
 ---TEXT---
 Copyright (c) 2023 Dirkjan Ochtman <dirkjan@ochtman.nl>
 
@@ -6977,7 +6977,7 @@ SOFTWARE.
 ====LICENSE_START====
 License: MIT License
 Used by:
-  hyper-util 0.1.20
+  hyper-util 0.1.21
 ---TEXT---
 Copyright (c) 2023-2025 Sean McArthur
 

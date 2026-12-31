@@ -743,6 +743,27 @@ pub(crate) enum NetworkEvent {
     /// The answer to a `PeekPinned` command: the pinned posts found (all events but the
     /// last end `More`), read-only and in memory only.
     ChannelPinnedPage(Box<super::history_peek::PeekPage>),
+    // -- Storage node offers (S3) --
+    /// A friend offered its storage node and our default is to ask.
+    NodeOfferReceived { owner: String },
+    /// Something about the node link with `peer` changed: an offer, a choice or health.
+    NodeLinkChanged { peer: String },
+    /// Our own storage node setting changed on another of our devices.
+    OwnNodeChanged { by_device: String },
+    /// `friend` answered a storage node offer this identity never made: the friend's
+    /// word, raised at most once per friend a day (F10).
+    NodeForeignOffer { friend: String },
+    // -- Media budget (S10) --
+    /// The media budget took these files' bytes (at most 64 per event); their cards
+    /// now read "removed from this device", and a tap fetches them again.
+    MediaEvicted { file_ids: Vec<String> },
+    // -- Storage node placement (S7, `blob_place`) --
+    /// One of this device's own files moved on its way to our storage node: a state change,
+    /// or progress at most once a second. `why` is the fixed vocabulary of `blob_place`.
+    FilePlacement { file_id: String, state: String, why: Option<String>, sent: u64, total: u64, node_only: bool },
+    /// A large send's one pass (`large_send`) runs (`done` false; progress at most once a
+    /// second) or ended: quitting meanwhile loses the send, so a phone holds the app up.
+    LargePass { message_id: String, name: String, sent: u64, total: u64, done: bool },
 }
 
 pub(crate) struct SendFilePayload {
@@ -765,8 +786,8 @@ pub(crate) struct SendFilePayload {
     /// Album grouping id, already shape-checked at the FFI boundary.
     pub album: Option<String>,
     /// Answered once the node needs `file_path` no more, or with why the file was
-    /// not sent; dropped unanswered with the command when the node stops
-    /// (`file_handler::send_file_after_read`).
+    /// not sent; dropped unanswered with the command when the node stops, or at once
+    /// when a large pass reads the file later (`file_handler::send_file_after_read`).
     pub read: Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
 }
 
@@ -792,6 +813,8 @@ pub(crate) struct SendFileConvertedPayload {
     pub album: Option<String>,
     /// Send stamp reserved before the conversion hop.
     pub order_us: i64,
+    /// S7: a large send's one pass finished (`large_send`); `final_data` is empty.
+    pub large: Option<Box<super::large_send::LargeSealed>>,
 }
 
 /// Internal re-entry payload: erasure coding and the local shard writes ran off
@@ -1687,6 +1710,42 @@ pub(crate) enum NodeCommand {
     /// Show a channel's pinned posts this device lacks past its window (T5b): page
     /// `page` of its newest unheld pins, 32 a page; one or more events answer.
     PeekPinned { server_id: String, channel_id: String, request: u32, page: u8 },
+    // -- Storage node offers (S3, `node_offer_wire`) --
+    /// One of our own node settings changed on this device.
+    NodeOwnSet { body: super::node_offer::OwnBody, reply: tokio::sync::oneshot::Sender<Result<(), String>> },
+    /// Our identity's answer to `owner`'s offer, chosen on this device.
+    NodeOfferAnswer { owner: String, accept: bool, reply: tokio::sync::oneshot::Sender<Result<(), String>> },
+    /// Send every offer, withdraw and default answer that is due; `why` decides whether
+    /// this device signs offers in this pass.
+    NodeOffersReconcile { why: super::node_offer_wire::NodeReconcile },
+    /// Send `friend` our current offer again: its device came back and never answered.
+    NodeOfferResend { friend: String },
+    /// Claim or adopt the node whose fingerprint the person compared (`node_connect`),
+    /// then set it as ours. `token` is the node's setup token, empty for a node of ours.
+    NodeConnect { endpoint: String, node_id: String, token: String, reply: tokio::sync::oneshot::Sender<Result<(), String>> },
+    /// Settings' Test connection: probe our node now, as the hourly look does.
+    NodeTest { reply: tokio::sync::oneshot::Sender<Result<(), String>> },
+    // -- Storage node fills (S6, `blob_fill`) --
+    /// A pull the person asked for (a Download or Play tap): it may start a storage-node fill
+    /// of any size, where `RequestFile` (a sweep) starts one only within the auto-download
+    /// size (R-SN-22). Otherwise the same as `RequestFile`.
+    RequestFileTapped { file_id: String, peer_id: String, chunks: Vec<u32> },
+    /// A fill task ended; never crosses FFI. `generation` names the fill (`blob_fill::start_fill`).
+    NodeFillEnded { file_id: String, outcome: super::blob_fill::Outcome, generation: u64 },
+    /// "Clear downloads": the pending asks of these files (every file: `None`) end, peer and
+    /// node legs alike, so nothing cleared comes back by a retry.
+    ForgetFileAsks { file_ids: Option<Vec<String>> },
+    // -- Media budget (S10, `media_budget`) --
+    /// The media budget setting changed: run a pass now.
+    MediaBudgetChanged,
+    /// A media budget pass ended; never crosses FFI.
+    MediaBudgetPassed { outcome: Box<super::media_budget::PassOutcome> },
+    // -- Storage node health (S7, D11) --
+    /// The leading device's verdict on our node, to send to every granted friend who
+    /// accepted it; built off the loop, never crosses FFI.
+    NodeHealth(Box<super::blob_place::HealthSend>),
+    /// A device of `friend` came on screen: it hears the kept verdicts it missed.
+    NodeHealthMissed { friend: String },
 }
 
 impl NodeCommand {
@@ -1881,6 +1940,19 @@ impl NodeCommand {
             Self::PeekChannelHistory { .. } => "PeekChannelHistory",
             Self::PeekClosed { .. } => "PeekClosed",
             Self::PeekPinned { .. } => "PeekPinned",
+            Self::NodeOwnSet { .. } => "NodeOwnSet",
+            Self::NodeOfferAnswer { .. } => "NodeOfferAnswer",
+            Self::NodeOffersReconcile { .. } => "NodeOffersReconcile",
+            Self::NodeOfferResend { .. } => "NodeOfferResend",
+            Self::NodeConnect { .. } => "NodeConnect",
+            Self::NodeTest { .. } => "NodeTest",
+            Self::RequestFileTapped { .. } => "RequestFileTapped",
+            Self::NodeFillEnded { .. } => "NodeFillEnded",
+            Self::ForgetFileAsks { .. } => "ForgetFileAsks",
+            Self::MediaBudgetChanged => "MediaBudgetChanged",
+            Self::MediaBudgetPassed { .. } => "MediaBudgetPassed",
+            Self::NodeHealth(..) => "NodeHealth",
+            Self::NodeHealthMissed { .. } => "NodeHealthMissed",
         }
     }
 }
@@ -1931,6 +2003,8 @@ pub(crate) struct DebugSnapshotReply {
     pub ws_transfers: Vec<String>,
     /// Sender DEVICE id -> frames the inbound rate limit has dropped from it.
     pub rate_dropped: std::collections::HashMap<String, u64>,
+    /// (server, sender device) whose dropped frames are still owed.
+    pub drops_owed: Vec<(String, String)>,
     /// Group keys holding a staged commit for a retry.
     pub mls_held_commits: Vec<String>,
     /// Group keys holding a commit dropped at its bound, judged again for a repair.
@@ -1954,6 +2028,8 @@ pub(crate) struct DebugSnapshotReply {
     pub device_links: Vec<(String, String)>,
     /// "server/channel" of every channel catch-up not yet ended (`ChannelAsks`).
     pub channel_catch_ups: Vec<String>,
+    /// "server/channel" of every channel whose older history is still asked for (`fills_open`).
+    pub channel_fills: Vec<String>,
     /// Servers whose catch-up still collects peers and will dispatch (`SyncCoordinator`):
     /// its asks, built then, are not in `channel_catch_ups` yet.
     pub catch_ups_collecting: Vec<String>,
@@ -2365,6 +2441,11 @@ pub(crate) enum HavenMessage {
         until: Option<i64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         until_mid: Option<String>,
+        /// 0.16: message ids of the asker's OWN large posts it holds without their
+        /// storage-node ref; the responder re-serves those it may hand the ref of
+        /// (`blob_ref::serve_for`). An older app ignores it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        refs: Vec<String>,
     },
 
     /// Multi-device sibling DM backfill: a sibling device asks for the FULL DM
@@ -2405,6 +2486,10 @@ pub(crate) enum HavenMessage {
         /// its cursor; `per_convo_since` is then read by 0.15.0 apps only.
         #[serde(default, skip_serializing_if = "HashMap::is_empty")]
         desc: HashMap<String, DescCursor>,
+        /// 0.16: message ids of large posts, of any conversation, the asker holds without
+        /// their storage-node ref; see `DmSyncRequest::refs`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        refs: Vec<String>,
     },
 
     /// Multi-device: the creator of a NEW server tells its OWN siblings that the
@@ -3551,6 +3636,40 @@ pub(crate) enum HavenMessage {
         ct: String,
     },
 
+
+    // -- Storage node offers (storage nodes phase 1, S3, `node_offer`) --
+
+    /// An owner's device offers its storage node to one friend, or withdraws it (no
+    /// node); also forwarded between our own devices. Olm only: the endpoint and the
+    /// node key never reach the relay.
+    #[serde(rename = "node_offer")]
+    NodeOffer {
+        #[serde(default)]
+        stmt: Box<super::node_offer::NodeOfferStmt>,
+    },
+
+    /// A friend's device accepts or declines one exact node address; also forwarded
+    /// between our own devices.
+    #[serde(rename = "node_choice")]
+    NodeChoice {
+        #[serde(default)]
+        stmt: Box<super::node_offer::NodeChoiceStmt>,
+    },
+
+    /// Our own node settings and the offers and choices we hold, for our own devices
+    /// only; one page of at most `node_offer::MAX_BOOK_BYTES`.
+    #[serde(rename = "node_book")]
+    NodeBookSync {
+        #[serde(default)]
+        book: Box<super::node_offer::NodeBook>,
+    },
+
+    /// One side's verdict on a node link it shares with the receiver; RAM only.
+    #[serde(rename = "node_health")]
+    NodeHealth {
+        #[serde(default)]
+        note: Box<super::node_offer::NodeHealthNote>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3736,10 +3855,10 @@ pub(crate) struct FileHeaderPayload {
     /// Signed extension map, bound by the v4 message signature.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub msg_ext: Option<BoxedExt>,
-    /// A newer build's storage-node blob ref, kept opaque for a node-pinned card
-    /// (`node_placeholder`); never sent by this build.
-    #[serde(rename = "blob", default, skip_serializing, deserialize_with = "super::node_placeholder::capture")]
-    pub held_ref: Option<Box<super::node_placeholder::HeldBlobRef>>,
+    /// The storage-node blob ref (DM headers only, inside Olm): kept only once it binds to
+    /// the author's v4 row (`blob_ref`); a malformed one reads as none.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "super::blob_ref::lenient")]
+    pub blob: Option<Box<super::blob_ref::BlobRef>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -4681,6 +4800,11 @@ impl HavenMessage {
             // Late from our inbox is its point; the stamp orders it and the Olm ratchet
             // refuses a replay.
             | Self::AgeGateSync { .. }
+            // Signed and stamped statements, judged newest-wins by a counted signer:
+            // late from a buffer or a sibling's book is what they are for.
+            | Self::NodeOffer { .. }
+            | Self::NodeChoice { .. }
+            | Self::NodeBookSync { .. }
             // Meant to arrive late (the relay's buffer to an app that was down); the
             // signature, its binding to the hold and idempotence are its replay defence.
             | Self::SettledOut { .. } => false,
@@ -4770,7 +4894,8 @@ impl HavenMessage {
             | Self::RecoveryShardReceived { .. }
             | Self::RecoveryStop
             | Self::RecoverySealed { .. }
-            | Self::MeetingSealed { .. } => true,
+            | Self::MeetingSealed { .. }
+            | Self::NodeHealth { .. } => true,
         }
     }
 
@@ -4835,7 +4960,11 @@ impl HavenMessage {
             | Self::MlsKeyPackage { .. }
             | Self::MlsKeyPackageForward { .. }
             | Self::MlsKeyPackageAck { .. }
-            | Self::SyncResponse { .. } => Lane::Carried,
+            | Self::SyncResponse { .. }
+            | Self::NodeOffer { .. }
+            | Self::NodeChoice { .. }
+            | Self::NodeBookSync { .. }
+            | Self::NodeHealth { .. } => Lane::Carried,
             Self::ServerJoinRequest { .. }
             | Self::ServerStateSnapshot { .. }
             | Self::ServerJoinRejected { .. }
@@ -5031,7 +5160,12 @@ impl HavenMessage {
             | Self::RecoveryTransferPlan { .. }
             | Self::RecoveryShardReceived { .. }
             | Self::RecoveryStop
-            | Self::RecoverySealed { .. } => None,
+            | Self::RecoverySealed { .. }
+            // Personal: between friends and our own devices, about no server.
+            | Self::NodeOffer { .. }
+            | Self::NodeChoice { .. }
+            | Self::NodeBookSync { .. }
+            | Self::NodeHealth { .. } => None,
         }
     }
 }
@@ -5286,6 +5420,9 @@ pub(crate) struct PendingFileStream {
     /// The header came as a push the auto-download gate let in, not as the answer to an
     /// ask of ours: a cut stream of it is asked for again even with no ask left.
     pub pushed: bool,
+    /// A TAP's ask let this stream in (its header carried a tapped receipt, or re-sent the
+    /// header of a stream that did), or was kept for it (`soon`): only such a stream may refill bytes the media budget took.
+    pub tapped: bool,
     /// The temp file of this sender's declined push, when an ask un-declined it while
     /// those bytes were still arriving: they fail this header's key and are deleted with
     /// no re-request. Any other bytes failing it keep the safety re-request.
@@ -5497,10 +5634,9 @@ pub(crate) struct SyncFileMetaItem {
     /// The author device's proof of what the file id does not commit to (`post_proof`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dev: Option<Box<crate::crdt::operations::DevProof>>,
-    /// A newer build's storage-node blob ref (DM sync), kept opaque for a node-pinned
-    /// card (`node_placeholder`); never sent by this build.
-    #[serde(rename = "blob", default, skip_serializing, deserialize_with = "super::node_placeholder::capture")]
-    pub held_ref: Option<Box<super::node_placeholder::HeldBlobRef>>,
+    /// The storage-node blob ref, attached only by `blob_ref::serve_for` (DM sync).
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "super::blob_ref::lenient")]
+    pub blob: Option<Box<super::blob_ref::BlobRef>>,
     /// A channel answer's vault manifest of this card (JSON), handed over by a member
     /// holding the one its creator sent: kept only as heard (`vault_ops::hear_handed_manifests`).
     /// Boxed: one pointer on every card that carries none.
@@ -5528,7 +5664,7 @@ impl SyncFileMetaItem {
             thumb: f.thumb_b64.clone(),
             sha256: f.sha256.clone(),
             dev: None,
-            held_ref: None,
+            blob: None,
             vm: None,
         }
     }
@@ -5822,6 +5958,12 @@ pub(crate) struct PendingServerSync {
     pub started_at: Instant,
     /// Whether we've already dispatched probes for this server.
     pub dispatched: bool,
+    /// Rows are known to be missing: a channel this round could not ask for goes again.
+    owed: bool,
+    /// Times such channels went again.
+    again: u8,
+    /// Peers owed a round of their own once this dispatched one is over.
+    next: Vec<String>,
 }
 
 /// A server ready for its catch-up: (server, peers, channels with our newest timestamp).
@@ -5836,6 +5978,10 @@ pub(crate) struct SyncCoordinator {
 }
 
 impl SyncCoordinator {
+    const AGAIN_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
+    /// Five minutes of looks: by then the ask in the way ended or changed hands.
+    const MAX_AGAIN: u8 = 120;
+
     /// The relay session ended: every pending catch-up is dropped, dispatched or not, so
     /// the peers of the next session set off a new one (T0: a session back within the
     /// 30 s a dispatched entry lives asked no catch-up at all).
@@ -5863,6 +6009,9 @@ impl SyncCoordinator {
                 channels: channels_with_timestamps.clone(),
                 started_at: Instant::now(),
                 dispatched: false,
+                owed: false,
+                again: 0,
+                next: Vec::new(),
             }
         });
         let peer_string = peer_str.to_string();
@@ -5871,6 +6020,36 @@ impl SyncCoordinator {
         }
         if entry.channels.len() < channels_with_timestamps.len() {
             entry.channels = channels_with_timestamps;
+        }
+    }
+
+    /// [`Self::register_peer`] after frames were lost: never folded into a round already
+    /// out, whose answers may predate the loss, but owed one of its own after it.
+    pub(crate) fn register_owed(&mut self, server_id: &str, peer: &str, channels: Vec<(String, i64)>) {
+        if let Some(sync) = self.pending.get_mut(server_id).filter(|s| s.dispatched) {
+            if !sync.next.iter().any(|p| p == peer) {
+                sync.next.push(peer.to_string());
+            }
+            sync.channels = channels;
+            return;
+        }
+        self.register_peer(server_id, peer, channels);
+        if let Some(sync) = self.pending.get_mut(server_id) {
+            sync.owed = true;
+        }
+    }
+
+    /// `channels` of an owed round just collected could not be asked for (another ask of
+    /// them is out, or just was): they go again shortly.
+    pub(crate) fn put_back(&mut self, server_id: &str, channels: Vec<(String, i64)>) {
+        if channels.is_empty() {
+            return;
+        }
+        if let Some(sync) = self.pending.get_mut(server_id).filter(|s| s.owed && s.dispatched && s.again < Self::MAX_AGAIN) {
+            sync.again += 1;
+            sync.dispatched = false;
+            sync.channels = channels;
+            sync.started_at = Instant::now() + Self::AGAIN_AFTER;
         }
     }
 
@@ -5903,16 +6082,92 @@ impl SyncCoordinator {
         self.pending.values().any(|s| !s.dispatched)
     }
 
-    /// Clean up dispatched entries older than 30 seconds (sync should be done by then).
+    /// Clean up dispatched entries older than 30 seconds (sync should be done by then);
+    /// one with peers owed a round becomes that round.
     pub(crate) fn cleanup_stale(&mut self) {
-        let now = Instant::now();
+        self.cleanup_stale_at(Instant::now());
+    }
+
+    fn cleanup_stale_at(&mut self, now: Instant) {
         self.pending.retain(|_, sync| {
-            if sync.dispatched {
-                now.duration_since(sync.started_at) < std::time::Duration::from_secs(30)
-            } else {
-                true
+            if !sync.dispatched || now.saturating_duration_since(sync.started_at) < std::time::Duration::from_secs(30) {
+                return true;
             }
+            if sync.next.is_empty() {
+                return false;
+            }
+            sync.available_peers = std::mem::take(&mut sync.next);
+            (sync.started_at, sync.dispatched, sync.owed, sync.again) = (now, false, true, 0);
+            true
         });
+    }
+}
+
+#[cfg(test)]
+mod sync_coordinator_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn chans(names: &[&str]) -> Vec<(String, i64)> {
+        names.iter().map(|c| (c.to_string(), 1)).collect()
+    }
+
+    fn collected(c: &mut SyncCoordinator) -> Vec<ReadySync> {
+        c.collection_window = Duration::ZERO;
+        c.collect_ready()
+    }
+
+    #[test]
+    fn a_loss_during_a_round_is_owed_the_next_one() {
+        let mut c = SyncCoordinator::new();
+        c.register_peer("s", "a", chans(&["x"]));
+        assert_eq!(collected(&mut c).len(), 1);
+        c.register_owed("s", "b", chans(&["x", "y"]));
+        c.register_owed("s", "b", chans(&["x", "y"]));
+        assert!(collected(&mut c).is_empty(), "a second round beside the first");
+        let t = Instant::now();
+        c.cleanup_stale_at(t + Duration::from_secs(29));
+        assert!(collected(&mut c).is_empty(), "rounds closer than 30 s");
+        c.cleanup_stale_at(t + Duration::from_secs(31));
+        c.pending.get_mut("s").unwrap().started_at = t;
+        assert_eq!(collected(&mut c), vec![("s".to_string(), vec!["b".to_string()], chans(&["x", "y"]))], "the loss was forgotten with the round");
+        c.cleanup_stale_at(t + Duration::from_secs(62));
+        assert!(c.pending.is_empty(), "a round owed to nobody");
+    }
+
+    #[test]
+    fn a_peer_coming_online_during_a_round_is_owed_none() {
+        let mut c = SyncCoordinator::new();
+        c.register_peer("s", "a", chans(&["x"]));
+        collected(&mut c);
+        c.register_peer("s", "b", chans(&["x"]));
+        c.cleanup_stale_at(Instant::now() + Duration::from_secs(31));
+        assert!(c.pending.is_empty());
+    }
+
+    #[test]
+    fn an_owed_round_asks_again_for_what_it_could_not() {
+        let mut c = SyncCoordinator::new();
+        c.register_owed("s", "a", chans(&["x", "y"]));
+        assert_eq!(collected(&mut c).len(), 1);
+        c.put_back("s", chans(&["y"]));
+        assert!(collected(&mut c).len() <= 1);
+        for _ in 0..500 {
+            c.pending.get_mut("s").unwrap().started_at = Instant::now();
+            let ready = collected(&mut c);
+            if ready.is_empty() {
+                break;
+            }
+            assert_eq!(ready[0].2, chans(&["y"]), "only the channel put back");
+            c.put_back("s", chans(&["y"]));
+        }
+        assert!(c.pending["s"].dispatched, "a channel nobody may ask for goes round for ever");
+        // A round nothing is owed to never repeats.
+        let mut c = SyncCoordinator::new();
+        c.register_peer("s", "a", chans(&["x"]));
+        collected(&mut c);
+        c.put_back("s", chans(&["x"]));
+        assert!(collected(&mut c).is_empty());
     }
 }
 

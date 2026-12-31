@@ -5307,7 +5307,7 @@ mod tests {
         // FFI Dart calls on a press tells the node of it only for a card naming no content.
         let read = |file: &str| std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file)).unwrap().replace("\r\n", "\n");
         let swarm = read("src/node/swarm.rs");
-        let arm = &swarm[swarm.find("NodeCommand::RequestFile { file_id, peer_id: peer_id_str, chunks } => {").expect("the arm")..];
+        let arm = &swarm[swarm.find("NodeCommand::RequestFile { file_id, peer_id: peer_id_str, chunks }").expect("the arm")..];
         let arm = &arm[..arm.find("NodeCommand::CancelFileRequest").expect("its end")];
         assert!(!arm.contains("ask_card_manifests(") && !arm.contains("handle_card_pressed("), "an auto-pull asks for manifests");
         // The press itself, and a parked press whose card an ask's answer handed a manifest.

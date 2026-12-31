@@ -48,6 +48,8 @@ struct Presenter {
     peer: Option<String>,
     keys: Option<LinkKeys>,
     hello: Option<Hello>,
+    /// Gone with this link, so an upload that outlives it fails no later one.
+    current: std::sync::Arc<()>,
 }
 
 struct Joiner {
@@ -85,6 +87,7 @@ pub(crate) fn claim(
         peer: None,
         keys: None,
         hello: None,
+        current: std::sync::Arc::default(),
     });
     let _ = ws_cmd_tx.send(WsCommand::ClaimLinkCode { code: rendezvous.to_string() });
     let _ = ws_cmd_tx.send(WsCommand::JoinRoom { room_code: link_room(rendezvous) });
@@ -396,7 +399,21 @@ pub(crate) async fn accept(
     send_message_to_peer_in_room(ws_cmd_tx, &room, target_peer, HavenMessage::LinkSealed { ct: B64.encode(sealed) });
     hollow_log!("[HOLLOW-LINK] Pushing snapshot {link_id} ({} bytes) to {target_peer}", blob.len());
     // The joiner proved the code, so its snapshot is ours to send, outside every cap.
-    ws_stream_send_bytes(ws_cmd_tx, &device_keypair.peer_id(), &room, target_peer, &StreamKind::LinkSnapshot, &link_id, &blob, RelayRank::Own).await;
+    let upload = ws_stream_send_bytes(ws_cmd_tx, &device_keypair.peer_id(), &room, target_peer, &StreamKind::LinkSnapshot, &link_id, &blob, RelayRank::Own).await;
+    if let Some(current) = link.presenter.as_ref().map(|p| std::sync::Arc::downgrade(&p.current)) {
+        let (event_tx, ws_cmd_tx) = (event_tx.clone(), ws_cmd_tx.clone());
+        tokio::spawn(async move {
+            let whole = match upload {
+                Some(task) => task.await.unwrap_or(false),
+                None => false,
+            };
+            // Nothing sends the rest, so no ack can come.
+            if !whole && current.upgrade().is_some() {
+                let _ = ws_cmd_tx.send(WsCommand::LeaveRoom { room_code: room });
+                fail(&event_tx, "The connection dropped before everything was sent. Show a new code and try again.").await;
+            }
+        });
+    }
     // The code is spent; the room stays until the joiner's ack arrives in it.
     let _ = ws_cmd_tx.send(WsCommand::ReleaseLinkCode);
 }

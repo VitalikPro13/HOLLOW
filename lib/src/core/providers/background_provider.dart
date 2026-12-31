@@ -56,7 +56,8 @@ class BackgroundNotifier extends Notifier<BackgroundState> {
       final file = File('${dir.path}/$_bgFileName');
       Uint8List? bytes;
       if (await file.exists()) {
-        bytes = await AtRest.read(file.path);
+        // Written by [setImage] from memory, so no stranger chose its size.
+        bytes = await AtRest.read(file.path, maxBytes: null);
       }
 
       state = BackgroundState(

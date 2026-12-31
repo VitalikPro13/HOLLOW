@@ -390,9 +390,9 @@ socket and tells nobody, mirroring the field.
 
 **Why:** The sender's UI initially displays an optimistic `FileAttachment` built by Dart's `addFileMessage`. This optimistic attachment may have wrong dimensions, no video thumbnail reference, or missing metadata. The `FileCompleted` event tells Dart to reload the file metadata from the database (where the real values were persisted during the send). Without this event on the sender side, the optimistic data persists in the UI.
 
-**Where:** `rust/hollow_core/src/node/file_handler.rs:handle_send_file()` -- step 9 in the flow. The emit occurs when `keeps_copy` is true (every file the vault will not hold, and voice notes).
+**Where:** `rust/hollow_core/src/node/file_handler.rs:handle_send_file()` -- step 9 in the flow. The emit occurs for every file (the sender keeps each one whole since 0.15.3).
 
-**Correct approach:** When `keeps_copy` is true in `handle_send_file()`, always emit `NetworkEvent::FileCompleted { file_id, file_name, ext, width, height, ... }` after persisting file metadata. The Dart `FileCompleted` handler updates the file attachment in the chat provider.
+**Correct approach:** In `handle_send_file()`, always emit `NetworkEvent::FileCompleted { file_id, file_name, ext, width, height, ... }` after persisting file metadata. The Dart `FileCompleted` handler updates the file attachment in the chat provider.
 
 ### Early arrival race condition: WebRTC bytes before FileHeader
 
@@ -431,7 +431,7 @@ socket and tells nobody, mirroring the field.
 **Why:** A bare hidden flag in a sync batch is a forge-a-deletion / censorship primitive: any sync responder could hide arbitrary messages on the victim. Deletes are SELF-ONLY, so verification is a plain author-signature check — but the author MUST be derived from the receiver's row (channel: `get_channel_message_sender` → resolve; DM: `get_dm_message_is_mine` picks signer/ctx), never from item fields the responder controls: trusting the item's `mine` flag would let a friend "delete" YOUR message with THEIR own valid signature.
 
 **Where:**
-- Build (attach proof): `message_ops::deletion_proof_fields()` reads `message_deletions` via `store.load_deletion_proof()`; sites: `sync_handler.rs:channel_sync_items`, `swarm.rs:build_dm_sync_items`
+- Build (attach proof): `message_ops::deletion_proof_fields()` reads `message_deletions` via `store.load_deletion_proof()`; sites: `sync_handler.rs:channel_sync_items`, `sync_handler.rs:dm_sync_items_for` (every DM page, from `dm_sync.rs`)
 - Apply (verify + store-forward): `sync_handler.rs:apply_sync_item_extras` and the swarm.rs ChannelSyncBatch / DmSyncBatch / DmSiblingSyncBatch arms — all through `apply_verified_*_deletion`, which also ADOPTS the proof (`set_*_hidden_verified`) so the deletion keeps propagating under reject-absent
 - Accepted cost: pre-signing (unsigned) legacy deletions no longer propagate through sync; since 0.8.5 v1 delete sigs no longer verify either
 

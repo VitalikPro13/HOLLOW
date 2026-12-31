@@ -13,6 +13,7 @@ import 'package:hollow/src/core/services/picked_copies.dart';
 import 'package:hollow/src/core/services/stored_picks.dart';
 import 'package:hollow/src/rust/api/archive.dart' as archive_api;
 import 'package:hollow/src/core/services/at_rest.dart';
+import 'package:hollow/src/rust/api/storage_node.dart' as node_api;
 import 'package:hollow/src/rust/frb_generated.dart';
 import 'package:path/path.dart' as p;
 
@@ -49,6 +50,36 @@ class _Api implements RustLibApi {
     required String value,
   }) async => settings[key] = value;
 
+  /// What Rust's unfinished large sends read; null when it cannot say.
+  List<String>? sources = [];
+
+  @override
+  Future<List<node_api.LargeSendFfi>>
+  crateApiStorageNodeStorageNodeLargeSends() async => [
+    for (final path in sources ?? (throw 'locked'))
+      node_api.LargeSendFfi(
+        messageId: path,
+        peerId: 'ada',
+        text: '',
+        fileName: p.basename(path),
+        fileExt: '',
+        isImage: false,
+        sizeBytes: BigInt.one,
+        timestamp: 1,
+        path: path,
+        running: false,
+        previewDue: false,
+      ),
+  ];
+
+  ({String? documents, String? temp})? folders;
+
+  @override
+  void crateApiStorageNodeStorageNodePickFolders({
+    String? documents,
+    String? temp,
+  }) => folders = (documents: documents, temp: temp);
+
   @override
   Future<archive_api.ArchiveData> crateApiArchiveLoadArchive({
     required String archivePath,
@@ -78,6 +109,7 @@ void main() {
     api.settings.clear();
     api.closed.clear();
     api.gate = null;
+    api.sources = [];
     base = Directory.systemTemp.createTempSync('stored_picks');
     seal = FakeSeal(p.join(base.path, 'hollow'));
     PickedCopies.debugForgetPicked();
@@ -384,6 +416,90 @@ void main() {
         reason: 'the held-back sweep deleted a pick staged in this launch');
     await PickedCopies.sweep();
     expect(File(picked).existsSync(), isFalse, reason: 'a wipe takes all');
+  });
+
+  group('the pick of a large send that a kill cut short', () {
+    for (final phone in ['Android', 'iPhone']) {
+      test('$phone: outlives the launches while its row names it', () async {
+        android();
+        late String mine, stray;
+        if (phone == 'Android') {
+          mine = p.join(cache, 'file_picker', '1765000000001', 'film.mov');
+          stray = p.join(cache, 'file_picker', '1765000000002', 'x.png');
+        } else {
+          debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+          PickedCopies.debugIosTemp = Directory(cache)..createSync();
+          mine = p.join(cache, 'pick_1_0', 'film.mov');
+          stray = p.join(docs, 'picked_images', 'x.png');
+        }
+        await PickedCopies.markStoredPicksKept();
+        seed(mine);
+        await PickedCopies.noteLargeSend('m1', mine);
+        await PickedCopies.largeSendOver('none');
+
+        // Killed; two launches, the row still there.
+        api.sources = [mine];
+        for (var launch = 0; launch < 2; launch++) {
+          PickedCopies.debugForgetPicked();
+          seed(stray);
+          await sweepAtLaunch();
+          expect(File(mine).existsSync(), isTrue,
+              reason: 'swept before Rust could name it');
+          await settleStoredPicks();
+          expect(File(mine).existsSync(), isTrue);
+          expect(File(stray).existsSync(), isFalse,
+              reason: 'nothing else is spared');
+        }
+        // Rust cannot say: nothing is judged.
+        api.sources = null;
+        seed(stray);
+        await sweepAtLaunch();
+        await settleStoredPicks();
+        expect(File(mine).existsSync() && File(stray).existsSync(), isTrue);
+        // Its row went: the pick goes, and launches sweep at once again.
+        api.sources = [];
+        await sweepAtLaunch();
+        await settleStoredPicks();
+        expect(File(mine).existsSync() || File(stray).existsSync(), isFalse);
+        expect(await PickedCopies.sendsHoldPicks(), isFalse);
+        seed(stray);
+        await sweepAtLaunch();
+        expect(File(stray).existsSync(), isFalse);
+      });
+    }
+
+    test('failed after the restart it stays for Try again until its chat was '
+        'opened and closed', () async {
+      android();
+      String pick(String name) =>
+          seed(p.join(cache, 'file_picker', name, 'film.mov'));
+      final (told, now, own) = (pick('1'), pick('2'), pick('3'));
+      PickedCopies.restoreLargeSend('r1', path: told, peer: 'ada', failed: true);
+      PickedCopies.restoreLargeSend('r2', path: now, peer: 'ada', failed: false);
+      await PickedCopies.largeSendFailed('r2', 'ada');
+      expect(File(told).existsSync() && File(now).existsSync(), isTrue);
+      // A send of this run whose chat is closed is no use to anyone.
+      await PickedCopies.noteLargeSend('r3', own);
+      await PickedCopies.largeSendFailed('r3', 'ada');
+      expect(File(own).existsSync(), isFalse);
+      PickedCopies.chatOpened('ada');
+      await PickedCopies.chatClosed('ada');
+      expect(File(told).existsSync() || File(now).existsSync(), isFalse);
+    });
+
+    test('Rust hears where the picks lie before it reads a row', () async {
+      android();
+      await namePickFolders();
+      expect(api.folders, (documents: null, temp: cache));
+      debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+      PickedCopies.debugIosTemp = Directory(cache);
+      await namePickFolders();
+      expect(api.folders, (documents: docs, temp: cache));
+      final main = File('lib/main.dart').readAsStringSync();
+      final named = main.indexOf('await namePickFolders();');
+      expect(named, greaterThan(main.indexOf('await RustLib.init();')));
+      expect(named, lessThan(main.indexOf('runApp(')));
+    });
   });
 
   // Review rr3 F5: a relink, a link landing or a restore left kept picks no

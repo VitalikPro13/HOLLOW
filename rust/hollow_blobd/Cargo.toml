@@ -1,0 +1,52 @@
+# hollow-blobd: the self-hosted storage node (STORAGE_NODES_PLAN.md section 9).
+# It stores encrypted blobs by id and speaks HBP (section 5): open range reads,
+# pass-signed writes, quota with oldest-first eviction. It never holds a key
+# and never learns which server or person a blob belongs to. Own crate so a
+# NAS or relay box never builds hollow_core.
+
+[package]
+name = "hollow_blobd"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "hollow-blobd"
+path = "src/main.rs"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["http1", "http2", "tokio"] }
+hyper = { version = "1.8", features = ["http1", "http2", "server"] }
+hyper-util = { version = "0.1.21", features = ["server", "server-auto", "server-graceful", "tokio", "service"] }
+http-body-util = "0.1.5"
+tower = { version = "0.5.3", default-features = false, features = ["util"] }
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "fs", "io-util", "time", "sync", "signal"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+rustls-pki-types = { version = "1.16", features = ["std"] }
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+# The #[path] includes from hollow_core compile against the versions hollow_core uses.
+ed25519-dalek = "2.2"
+bs58 = "0.5.1"
+bip39 = "2.2.2"
+sha2 = "0.10.9"
+hex = "0.4.3"
+base64 = "0.22.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1.0.154"
+getrandom = "0.3"
+bytes = "1.12"
+futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
+zeroize = { version = "1.8", features = ["derive"] }
+
+[dev-dependencies]
+# Tests count the steps and commits SQLite makes.
+rusqlite = { version = "0.43.0", features = ["bundled", "hooks"] }
+proptest = "1.12"
+rcgen = { version = "0.14.10", default-features = false, features = ["ring", "pem"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+
+[profile.release]
+strip = true

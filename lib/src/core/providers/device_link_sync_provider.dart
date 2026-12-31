@@ -174,6 +174,10 @@ const kLinkCodeLifetimeSeconds = 300;
 /// phase keeps the relay session (and an Android phone's service) up meanwhile.
 const kLinkSendingTimeout = Duration(minutes: 10);
 
+/// The same wait when files or vault pieces ride along: giving up leaves the
+/// link's room and cuts a slow upload that was still on its way.
+const kLinkSendingFilesTimeout = Duration(minutes: 30);
+
 class DeviceLinkSyncNotifier extends Notifier<DeviceLinkState> {
   Timer? _waitingTimer;
   Timer? _codeTimer;
@@ -293,7 +297,10 @@ class DeviceLinkSyncNotifier extends Notifier<DeviceLinkState> {
   Future<void> acceptPush(String targetPeer, {required bool includeVault, required bool includeFiles}) async {
     state = state.copyWith(phase: LinkPhase.sending, peerId: targetPeer);
     _sendingTimer?.cancel();
-    _sendingTimer = Timer(kLinkSendingTimeout, () {
+    final wait = includeVault || includeFiles
+        ? kLinkSendingFilesTimeout
+        : kLinkSendingTimeout;
+    _sendingTimer = Timer(wait, () {
       if (state.phase != LinkPhase.sending) return;
       state = state.copyWith(phase: LinkPhase.failed,
           error: "Your other device didn't confirm it got the data. If it isn't linked yet, show a new code and try again.");

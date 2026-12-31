@@ -2087,6 +2087,7 @@ pub fn vault_download_file(server_id: String, content_id: String) -> Result<Stri
             // to the content commits to it, else the node judges (and unlinks) first.
             if let Some(cached_path) = crate::vault::pipeline::check_cache(&content_id, &ext) {
                 if cache_stands(&content_id, &cached_path) {
+                    crate::node::media_budget::note_view(&cached_path);
                     return Ok(cached_path.to_string_lossy().to_string());
                 }
             }

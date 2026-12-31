@@ -25,6 +25,7 @@ import 'package:hollow/src/ui/components/overlay_anchor.dart';
 import 'package:hollow/src/ui/components/server_avatar.dart';
 import 'package:hollow/src/ui/components/server_name_text.dart';
 import 'package:hollow/src/ui/settings/settings_kit.dart';
+import 'package:hollow/src/ui/settings/storage_settings_cards.dart';
 
 /// The top of Settings > Files & Storage, shared with the phone's settings
 /// tab: what the space holds, a way to clean it up, and each conversation's
@@ -194,8 +195,46 @@ class _SummaryHeader extends StatelessWidget {
           runSpacing: HollowSpacing.xs,
           children: [for (final s in segments) _LegendEntry(segment: s)],
         ),
+        MediaBudgetLines(breakdown: breakdown),
         const _AtRestStatusLine(),
       ],
+    );
+  }
+}
+
+/// What the media budget counts against its limit, and what it never touches (S10).
+class MediaBudgetLines extends StatelessWidget {
+  const MediaBudgetLines({super.key, required this.breakdown});
+  final storage_api.StorageBreakdown breakdown;
+
+  @override
+  Widget build(BuildContext context) {
+    final hollow = HollowTheme.of(context);
+    final server = formatBytes(breakdown.serverMediaBytes.toInt());
+    final limit = breakdown.mediaLimitMb?.toInt();
+    final style = HollowTypography.bodySmall.copyWith(
+      color: hollow.textSecondary,
+      fontFeatures: const [FontFeature.tabularFigures()],
+    );
+    return Padding(
+      padding: const EdgeInsets.only(top: HollowSpacing.sm),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            limit == null
+                ? 'Server media uses $server (no limit)'
+                : 'Server media uses $server of ${mediaBudgetLabel(limit)}',
+            style: style,
+          ),
+          Text(
+            'Direct messages and your own posts use '
+            '${formatBytes(breakdown.keptMediaBytes.toInt())}',
+            style: style,
+          ),
+        ],
+      ),
     );
   }
 }
@@ -321,6 +360,7 @@ Future<void> _confirmAndClear(
   required String title,
   required String message,
   required Future<int> Function() run,
+  int Function()? kept,
 }) async {
   var freed = 0;
   final ok = await showHollowConfirm(
@@ -332,12 +372,19 @@ Future<void> _confirmAndClear(
     onConfirm: () async => freed = await run(),
   );
   if (!ok || !context.mounted) return;
-  if (freed > 0) {
-    HollowToast.show(context, 'Freed ${formatBytes(freed)}',
-        type: HollowToastType.success);
-  } else {
-    HollowToast.show(context, 'Nothing was cleared');
-  }
+  HollowToast.show(context, clearResultToast(freed, kept?.call() ?? 0),
+      type: freed > 0 ? HollowToastType.success : HollowToastType.info);
+}
+
+/// What a clear of downloaded files says: what it freed, and what it kept
+/// because the copy to our storage node is not done yet.
+String clearResultToast(int freed, int kept) {
+  final freedLine = freed > 0 ? 'Freed ${formatBytes(freed)}' : null;
+  if (kept <= 0) return freedLine ?? 'Nothing was cleared';
+  final keptLine = kept == 1
+      ? 'Kept 1 file that is still being copied to your storage box.'
+      : 'Kept $kept files that are still being copied to your storage box.';
+  return freedLine == null ? keptLine : '$freedLine. $keptLine';
 }
 
 /// "1,234", for counts people read.
@@ -435,6 +482,7 @@ class _CleanupButton extends ConsumerWidget {
                             'Messages stay, and files can be downloaded again '
                             'from anyone who still has them.',
                         run: actions.clearAllFileBytes,
+                        kept: actions.keptForNode,
                       ),
                     ),
                     HollowMenuItem(
@@ -564,6 +612,9 @@ class _ContextRow extends ConsumerWidget {
                       run: () => ref
                           .read(storageActionsProvider)
                           .clearContext(usage.contextType, usage.contextId),
+                      kept: () => ref.read(storageActionsProvider).keptForNode(
+                          contextType: usage.contextType,
+                          contextId: usage.contextId),
                     ),
                   ),
                 ],

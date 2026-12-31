@@ -131,7 +131,7 @@ impl symphonia::core::io::MediaSource for crate::node::at_rest::Reader {
 /// a file without one still gets its real duration) into [buckets] buckets.
 pub(crate) fn decode_peaks(path: &Path, buckets: usize) -> Result<Peaks, String> {
     // A phone's ringtone is kept sealed in the data root, and read in place.
-    let source = crate::node::at_rest::open_reader(path).map_err(|e| format!("Cannot open the file: {e}"))?;
+    let source = crate::node::at_rest::Reader::open(path).map_err(|e| format!("Cannot open the file: {e}"))?;
     let mss = MediaSourceStream::new(Box::new(source), Default::default());
     let mut hint = Hint::new();
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {

@@ -47,6 +47,9 @@ class _Db implements RustLibApi {
   final names = <int, String>{};
   final expired = <int>{};
 
+  /// Photos whose bytes the storage limit removed.
+  final evicted = <int>{};
+
   /// The auto-download switch of the server; null = the app's own (on).
   bool? autoDownload;
 
@@ -67,6 +70,8 @@ class _Db implements RustLibApi {
     names.clear();
     expired.clear();
     asked.clear();
+    taps.clear();
+    evicted.clear();
     cancelled.clear();
     onAsk = null;
     autoDownload = null;
@@ -147,7 +152,7 @@ class _Db implements RustLibApi {
       isMine: false,
       createdAt: 1,
       expiredAt: expired.contains(n) ? 1 : null,
-      nodePinned: false,
+      evictedAt: evicted.contains(n) ? 1 : null,
     );
   }
 
@@ -158,6 +163,7 @@ class _Db implements RustLibApi {
 
   /// The files the sweep asked for, in order.
   final asked = <String>[];
+  final taps = <String>[];
   final cancelled = <String>[];
   void Function(String fileId)? onAsk;
 
@@ -165,7 +171,9 @@ class _Db implements RustLibApi {
   Future<void> crateApiNetworkRequestFileFromPeer(
       {required String fileId,
       required String peerId,
-      required List<int> chunks}) async {
+      required List<int> chunks,
+      required bool explicit}) async {
+    if (explicit) taps.add(fileId);
     asked.add(fileId);
     onAsk?.call(fileId);
   }
@@ -480,6 +488,16 @@ void main() {
         c.read(_shown.notifier).state = true;
         await s.idle(tester);
         expect(_db.asked, _f([41, 43, 46, 47, 48]));
+      });
+
+      testWidgets('a photo the storage limit removed waits for a tap',
+          (tester) async {
+        _db.photos(_range(40, 50));
+        _db.evicted.addAll([43, 48]);
+        await s.pump(tester);
+        await s.idle(tester);
+        expect(_db.asked, _f([40, 41, 42, 44, 45, 46, 47, 49]));
+        expect(_db.taps, isEmpty, reason: 'a sweep passed for a tap');
       });
 
       testWidgets('a photo nobody answered for is asked for again on reopening',

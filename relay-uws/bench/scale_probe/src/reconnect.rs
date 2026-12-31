@@ -103,7 +103,7 @@ async fn login(t: &Target, d: &Arc<Device>, session: &str) -> Login {
     let msg = format!("hollow-ws-auth3\n{}\n{}\n{}\n{}\nfull\n\n{}\n{}", t.domain, nonce, d.id.peer_id, ts, session, in_h);
     let sig = base64::engine::general_purpose::STANDARD.encode(d.id.key.sign(msg.as_bytes()).to_bytes());
     let auth = json!({
-        "type": "auth", "v": 3, "peer_id": d.id.peer_id, "public_key": d.id.pub_b64, "timestamp": ts,
+        "type": "auth", "app": "0.16.0", "v": 3, "peer_id": d.id.peer_id, "public_key": d.id.pub_b64, "timestamp": ts,
         "signature": sig, "nonce": nonce, "domain": t.domain, "session": session, "in_h": in_h,
     });
     if sink.send(Message::text(auth.to_string())).await.is_err() {

@@ -781,7 +781,7 @@ fn each_kind_is_sent_and_heard_as_the_app_does() {
     let ops: Vec<u8> = Kind::ALL.iter().map(|k| wire(&k.command("r", "p", vec![1]))).collect();
     assert_eq!(ops, vec![0x04, 0x03, 0x07, 0x02]);
     let direct = WsEvent::DirectMessage { room: "r".into(), from: "p".into(), data: vec![] };
-    let message = WsEvent::Message { room: "r".into(), from: "p".into(), data: vec![] };
+    let message = WsEvent::Message { room: "r".into(), from: "p".into(), topic: None, data: vec![] };
     let chunk = WsEvent::BinaryDirect { room: "r".into(), from: "p".into(), data: vec![] };
     assert!(Kind::Direct.arrives_as(&direct) && !Kind::Direct.arrives_as(&message));
     assert!(Kind::Broadcast.arrives_as(&message) && Kind::Topic.arrives_as(&message));

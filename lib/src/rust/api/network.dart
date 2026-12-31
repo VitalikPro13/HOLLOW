@@ -572,6 +572,16 @@ Future<bool> nudgeLiveDmFetch({required String senderPeerId}) => RustLib
     .api
     .crateApiNetworkNudgeLiveDmFetch(senderPeerId: senderPeerId);
 
+/// Whether the live node handed the app a new DM of `peer_id` in the last `within_ms`: its
+/// banner is then the app's to post, and a push wake posts none.
+bool dmLandedLiveWithin({
+  required String peerId,
+  required PlatformInt64 withinMs,
+}) => RustLib.instance.api.crateApiNetworkDmLandedLiveWithin(
+  peerId: peerId,
+  withinMs: withinMs,
+);
+
 /// Channel-wake sibling of [`nudge_live_dm_fetch`]: ask the LIVE full node to
 /// (re)join the server room for a channel push so the relay replays its buffered
 /// ciphertext. Returns Ok(false) when no node runs.
@@ -928,10 +938,12 @@ Future<void> requestFileFromPeer({
   required String fileId,
   required String peerId,
   required List<int> chunks,
+  required bool explicit,
 }) => RustLib.instance.api.crateApiNetworkRequestFileFromPeer(
   fileId: fileId,
   peerId: peerId,
   chunks: chunks,
+  explicit: explicit,
 );
 
 /// Stop waiting for a file: drop the queued ask and its explicit-pull receipt.
@@ -2562,6 +2574,28 @@ sealed class NetworkEvent with _$NetworkEvent {
     required int retryMs,
   }) = NetworkEvent_ChannelOlderPage;
 
+  /// A friend offered its storage node; show the offer (notification and chat card).
+  const factory NetworkEvent.nodeOfferReceived({required String owner}) =
+      NetworkEvent_NodeOfferReceived;
+
+  /// The storage node link with `peer` changed: re-read `node_link_status`.
+  const factory NetworkEvent.nodeLinkChanged({required String peer}) =
+      NetworkEvent_NodeLinkChanged;
+
+  /// Our storage node was changed on another of our devices.
+  const factory NetworkEvent.ownNodeChanged({required String byDevice}) =
+      NetworkEvent_OwnNodeChanged;
+
+  /// `friend` answered a storage node offer we never made. The friend's word only, at
+  /// most once per friend a day: the alert says the friend reported it.
+  const factory NetworkEvent.nodeForeignOffer({required String friend}) =
+      NetworkEvent_NodeForeignOffer;
+
+  /// The media budget took these files' bytes: reload their cards (removed from this
+  /// device, a tap fetches them again) and drop their decoded images.
+  const factory NetworkEvent.mediaEvicted({required List<String> fileIds}) =
+      NetworkEvent_MediaEvicted;
+
   /// The author deleted (`deleted_at` set) or edited (`new_text` and `edited_at` set) a
   /// row shown from a peek, verified as a change to a kept row would be. For the peek
   /// caches only, never the saved list.
@@ -2586,6 +2620,27 @@ sealed class NetworkEvent with _$NetworkEvent {
     required PeekEndFfi end,
     required int retryMs,
   }) = NetworkEvent_ChannelPinnedPage;
+
+  /// One of this device's own files moved on its way to our storage node. `state`:
+  /// queued, uploading, waiting, placed, failed or dropped; `why` names the reason.
+  const factory NetworkEvent.filePlacement({
+    required String fileId,
+    required String state,
+    String? why,
+    required BigInt sent,
+    required BigInt total,
+    required bool nodeOnly,
+  }) = NetworkEvent_FilePlacement;
+
+  /// A large send's one pass runs (`done` false; progress at most once a second) or
+  /// ended. Quitting meanwhile loses the send.
+  const factory NetworkEvent.largePass({
+    required String messageId,
+    required String name,
+    required BigInt sent,
+    required BigInt total,
+    required bool done,
+  }) = NetworkEvent_LargePass;
 }
 
 /// A piece of imported shop art and who made it.

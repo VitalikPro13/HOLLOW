@@ -69,7 +69,7 @@ fn rev_a_tail_whose_newest_row_is_refused_still_marks_what_it_lacks() {
     let _g = clean();
     let (bs, asker) = (open(), open());
     bobs_history(&bs, 300, T0);
-    let tail = dm_history::desc_page(&bs, &a(), false, -1, None, Some(100), &b()).unwrap();
+    let tail = dm_history::desc_page(&bs, &a(), false, -1, None, Some(100), &b(), "asker").unwrap();
     assert_eq!(tail.has_more, Some(true));
     let mut items = tail.items.clone();
     items.last_mut().unwrap().t.push_str(" (top row refused)");
@@ -77,7 +77,7 @@ fn rev_a_tail_whose_newest_row_is_refused_still_marks_what_it_lacks() {
     assert_eq!(asker.dm_rows_from(&b(), 0, None), 99, "precondition: the other 99 rows landed");
     let tail_ask = Asked { device: "b-dev".into(), convo: b(), kind: AskKind::Tail, since: -1, cursor: None, at: Instant::now() };
     let s = dm_history::settle(&asker, &b(), &tail_ask, &items, true, None, T0);
-    let claim = dm_history::desc_page(&asker, &b(), false, -1, None, Some(200), &a()).unwrap();
+    let claim = dm_history::desc_page(&asker, &b(), false, -1, None, Some(200), &a(), "asker").unwrap();
     assert!(
         asker.dm_hole(&b()).is_some(),
         "99 rows of a 300-row conversation landed under a tail that said more lies below, yet no hole ({s:?}); \

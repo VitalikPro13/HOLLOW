@@ -144,9 +144,11 @@ impl KeptQueue {
         }
     }
 
-    /// The next kept frame as the relay delivered it, else the relay's next event.
+    /// The next kept frame as the relay delivered it, else the relay's next event or a frame
+    /// that waited in `limiter`.
     pub(crate) async fn next(
         &mut self,
+        limiter: &mut super::frame_budget::Limiter,
         rx: &mut tokio::sync::mpsc::UnboundedReceiver<WsEvent>,
     ) -> Option<(WsEvent, Option<Box<Replay>>)> {
         self.replayed();
@@ -154,9 +156,10 @@ impl KeptQueue {
             self.in_flight = Some(kept.seq);
             let opened = kept.opened.map(|(sha, plaintext)| Box::new(Opened { device: kept.device.clone(), body_sha: sha, plaintext }));
             let event = WsEvent::DirectMessage { room: kept.room, from: kept.device, data: kept.frame };
+            limiter.not_waited();
             return Some((event, Some(Box::new(Replay { opened }))));
         }
-        rx.recv().await.map(|event| (event, None))
+        limiter.next_event(rx).await.map(|event| (event, None))
     }
 }
 
@@ -193,7 +196,7 @@ mod tests {
 
     async fn next_frame(q: &mut KeptQueue) -> Vec<u8> {
         let (_tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        match q.next(&mut rx).await {
+        match q.next(&mut Default::default(), &mut rx).await {
             Some((WsEvent::DirectMessage { data, .. }, Some(_))) => data,
             _ => panic!("a kept frame was due"),
         }

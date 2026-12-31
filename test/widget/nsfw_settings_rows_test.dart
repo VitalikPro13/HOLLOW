@@ -112,6 +112,10 @@ void main() {
                     vaultShardBytes: BigInt.zero,
                     assetBlobBytes: BigInt.zero,
                     assetBlobCount: 0,
+                    partialBytes: BigInt.zero,
+                    partialCount: 0,
+                    serverMediaBytes: BigInt.zero,
+                    keptMediaBytes: BigInt.zero,
                     serverMessageCount: 0,
                     contexts: [
                       for (final id in ['dark', 'general', 'gone'])

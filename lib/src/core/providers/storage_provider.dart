@@ -11,6 +11,7 @@ import 'package:hollow/src/core/services/at_rest.dart';
 import 'package:hollow/src/core/services/relay_triggers.dart'
     show holdingStorageTask;
 import 'package:hollow/src/rust/api/storage.dart' as storage_api;
+import 'package:hollow/src/rust/api/storage_node.dart' as node_api;
 
 /// Live storage-usage breakdown for the Storage Manager UI (Settings → Storage).
 ///
@@ -29,6 +30,19 @@ final storageBreakdownProvider =
 /// Starts reading the breakdown before the Storage tab is on screen.
 void warmStorageBreakdown(ProviderContainer container) =>
     container.read(storageBreakdownProvider.future).ignore();
+
+/// What one backup file and one device link hold of the files this device keeps
+/// for its servers. Rust leaves them out past these (`BACKUP_VAULT_LIMIT`,
+/// `LINK_VAULT_LIMIT`), so the dialogs say it before the person goes ahead.
+const int kBackupVaultLimitMb = 512;
+const int kLinkVaultLimitMb = 256;
+
+/// The size of those files when it is past [limitMb] and they stay out; null
+/// when they fit, and while the size is unknown, when Rust decides alone.
+int? keptFilesPast(storage_api.StorageBreakdown? usage, int limitMb) {
+  final held = usage?.vaultShardBytes.toInt() ?? 0;
+  return held > limitMb * 1024 * 1024 ? held : null;
+}
 
 /// Progress of the one-time sweep that encrypts files left in the clear by an
 /// older version.
@@ -133,6 +147,17 @@ class StorageActions {
       return 0;
     } finally {
       _refresh();
+    }
+  }
+
+  /// Downloaded files a clear left in place because our storage node still
+  /// needs them (one conversation, or everywhere). 0 when it cannot tell.
+  int keptForNode({String? contextType, String? contextId}) {
+    try {
+      return node_api.storageNodeKeptFiles(
+          contextType: contextType, contextId: contextId);
+    } catch (_) {
+      return 0;
     }
   }
 

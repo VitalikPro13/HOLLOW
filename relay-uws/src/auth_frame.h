@@ -1,5 +1,6 @@
 #pragma once
 #include "client_json.h"
+#include "client_version.h"
 #include "json.hpp"
 #include "session.h"
 
@@ -42,6 +43,12 @@ struct AuthFrame {
     // v3 only.
     std::string session;
     uint64_t in_h = 0;
+    // The app's version (`app`, since 0.16; old_clients.h), none when absent or not shaped
+    // like one. Unsigned: the nonce is one-use and TLS carries the frame, so only the app
+    // itself names it, and a claim moves nothing but its own admission.
+    std::optional<uint32_t> app;
+    // Whether the frame carried a string `app` at all, shaped or not: an app since 0.15.1.
+    bool app_named = false;
 };
 
 // Two orders of magnitude above any real auth frame (a peer id, a key, a
@@ -127,6 +134,13 @@ inline std::optional<AuthFrame> parse_auth_frame(std::string_view message) {
         } else {
             return std::nullopt;
         }
+    }
+
+    auto app = j.find("app");
+    if (app != j.end()) {
+        if (!app->is_string()) return std::nullopt;
+        f.app_named = true;
+        f.app = client_version::parse_app(app->get_ref<const std::string&>());
     }
 
     auto v = j.find("v");

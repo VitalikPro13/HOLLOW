@@ -341,11 +341,7 @@ pub fn encrypt_again(manifest: &VaultManifest, plaintext: &[u8]) -> Result<Vec<u
 
 // ── Vault cache ──────────────────────────────────────────────
 
-use std::collections::HashSet;
 use std::path::PathBuf;
-
-/// Default vault cache cap: 1 GB.
-pub const VAULT_CACHE_CAP: u64 = 1_073_741_824;
 
 /// Get the vault cache directory path.
 pub fn vault_cache_dir() -> PathBuf {
@@ -356,8 +352,7 @@ pub fn vault_cache_dir() -> PathBuf {
     dir
 }
 
-/// The downloaded-files directory, the mirror of `vault_cache_dir()` the Storage
-/// Manager's files-cache eviction uses.
+/// The downloaded-files directory, the mirror of `vault_cache_dir()`.
 pub fn files_dir() -> PathBuf {
     let dir = crate::identity::data_dir()
         .unwrap_or_else(|_| PathBuf::from("hollow"))
@@ -396,69 +391,6 @@ pub fn write_to_cache(content_id: &str, ext: &str, data: &[u8]) -> Result<PathBu
     let path = cache_path(content_id, ext);
     crate::node::at_rest::write_all(&path, data)?;
     Ok(path)
-}
-
-/// Evict oldest files in `dir` until total size is under max_bytes * 0.8.
-/// Files in `exempt_paths` are skipped (e.g. currently playing video).
-/// Returns `(deleted_absolute_paths, bytes_freed)`. Does nothing if already
-/// under limit. Dir-agnostic core shared by the vault cache and the
-/// downloaded-files cache (Storage Manager). A transfer's temp neither counts nor goes:
-/// what peers ask of us would else push our own files out.
-pub fn evict_dir_if_needed(
-    dir: &std::path::Path,
-    max_bytes: u64,
-    exempt_paths: &HashSet<PathBuf>,
-) -> Result<(Vec<String>, u64), String> {
-    let entries = std::fs::read_dir(dir).map_err(|e| format!("Failed to read dir: {e}"))?;
-
-    let mut files: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
-    let mut total_size: u64 = 0;
-
-    for entry in entries.flatten() {
-        if let Ok(meta) = entry.metadata() {
-            if meta.is_file() && !crate::node::file_transfer::is_transfer_temp(&entry.file_name().to_string_lossy()) {
-                let size = meta.len();
-                let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
-                files.push((entry.path(), size, modified));
-                total_size += size;
-            }
-        }
-    }
-
-    if total_size <= max_bytes {
-        return Ok((Vec::new(), 0));
-    }
-
-    // Sort by modified time — oldest first (evict oldest)
-    files.sort_by(|a, b| a.2.cmp(&b.2));
-
-    let target = (max_bytes as f64 * 0.8) as u64;
-    let mut freed: u64 = 0;
-    let mut deleted: Vec<String> = Vec::new();
-
-    for (path, size, _) in &files {
-        if total_size - freed <= target {
-            break;
-        }
-        if exempt_paths.contains(path) {
-            continue;
-        }
-        if crate::node::at_rest::remove(path).is_ok() {
-            freed += size;
-            deleted.push(path.to_string_lossy().to_string());
-        }
-    }
-
-    Ok((deleted, freed))
-}
-
-/// Evict oldest vault-cache files until total size is under max_bytes * 0.8.
-/// Files in `exempt_paths` are skipped (e.g. currently playing video).
-/// Returns bytes freed. Does nothing if already under limit. Thin wrapper over
-/// `evict_dir_if_needed` for the vault cache directory.
-pub fn evict_cache_if_needed(max_bytes: u64, exempt_paths: &HashSet<PathBuf>) -> Result<u64, String> {
-    let (_deleted, freed) = evict_dir_if_needed(&vault_cache_dir(), max_bytes, exempt_paths)?;
-    Ok(freed)
 }
 
 #[cfg(test)]
@@ -940,80 +872,6 @@ mod tests {
     #[test]
     fn cache_check_nonexistent() {
         assert!(check_cache("nonexistent_content_id_12345", "bin").is_none());
-    }
-
-    // ── Generalized LRU evictor (Storage Manager) ────────────────────────
-
-    #[test]
-    fn evict_dir_removes_oldest_first_to_target() {
-        let dir = crate::test_tmp::tempdir().unwrap();
-        // Three 1000-byte files, written oldest→newest with distinct mtimes.
-        for name in ["old", "mid", "new"] {
-            std::fs::write(dir.path().join(name), vec![0u8; 1000]).unwrap();
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-
-        // Cap = 1500 bytes (total 3000). Evicts down to target = 1500*0.8 = 1200,
-        // i.e. removes the two oldest (3000→1000), leaving "new".
-        let (deleted, freed) =
-            evict_dir_if_needed(dir.path(), 1500, &HashSet::new()).unwrap();
-        assert_eq!(freed, 2000, "freed the two oldest 1000-byte files");
-        assert_eq!(deleted.len(), 2);
-        assert!(!dir.path().join("old").exists());
-        assert!(!dir.path().join("mid").exists());
-        assert!(dir.path().join("new").exists(), "newest file is kept");
-    }
-
-    /// A transfer's temps are not files we keep: they push nothing out and never go themselves.
-    #[test]
-    fn evict_dir_passes_transfer_temps_by() {
-        let dir = crate::test_tmp::tempdir().unwrap();
-        let ours = dir.path().join("a-photo.webp");
-        std::fs::write(&ours, vec![0u8; 1000]).unwrap();
-        let temps = [".stream_shard_ab.tmp", ".stream_send_cd.tmp", ".ws_recv_ef.0.tmp"].map(|name| dir.path().join(name));
-        for temp in &temps {
-            std::fs::write(temp, vec![0u8; 1000]).unwrap();
-        }
-        assert_eq!(evict_dir_if_needed(dir.path(), 1500, &HashSet::new()).unwrap(), (Vec::new(), 0), "transfers in flight cost us our own file");
-        assert_eq!(evict_dir_if_needed(dir.path(), 500, &HashSet::new()).unwrap().1, 1000);
-        assert!(!ours.exists() && temps.iter().all(|temp| temp.exists()), "a transfer lost its temp");
-    }
-
-    #[test]
-    fn evict_dir_noop_when_under_cap() {
-        let dir = crate::test_tmp::tempdir().unwrap();
-        std::fs::write(dir.path().join("a"), vec![0u8; 100]).unwrap();
-        let (deleted, freed) =
-            evict_dir_if_needed(dir.path(), 10_000, &HashSet::new()).unwrap();
-        assert_eq!(freed, 0);
-        assert!(deleted.is_empty());
-        assert!(dir.path().join("a").exists());
-    }
-
-    #[test]
-    fn evict_dir_skips_exempt_paths() {
-        let dir = crate::test_tmp::tempdir().unwrap();
-        // Oldest file is exempt — it must never be deleted even though it's the
-        // first eviction candidate; the evictor moves on to the next-oldest.
-        let exempt_path = dir.path().join("old_exempt");
-        std::fs::write(&exempt_path, vec![0u8; 1000]).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        std::fs::write(dir.path().join("mid"), vec![0u8; 1000]).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        std::fs::write(dir.path().join("new"), vec![0u8; 1000]).unwrap();
-
-        let mut exempt = HashSet::new();
-        exempt.insert(exempt_path.clone());
-
-        // Cap 1500 → target 1200. Total 3000; the exempt 1000 can't be touched,
-        // so it evicts both non-exempt files (2000) to get under target.
-        let (deleted, freed) =
-            evict_dir_if_needed(dir.path(), 1500, &exempt).unwrap();
-        assert_eq!(freed, 2000, "evicts both non-exempt files");
-        assert_eq!(deleted.len(), 2);
-        assert!(exempt_path.exists(), "exempt file is never deleted");
-        assert!(!dir.path().join("mid").exists());
-        assert!(!dir.path().join("new").exists());
     }
 
     /// A manifest names any size: the bound of its shards is computed, never wrapped.

@@ -87,6 +87,9 @@ String saveAsDefaultName(FileAttachment attachment) {
   // A photo sent as a JPEG comes back as one: the stored copy is a JPEG or a
   // still WebP, and either saves as a JPEG without losing anything it showed.
   if (original == 'jpg' || original == 'jpeg') return _named(base, original);
+  // Sent through a storage node as it was (a HEIC or raw photo over the send
+  // limit): Save copies those bytes, so the name must not claim a PNG.
+  if (original.isNotEmpty && original == stored) return _named(base, stored);
   return _named(base, 'png');
 }
 
@@ -135,6 +138,12 @@ const kPhotosRestrictedSaved =
     "Saved to Files because this device doesn't allow saving to Photos.";
 const kPreparingPicture = 'Preparing the picture...';
 
+/// What an iPhone's Save says while the copy its sheet or Photos needs is made.
+const kPreparingFile = 'Preparing the file...';
+
+/// What a Save says while the copy is written where the person chose.
+const kSavingFile = 'Saving the file...';
+
 /// Rust's `SAVE_BUSY` (node/image_gate.rs).
 const kSaveBusy =
     'Hollow is busy checking other pictures. Try saving again in a moment.';
@@ -151,7 +160,10 @@ String? phoneSaveMessage(PhoneSave save) {
   };
 }
 
-/// How long a Photos conversion runs before [saveFromPhone] says it is busy.
+/// Told what a slow step of a Save is doing, then null once that step ended.
+typedef SaveBusy = void Function(String? message);
+
+/// How long a step of a Save runs before it says it is busy.
 const kPreparingAfter = Duration(seconds: 1);
 
 /// Starts the [kPreparingAfter] timer. A test takes the callback and runs it
@@ -160,6 +172,24 @@ const kPreparingAfter = Duration(seconds: 1);
 Timer Function(Duration after, void Function() callback) debugPreparingTimer =
     Timer.new;
 
+/// Runs [work], a step of a Save, and has [onBusy] say [message] once it has
+/// taken [kPreparingAfter].
+Future<T> sayingWhenSlow<T>(
+    String message, SaveBusy? onBusy, Future<T> Function() work) async {
+  if (onBusy == null) return work();
+  var said = false;
+  final slow = debugPreparingTimer(kPreparingAfter, () {
+    said = true;
+    onBusy(message);
+  });
+  try {
+    return await work();
+  } finally {
+    slow.cancel();
+    if (said) onBusy(null);
+  }
+}
+
 /// Saves [attachment] through the phone's Save sheet, or into Photos on an
 /// iPhone when it is a picture or a video Photos can take. Nothing when
 /// cancelled, or when the app is locked.
@@ -167,16 +197,31 @@ Timer Function(Duration after, void Function() callback) debugPreparingTimer =
 /// Photos takes a picture only as Hollow's own re-encode, made by the image
 /// gate: PNG, JPEG for a photo sent as one, GIF for one that moves. A picture
 /// the gate refuses, or one that fails to convert, goes to the Files sheet as
-/// before. [onPreparing] runs once a conversion has taken [kPreparingAfter].
+/// before. [onBusy] hears of each step that takes longer than [kPreparingAfter].
 ///
 /// Only a stored WebP bound for the Files sheet goes through memory, because
-/// it may have to change format. Anything else, a video above all, is copied a
-/// piece at a time.
+/// it may have to change format. Anything else, a video above all or a WebP
+/// over the send limit, is copied a piece at a time as it is.
 Future<PhoneSave> saveFromPhone(
   ProviderContainer container,
   FileAttachment attachment, {
-  void Function()? onPreparing,
+  SaveBusy? onBusy,
 }) async {
+  // The media budget may run while a sheet is open, and Android reads the file
+  // only once the person has chosen a folder.
+  final letGo = AtRest.keep(attachment.diskPath!);
+  try {
+    return await _saveFromPhone(container, attachment, onBusy);
+  } finally {
+    letGo();
+  }
+}
+
+Future<PhoneSave> _saveFromPhone(
+  ProviderContainer container,
+  FileAttachment attachment,
+  SaveBusy? onBusy,
+) async {
   if (await _coveredByLock(container)) return PhoneSave.nothing;
   final video = _photosVideo(attachment);
   var access = _Photos.unknown;
@@ -187,26 +232,30 @@ Future<PhoneSave> saveFromPhone(
     access = asked;
   }
   if (video == false && access == _Photos.allowed) {
-    final tried = await _pictureIntoPhotos(container, attachment, onPreparing);
+    final tried = await _pictureIntoPhotos(container, attachment, onBusy);
     if (tried.done != null) return tried.done!;
     access = tried.access;
   }
   final refusal = access.refusal;
-  if (attachment.isImage && attachment.fileExt.toLowerCase() == 'webp') {
+  final path = attachment.diskPath!;
+  final webp =
+      attachment.isImage && attachment.fileExt.toLowerCase() == 'webp';
+  if (webp && AtRest.fitsRead(path)) {
     final copy = await phoneSaveCopy(attachment);
     return _savePhoneFile(container, copy.name,
         piece: _pieceOf(copy.bytes),
         export: (dest) => File(dest).writeAsBytes(copy.bytes),
-        notPhotos: refusal);
+        notPhotos: refusal,
+        onBusy: onBusy);
   }
-  final path = attachment.diskPath!;
   return _savePhoneFile(
     container,
-    attachment.fileName,
+    webp ? _named(_baseName(attachment.fileName), 'webp') : attachment.fileName,
     piece: (offset) => AtRest.readRange(path, offset, _pieceBytes),
     export: (dest) => AtRest.exportTo(path, dest),
     photosVideo: video == true && access == _Photos.allowed,
     notPhotos: refusal,
+    onBusy: onBusy,
   );
 }
 
@@ -230,7 +279,7 @@ const _headBytes = 64 * 1024;
 Future<({PhoneSave? done, _Photos access})> _pictureIntoPhotos(
   ProviderContainer container,
   FileAttachment attachment,
-  void Function()? onPreparing,
+  SaveBusy? onBusy,
 ) async {
   final format = await _photosFormat(attachment);
   final name = storage_api.safeSaveName(
@@ -238,19 +287,14 @@ Future<({PhoneSave? done, _Photos access})> _pictureIntoPhotos(
   final stage = await _newStage();
   try {
     final copy = p.join(stage.path, name);
-    final slow =
-        onPreparing == null
-            ? null
-            : debugPreparingTimer(kPreparingAfter, onPreparing);
     try {
-      await AtRest.exportConverted(attachment.diskPath!, copy, format);
+      await sayingWhenSlow(kPreparingPicture, onBusy,
+          () => AtRest.exportConverted(attachment.diskPath!, copy, format));
     } catch (e) {
       if (e.toString().contains(kSaveBusy)) {
         return (done: const PhoneSave._(busy: true), access: _Photos.allowed);
       }
       return (done: null, access: _Photos.allowed);
-    } finally {
-      slow?.cancel();
     }
     if (await _coveredByLock(container)) {
       return (done: PhoneSave.nothing, access: _Photos.allowed);
@@ -365,6 +409,12 @@ Future<String?> saveFileFromPhone(
     ))
         .document;
 
+/// The formats a desktop Save dialog offers for [attachment].
+List<String> saveAsExtensions(FileAttachment attachment) => attachment.isImage
+    ? {'png', 'jpg', 'jpeg', 'webp', 'gif', attachment.fileExt.toLowerCase()}
+        .toList()
+    : [attachment.fileExt];
+
 /// Whether the App Lock covers the app, asked once it is on screen again (a
 /// phone locks as it comes back). A save that is about to decrypt or write
 /// something asks this first.
@@ -457,15 +507,16 @@ Future<PhoneSave> _savePhoneFile(
   required Future<void> Function(String dest) export,
   bool photosVideo = false,
   PhotosRefusal? notPhotos,
+  SaveBusy? onBusy,
 }) async {
   final name = storage_api.safeSaveName(raw: fileName);
   if (await _coveredByLock(container)) return PhoneSave.nothing;
   if (defaultTargetPlatform == TargetPlatform.iOS) {
     return _saveStaged(container, name, export,
-        photosVideo: photosVideo, notPhotos: notPhotos);
+        photosVideo: photosVideo, notPhotos: notPhotos, onBusy: onBusy);
   }
   return PhoneSave._(
-      document: await _saveIntoDocument(container, name, piece));
+      document: await _saveIntoDocument(container, name, piece, onBusy));
 }
 
 /// Android: the sheet makes the document first and the bytes go straight into
@@ -477,19 +528,22 @@ Future<String?> _saveIntoDocument(
   ProviderContainer container,
   String name,
   Future<Uint8List> Function(int offset) piece,
+  SaveBusy? onBusy,
 ) async {
   final document =
       await _saveSheet.invokeMethod<String>('pick', {'name': name});
   if (document == null) return null;
   try {
-    for (var offset = 0;;) {
-      if (await _coveredByLock(container)) await untilUnlocked(container);
-      final bytes = await piece(offset);
-      if (bytes.isEmpty) break;
-      await _saveSheet.invokeMethod<void>('write', bytes);
-      offset += bytes.length;
-    }
-    await _saveSheet.invokeMethod<void>('finish');
+    await sayingWhenSlow(kSavingFile, onBusy, () async {
+      for (var offset = 0;;) {
+        if (await _coveredByLock(container)) await untilUnlocked(container);
+        final bytes = await piece(offset);
+        if (bytes.isEmpty) break;
+        await _saveSheet.invokeMethod<void>('write', bytes);
+        offset += bytes.length;
+      }
+      await _saveSheet.invokeMethod<void>('finish');
+    });
     return document;
   } catch (_) {
     await _saveSheet.invokeMethod<void>('drop').catchError((_) {});
@@ -510,11 +564,12 @@ Future<PhoneSave> _saveStaged(
   Future<void> Function(String dest) export, {
   bool photosVideo = false,
   PhotosRefusal? notPhotos,
+  SaveBusy? onBusy,
 }) async {
   final stage = await _newStage();
   try {
     final copy = p.join(stage.path, name);
-    await export(copy);
+    await sayingWhenSlow(kPreparingFile, onBusy, () => export(copy));
     if (await _coveredByLock(container)) return PhoneSave.nothing;
     if (photosVideo) {
       final answer = await _intoPhotos(copy, video: true);

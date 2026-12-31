@@ -115,7 +115,7 @@ async def connect(key):
     ts = int(time.time())
     # A full login asks for a session, as every app since 0.12.1 does: a 0.15 relay refuses one without.
     msg = f"hollow-ws-auth3\n{DOMAIN}\n{nonce}\n{key.id}\n{ts}\nfull\n\nnew\n0"
-    await ws.send(json.dumps({"type": "auth", "v": 3, "peer_id": key.id, "public_key": key.pub_b64,
+    await ws.send(json.dumps({"type": "auth", "app": "0.16.0", "v": 3, "peer_id": key.id, "public_key": key.pub_b64,
                               "timestamp": ts, "nonce": nonce, "domain": DOMAIN, "signature": key.sign(msg),
                               "session": "new", "in_h": 0}))
     ok = json.loads(await ws.recv()).get("type") == "auth_ok"

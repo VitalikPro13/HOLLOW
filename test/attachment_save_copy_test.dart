@@ -43,6 +43,13 @@ void main() {
       expect(saveAsDefaultName(_file('photo.jpg', 'jpg')), 'photo.jpg');
     });
 
+    test('a large photo stored as it was sent keeps its own format', () {
+      expect(saveAsDefaultName(_file('scan.HEIC', 'heic')), 'scan.heic');
+      expect(saveAsDefaultName(_file('scan.bmp', 'bmp')), 'scan.bmp');
+      expect(saveAsDefaultName(_file('scan.png', 'png')), 'scan.png');
+      expect(saveAsExtensions(_file('scan.heic', 'heic')), contains('heic'));
+    });
+
     test('anything else defaults as before', () {
       expect(saveAsDefaultName(_file('noext', 'webp')), 'noext.png');
       expect(saveAsDefaultName(_file('raw.gif', 'gif')), 'raw.gif');

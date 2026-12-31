@@ -616,6 +616,7 @@ pub(crate) fn friend_desc_ask(since: i64, cursor: Option<&(i64, String)>, limit:
         limit: Some(limit),
         until: cursor.map(|c| c.0),
         until_mid: cursor.map(|c| c.1.clone()),
+        refs: Vec::new(),
     }
 }
 
@@ -637,6 +638,7 @@ pub(crate) fn sibling_fill_ask(held: &[String], convo: &str, since: i64, cursor:
         tails: false,
         limit: Some(FILL_LIMIT),
         desc: HashMap::from([(convo.to_string(), DescCursor { since, until: Some(RowCursor { ts: cursor.0, mid: cursor.1.clone() }) })]),
+        refs: Vec::new(),
     }
 }
 
@@ -653,7 +655,8 @@ pub(crate) struct DescPage {
 /// where this device vouches (`dm_held_from`), packed newest first so the budgets cut
 /// the OLDEST end, sent oldest first. `held_from` rides only the page that reached X,
 /// when the stretch reached below it. A malformed cursor id gets no page.
-pub(crate) fn desc_page(store: &MessageStore, convo: &str, mine_only: bool, since: i64, cursor: Option<(i64, &str)>, limit: Option<u16>, local_master: &str) -> Option<DescPage> {
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn desc_page(store: &MessageStore, convo: &str, mine_only: bool, since: i64, cursor: Option<(i64, &str)>, limit: Option<u16>, local_master: &str, asker: &str) -> Option<DescPage> {
     if cursor.is_some_and(|(_, mid)| !mid.is_empty() && !super::crypto_handler::is_signed_id_shape(mid)) {
         return None;
     }
@@ -668,7 +671,7 @@ pub(crate) fn desc_page(store: &MessageStore, convo: &str, mine_only: bool, sinc
             return None;
         }
     };
-    let super::sync_handler::SyncPage { mut items, truncated } = super::sync_handler::dm_sync_items(store, &read.rows, local_master);
+    let super::sync_handler::SyncPage { mut items, truncated } = super::sync_handler::dm_sync_items_for(store, &read.rows, local_master, Some(asker));
     items.reverse();
     let has_more = truncated || read.more_below;
     let held_from = held.filter(|x| !has_more && since.saturating_add(1) < *x);

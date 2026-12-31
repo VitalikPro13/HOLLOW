@@ -19,6 +19,12 @@ const ITERATIONS: u32 = 5200;
 /// Digits contributed by each identity. Two halves → a 60-digit number.
 const DIGITS_PER_IDENTITY: usize = 30;
 
+/// A peer id as the relay's `is_peer_id_shape` reads one: 40 to 64 base58 characters.
+/// In this file because hollow_blobd includes it and has no `crdt` module.
+pub(crate) fn peer_id_shape(id: &str) -> bool {
+    (40..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() && !matches!(b, b'0' | b'O' | b'I' | b'l'))
+}
+
 /// Extract the raw 32-byte Ed25519 public key from a `12D3KooW…` peer_id.
 ///
 /// Hollow peer_ids are libp2p identity multihashes with the protobuf public key
@@ -28,7 +34,7 @@ const DIGITS_PER_IDENTITY: usize = 30;
 pub(crate) fn pubkey_from_peer_id(peer_id: &str) -> Option<[u8; 32]> {
     // Ids come from peers and base58 decoding is quadratic: an overlong one would
     // hold the event loop for minutes (HOL-SEC-344).
-    if !crate::crdt::peer_id_shape(peer_id) {
+    if !peer_id_shape(peer_id) {
         return None;
     }
     let decoded = bs58::decode(peer_id)

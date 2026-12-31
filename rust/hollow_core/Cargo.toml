@@ -19,6 +19,10 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 # is additionally cfg-gated on not(android/ios) in lib.rs).
 [features]
 forwarder = ["dep:str0m", "dep:toml"]
+# S7 (QL1): HOLLOW_TEST_RELAY_FLOOR stands in for the client floor of a relay that tells
+# none (one older than 0.16), at login. Debug builds only (compile_error! otherwise);
+# no release path may name it (guard s7_no_release_path_enables_the_floor_override).
+test-relay-floor = []
 # The artist shop's `hollowpack` CLI is NOT a bin of this crate any more: it
 # lives in ../hollow_art, which `#[path]`-includes src/hollowpack.rs and the
 # two encoder modules so it builds (and cross-compiles for the shop's Linux
@@ -70,7 +74,13 @@ tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 webpki-roots = "0.26"
 futures-util = "0.3"
-aes-gcm = "0.10"
+aes-gcm = { version = "0.10", features = ["zeroize"] }
+# Named only for their `zeroize` features, so every AES-GCM cipher (blob, at_rest, Share,
+# file transfer) wipes its key schedule and GHASH key on drop. Already transitive through
+# aes-gcm at these versions.
+aes = { version = "0.8", features = ["zeroize"] }
+ghash = { version = "0.5", features = ["zeroize"] }
+polyval = { version = "0.6", features = ["zeroize"] }
 ed25519-dalek = { version = "2", features = ["pkcs8"] }
 # Wipes raw seed / secret-key buffers on drop (identity/native_identity.rs).
 # Already transitive through ed25519-dalek's own default `zeroize` feature.
@@ -148,6 +158,13 @@ core-foundation = "0.10"
 tempfile = "3"
 # Paused clocks for the dial race tests (node::happy_eyeballs).
 tokio = { version = "1", features = ["test-util"] }
+# The storage node client (node::hbp_client) is tested over TLS against a scripted node.
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+
+# ...and against the real node in process, which is Unix-only (module `real`).
+[target.'cfg(unix)'.dev-dependencies]
+hollow_blobd = { path = "../hollow_blobd" }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(frb_expand)', 'cfg(image_check_standalone)', 'cfg(fuzzing)'] }

@@ -16,6 +16,9 @@ import 'package:hollow/src/core/providers/notification_provider.dart';
 import 'package:hollow/src/core/providers/profile_anim_provider.dart';
 import 'package:hollow/src/core/providers/profile_provider.dart';
 import 'package:hollow/src/core/providers/saved_messages_provider.dart';
+import 'package:hollow/src/core/providers/storage_node_provider.dart';
+import 'package:hollow/src/ui/storage_node/node_link_status.dart';
+import 'package:hollow/src/ui/storage_node/storage_node_copy.dart';
 import 'package:hollow/src/core/providers/showcase_assets_provider.dart';
 import 'package:hollow/src/core/providers/support_marks_provider.dart';
 import 'package:hollow/src/core/providers/verified_peers_provider.dart';
@@ -139,6 +142,12 @@ class _Panel extends ConsumerWidget {
     final actions = isSaved ? null : _Actions(peerId: peerId, master: master);
 
     final sections = <Widget>[
+      // First, so a long About never pushes it out of view.
+      if (!isSaved && ref.watch(nodeLinkShownProvider(master)))
+        _Section(
+          title: kNodeLinkSection,
+          child: NodeLinkSummary(peerId: peerId),
+        ),
       if (aboutMe.isNotEmpty)
         _Section(
           title: 'About Me',

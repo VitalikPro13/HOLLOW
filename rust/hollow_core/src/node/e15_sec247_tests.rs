@@ -112,7 +112,7 @@ fn ask_from(store_b: &MessageStore, book: &mut DmChangeAsks, both: bool) -> Frie
     else {
         panic!("not a DM ask")
     };
-    FriendAsk { since: since_timestamp, both: both_directions, gap, changes: changes.map(|c| *c), changes_after: changes_after.map(|c| *c), gap_after: gap_after.map(|c| *c), ask, newest_first: false, limit: None, until: None }
+    FriendAsk { since: since_timestamp, both: both_directions, gap, changes: changes.map(|c| *c), changes_after: changes_after.map(|c| *c), gap_after: gap_after.map(|c| *c), ask, newest_first: false, limit: None, until: None, refs: Vec::new() }
 }
 
 fn pages_items(pages: &[MessageEnvelope]) -> Vec<(Vec<String>, bool, bool)> {
@@ -658,7 +658,7 @@ fn a_sibling_ask_compares_capped_conversations_in_a_rotation() {
     assert_eq!(seen.len(), n, "a quiet conversation was never compared");
     crate::node::resolver::seed_self(&a(), &["sib-dev".to_string()]);
     let all: HashMap<String, GapDigest> = s.get_dm_peer_ids().into_iter().map(|c| (c, GapDigest { rows_from: None, from: t - HOUR, until: now(), days: Vec::new() })).collect();
-    let req = SiblingAsk { per_convo_since: Vec::new(), gaps: HashMap::new(), changes: all, changes_after: HashMap::new(), gap_after: HashMap::new(), ask: Some(1), tails: false, limit: None, desc: Default::default() };
+    let req = SiblingAsk { per_convo_since: Vec::new(), gaps: HashMap::new(), changes: all, changes_after: HashMap::new(), gap_after: HashMap::new(), ask: Some(1), tails: false, limit: None, desc: Default::default(), refs: Vec::new() };
     let pages = dm_sync::answer_sibling(&s, &mut DmChangeAsks::default(), "sib-dev", &a(), &req, Instant::now());
     let compared = pages.iter().filter(|p| matches!(p, MessageEnvelope::DmSiblingSyncBatch { changes_seen: Some(_), .. })).count();
     assert!(compared > 0 && compared <= crate::node::dm_change_asks::DM_SIBLING_COMPARE_MAX, "the responder compared {compared} conversations");
@@ -678,7 +678,7 @@ fn a_sibling_continuation_serves_no_since_rows_of_other_conversations() {
     let changes = HashMap::from([(b(), GapDigest { rows_from: None, from: t - HOUR, until: now(), days: Vec::new() })]);
     let req = SiblingAsk {
         per_convo_since: Vec::new(), gaps: HashMap::new(), changes,
-        changes_after: HashMap::from([(b(), RowCursor { ts: i64::MIN, mid: String::new() })]), gap_after: HashMap::new(), ask: Some(9), tails: false, limit: None, desc: Default::default() };
+        changes_after: HashMap::from([(b(), RowCursor { ts: i64::MIN, mid: String::new() })]), gap_after: HashMap::new(), ask: Some(9), tails: false, limit: None, desc: Default::default(), refs: Vec::new() };
     let pages = dm_sync::answer_sibling(&s, &mut DmChangeAsks::default(), "sib-dev", &a(), &req, Instant::now());
     assert!(!pages.is_empty(), "the continued change part was not served");
     for p in &pages {
@@ -700,7 +700,7 @@ fn a_removed_device_or_blocked_asker_gets_no_change_compare() {
     crate::node::blocklist::clear_for_test();
     crate::node::roster_book::note_own_removal_for_test(&on_a, Some("someone"));
     assert!(dm_sync::answer_friend(&on_a, &mut book, "b-dev", &a(), &req, Instant::now()).pages.is_empty(), "a removed device answered");
-    let sib = SiblingAsk { per_convo_since: Vec::new(), gaps: HashMap::new(), changes: HashMap::new(), changes_after: HashMap::new(), gap_after: HashMap::new(), ask: None, tails: false, limit: None, desc: Default::default() };
+    let sib = SiblingAsk { per_convo_since: Vec::new(), gaps: HashMap::new(), changes: HashMap::new(), changes_after: HashMap::new(), gap_after: HashMap::new(), ask: None, tails: false, limit: None, desc: Default::default(), refs: Vec::new() };
     crate::node::resolver::seed_self(&a(), &["sib-dev".to_string()]);
     assert!(dm_sync::answer_sibling(&on_a, &mut book, "sib-dev", &a(), &sib, Instant::now()).is_empty(), "a removed device answered its sibling");
     assert_eq!(book.sizes()[0], 0, "a refused ask was charged");
@@ -1503,7 +1503,7 @@ mod rev247 {
         let until = now();
         let from = (until - 30 * 24 * HOUR).div_euclid(24 * HOUR) * 24 * HOUR;
         let fake = GapDigest { rows_from: None, from, until, days: (from / (24 * HOUR)..=until / (24 * HOUR)).map(|d| GapDay { d, n: 1, h: 1 }).collect() };
-        let req = FriendAsk { since: i64::MAX, both: false, gap: None, changes: Some(fake), changes_after: None, gap_after: None, ask: Some(7), newest_first: false, limit: None, until: None };
+        let req = FriendAsk { since: i64::MAX, both: false, gap: None, changes: Some(fake), changes_after: None, gap_after: None, ask: Some(7), newest_first: false, limit: None, until: None, refs: Vec::new() };
         let t = Instant::now();
         let answer = dm_sync::answer_friend(&s, &mut DmChangeAsks::default(), "b-dev", &me, &req, Instant::now());
         let answer_took = t.elapsed();

@@ -130,3 +130,20 @@ c15deee99464a784caddf917eff0c00b7c3a2f41:rust/hollow_core/src/node/test_harness.
 # Reviewed 2026-12-26 (0.16). The SHA-256 of our public release certificate, the "new" pin in
 # android/signing_pins.txt: F-Droid's recipe names it as the only allowed signer; no credential.
 4f600ef46b6d8409317c2a42da8734b11acb6cce:scripts/fdroid/com.anonlisten.hollow.yml:generic-api-key:126
+
+# Storage nodes S1 (313cecf8): AES-256-GCM keys of the public blob format KAT vectors
+# (blob_kat.py writes them; Rust and the reference model both check them). Test
+# vectors published with the format, never a key of any real file. Reviewed 2026-12-10.
+313cecf87246ee9c488ee9731b1ffb7dc438bc94:rust/hollow_core/tests/blob_vectors.json:generic-api-key:11
+313cecf87246ee9c488ee9731b1ffb7dc438bc94:rust/hollow_core/tests/blob_vectors.json:generic-api-key:31
+313cecf87246ee9c488ee9731b1ffb7dc438bc94:rust/hollow_core/tests/blob_vectors.json:generic-api-key:51
+313cecf87246ee9c488ee9731b1ffb7dc438bc94:rust/hollow_core/tests/blob_vectors.json:generic-api-key:71
+313cecf87246ee9c488ee9731b1ffb7dc438bc94:rust/hollow_core/tests/blob_vectors.json:generic-api-key:90
+313cecf87246ee9c488ee9731b1ffb7dc438bc94:rust/hollow_core/tests/blob_vectors.json:generic-api-key:109
+313cecf87246ee9c488ee9731b1ffb7dc438bc94:rust/hollow_core/tests/blob_vectors.json:generic-api-key:128
+313cecf87246ee9c488ee9731b1ffb7dc438bc94:rust/hollow_core/tests/blob_vectors.json:generic-api-key:147
+313cecf87246ee9c488ee9731b1ffb7dc438bc94:rust/hollow_core/tests/blob_vectors.json:generic-api-key:166
+313cecf87246ee9c488ee9731b1ffb7dc438bc94:rust/hollow_core/tests/blob_vectors.json:generic-api-key:185
+313cecf87246ee9c488ee9731b1ffb7dc438bc94:rust/hollow_core/tests/blob_vectors.json:generic-api-key:205
+313cecf87246ee9c488ee9731b1ffb7dc438bc94:rust/hollow_core/tests/blob_vectors.json:generic-api-key:1013
+313cecf87246ee9c488ee9731b1ffb7dc438bc94:rust/hollow_core/tests/blob_vectors.json:generic-api-key:1014

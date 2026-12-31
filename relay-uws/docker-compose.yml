@@ -86,6 +86,7 @@ services:
       - CONNECTED_LIMIT=${CONNECTED_LIMIT:-}
       - BREAKER_MODE=${BREAKER_MODE:-}
       - OLD_CLIENTS=${OLD_CLIENTS:-}
+      - CLIENT_FLOOR=${CLIENT_FLOOR:-}
     command:
       - --port
       - "443"

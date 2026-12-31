@@ -1,0 +1,74 @@
+# Hollow storage box (hollow-blobd): keeps encrypted file copies for one
+# person's devices and the friends they offer it to. Holds no keys; sees blob
+# ids, padded sizes and the addresses that upload or download.
+#
+# Install (SELF_HOSTING.md, "Storage box"):
+#   sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin hollow-blobd
+#   sudo install -m 0755 hollow-blobd /usr/local/bin/hollow-blobd
+#   sudo install -d -m 0750 -g hollow-blobd /etc/hollow-blobd
+#   sudo install -m 0640 -g hollow-blobd blobd.env /etc/hollow-blobd/blobd.env
+#   sudo install -m 0640 -g hollow-blobd fullchain.pem privkey.pem /etc/hollow-blobd/
+#   sudo cp hollow-blobd.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now hollow-blobd
+#
+# blobd.env holds every setting (hollow-blobd.env.example); an unknown BLOBD_*
+# name refuses to start. BLOBD_DATA must be /var/lib/hollow-blobd, the
+# StateDirectory below. The box key (node.key there) is the box's identity:
+# back it up; a new key makes every app that trusted the old one stop using the
+# box until its owner compares the new fingerprint.
+#
+# The setup token and the fingerprint come from the same binary as this user:
+#   sudo -u hollow-blobd sh -c 'set -a; . /etc/hollow-blobd/blobd.env; exec /usr/local/bin/hollow-blobd setup-token'
+
+[Unit]
+Description=Hollow storage box (hollow-blobd)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=hollow-blobd
+Group=hollow-blobd
+WorkingDirectory=/var/lib/hollow-blobd
+EnvironmentFile=/etc/hollow-blobd/blobd.env
+ExecStart=/usr/local/bin/hollow-blobd serve
+StateDirectory=hollow-blobd
+StateDirectoryMode=0700
+Restart=always
+RestartSec=3
+LimitNOFILE=65536
+LimitCORE=0
+MemorySwapMax=0
+# Lets the box listen on 443 when nothing else does; harmless on 8443.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateIPC=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+RemoveIPC=yes
+UMask=0077
+InaccessiblePaths=-/etc/letsencrypt -/etc/hollow-relay -/etc/hollow-push -/etc/turnserver.conf
+
+[Install]
+WantedBy=multi-user.target

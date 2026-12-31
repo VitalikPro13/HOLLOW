@@ -3,7 +3,8 @@
 // older rows go once the reader is back down, reads again when rows land below
 // the oldest one read, and shows "Loading older messages" while the node fills
 // the conversation's history, on the desktop pane and the phone route alike. What
-// lands at the bottom in front of the reader is read, and nothing else is.
+// lands at the bottom in front of the reader is read, and nothing else is. A late
+// post is news when it lands off the screen, also between rows held in memory.
 import 'dart:async';
 import 'dart:math';
 
@@ -18,9 +19,12 @@ import 'package:hollow/src/core/providers/connection_status_provider.dart';
 import 'package:hollow/src/core/providers/dm_older_progress_provider.dart';
 import 'package:hollow/src/core/providers/event_provider.dart';
 import 'package:hollow/src/core/providers/member_panel_provider.dart';
+import 'package:hollow/src/core/providers/selected_peer_provider.dart';
+import 'package:hollow/src/core/providers/system_notification_provider.dart';
 import 'package:hollow/src/core/providers/unread_provider.dart';
 import 'package:hollow/src/rust/api/network.dart';
 import 'package:hollow/src/rust/api/storage.dart' as storage_api;
+import 'package:hollow/src/rust/api/storage_node.dart' as node_api;
 import 'package:hollow/src/rust/frb_generated.dart';
 import 'package:hollow/src/theme/hollow_theme_data.dart';
 import 'package:hollow/src/ui/chat/chat_pane.dart';
@@ -29,6 +33,7 @@ import 'package:hollow/src/ui/chat/dm_paging.dart';
 import 'package:hollow/src/ui/chat/older_history_line.dart';
 import 'package:hollow/src/ui/components/hollow_spinner.dart';
 import 'package:hollow/src/ui/mobile/mobile_chat_route.dart';
+import 'package:hollow/src/ui/mobile/mobile_notification_banner.dart';
 import 'package:hollow/src/ui/mobile/mobile_page_route.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:scrollable_positioned_list/scrollable_positioned_list.dart';
@@ -68,6 +73,19 @@ class _Db implements RustLibApi {
     rows.insertAll(0, [for (var i = low - n; i < low; i++) row(i)]);
   }
 
+  /// A post of theirs written right after row [i], stored where its time puts it.
+  storage_api.StoredMessage landLate(int i, String mid) {
+    final late = storage_api.StoredMessage(
+        id: 1,
+        peerId: _peer,
+        text: 'words of $mid',
+        isMine: false,
+        timestamp: _t0 + i * 1000 + 500,
+        messageId: mid);
+    rows.insert(rows.indexWhere((r) => r.timestamp > late.timestamp), late);
+    return late;
+  }
+
   storage_api.StoredMessage row(int i) => storage_api.StoredMessage(
         id: i + 100000,
         peerId: _peer,
@@ -95,7 +113,24 @@ class _Db implements RustLibApi {
 
   @override
   Future<void> crateApiStorageSaveSetting(
-      {required String key, required String value}) async {}
+      {required String key, required String value}) async {
+    if (key == 'seen:dm:$_peer') seen = value;
+  }
+
+  String? seen;
+
+  /// `seen_ts:` answers how far this conversation is read, as Rust does.
+  @override
+  Future<String?> crateApiStorageLoadSetting({required String key}) async =>
+      switch (key) {
+        'seen:dm:$_peer' => seen,
+        'seen_ts:dm:$_peer' => rows
+            .where((r) => r.messageId == seen)
+            .firstOrNull
+            ?.timestamp
+            .toString(),
+        _ => null,
+      };
 
   @override
   String crateApiNetworkMintDmMessageId({required String peerId}) => 'reply';
@@ -140,7 +175,6 @@ class _Db implements RustLibApi {
         senderId: _peer,
         isMine: false,
         createdAt: 1,
-        nodePinned: false,
       );
 
   @override
@@ -149,10 +183,20 @@ class _Db implements RustLibApi {
       const [];
 
   @override
+  Future<List<node_api.LargeSendFfi>>
+      crateApiStorageNodeStorageNodeLargeSends() async => const [];
+
+  @override
   dynamic noSuchMethod(Invocation invocation) => Completer<Never>().future;
 }
 
 class _QuietTray extends FlutterLocalNotificationsPlatform {}
+
+/// A phone in the foreground shows its alerts itself.
+class _InApp extends OsNotificationSink {
+  @override
+  bool get isMobile => true;
+}
 
 final _db = _Db();
 
@@ -169,6 +213,7 @@ Future<ProviderContainer> _pump(WidgetTester tester,
       chatProvider.overrideWith(ChatNotifier.new),
       unreadProvider.overrideWith(UnreadNotifier.new),
       connectionStatusProvider.overrideWith(TestRelayStatus.new),
+      osNotificationSinkProvider.overrideWithValue(_InApp()),
     ]),
     child: MaterialApp(
       navigatorKey: nav,
@@ -198,6 +243,60 @@ Future<void> _synced(WidgetTester tester, ProviderContainer c, int n) async {
       NetworkEvent.dmSyncCompleted(peerId: _peer, newMessageCount: n));
   await _settle(tester);
 }
+
+/// A large file's post, written right after row [i] and sent once it was ready.
+Future<void> _comesLate(WidgetTester tester, ProviderContainer c, int i,
+    String mid,
+    {bool headerFirst = false, bool file = true}) async {
+  final r = _db.landLate(i, mid);
+  final events = c.read(eventStreamProvider.notifier);
+  final header = NetworkEvent.fileHeaderReceived(
+      fileId: 'f-$mid',
+      fileName: 'a.png',
+      sizeBytes: BigInt.from(10),
+      isImage: true,
+      messageId: mid,
+      senderId: _peer,
+      serverId: '',
+      channelId: '');
+  if (file && headerFirst) {
+    events.debugDispatch(header);
+    await _settle(tester);
+  }
+  events.debugDispatch(NetworkEvent.messageReceived(
+      fromPeer: _peer,
+      text: r.text,
+      timestamp: r.timestamp,
+      messageId: mid,
+      replyToMid: '',
+      isOwn: false,
+      duplicate: false));
+  if (file && !headerFirst) events.debugDispatch(header);
+  await _settle(tester);
+}
+
+/// The alerts the app shows itself while it is in use.
+List<String> _alerts(ProviderContainer c) => [
+      for (final card in c.read(systemNotificationProvider))
+        for (final m in card.messages) m.text,
+    ];
+
+/// A row of the conversation on screen, not an alert that quotes it.
+Finder _inChat(String text) =>
+    find.descendant(of: _list, matching: find.textContaining(text));
+
+/// The number of the uppermost row whose text is on screen, not just built.
+int _topRow(WidgetTester tester) {
+  final top = tester.getRect(_list).top;
+  return _numbers(tester).firstWhere((n) =>
+      tester.getRect(_inChat('m${n.toString().padLeft(5, '0')}').first).top >=
+      top);
+}
+
+/// The rows on screen, by number, oldest first.
+List<int> _numbers(WidgetTester tester) => [
+      for (final t in _onScreen(tester)) int.parse(t.substring(1)),
+    ]..sort();
 
 /// A late post above everything the chat holds: counted, not on screen.
 void _late(ProviderContainer c) => c
@@ -232,9 +331,9 @@ List<ChatMessage> _rows(ProviderContainer c) =>
 
 /// Drags toward older rows (a reversed list: the finger moves down) until [done].
 Future<void> _up(WidgetTester tester, bool Function() done,
-    {int max = 400}) async {
+    {int max = 400, double by = 2500}) async {
   for (var i = 0; i < max && !done(); i++) {
-    await tester.drag(_list, const Offset(0, 2500));
+    await tester.drag(_list, Offset(0, by));
     await _settle(tester);
   }
   expect(done(), isTrue, reason: 'scrolling up never got there');
@@ -487,6 +586,172 @@ void main() {
       expect(_unread(c), 0);
       await _markerSent(tester);
     });
+
+    for (final headerFirst in [false, true]) {
+      testWidgets(
+          '$where: a late file is news only when it lands off the screen '
+          '(${headerFirst ? 'header' : 'words'} first)', (tester) async {
+        _db.fill(120);
+        final c = await _pump(tester, phone: phone);
+        c.read(selectedPeerProvider.notifier).state = _peer;
+        await _settle(tester);
+        final top = _numbers(tester).first;
+        expect(top, greaterThan(60), reason: 'premise: it fills the screen');
+        // A few texts were written while it was prepared: it lands among them.
+        await _comesLate(tester, c, 116, 'near', headerFirst: headerFirst);
+        expect(_inChat('words of near'), findsOneWidget);
+        expect(_unread(c), 0);
+        expect(_alerts(c), isEmpty);
+        expect(c.read(unreadProvider).dmLastSeen[_peer], 'mid119',
+            reason: 'the rows below it stay read');
+        // More of them than the screen holds.
+        await _comesLate(tester, c, top - 10, 'far', headerFirst: headerFirst);
+        expect(_inChat('words of far'), findsNothing,
+            reason: 'premise');
+        expect(_unread(c), 1);
+        expect(_alerts(c), ['words of far']);
+        if (phone) {
+          expect(
+              find.descendant(
+                  of: find.byType(MobileInChatBanner),
+                  matching: find.textContaining('words of far')),
+              findsOneWidget);
+        }
+        final ids = [for (final m in _rows(c)) m.messageId];
+        expect(ids, [for (final r in _db.rows) r.messageId]);
+        await c.read(unreadProvider.notifier).recomputeDmUnread(_peer);
+        expect(_unread(c), 1, reason: 'a recount goes by time');
+        // Scrolling to it and back reads it.
+        await _up(tester,
+            () => _inChat('words of far').evaluate().isNotEmpty,
+            by: 200);
+        await _down(
+            tester, () => _onScreen(tester).contains(_rows(c).last.text));
+        expect(_unread(c), 0);
+        await _markerSent(tester);
+      });
+    }
+
+    testWidgets('$where: a late text off the screen stands in its place at once',
+        (tester) async {
+      _db.fill(120);
+      final c = await _pump(tester, phone: phone);
+      c.read(selectedPeerProvider.notifier).state = _peer;
+      await _settle(tester);
+      await _comesLate(tester, c, 20, 'far', file: false);
+      expect(_unread(c), 1);
+      expect([for (final m in _rows(c)) m.messageId],
+          [for (final r in _db.rows) r.messageId]);
+      await _markerSent(tester);
+    });
+
+    testWidgets('$where: a late post right above the uppermost row is told',
+        (tester) async {
+      _db.fill(120);
+      final c = await _pump(tester, phone: phone);
+      c.read(selectedPeerProvider.notifier).state = _peer;
+      await _settle(tester);
+      await _comesLate(tester, c, _topRow(tester) - 1, 'edge');
+      expect(_unread(c), 1);
+      await _markerSent(tester);
+    });
+
+    testWidgets('$where: scrolled up, a late post is news unless it lands there',
+        (tester) async {
+      _db.fill(190);
+      final c = await _pump(tester, phone: phone);
+      c.read(selectedPeerProvider.notifier).state = _peer;
+      await _up(tester, () => _numbers(tester).last < 170, by: 300);
+      final seen = _numbers(tester);
+      expect(seen.first, greaterThan(20), reason: 'premise');
+      await _comesLate(tester, c, seen[seen.length ~/ 2], 'here');
+      expect(_inChat('words of here'), findsOneWidget);
+      expect(_unread(c), 0);
+      expect(_alerts(c), isEmpty);
+      expect(_numbers(tester).last, seen.last,
+          reason: 'the rows on screen stay where they are');
+      await _comesLate(tester, c, 5, 'far');
+      expect(_unread(c), 1);
+      expect(_alerts(c), ['words of far']);
+      expect(find.byType(UnreadJumpPill), findsNothing,
+          reason: 'it leads down, away from the late one');
+      // An ordinary one, at the bottom, takes no late one along; on the computer
+      // the pill leads to it, as ever.
+      c.read(systemNotificationProvider.notifier).dismissDm(_peer);
+      c.read(eventStreamProvider.notifier).debugDispatch(
+          const NetworkEvent.messageReceived(
+              fromPeer: _peer,
+              text: 'm00190',
+              timestamp: _t0 + 190 * 1000,
+              messageId: 'mid190',
+              replyToMid: '',
+              isOwn: false,
+              duplicate: false));
+      await _settle(tester);
+      expect(_unread(c), phone ? 1 : 2);
+      if (!phone) expect(find.byType(UnreadJumpPill), findsOneWidget);
+      await _markerSent(tester);
+    });
+
+    for (final file in [true, false]) {
+      testWidgets(
+          '$where: back in front, only the late post on screen is read, file: $file',
+          (tester) async {
+        _db.fill(120);
+        final c = await _pump(tester, phone: phone);
+        c.read(selectedPeerProvider.notifier).state = _peer;
+        await _settle(tester);
+        // The event arm judges by the host's rule, the pane by its own.
+        void away(bool on) {
+          c.read(windowFocusedProvider.notifier).state = !on;
+          if (!phone) return;
+          c.read(appLifecycleProvider.notifier).state =
+              on ? AppLifecycleState.paused : AppLifecycleState.resumed;
+        }
+        away(true);
+        await _comesLate(tester, c, 117, 'near', file: file);
+        expect(_unread(c), 1);
+        away(false);
+        await _settle(tester);
+        expect(_unread(c), 0);
+        away(true);
+        await _comesLate(tester, c, 20, 'far', file: file);
+        expect(_unread(c), 1);
+        away(false);
+        await _settle(tester);
+        expect(_unread(c), 1);
+        await _markerSent(tester);
+      });
+    }
+
+    if (!phone) {
+      testWidgets('$where: a late post in sight keeps the unread below',
+          (tester) async {
+        _db.fill(190);
+        final c = await _pump(tester, phone: phone);
+        c.read(selectedPeerProvider.notifier).state = _peer;
+        await _up(tester, () => _numbers(tester).last < 170, by: 300);
+        final seen = _numbers(tester);
+        for (final i in [190, 191]) {
+          c.read(eventStreamProvider.notifier).debugDispatch(
+              NetworkEvent.messageReceived(
+                  fromPeer: _peer,
+                  text: 'm00$i',
+                  timestamp: _t0 + i * 1000,
+                  messageId: 'mid$i',
+                  replyToMid: '',
+                  isOwn: false,
+                  duplicate: false));
+        }
+        await _settle(tester);
+        expect(_unread(c), 2, reason: 'premise');
+        expect(find.byType(UnreadJumpPill), findsOneWidget);
+        await _comesLate(tester, c, seen[seen.length ~/ 2], 'here', file: false);
+        expect(_unread(c), 2, reason: 'two texts below were never on screen');
+        expect(find.byType(UnreadJumpPill), findsOneWidget);
+        await _markerSent(tester);
+      });
+    }
 
     if (phone) {
       testWidgets('phone: opening the chat reads a late post', (tester) async {

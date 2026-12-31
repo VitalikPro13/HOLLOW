@@ -32,6 +32,7 @@ import 'package:hollow/src/ui/components/hollow_pressable.dart';
 import 'package:hollow/src/ui/components/hollow_toast.dart';
 import 'package:hollow/src/ui/media/fullscreen_media_chrome.dart';
 
+import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'helpers/test_app.dart';
 
 /// Getting a received file OUT of Hollow (#206): the Download press that ends
@@ -43,6 +44,12 @@ class _Api implements RustLibApi {
   final asked = <String>[];
   final vault = <String>[];
   final exported = <(String, String)>[];
+
+  final cancelled = <String>[];
+
+  @override
+  Future<void> crateApiNetworkCancelFileRequest({required String fileId}) async =>
+      cancelled.add(fileId);
 
   @override
   String crateApiStorageSafeSaveName({required String raw}) => raw;
@@ -94,7 +101,6 @@ class _Api implements RustLibApi {
         senderId: 'sender',
         isMine: false,
         createdAt: 0,
-        nodePinned: false,
       );
 
   /// What the node pulls for a card that names no content yet (a manifest a
@@ -130,8 +136,15 @@ class _Api implements RustLibApi {
     required String fileId,
     required String peerId,
     required List<int> chunks,
-  }) async =>
-      asked.add(peerId);
+    required bool explicit,
+  }) async {
+    asked.add(peerId);
+    // Only a tap may start a storage node's fill past the size setting.
+    if (explicit) tapped++;
+  }
+
+  /// How many of [asked] said a person tapped.
+  int tapped = 0;
 
   bool convertFails = false;
   String convertError = 'Hollow is busy checking other pictures.';
@@ -246,6 +259,8 @@ void main() {
       ..pressAnswer = null
       ..cached = '';
     api.asked.clear();
+    api.cancelled.clear();
+    api.tapped = 0;
     api.pressed.clear();
     api
       ..exporting = null
@@ -305,6 +320,34 @@ void main() {
   Future<void> drain(WidgetTester tester) =>
       tester.pump(const Duration(seconds: 5)).then((_) => settle(tester));
 
+  // Left as downloading, the card keeps its progress for good and Download
+  // only answers that the file is already downloading.
+  testWidgets('stopping a node download gives the plain Download back',
+      (tester) async {
+    final c = await pump(tester);
+    final n = c.read(fileTransferProvider.notifier);
+    n.onFileAvailability('f1', FileAvailabilityState.ownNode, 'me');
+    n.onFileProgress('f1', 2, 6);
+    await tester.pump();
+    expect(find.byIcon(LucideIcons.download), findsNothing);
+
+    await n.stopWaitingForFile('f1');
+    // The download hears of the cancel at its next window.
+    n.onFileProgress('f1', 3, 6);
+    await tester.pump();
+    expect(api.cancelled, ['f1']);
+    expect(find.byIcon(LucideIcons.download), findsOneWidget);
+
+    await tester.tap(find.byIcon(LucideIcons.download));
+    await tester.pump();
+    await tester.pump();
+    expect(api.asked, ['friend']);
+    n.onFileAvailability('f1', FileAvailabilityState.ownNode, 'me');
+    n.onFileProgress('f1', 3, 6);
+    expect(c.read(fileTransferProvider)['f1']!.isDownloading, isTrue,
+        reason: 'the new download shows its progress again');
+  });
+
   testWidgets('a file that landed offers Save on its card', (tester) async {
     final handle = tester.ensureSemantics();
     final c = await pump(tester, diskPath: '/hollow/files/f1.pdf');
@@ -331,6 +374,7 @@ void main() {
     await tester.tap(find.bySemanticsLabel('Download report.pdf'));
     await settle(tester);
     expect(api.asked, ['friend']);
+    expect(api.tapped, 1);
 
     c
         .read(fileTransferProvider.notifier)
@@ -653,6 +697,141 @@ void main() {
     expect(api.asked, ['friend']);
     expect(api.vault, isEmpty);
     expect(picker.suggested, isEmpty);
+  });
+
+  // Merge with the storage node epic: a file whose bytes are only on a node, or
+  // that the media budget took, has nothing to save until a tap fetches it.
+  group('a file with no bytes here', () {
+    FileAttachment gone(String name, String ext,
+            {bool image = false, int? evictedAt}) =>
+        FileAttachment(
+          fileId: 'f1',
+          fileName: name,
+          fileExt: ext,
+          mimeType: '',
+          sizeBytes: 900 * 1024 * 1024,
+          isImage: image,
+          totalChunks: 0,
+          evictedAt: evictedAt,
+        );
+
+    for (final (what, file) in [
+      ('a node-only video', gone('trip.mp4', 'mp4')),
+      ('a node-only photo', gone('scan.jpg', 'jpg', image: true)),
+      ('an evicted photo', gone('old.webp', 'webp', image: true, evictedAt: 1)),
+      ('an evicted video', gone('old.mov', 'mov', evictedAt: 1)),
+    ]) {
+      for (final phone in [false, true]) {
+        testWidgets('$what is asked for by a tap, never saved, phone=$phone',
+            (tester) async {
+          debugMobileMediaPlatform = phone;
+          addTearDown(() => debugMobileMediaPlatform = null);
+          await save(tester, file, fromMenu: true);
+          expect(api.asked, ['friend']);
+          expect(api.tapped, 1, reason: 'or a large node file never starts');
+          expect(picker.suggested, isEmpty);
+          expect(api.exported, isEmpty);
+          expect(api.converted, isEmpty);
+        });
+      }
+
+      testWidgets('$what: Save itself says there is nothing to save',
+          (tester) async {
+        bool? saved;
+        await tester.pumpWidget(ProviderScope(
+          overrides: hollowTestOverrides(),
+          child: MaterialApp(
+            home: Scaffold(
+              body: Consumer(
+                builder: (context, ref, _) => GestureDetector(
+                  onTap: () async =>
+                      saved = await saveAttachment(context, ref, file),
+                  child: const Text('save'),
+                ),
+              ),
+            ),
+          ),
+        ));
+        await tester.tap(find.text('save'));
+        await settle(tester);
+        expect(saved, isFalse);
+        expect(picker.suggested, isEmpty);
+      });
+    }
+
+    // The viewer opens on a node's stream and keeps the row it opened with.
+    testWidgets('Save in the viewer says a node video is still downloading, then '
+        'saves the finished file', (tester) async {
+      final video = gone('trip.mp4', 'mp4');
+      await tester.pumpWidget(ProviderScope(
+        overrides: hollowTestOverrides(),
+        child: MaterialApp(
+          theme: HollowThemeData.dark(),
+          home: Scaffold(
+            body: Consumer(
+              builder: (context, ref, _) => GestureDetector(
+                onTap: () => saveFromViewer(context, ref, video),
+                child: const Text('save'),
+              ),
+            ),
+          ),
+        ),
+      ));
+      await tester.tap(find.text('save'));
+      await settle(tester);
+      expect(find.text(kStillDownloading), findsOneWidget);
+      expect(picker.suggested, isEmpty);
+      ProviderScope.containerOf(tester.element(find.text('save')))
+          .read(fileTransferProvider.notifier)
+          .onFileCompleted('f1', '/hollow/files/f1.mp4');
+      await drain(tester);
+      await tester.tap(find.text('save'));
+      await settle(tester);
+      expect(api.exported,
+          [('/hollow/files/f1.mp4', '/home/me/Documents/trip.mp4')]);
+      await drain(tester);
+    });
+
+    // The media budget and "Clear vault cache" remove a rebuilt file without an
+    // event, so its finished transfer went on naming a path with no file.
+    testWidgets('a rebuilt vault file removed since is fetched again',
+        (tester) async {
+      api.contextType = 'channel';
+      late ProviderContainer c;
+      await tester.pumpWidget(ProviderScope(
+        overrides: hollowTestOverrides(),
+        child: MaterialApp(
+          theme: HollowThemeData.dark(),
+          home: Scaffold(
+            body: Consumer(
+              builder: (context, ref, _) => GestureDetector(
+                onTap: () => saveAttachment(context, ref, poster),
+                child: const Text('save'),
+              ),
+            ),
+          ),
+        ),
+      ));
+      c = ProviderScope.containerOf(tester.element(find.text('save')));
+      c
+          .read(fileTransferProvider.notifier)
+          .onVaultDownloadComplete('vid', '/hollow/vault_cache/gone.mp4');
+      await tester.tap(find.text('save'));
+      await settle(tester);
+      await tester.pump(const Duration(seconds: 1));
+      await settle(tester);
+      expect(api.vault, ['srv/vid']);
+      expect(picker.suggested, isEmpty, reason: 'the old path has no file');
+      c
+          .read(fileTransferProvider.notifier)
+          .onVaultDownloadComplete('vid', '/hollow/vault_cache/vid.mp4');
+      await tester.pump(const Duration(seconds: 1));
+      await settle(tester);
+      expect(api.exported, [
+        ('/hollow/vault_cache/vid.mp4', '/home/me/Documents/holiday.mp4')
+      ]);
+      await drain(tester);
+    });
   });
 
   group('a desktop behind the app lock', () {
@@ -1017,6 +1196,76 @@ void main() {
       });
       expect(saidSaved, isFalse);
       expect(methods(), ['pick', 'write', 'drop']);
+    });
+
+    // A file from a storage node can be gigabytes, a picture too.
+    testWidgets('android: a large WebP is copied a piece at a time as it is',
+        (tester) async {
+      final big = File('${temp.path}/big.webp');
+      big.openSync(mode: FileMode.write)
+        ..truncateSync(40 * 1024 * 1024)
+        ..closeSync();
+      var whole = 0;
+      AtRest.debugRead = (_) async {
+        whole++;
+        return Uint8List(40);
+      };
+      await phone(tester, TargetPlatform.android, () async {
+        await save(
+            tester,
+            FileAttachment(
+              fileId: 'big',
+              fileName: 'scan.png',
+              fileExt: 'webp',
+              mimeType: 'image/webp',
+              sizeBytes: 40 * 1024 * 1024,
+              isImage: true,
+              totalChunks: 0,
+              isComplete: true,
+              diskPath: big.path,
+            ));
+        await until(tester, () => methods().contains('finish'));
+      });
+      expect(whole, 0);
+      expect(api.converted, isEmpty);
+      expect(calls.first.arguments, {'name': 'scan.webp'});
+      expect(written(), api.plain.length);
+    });
+
+    // The media budget may run while the sheet is open, and the bytes are read
+    // only after it (merge review of the storage epic, finding 3).
+    group('the file being saved is held', () {
+      late List<(String, bool)> holds;
+      setUp(() {
+        holds = [];
+        AtRest.debugHold = (path, held) {
+          holds.add((path, held));
+          calls.add(MethodCall(held ? 'hold' : 'let go'));
+        };
+      });
+      tearDown(() => AtRest.debugHold = null);
+
+      for (final (how, answered, fails, steps) in [
+        ('to its last byte', true, null,
+            ['hold', 'pick', 'write', 'write', 'write', 'finish', 'let go']),
+        ('until the sheet is cancelled', false, null,
+            ['hold', 'pick', 'let go']),
+        ('until a write fails', true, 'write',
+            ['hold', 'pick', 'write', 'drop', 'let go']),
+        ('until the sheet fails', true, 'pick', ['hold', 'pick', 'let go']),
+      ]) {
+        testWidgets('android: $how', (tester) async {
+          if (!answered) answer = null;
+          failing = fails;
+          await phone(tester, TargetPlatform.android, () async {
+            await save(tester, pdf);
+            await until(tester, () => methods().contains('let go'));
+          });
+          expect(methods(), steps);
+          expect(holds.toSet(),
+              {('/hollow/files/f1.pdf', true), ('/hollow/files/f1.pdf', false)});
+        });
+      }
     });
 
     testWidgets('iOS: a lock that rose while the copy was decrypted opens no sheet',
@@ -1543,8 +1792,9 @@ void main() {
 
   // Each of these once had a Save of its own, and a vaulted video left
   // through it as its preview picture.
-  test('channel and archive surfaces save only through saveAttachment', () {
+  test('chat and archive surfaces save only through saveAttachment', () {
     for (final path in [
+      'lib/src/ui/chat/chat_pane.dart',
       'lib/src/ui/chat/channel_chat_pane.dart',
       'lib/src/ui/mobile/mobile_chat_route.dart',
       'lib/src/ui/mobile/mobile_archive_viewer_route.dart',
@@ -1554,7 +1804,9 @@ void main() {
       'lib/src/ui/archive/shared/archive_file_actions.dart',
     ]) {
       final src = File(path).readAsStringSync();
-      expect(src, contains('saveAttachment('), reason: path);
+      // `saveFromViewer` is saveAttachment that says when nothing is here yet.
+      expect(src, matches(RegExp(r'\b(saveAttachment|saveFromViewer)\(')),
+          reason: path);
       for (final own in ['exportAttachmentTo(', 'phoneSaveCopy(', 'pickSavePathFor(']) {
         expect(src, isNot(contains(own)), reason: '$path $own');
       }

@@ -199,20 +199,30 @@ class VideoThumbnailService {
     return File(cachePath).existsSync() ? cachePath : null;
   }
 
+  /// The poster cuts of this run, by [thumbCachePathFor], a successful one
+  /// dropped. One that failed stays: a chat asks again each time it opens, and
+  /// each try decrypts and decodes the file.
+  static final Map<String, Future<String?>> _cuts = {};
+
   /// Extracts a thumbnail for [videoPath] and persists it at
   /// `{video}.thumb.webp`, returning an existing cache file immediately.
-  /// Null on any failure: no ffmpeg, no permissions, a crashed extraction.
+  /// Null on any failure: no ffmpeg, no permissions, a crashed extraction, a
+  /// stored video over the send limit. One try a run for each file.
   static Future<String?> ensureCachedThumb(String videoPath) async {
     final cachePath = thumbCachePathFor(videoPath);
     if (cachePath == null) return null;
     if (File(cachePath).existsSync()) return cachePath;
     if (!File(videoPath).existsSync()) return null;
+    return _cuts[cachePath] ??= _cutThumb(videoPath, cachePath);
+  }
 
+  static Future<String?> _cutThumb(String videoPath, String cachePath) async {
     final result = await extractVideoThumbnail(videoPath: videoPath);
     if (result == null) return null;
 
     try {
       await AtRest.write(cachePath, result.posterBytes);
+      unawaited(_cuts.remove(cachePath));
       return cachePath;
     } catch (e) {
       _log('[VideoThumbnail] failed to cache thumbnail: $e');
@@ -223,7 +233,8 @@ class VideoThumbnailService {
   /// Cuts a poster from [videoPath], scaled to at most [targetHeight] pixels
   /// tall, with the source video's dimensions and duration.
   ///
-  /// Null on any failure, never throws. Decoding is bounded by ten seconds
+  /// Null on any failure and for a stored file over the send limit, never
+  /// throws. Decoding is bounded by ten seconds
   /// ([extractBudget]), counted once an attachment's bytes are read.
   static Future<VideoThumbnailResult?> extractVideoThumbnail({
     required String videoPath,
@@ -250,7 +261,10 @@ class VideoThumbnailService {
     try {
       // A file the user picked keeps its path: -ss before -i cannot seek a
       // pipe, and a moov atom written at the end of an mp4 is unreachable
-      // through one.
+      // through one. A stored file never goes in as its loopback URL: other
+      // programs can read a command line, and the token in it opens every
+      // stored file (the ffmpeg we ship has no http protocol either). So one
+      // too big to read whole gets no poster here; the file card's stands in.
       final stdinBytes = piped ? await AtRest.read(videoPath) : null;
       final clock = Stopwatch()..start();
 

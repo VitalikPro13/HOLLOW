@@ -87,6 +87,7 @@ Row:
 
 Status text in idle mode varies:
 - the honest-state caption from `fileCardStatus()` when the bytes are missing and Rust reported why (requesting / waiting / gone / expired); the play/download button then becomes a non-pressable circle (spinner when requesting, cloud-off otherwise)
+- "Removed from this device to save space" (`kFileCardEvictedCaption`) when the media budget took the bytes (`attachment.isEvicted`) and nothing is live on the row; the control stays the plain download, and a tap fetches them again (S10)
 - Vault phase text (e.g. "Collecting shards...") if available
 - `"{bytesReceived} / {formattedSize}"` if downloading with progress
 - `"Downloading... {formattedSize}"` if downloading without progress
@@ -139,7 +140,7 @@ Circular 36x36 container with the accent color. Play icon is nudged 1.5px right 
 ### Two Video Source Types
 
 1. **Vault video** (`attachment.videoThumb != null`): `attachment.diskPath` points to the local `.webp` thumbnail image. The actual video bytes are in the vault and are reconstructed on first play via `vault_download_file`.
-2. **Direct P2P video** (`videoThumb == null`): `attachment.diskPath` is the video file itself. A local thumbnail is extracted to `{file_id}.thumb.webp` next to the video file, for our own videos at once and for received ones after the first tap.
+2. **Direct P2P video** (`videoThumb == null`): `attachment.diskPath` is the video file itself. A local thumbnail is extracted to `<data root>/files/<sha256(absolute path|size|mtime)[:32]>.thumb.webp` (`thumbCachePathFor`), for our own videos at once and for received ones after the first tap.
 
 ### Display Size Calculation
 
@@ -309,7 +310,7 @@ Watches `fileTransferProvider.select((s) => s[attachment.fileId])` for live down
 - `bytesReceived` — `(progress * totalBytes).round()`.
 
 ### Not sent
-For our own message (`isMine`) whose id is in `unsentFilesProvider`, `build` puts `UnsentFilesLine` (`unsent_file_line.dart`) under the usual card, whatever its kind: "This file wasn't sent." plus the reason (`notSentReason`) in the error colour, and an outline "Try again" while `canSendAgain` and the file still exists. The card's own status is `FileCardControl.none`, and with the file gone it draws as incomplete (no Save, no Download, no play). An album tile gets a "Not sent" badge (the sign alone where the word would run out or cover the play mark) and the album ONE line under its mosaic ("2 files weren't sent.", or the file's name for one, cut in the middle past 36 characters). Photos used to be the only kind that said anything (`CantShowImage` with Rust's raw reason).
+For our own message (`isMine`) that was not sent (`unsentFileOf`: the kept list, and large sends through our storage node that ended without a post; never `notSentIdsProvider`, which also holds sends still on their way), `build` puts `UnsentFilesLine` (`unsent_file_line.dart`) under the usual card, whatever its kind: "This file wasn't sent." plus the reason (`notSentReason`) in the error colour, and an outline "Try again" while `canSendAgain` and the file still exists. The card's own status is `FileCardControl.none`, and with the file gone it draws as incomplete (no Save, no Download, no play). An album tile gets a "Not sent" badge (the sign alone where the word would run out or cover the play mark) and the album ONE line under its mosaic ("2 files weren't sent.", or the file's name for one, cut in the middle past 36 characters), below the line of those still being prepared (`PreparingSendLine`). Any other own post has `OwnPlacementLine` in that slot. Photos used to be the only kind that said anything (`CantShowImage` with Rust's raw reason).
 
 ### Expired Card
 

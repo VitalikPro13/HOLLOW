@@ -102,6 +102,7 @@ rust/hollow_voice/target/
 rust/hollow_blur/target/
 rust/hollow_art/target/
 rust/hollow_manifest/target/
+rust/hollow_blobd/target/
 rust/target/
 relay/target/
 loadtest/target/

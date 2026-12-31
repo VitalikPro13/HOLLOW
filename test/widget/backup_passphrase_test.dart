@@ -4,6 +4,7 @@
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hollow/src/core/services/app_lock_service.dart';
 import 'package:hollow/src/theme/hollow_theme_data.dart';
@@ -14,10 +15,12 @@ Future<void> _openExport(WidgetTester tester) async {
   tester.view.physicalSize = const Size(900, 900);
   tester.view.devicePixelRatio = 1.0;
   addTearDown(tester.view.reset);
-  await tester.pumpWidget(MaterialApp(
-    debugShowCheckedModeBanner: false,
-    theme: HollowThemeData.dark(),
-    home: const Scaffold(body: BackupFileRow()),
+  await tester.pumpWidget(ProviderScope(
+    child: MaterialApp(
+      debugShowCheckedModeBanner: false,
+      theme: HollowThemeData.dark(),
+      home: const Scaffold(body: BackupFileRow()),
+    ),
   ));
   await tester.tap(find.widgetWithText(HollowButton, 'Export'));
   await tester.pumpAndSettle();

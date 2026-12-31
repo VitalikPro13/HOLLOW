@@ -463,7 +463,8 @@ in force and exits non-zero when a value was not taken as written; `check-host.s
 | `LOGIN_WINDOW_TOTAL` | 10,000 | Sockets not logged in yet on the whole relay |
 | `CONNECTED_LIMIT` | a quarter of RAM at 32 KB a socket (65,536 on 8 GB) | Open sockets of every kind |
 | `BREAKER_MODE` | `enforce` | `shadow` counts trips and closes nothing |
-| `OLD_CLIENTS` | `refuse` | `admit` lets apps before 0.14 in (`old_clients.h`, below) |
+| `CLIENT_FLOOR` | `0.15` | The oldest app version admitted and told (`old_clients.h`, below); `M.m`, held to >= 0.14 |
+| `OLD_CLIENTS` | `refuse` | `admit` with no `CLIENT_FLOOR` = floor 0: every app in, nothing told |
 
 - **Login window** (`login_window.h`): only a LATER login stage counts as progress (a repeated
   `auth_hello` is no step). Past a window, the sockets that took no step for `STALL_MS` (5 s) go
@@ -1015,7 +1016,19 @@ Authentication protocol (first message after WebSocket open):
    phone's push fetch socket is refused at its join), then
    `{"type":"auth_failed","error":"client_outdated"}`, close `1008 client_outdated` via
    `close_once`. Refused AT the login so 0.12.0 (which resets its backoff on every successful
-   login) climbs its 1 to 30 s ladder instead of looping.
+   login) climbs its 1 to 30 s ladder instead of looping. (0.16) A device the kill list holds a
+   PROVEN destroy order for is marked but let in (`old_clients::old_login_refused`, the floor's
+   `floor_refuses` below asks the same): kill signals go out only with an accepted login
+   (`send_kill_signals`, ahead of any join refusal, whose close never drops them). Its first
+   join without `pv:2` closes it as any old app's. An opaque deposit buys no login. Known cost: a
+   0.12.0 app that turns its proven order away loops about once a second while the order waits
+   (each accepted login resets its backoff, and its ack is queued behind the join that closes
+   it); only its own phrase holder can cause that, and the per-address connection rate bounds it.
+   (0.16) Then the client floor: `old_clients::login_below_floor` on the frame's `app` mark
+   (none = 0.14); guests and the configured forwarder pass. Below it: close `1008
+   client_outdated` with `auth_failed client_outdated` + `client_floor` for a marked app, or
+   `auth_failed cooldown after_ms 86400000` for an unmarked one. A resume is judged here too,
+   before the resume branch, so a refused resume leaves the session as it was.
 9. (0.15) A resume of a session restored from a snapshot passes `old_clients::resume_is_old`
    first: unless its socket had joined with `pv:2` before the restart (`Session::restored_pv`,
    snapshot v13), it gets `resume_failed: "unknown"` and a fresh session, so its next join is
@@ -1084,8 +1097,26 @@ in the subject table (else that table grows without bound); a session restored f
 that turns to batched presence is stamped in its rooms so no change reaches it twice. Client side:
 `rust_networking` "Presence batches and the short members answer".
 
-**Apps before 0.14 are refused (0.15, `old_clients.h`, decision Nov 20).** Logins carry no
-version. Two marks do: a full login asks for a session (v3, since 0.12.1; only the media
+**The client floor (0.16, e16-a9, decision Dec 11).** From 0.15.1 every auth frame carries the
+app's unsigned version mark `app` (`APP_VERSION`, e.g. `"0.15.1"`; `client_version::parse_app`
+reads `M.m` or `M.m.p`, rank major*1000+minor, patch ignored). `Limits::client_floor`
+(CLIENT_FLOOR, default 0.15, held to >= 0.14; 0 only from OLD_CLIENTS=admit with no
+CLIENT_FLOOR) is the ONE value behind every refusal in `old_clients.h` (the pre-0.14 checks below
+run whenever it is not 0) and behind the `client_floor` string every `auth_ok` and `resumed`
+carries (`say_client_floor`; absent at floor 0). A login with no mark counts as 0.14 (0.14 and
+0.15.0 are identical on the wire), so at the default floor 0.15.0 is refused with the 0.14 apps.
+Unmarked refusals are worded as the breaker's day-long pause (`auth_failed cooldown`), which
+0.14 and 0.15.0 wait out; a frame with any string `app` (misshapen too, `app_named`) hears
+`client_outdated` and the floor, which a 0.16+ client turns into one update prompt and the 6 h
+denial retry. A device the kill list holds a PROVEN destroy order for is let in below the floor
+(`floor_refuses`), since a refused login never hears its kill signals. The client reads the
+floor strictly (`relay_session::version_rank`) and storage-node sends need >= 0.15
+(`blob_send::sends_allowed`). Vectors `test/client_floor_vectors.json` (both languages). Live:
+the `floor` variant runs the default; the `refuse` variant holds CLIENT_FLOOR=0.14 because its
+apps name no version, and so does the restart case's second relay.
+
+**Apps before 0.14 are refused (0.15, `old_clients.h`, decision Nov 20).** Logins before 0.15.1
+carry no version. Two marks do: a full login asks for a session (v3, since 0.12.1; only the media
 forwarder logs in full without one, see handle_auth step 8), and every join a 0.14 app sends
 says `pv:2` (since 0.14.0: `render_join` and, since 0.15, `ws_client::plain_join_text` for the
 push fetch and the forwarder; a source guard `every_relay_join_says_pv2` keeps it so). Two 0.14
@@ -1103,13 +1134,14 @@ room. `refuses_old_client`, ahead of `handle_join` in the `join` dispatch:
   is held for it. 0.13 reads the hint as a breaker pause (capped at 24 h, `MAX_BREAKER_WAIT`)
   and tries again about once a day; 0.12.1/0.12.2 read it as a drain (capped at 30 s) and so
   try again about every 30 s for as long as they run; 0.12.0 is refused at the login and
-  climbs its 1 to 30 s backoff. An app restart tries at once and is refused again.
+  climbs its 1 to 30 s backoff (let in only while a proven destroy order waits for it). An app
+  restart tries at once and is refused again.
 - a fetch join without it: closed `1008 client_outdated` only for a marked device, else passes
   (a fetch socket alone shows no version). A 0.15 fetch join says `pv:2` and clears the mark.
   Trap: a phone marked while on 0.13 that auto-updates to 0.14 keeps its mark until its full
   app joins once (a 0.14 fetch join says no `pv`), so it gets no push until it is opened.
 The refusal costs a hash and one table write; the join's plan was judged by the breaker before
-it, and nothing is charged after the close. `OLD_CLIENTS=admit` (conn_limits.h, the one `.env`)
+it, and nothing is charged after the close. Floor 0 (`OLD_CLIENTS=admit` alone, conn_limits.h)
 turns all of it off, which is why the single-frame presence path (`presence_v` 1) stays: an
 admitted 0.13 app cannot read batches. Restored sessions: the snapshot (v13) carries each
 session's `presence_v`, kept apart as `Session::restored_pv` (a restored session's own

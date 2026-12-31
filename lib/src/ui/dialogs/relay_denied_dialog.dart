@@ -74,7 +74,7 @@ class _OpenMarkState extends State<_OpenMark> {
 }
 
 class RelayDeniedDialog extends ConsumerWidget {
-  /// The relay's code: `account_denied` or `network_denied`.
+  /// The relay's code: `account_denied`, `network_denied` or `client_outdated`.
   final String kind;
   final bool touch;
 
@@ -84,14 +84,15 @@ class RelayDeniedDialog extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final hollow = HollowTheme.of(context);
     final domain = ref.watch(relayDomainProvider);
+    final outdated = kind == kRelayOutdatedKind;
     return HollowDialog(
-      title: kRelayLoginDeniedTitle,
+      title: outdated ? kRelayOutdatedTitle : kRelayLoginDeniedTitle,
       content: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           HollowDialogText(
-              '${relayLoginDenialText(kind)} $kLoginDeniedStopsText'),
+              '${relayLoginDenialText(kind)} ${outdated ? kOutdatedStopsText : kLoginDeniedStopsText}'),
           const SizedBox(height: HollowSpacing.sm),
           const HollowDialogText('$kDeniedKeepsText $kLoginDeniedWorksText'),
           const SizedBox(height: HollowSpacing.md),
@@ -117,15 +118,30 @@ class RelayDeniedDialog extends ConsumerWidget {
         ),
       ],
       actions: [
-        HollowButton.filled(
-          onPressed: () {
-            // A refusal again shows this again.
-            ref.read(relayLoginDenialProvider.notifier).state = null;
-            retryRelayDenials();
-            Navigator.of(context).pop();
-          },
-          child: const Text('Try again'),
-        ),
+        if (outdated)
+          HollowButton.filled(
+            onPressed: () {
+              final read = ProviderScope.containerOf(context, listen: false).read;
+              final root = Navigator.of(context, rootNavigator: true);
+              Navigator.of(context).pop();
+              if (touch) {
+                openMobileSettingsPage(root.context, SettingsCategory.about);
+              } else {
+                openSettings(read, category: SettingsCategory.about);
+              }
+            },
+            child: const Text('Check for updates'),
+          )
+        else
+          HollowButton.filled(
+            onPressed: () {
+              // A refusal again shows this again.
+              ref.read(relayLoginDenialProvider.notifier).state = null;
+              retryRelayDenials();
+              Navigator.of(context).pop();
+            },
+            child: const Text('Try again'),
+          ),
       ],
     );
   }

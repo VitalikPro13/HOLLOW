@@ -146,7 +146,8 @@ class RecentFilesSweep {
         .catchError((_) {}));
     for (final ask in asks) {
       await network_api
-          .requestFileFromPeer(fileId: ask.fileId, peerId: ask.peerId, chunks: const [])
+          .requestFileFromPeer(
+              fileId: ask.fileId, peerId: ask.peerId, chunks: const [], explicit: false)
           .catchError((_) {});
       await Future<void>.delayed(spacing);
     }

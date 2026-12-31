@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use super::file_handler::{cut_stream_may_reask, file_of_stream, file_stream_id};
+use super::file_handler::{cut_stream_may_reask, file_of_stream, file_stream_id, may_be_looked_at};
 use super::types::PendingFileStream;
 use super::ws_stream_transfer::{file_stream_return_window, StreamKind, WsTransferState};
 
@@ -141,7 +141,8 @@ impl PushRepair {
 
     /// The files to ask for again now, each as (file, the device it was coming from), the
     /// longest waiting first and no more than there is room for. `asking`: whether an ask of
-    /// ours for a file is still without its answer.
+    /// ours for a file is still without its answer. Never one a storage node fills here, and a
+    /// kept ask nobody tapped for only while its channel is on screen.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn due<T>(
         &mut self,
@@ -165,7 +166,8 @@ impl PushRepair {
         self.open.retain(|fid, (_, at)| pending.get(fid).is_some_and(|p| p.reasks > 0) && now.duration_since(*at) < OPEN_AT_MOST);
         let overdue = |fid: &str, p: &PendingFileStream| {
             let running = || streams.contains_key(&file_stream_id(fid, &p.sender, us));
-            if (p.lost && !running()) || (p.soon && gone(&p.sender)) {
+            let kept = p.soon && (p.tapped || may_be_looked_at(p));
+            if (p.lost && !running()) || (kept && gone(&p.sender)) {
                 return Overdue::Now;
             }
             // Came before our session did, or with its replay, and nothing followed: once a
@@ -177,12 +179,12 @@ impl PushRepair {
                     && !self.may_still_come(p, window, now)
                     && !running()
             };
-            let silent = if p.soon { !self.may_still_come(p, silent_for_an_ask(), now) } else { missed() };
+            let silent = if kept { !self.may_still_come(p, silent_for_an_ask(), now) } else { missed() };
             if silent { Overdue::Silent } else { Overdue::No }
         };
         let mut silent = HashMap::new();
         let mut late: Vec<(&String, &PendingFileStream)> = Vec::new();
-        for (fid, p) in pending.iter().filter(|(fid, p)| !self.open.contains_key(*fid) && cut_stream_may_reask(p, false)) {
+        for (fid, p) in pending.iter().filter(|(fid, p)| !self.open.contains_key(*fid) && cut_stream_may_reask(p, false) && !super::blob_fill::fills(us, fid)) {
             let verdict = overdue(fid, p);
             if verdict == Overdue::Silent {
                 let first = *silent.entry(fid.clone()).or_insert(self.silent.get(fid).copied().unwrap_or(now));
