@@ -146,6 +146,10 @@ class _Connector extends UnifiedPushConnector {
 
   @override
   Future<void> unregister() async => distributor = null;
+
+  /// ntfy's link activity closes at once.
+  @override
+  Future<bool> link(String distributor) async => true;
 }
 
 void main() {
@@ -570,9 +574,11 @@ void main() {
       await pumpHome(
           tester, (distributor: _ntfy, googleWakes: false, unanswered: true));
       expect(find.text('Notifications are off'), findsOneWidget);
+      expect(find.text('Connect ntfy'), findsOneWidget);
+      expect(find.text('Open settings'), findsNothing);
       expect(
           find.text(
-              "ntfy isn't answering yet. Open it once and Hollow picks it up."),
+              "ntfy isn't answering yet. Connect it and it starts working."),
           findsOneWidget);
     });
 
@@ -869,7 +875,7 @@ void main() {
 
     void run(Future<void> Function() act, FakeAsync async) {
       act();
-      async.elapse(const Duration(milliseconds: 100));
+      async.elapse(kReregisterPause + const Duration(milliseconds: 100));
     }
 
     /// A phone on which ntfy woke this build.
@@ -1089,7 +1095,9 @@ void main() {
       answer(async, c);
       expect(c.status.value.phase, UnifiedPushPhase.active);
       expect(c.needsAttention.value, isFalse);
-      expect(c.worked.value, isTrue);
+      expect(c.status.value.waitsForTap, isTrue,
+          reason: 'it answered a retry nobody tapped');
+      expect(c.worked.value, isFalse);
     });
 
     cases('a wiped install leaves no mark behind', (async) {
@@ -1133,12 +1141,21 @@ void main() {
       expect(c.status.value.phase, UnifiedPushPhase.active);
     });
 
-    cases('an ordinary build waits for its pick as before', (async) {
+    cases('an ordinary build waits no longer for its pick at a start', (async) {
+      phone.distributor = _ntfy;
       final c = start(async, google: true);
-      run(() => c.use(_ntfy), async);
-      async.elapse(kPushAttentionGrace * 3);
       expect(c.status.value.phase, UnifiedPushPhase.registering);
-      expect(phone.registers, 1);
+      async.elapse(kPushAnswerWait);
+      expect(c.status.value.phase, UnifiedPushPhase.failed);
+      expect(c.status.value.unanswered, isTrue);
+      expect(api.held, 'google');
+      async.elapse(kPushAttentionGrace);
+      expect(c.needsAttention.value, isTrue);
+      answer(async, c);
+      expect(c.status.value.phase, UnifiedPushPhase.active);
+      expect(c.status.value.needsConnect, isFalse);
+      expect(c.needsAttention.value, isFalse);
+      expect(api.held, 'unifiedpush');
     });
 
     cases('an ordinary build keeps no mark, and takes back what it finds',
@@ -1147,7 +1164,12 @@ void main() {
       run(() => c.use(_ntfy), async);
       answer(async, c);
       expect(api.settings.keys,
-          unorderedEquals([kChosenDistributorSetting]));
+          unorderedEquals([
+            kChosenDistributorSetting,
+            kPickWaitsSetting,
+            kPickEndpointSetting,
+          ]));
+      expect(api.settings[kPickWaitsSetting], '');
       expect(api.relay, isNot(contains('drop')));
 
       ntfyWorked(async);
@@ -1241,7 +1263,7 @@ void main() {
           findsOneWidget);
     });
 
-    settingsTest('a silent reinstalled pick asks to be opened once',
+    settingsTest('a silent reinstalled pick asks to be connected',
         (tester) async {
       controller.status.value = const UnifiedPushStatus(
           UnifiedPushPhase.failed,
@@ -1251,7 +1273,8 @@ void main() {
       await pump(tester);
       expect(
           find.text(
-              "ntfy isn't answering yet. Open it once and it starts working."),
+              "ntfy isn't answering yet. Google wakes this phone until you "
+              'connect it.'),
           findsOneWidget);
     });
 

@@ -1,10 +1,12 @@
 import 'dart:io';
 
-import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, defaultTargetPlatform, kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/models/channel_info.dart';
+import 'package:hollow/src/core/providers/app_lifecycle_provider.dart';
 import 'package:hollow/src/core/providers/channel_provider.dart';
 import 'package:hollow/src/core/providers/device_link_provider.dart';
 import 'package:hollow/src/core/providers/member_panel_provider.dart';
@@ -50,6 +52,21 @@ class NotificationSettingsView extends ConsumerWidget {
 
 bool get _isPhone => !kIsWeb && (Platform.isAndroid || Platform.isIOS);
 
+/// Runs [refresh] when the person comes back from another app, where they may
+/// have changed what this page shows. A phone never moves the window focus.
+void _onReturn(WidgetRef ref, VoidCallback refresh) {
+  ref.listen<bool>(windowFocusedProvider, (prev, next) {
+    if (next && prev != true) refresh();
+  });
+  if (defaultTargetPlatform != TargetPlatform.android &&
+      defaultTargetPlatform != TargetPlatform.iOS) {
+    return;
+  }
+  ref.listen<AppLifecycleState>(appLifecycleProvider, (prev, next) {
+    if (next == AppLifecycleState.resumed && prev != next) refresh();
+  });
+}
+
 String get _platformName {
   if (kIsWeb) return 'your browser';
   if (Platform.isWindows) return 'Windows';
@@ -59,6 +76,10 @@ String get _platformName {
   if (Platform.isIOS) return 'iOS';
   return 'your system';
 }
+
+@visibleForTesting
+Future<NotificationPermissionInfo> Function() checkPermissionForRow =
+    checkNotificationPermission;
 
 /// OS permission: one quiet line while allowed, the detail and the ways to
 /// fix it when not.
@@ -85,7 +106,7 @@ class _SystemPermissionRowState extends ConsumerState<_SystemPermissionRow> {
 
   Future<void> _refresh() async {
     try {
-      final info = await checkNotificationPermission();
+      final info = await checkPermissionForRow();
       if (!mounted) return;
       setState(() {
         _info = info;
@@ -182,9 +203,7 @@ class _SystemPermissionRowState extends ConsumerState<_SystemPermissionRow> {
     final hollow = HollowTheme.of(context);
     // Permission can change while Settings is open, in the system app the
     // "Open system settings" button just launched.
-    ref.listen<bool>(windowFocusedProvider, (prev, next) {
-      if (next && prev != true) _refresh();
-    });
+    _onReturn(ref, _refresh);
 
     final title = _isPhone ? 'Notifications' : 'Desktop notifications';
     final info = _info;
@@ -269,6 +288,9 @@ class _PushDeliverySectionState extends ConsumerState<_PushDeliverySection> {
   /// The choice mid-switch, so every chip waits for it.
   String? _busy;
 
+  /// [_busy] came from the Connect button.
+  bool _connecting = false;
+
   UnifiedPushController get _controller => UnifiedPushController.instance;
 
   @override
@@ -322,17 +344,43 @@ class _PushDeliverySectionState extends ConsumerState<_PushDeliverySection> {
     }
   }
 
+  Future<void> _connect(String distributor) async {
+    if (_busy != null) return;
+    setState(() {
+      _busy = distributor;
+      _connecting = true;
+    });
+    try {
+      await _controller.connectPick();
+    } catch (_) {
+      if (!mounted) return;
+      HollowToast.show(
+        context,
+        connectFailedText(distributorLabel(distributor)),
+        type: HollowToastType.error,
+      );
+    } finally {
+      if (mounted) {
+        setState(() {
+          _busy = null;
+          _connecting = false;
+        });
+      }
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final hollow = HollowTheme.of(context);
     // Someone installs ntfy in another app and comes back.
-    ref.listen<bool>(windowFocusedProvider, (prev, next) {
-      if (next && prev != true) _loadDistributors();
-    });
+    _onReturn(ref, _loadDistributors);
 
     return ListenableBuilder(
-      listenable:
-          Listenable.merge([_controller.status, _controller.firebaseFallback]),
+      listenable: Listenable.merge([
+        _controller.status,
+        _controller.firebaseFallback,
+        _controller.googleHasToken,
+      ]),
       builder: (context, _) {
         final status = _controller.status.value;
         // Unread counts as on: the default, and what the row shows until read.
@@ -341,7 +389,8 @@ class _PushDeliverySectionState extends ConsumerState<_PushDeliverySection> {
             ? _none
             : status.distributor ?? _none;
         final failed = status.phase == UnifiedPushPhase.failed;
-        final googleWakes = !_controller.isActive;
+        final googleWakes = _controller.googleWakes;
+        final connect = _connecting || (_busy == null && status.needsConnect);
         // The pick stays listed while it is uninstalled or turned off.
         final listed = [
           ..._distributors,
@@ -355,15 +404,9 @@ class _PushDeliverySectionState extends ConsumerState<_PushDeliverySection> {
           children: [
             SettingsRow(
               title: 'Wake-up service',
-              info: _busy == null &&
-                      status.phase == UnifiedPushPhase.off &&
-                      _distributors.isEmpty
-                  ? UnifiedPushController.googlePush
-                      ? 'To use another service, install a UnifiedPush app '
-                          'such as ntfy, then pick it here.'
-                      : 'A UnifiedPush app wakes Hollow when a message arrives. '
-                          'Without one, messages wait until you open Hollow.'
-                  : null,
+              info: _busy != null
+                  ? null
+                  : _infoText(status, _distributors.isEmpty),
               subtitleWidget: Text(
                 _busy != null
                     ? 'Switching…'
@@ -372,32 +415,50 @@ class _PushDeliverySectionState extends ConsumerState<_PushDeliverySection> {
                 style: failed
                     ? TextStyle(
                         color: googleWakes ? hollow.warning : hollow.error)
+                    : status.needsConnect && _busy == null
+                    ? TextStyle(color: hollow.warning)
                     : null,
               ),
               wideTrailing: true,
-              trailing: Wrap(
-                spacing: HollowSpacing.sm,
-                runSpacing: HollowSpacing.sm,
+              trailing: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  HollowChip(
-                    label: UnifiedPushController.googlePush ? 'Google' : 'Off',
-                    selected: selected == _none,
-                    onTap: () => _choose(_none),
+                  Wrap(
+                    spacing: HollowSpacing.sm,
+                    runSpacing: HollowSpacing.sm,
+                    children: [
+                      HollowChip(
+                        label:
+                            UnifiedPushController.googlePush ? 'Google' : 'Off',
+                        selected: selected == _none,
+                        onTap: () => _choose(_none),
+                      ),
+                      for (final d in listed)
+                        HollowChip(
+                          label: distributorLabel(d),
+                          selected: selected == d,
+                          onTap: () => _choose(d),
+                        ),
+                    ],
                   ),
-                  for (final d in listed)
-                    HollowChip(
-                      label: distributorLabel(d),
-                      selected: selected == d,
-                      onTap: () => _choose(d),
+                  if (connect) ...[
+                    const SizedBox(height: HollowSpacing.md),
+                    HollowButton.outline(
+                      loading: _connecting,
+                      onPressed: () => _connect(selected),
+                      child: Text('Connect ${distributorLabel(selected)}'),
                     ),
+                  ],
                 ],
               ),
             ),
             if (UnifiedPushController.googlePush)
               SettingsSwitchRow(
                 title: 'Fall back to Google',
-                subtitle: 'If your service stops working, Google wakes the '
-                    'phone and sees when messages arrive.',
+                subtitle: "If your service stops working or isn't connected "
+                    'yet, Google wakes the phone and sees when messages '
+                    'arrive.',
                 value: fallback,
                 onChanged: _setFallback,
               ),
@@ -405,6 +466,20 @@ class _PushDeliverySectionState extends ConsumerState<_PushDeliverySection> {
         );
       },
     );
+  }
+
+  static String? _infoText(UnifiedPushStatus status, bool noneInstalled) {
+    if (status.needsConnect) {
+      final name = distributorLabel(status.distributor ?? '');
+      return 'Android lets $name start listening only while it is open or '
+          'just after. Connecting opens it for a moment.';
+    }
+    if (status.phase != UnifiedPushPhase.off || !noneInstalled) return null;
+    return UnifiedPushController.googlePush
+        ? 'To use another service, install a UnifiedPush app such as ntfy, '
+            'then pick it here.'
+        : 'A UnifiedPush app wakes Hollow when a message arrives. Without one, '
+            'messages wait until you open Hollow.';
   }
 
   static String _statusText(UnifiedPushStatus status, bool noneInstalled,
@@ -420,9 +495,14 @@ class _PushDeliverySectionState extends ConsumerState<_PushDeliverySection> {
           ? 'Wake-ups come through Google, which sees when messages arrive.'
           : 'Wake-ups come through Google.',
       UnifiedPushPhase.registering => 'Connecting to $name…',
+      UnifiedPushPhase.active when status.waitsForTap => googleWakes
+          ? 'Google wakes this phone until you connect $name.'
+          : '$name may not wake this phone until you connect it.',
       UnifiedPushPhase.active => 'Wake-ups come through $name.',
-      UnifiedPushPhase.failed when status.unanswered =>
-        "$name isn't answering yet. Open it once and it starts working.",
+      UnifiedPushPhase.failed when status.unanswered => googleWakes
+          ? "$name isn't answering yet. Google wakes this phone until you "
+              'connect it.'
+          : "$name isn't answering yet. Connect it and it starts working.",
       UnifiedPushPhase.failed => googleWakes
           ? "$name isn't working right now. Google wakes the phone until "
               "it's back."

@@ -42,6 +42,14 @@ import '../helpers/test_app.dart';
 import '../helpers/test_data.dart';
 import 'expression_fixture_art.dart';
 
+/// A pick registered without a tap.
+const _waiting = UnifiedPushStatus(UnifiedPushPhase.active,
+    distributor: 'io.heckel.ntfy', waitsForTap: true);
+
+/// One that says nothing, past its grace.
+const _silent = UnifiedPushStatus(UnifiedPushPhase.failed,
+    distributor: 'io.heckel.ntfy', unanswered: true);
+
 /// Every surface the F-Droid build changes (#56): the ordinary build on the
 /// left, F-Droid's on the right, at phone width, plain and with text at twice
 /// the size, dark and light.
@@ -238,6 +246,49 @@ void main() {
             UnifiedPushController.googlePushForTest = false;
             UnifiedPushController.instance.connector = _Apps(apps);
           }),
+    // Both sides alike again, one scene for each kind of build.
+    for (final google in [true, false])
+      _scene('wake_row_connect${google ? '' : '_fdroid'}',
+          () => settings(const NotificationsSettingsPage()),
+          height: 900,
+          seed: (c, _) {
+            UnifiedPushController.googlePushForTest = google;
+            UnifiedPushController.instance
+              ..connector = const _Apps(['io.heckel.ntfy'])
+              ..firebaseFallback.value = true
+              ..status.value = _waiting;
+          }),
+    _scene('wake_row_silent', () => settings(const NotificationsSettingsPage()),
+        height: 900,
+        seed: (c, _) {
+          UnifiedPushController.googlePushForTest = true;
+          UnifiedPushController.instance
+            ..connector = const _Apps(['io.heckel.ntfy'])
+            ..firebaseFallback.value = true
+            ..status.value = _silent;
+        }),
+    _scene('home_wake_connect_google', () => const MobileChatsTab(),
+        extra: [serverListProvider.overrideWith(_Servers.new)],
+        seed: (c, _) {
+          UnifiedPushController.googlePushForTest = true;
+          UnifiedPushController.instance
+            ..firebaseFallback.value = true
+            ..status.value = _waiting;
+        }),
+    // Left an ordinary build's item, right F-Droid's one step.
+    _scene('home_wake_silent', () => const MobileChatsTab(),
+        height: 900,
+        seed: (c, _) => UnifiedPushController.instance
+          ..needsAttention.value = true
+          ..status.value = _silent),
+    _scene('home_wake_connect', () => const MobileChatsTab(),
+        extra: [serverListProvider.overrideWith(_Servers.new)],
+        seed: (c, _) =>
+            UnifiedPushController.instance.status.value = _waiting),
+    _scene('home_wake_connect_step', () => const MobileChatsTab(),
+        height: 900,
+        seed: (c, _) =>
+            UnifiedPushController.instance.status.value = _waiting),
     _scene('emoji_mine', () => EmojiPickerBody(serverId: null, onSelect: (_) {}),
         height: 480, act: (t, side) => tapIn(t, side, 'Mine')),
     _scene('stickers', () => StickerPickerBody(onSelect: (_) {}), height: 480),
@@ -304,6 +355,10 @@ void main() {
           UnifiedPushController.googlePushForTest = null;
           UnifiedPushController.instance.connector =
               const UnifiedPushConnector();
+          UnifiedPushController.instance
+            ..status.value = UnifiedPushStatus.off
+            ..needsAttention.value = false
+            ..firebaseFallback.value = null;
         });
 
         final sides = <Widget>[];

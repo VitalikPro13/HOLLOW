@@ -33,6 +33,7 @@ class MainActivity : FlutterFragmentActivity() {
     private var relayNetworkWatch: RelayNetworkWatch? = null
     private val saveSheet = SaveSheet(this)
     private val mediaPick = MediaPick(this)
+    private val distributorLink = DistributorLink(this)
 
     companion object {
         private val engines = EngineExit()
@@ -116,6 +117,7 @@ class MainActivity : FlutterFragmentActivity() {
         VideoPoster.register(flutterEngine.dartExecutor.binaryMessenger)
         saveSheet.register(flutterEngine.dartExecutor.binaryMessenger)
         mediaPick.register(flutterEngine.dartExecutor.binaryMessenger)
+        distributorLink.register(flutterEngine.dartExecutor.binaryMessenger)
         HollowSfx.register(this, flutterEngine.dartExecutor.binaryMessenger)
         OsCallBridge.attach(this, flutterEngine.dartExecutor.binaryMessenger)
 

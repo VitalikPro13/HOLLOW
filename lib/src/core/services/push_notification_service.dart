@@ -2047,15 +2047,20 @@ class PushNotificationService {
       fcmLink.onBackgroundMessage(_firebaseBackgroundHandler);
 
       await _requestPermissionAndToken();
+      UnifiedPushController.instance
+          .googleAnswered(hasToken: _currentToken != null);
 
       fcmLink.onMessage.listen(_handleForegroundMessage);
 
       fcmLink.onTokenRefresh.listen((newToken) {
         _currentToken = newToken;
+        UnifiedPushController.instance.googleAnswered(hasToken: true);
         _registerTokenWithRelay(newToken);
       });
     } catch (e) {
       debugPrint('[HOLLOW-PUSH] Firebase messaging unavailable: $e');
+      UnifiedPushController.instance
+          .googleAnswered(hasToken: _currentToken != null);
       await requestMobileNotificationPermission();
     }
   }
@@ -2076,10 +2081,7 @@ class PushNotificationService {
             onTimeout: () {});
         _currentToken = await fcmLink.getToken();
         debugPrint('████ [HOLLOW-PUSH] FCM token: ${_currentToken != null ? "${_currentToken!.substring(0, 20)}..." : "NULL"}');
-        if (_currentToken != null) {
-          _registerTokenWithRelay(_currentToken!);
-          debugPrint('████ [HOLLOW-PUSH] Token sent to relay');
-        }
+        if (_currentToken != null) _registerTokenWithRelay(_currentToken!);
       } else {
         debugPrint('████ [HOLLOW-PUSH] Notifications NOT authorized');
       }
@@ -2172,6 +2174,7 @@ class PushNotificationService {
     network_api
         .registerPushToken(token: token, platform: platform)
         .catchError((_) {});
+    debugPrint('████ [HOLLOW-PUSH] Token sent to relay');
   }
 
   void _handleForegroundMessage(FcmPush message) {
