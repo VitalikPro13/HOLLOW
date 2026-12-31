@@ -98,9 +98,25 @@ pub(crate) fn close_all() {
 
 /// A connection for one call: warm from the pool while a loop runs on the path, else
 /// a fresh open closed on drop, exactly as `MessageStore::open`.
+///
+/// A pooled one commits without a disk sync, so the loop never waits for the disk: when
+/// the lease ends after a write, the node's `CryptoStore` is asked for the sync of the log.
 pub(crate) struct StoreLease {
     store: Option<MessageStore>,
     home: Option<(String, u64, FileId)>,
+    /// The connection's changed rows when it was leased.
+    changes: u64,
+}
+
+impl StoreLease {
+    /// A connection of its own, whose commits sync themselves.
+    fn unpooled(store: MessageStore) -> Self {
+        Self { store: Some(store), home: None, changes: 0 }
+    }
+
+    fn pooled(store: MessageStore, home: Option<(String, u64, FileId)>) -> Self {
+        Self { changes: store.changes(), store: Some(store), home }
+    }
 }
 
 impl Deref for StoreLease {
@@ -116,6 +132,12 @@ impl Drop for StoreLease {
         let (Some(store), Some((path, generation, file))) = (self.store.take(), self.home.take()) else {
             return;
         };
+        if store.changes() != self.changes
+            && !crate::crypto::sync_log_soon(&path)
+            && let Err(e) = store.sync_log()
+        {
+            crate::hollow_log!("[HOLLOW] A write may not outlive a power cut yet: {e}");
+        }
         if store.in_transaction() || file_id(&path) != Some(file) {
             return;
         }
@@ -140,7 +162,7 @@ impl MessageStore {
         let _leasing = meter::ForPool::enter();
         #[cfg(test)]
         if meter::pool_off() {
-            return MessageStore::open(path, passphrase).map(|store| StoreLease { store: Some(store), home: None });
+            return MessageStore::open(path, passphrase).map(StoreLease::unpooled);
         }
         let current = file_id(path);
         let found = with_pools(|pools| {
@@ -151,13 +173,13 @@ impl MessageStore {
             Some((pool.generation, pool.idle.pop(), stale))
         });
         let Some((generation, warm, stale)) = found else {
-            return MessageStore::open(path, passphrase).map(|store| StoreLease { store: Some(store), home: None });
+            return MessageStore::open(path, passphrase).map(StoreLease::unpooled);
         };
         drop(stale);
         if let Some((store, file)) = warm {
             #[cfg(test)]
             meter::note_warm();
-            return Ok(StoreLease { store: Some(store), home: Some((path.to_string(), generation, file)) });
+            return Ok(StoreLease::pooled(store, Some((path.to_string(), generation, file))));
         }
         let store = MessageStore::open(path, passphrase)?;
         #[cfg(test)]
@@ -165,7 +187,11 @@ impl MessageStore {
         // Pooled only when the path named one file before and after the open, so the id
         // is the opened file's: a file swapped in meanwhile would vouch for an old one.
         let home = file_id(path).filter(|after| Some(*after) == current).map(|file| (path.to_string(), generation, file));
-        Ok(StoreLease { store: Some(store), home })
+        if home.is_some() {
+            store.sync_log_apart();
+            store.never_checkpoint();
+        }
+        Ok(StoreLease::pooled(store, home))
     }
 }
 
@@ -195,6 +221,8 @@ pub(crate) mod meter {
         pub pool_opens: AtomicU64,
         pub open_ns: AtomicU64,
         pub warm_leases: AtomicU64,
+        /// Write transactions the loop's own connections committed, each one disk sync.
+        pub commits: AtomicU64,
         /// Where the first direct open came from, for the failure message.
         pub first_direct: Mutex<Option<String>>,
     }
@@ -203,7 +231,7 @@ pub(crate) mod meter {
         pub(crate) fn summary(&self) -> String {
             let get = |a: &AtomicU64| a.load(Ordering::Relaxed);
             format!(
-                "polls={} busy_ms={:.1} max_poll_ms={:.2} polls>1ms={} polls>5ms={} direct_opens={} pool_opens={} open_ms={:.1} warm_leases={}{}",
+                "polls={} busy_ms={:.1} max_poll_ms={:.2} polls>1ms={} polls>5ms={} direct_opens={} pool_opens={} open_ms={:.1} warm_leases={} commits={}{}",
                 get(&self.polls),
                 get(&self.busy_ns) as f64 / 1e6,
                 get(&self.max_poll_ns) as f64 / 1e6,
@@ -213,6 +241,7 @@ pub(crate) mod meter {
                 get(&self.pool_opens),
                 get(&self.open_ns) as f64 / 1e6,
                 get(&self.warm_leases),
+                get(&self.commits),
                 self.first_direct.lock().unwrap_or_else(|e| e.into_inner()).as_deref().map(|b| format!("\nfirst direct open at:\n{b}")).unwrap_or_default(),
             )
         }
@@ -227,6 +256,7 @@ pub(crate) mod meter {
                 (&self.pool_opens, &other.pool_opens),
                 (&self.open_ns, &other.open_ns),
                 (&self.warm_leases, &other.warm_leases),
+                (&self.commits, &other.commits),
             ];
             for (mine, theirs) in pairs {
                 mine.fetch_add(theirs.load(Ordering::Relaxed), Ordering::Relaxed);
@@ -238,6 +268,43 @@ pub(crate) mod meter {
     thread_local! {
         static CURRENT: RefCell<Option<Arc<LoopMeter>>> = const { RefCell::new(None) };
         static FOR_POOL: Cell<bool> = const { Cell::new(false) };
+        static COMMITS: Cell<u64> = const { Cell::new(0) };
+        static COMMITS_LEFT: Cell<Option<u64>> = const { Cell::new(None) };
+    }
+
+    /// After `n` more write transactions of this thread every later one is refused, as if
+    /// the process had died there; `None` ends it.
+    pub(crate) fn refuse_commits_after(n: Option<u64>) {
+        COMMITS_LEFT.with(|left| left.set(n));
+    }
+
+    /// Write transactions this thread committed so far.
+    pub(crate) fn commits_on_this_thread() -> u64 {
+        COMMITS.with(Cell::get)
+    }
+
+    /// Whether this thread is inside an event loop's poll.
+    pub(crate) fn on_a_loop() -> bool {
+        CURRENT.with(|c| c.borrow().is_some())
+    }
+
+    /// Counts every write transaction `conn` commits, for its thread and the loop it runs on.
+    pub(crate) fn count_commits(conn: &rusqlite::Connection) {
+        unsafe extern "C" fn committed(_: *mut std::ffi::c_void) -> std::ffi::c_int {
+            match COMMITS_LEFT.with(Cell::get) {
+                Some(0) => return 1,
+                left => COMMITS_LEFT.with(|l| l.set(left.map(|n| n - 1))),
+            }
+            COMMITS.with(|n| n.set(n.get() + 1));
+            CURRENT.with(|c| {
+                if let Some(m) = c.borrow().as_ref() {
+                    m.commits.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+            0
+        }
+        // SAFETY: the hook takes no state and lives as long as the program.
+        unsafe { rusqlite::ffi::sqlite3_commit_hook(conn.handle(), Some(committed), std::ptr::null_mut()) };
     }
 
     static METERS: Mutex<Option<HashMap<String, Arc<LoopMeter>>>> = Mutex::new(None);
@@ -569,5 +636,16 @@ mod tests {
         assert_eq!(idle(&path), 0);
         drop(held);
         assert_eq!(idle(&path), 0, "a lease out during the wipe came back to a closed pool");
+    }
+
+    /// Past 1000 pages of log every commit tries a checkpoint, two syncs each, which the
+    /// event loop would wait for; a connection of its own keeps SQLite's 1000.
+    #[test]
+    fn the_loop_never_checkpoints() {
+        let (_turn, _dir, path) = db();
+        let every = |s: &MessageStore| s.conn_for_test().query_row("PRAGMA wal_autocheckpoint", [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(every(&MessageStore::lease(&path, PASS).unwrap()), 1000);
+        let _pool = enable(&path, PASS);
+        assert_eq!(every(&MessageStore::lease(&path, PASS).unwrap()), 0);
     }
 }

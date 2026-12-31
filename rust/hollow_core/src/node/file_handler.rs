@@ -1410,11 +1410,20 @@ pub(crate) async fn finish_send_file(
         // sibling self-echo must carry `convo` = the recipient master so our other
         // device files it under the right thread. The text row is stored keyed by
         // that same recipient MASTER id.
-        persist_sent_dm_row(
+        let kept = persist_sent_dm_row(
             db_path, db_passphrase, &local_peer, &peer_str, &signing_payload_text,
             timestamp, sig.as_deref(), pk.as_deref(), &message_id, &file_id, order_us,
             album.as_deref(), v4,
         );
+        // As a text DM: one that is not kept never leaves, nor stays as a copy no message names.
+        if let Err(e) = kept {
+            hollow_log!("[HOLLOW-FILE] DM mid={message_id} not sent, it could not be kept: {e}");
+            let _ = crate::node::at_rest::remove(&final_path);
+            if let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) {
+                let _ = store.forget_file_bytes(&file_id);
+            }
+            return not_sent(event_tx, &message_id, super::message_ops::DM_NOT_KEPT.to_string()).await;
+        }
         // Only now does the post bind, which the placer re-checks before its first byte.
         if let Some(job) = place_job {
             super::blob_send::enqueue(job);
@@ -1870,14 +1879,14 @@ fn persist_sent_dm_row(
     order_us: i64,
     album: Option<&str>,
     v4: crate::storage::messages::RowV4<'_>,
-) {
-    if let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) {
-        let _ = store.insert_dm(
+) -> Result<(), String> {
+    crate::storage::MessageStore::lease(db_path, db_passphrase)?
+        .insert_dm(
             local_peer, peer_str, text, true, timestamp,
             sig, pk, Some(message_id),
             None, Some(file_id), Some(order_us), album, v4,
-        );
-    }
+        )
+        .map(|_| ())
 }
 
 /// Immutable per-message data shared by every DM file fan-out target. Carries
@@ -2576,13 +2585,19 @@ fn persist_sent_channel_row(
     dev: Option<&crate::crdt::operations::DevProof>,
 ) {
     if let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) {
-        let stored = store.insert_channel_message(
-            sid, cid, local_peer, text, true, timestamp,
-            sig, pk, Some(message_id),
-            None, Some(file_id), Some(order_us), album, v4,
-        );
-        if let (Ok(1), Some(dev)) = (stored, dev) {
-            let _ = store.set_channel_post_proof(message_id, dev);
+        let kept = store.in_one_write(|| {
+            let stored = store.insert_channel_message(
+                sid, cid, local_peer, text, true, timestamp,
+                sig, pk, Some(message_id),
+                None, Some(file_id), Some(order_us), album, v4,
+            )?;
+            if let (1, Some(dev)) = (stored, dev) {
+                store.set_channel_post_proof(message_id, dev)?;
+            }
+            Ok(())
+        });
+        if let Err(e) = kept {
+            hollow_log!("[HOLLOW-FILE] Our post mid={message_id} was not kept here, a member's copy brings it back: {e}");
         }
     }
 }
@@ -4216,7 +4231,7 @@ async fn try_decrypt_file_stream(
     }
     let final_path = file_transfer::final_file_path(file_id, &pfs.ext);
     let dest = final_path.clone();
-    if tokio::task::spawn_blocking(move || crate::node::at_rest::write_all(&dest, &plaintext))
+    if tokio::task::spawn_blocking(move || crate::node::at_rest::write_received(&dest, &plaintext))
         .await
         .unwrap_or_else(|e| Err(format!("write task failed: {e}")))
         .is_err()

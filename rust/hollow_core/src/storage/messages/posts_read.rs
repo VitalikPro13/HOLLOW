@@ -19,16 +19,22 @@ pub(super) fn create(conn: &Connection) -> Result<(), String> {
         )")
 }
 
-fn digest(ciphertext: &[u8]) -> Vec<u8> {
+/// What a post's ciphertext is remembered by.
+pub(crate) fn digest(ciphertext: &[u8]) -> Vec<u8> {
     Sha256::digest(ciphertext).to_vec()
 }
 
 impl MessageStore {
     /// Remember that the post this exact ciphertext carries is stored here.
     pub(crate) fn note_channel_post_read(&self, ciphertext: &[u8]) -> Result<(), String> {
+        self.note_channel_post_digest(&digest(ciphertext))
+    }
+
+    /// [`Self::note_channel_post_read`] by the ciphertext's [`digest`].
+    pub(crate) fn note_channel_post_digest(&self, digest: &[u8]) -> Result<(), String> {
         let err = |e: rusqlite::Error| format!("channel_posts_read: {e}");
         self.conn
-            .execute("INSERT OR IGNORE INTO channel_posts_read (digest) VALUES (?1)", params![digest(ciphertext)])
+            .execute("INSERT OR IGNORE INTO channel_posts_read (digest) VALUES (?1)", params![digest])
             .map_err(err)?;
         self.conn
             .execute(

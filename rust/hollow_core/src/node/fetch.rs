@@ -935,13 +935,20 @@ fn try_process_channel_msg(
     }
 }
 
+/// Whether the post `mid` is stored here.
+pub(crate) fn post_stored(db_path: &str, db_passphrase: &str, mid: Option<&str>) -> bool {
+    crate::storage::MessageStore::lease(db_path, db_passphrase)
+        .is_ok_and(|store| mid.is_some_and(|mid| store.channel_message_exists(mid)))
+}
+
 /// Remember `ciphertext` as read once its post `mid` is stored here, so a wake that finds
-/// only the relay's copy of it has nothing new. Tells whether the post is stored.
-pub(crate) fn note_post_read(db_path: &str, db_passphrase: &str, mid: Option<&str>, ciphertext: &[u8]) -> bool {
-    let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) else { return false };
-    if !mid.is_some_and(|mid| store.channel_message_exists(mid)) {
+/// only the relay's copy of it has nothing new. Tells whether the post is stored. Written
+/// here at once: the app's twin goes through its CryptoStore (`note_post_read`).
+fn note_post_read(db_path: &str, db_passphrase: &str, mid: Option<&str>, ciphertext: &[u8]) -> bool {
+    if !post_stored(db_path, db_passphrase, mid) {
         return false;
     }
+    let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) else { return false };
     if let Err(e) = store.note_channel_post_read(ciphertext) {
         hollow_log!("[HOLLOW-FETCH] Could not note a channel post as read: {e}");
     }
@@ -1365,36 +1372,34 @@ fn insert_channel_row(
             server_id, channel_id, sender, mid, exists
         );
         if !exists {
-            let judged = store.insert_channel_message_judged(
-                server_id, channel_id, sender, text, false, ts, sig, pk, mid,
-                reply_to, file_id, order_us, album, v4,
-            );
+            let x = crate::node::crypto_handler::SignedExtras { mid, reply_to, file_id, order_us, lp_digest: None, album, blob_pin: v4.blob_pin, ext: v4.ext };
+            let version = crate::node::post_proof::Version { sid: server_id, cid: channel_id, sender, ts, edited_at: None, text, x: &x };
+            let proof = dev.filter(|dev| crate::node::post_proof::proven(Some(dev), &version).is_some());
+            // One commit: a post never stands without its proof, and a wake pays one sync.
+            let judged = store.in_one_write(|| {
+                let judged = store.insert_channel_message_judged(
+                    server_id, channel_id, sender, text, false, ts, sig, pk, mid,
+                    reply_to, file_id, order_us, album, v4,
+                )?;
+                if let (ChannelInsert::Stored, Some(message_id)) = (judged, mid) {
+                    if let Some(dev) = proof {
+                        store.set_channel_post_proof(message_id, dev)?;
+                    }
+                    // Persist the preview too: dedup by mid means the full app never
+                    // re-ingests this row, so a dropped card is lost forever.
+                    if let Some(lp_json) = link_preview.and_then(|lp| serde_json::to_string(lp).ok()) {
+                        store.update_channel_link_preview(message_id, &lp_json)?;
+                    }
+                }
+                Ok(judged)
+            });
             match judged {
                 Ok(ChannelInsert::Refused) => return Some(ChannelInsert::Refused),
                 // A full disk refuses nothing: shown as it was read, and kept by nobody.
                 Err(_) => return None,
                 Ok(ChannelInsert::Cleared) => return Some(ChannelInsert::Cleared),
-                _ => {}
-            }
-            let inserted = judged.map(|outcome| usize::from(outcome == ChannelInsert::Stored));
-            let x = crate::node::crypto_handler::SignedExtras { mid, reply_to, file_id, order_us, lp_digest: None, album, blob_pin: v4.blob_pin, ext: v4.ext };
-            let version = crate::node::post_proof::Version { sid: server_id, cid: channel_id, sender, ts, edited_at: None, text, x: &x };
-            if let (Ok(1), Some(dev), Some(message_id)) = (&inserted, dev, mid)
-                && crate::node::post_proof::proven(Some(dev), &version).is_some()
-            {
-                let _ = store.set_channel_post_proof(message_id, dev);
-            }
-            // Persist the preview too: dedup by mid means the full app never
-            // re-ingests this row, so a dropped card is lost forever.
-            if let (Ok(n), Some(lp), Some(message_id)) = (&inserted, link_preview, mid) {
-                if *n > 0 {
-                    if let Ok(lp_json) = serde_json::to_string(lp) {
-                        let _ = store.update_channel_link_preview(message_id, &lp_json);
-                    }
-                }
-            }
-            if inserted == Ok(1) {
-                return Some(ChannelInsert::Stored);
+                Ok(ChannelInsert::Stored) => return Some(ChannelInsert::Stored),
+                Ok(ChannelInsert::Duplicate) => {}
             }
         }
     }
@@ -1809,7 +1814,17 @@ fn persist_direct_message(
         persisted = if already_exists {
             held()
         } else {
-            match store.insert_dm(local_master, convo, msg_text, false, ts, sig, pk, mid, reply_to, file_id, order_us, album, v4) {
+            let landed = store.in_one_write(|| {
+                let row = store.insert_dm(local_master, convo, msg_text, false, ts, sig, pk, mid, reply_to, file_id, order_us, album, v4)?;
+                if row > 0
+                    && let (Some(lp), Some(message_id)) = (link_preview, mid)
+                    && let Ok(lp_json) = serde_json::to_string(lp)
+                {
+                    store.update_link_preview(message_id, &lp_json)?;
+                }
+                Ok(row)
+            });
+            match landed {
                 Ok(0) => held(),
                 Ok(_) => Persisted::New,
                 Err(_) => Persisted::Refused,
@@ -1819,13 +1834,7 @@ fn persist_direct_message(
             crate::node::mid_commit::note_refused_copy(convo, mid.unwrap_or_default(), "not the message this device holds under that id");
             return persisted;
         }
-        if !already_exists {
-            if let (Some(lp), Some(message_id)) = (link_preview, mid) {
-                if let Ok(lp_json) = serde_json::to_string(lp) {
-                    let _ = store.update_link_preview(message_id, &lp_json);
-                }
-            }
-        } else if !msg_text.starts_with("[file:") {
+        if already_exists && !msg_text.starts_with("[file:") {
             // Row already exists: the inlined-image FileHeader for this mid won
             // the INSERT OR IGNORE and stored an unsigned "[file:<id>]" sentinel.
             // This is the real CAPTION, so promote the sentinel text AND its

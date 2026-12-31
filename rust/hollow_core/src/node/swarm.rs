@@ -11932,11 +11932,22 @@ async fn handle_incoming_request_inner(
                                 is_new = false;
                                 shown = message_ops::held_copy_may_show(store, &scope, mid.as_deref());
                             } else {
-                                match store.insert_dm(
-                                    master_peer_str, &convo_peer, &msg_text, is_own_device, ts,
-                                    sig.as_deref(), pk.as_deref(), mid.as_deref(),
-                                    reply_to.as_deref(), file_id.as_deref(), order_us, album.as_deref(), crate::storage::messages::RowV4::new(blob_pin.as_deref().map(String::as_str), msg_ext.as_deref()),
-                                ) {
+                                // Its card in the same commit: each is a disk sync the loop waits for.
+                                let landed = store.in_one_write(|| {
+                                    let row = store.insert_dm(
+                                        master_peer_str, &convo_peer, &msg_text, is_own_device, ts,
+                                        sig.as_deref(), pk.as_deref(), mid.as_deref(),
+                                        reply_to.as_deref(), file_id.as_deref(), order_us, album.as_deref(), crate::storage::messages::RowV4::new(blob_pin.as_deref().map(String::as_str), msg_ext.as_deref()),
+                                    )?;
+                                    if row > 0
+                                        && let (Some(lp), Some(message_id)) = (link_preview.as_ref(), mid.as_ref())
+                                        && let Ok(lp_json) = serde_json::to_string(lp)
+                                    {
+                                        store.update_link_preview(message_id, &lp_json)?;
+                                    }
+                                    Ok(row)
+                                });
+                                match landed {
                                     Ok(0) => {
                                         is_new = false;
                                         shown = message_ops::held_copy_may_show(store, &scope, mid.as_deref());
@@ -11950,13 +11961,6 @@ async fn handle_incoming_request_inner(
                             }
                             if !shown {
                                 super::mid_commit::note_refused_copy(&convo_peer, mid.as_deref().unwrap_or_default(), "not the message this device holds under that id");
-                            }
-                            if is_new {
-                                if let (Some(lp), Some(message_id)) = (link_preview.as_ref(), mid.as_ref()) {
-                                    if let Ok(lp_json) = serde_json::to_string(lp) {
-                                        let _ = store.update_link_preview(message_id, &lp_json);
-                                    }
-                                }
                             }
                         }
                         // Removals the sender's DM carried (F2): never on an echo of our own,
@@ -11980,6 +11984,7 @@ async fn handle_incoming_request_inner(
                                 ws_cmd_tx, store, master_peer_str, device_peer_id, peer_str, is_own_device,
                                 &convo_peer, ts, rd.as_ref(),
                                 &|to| social::profile_audience(server_states, master_peer_str, to, db_path, db_passphrase),
+                                &|confirmed| crypto_store.note_confirmed(confirmed),
                             );
                         }
                     }
@@ -12507,12 +12512,16 @@ async fn handle_incoming_request_inner(
                                     let files_dir = file_transfer::files_dir();
                                     let _ = tokio::fs::create_dir_all(&files_dir).await;
                                     let disk_path = file_transfer::final_file_path(&fid, &ext);
-                                    if crate::node::at_rest::write_all(&disk_path, &plaintext).is_ok() {
+                                    let dest = disk_path.clone();
+                                    let size = plaintext.len();
+                                    // Its syncs never sit on a worker the loop's other work shares.
+                                    let wrote = tokio::task::spawn_blocking(move || crate::node::at_rest::write_received(&dest, &plaintext)).await;
+                                    if matches!(wrote, Ok(Ok(()))) {
                                         let disk_str = disk_path.to_string_lossy().to_string();
                                         if let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) {
                                             let _ = store.mark_file_complete(&fid, &disk_str);
                                         }
-                                        hollow_log!("[HOLLOW-FILE] Wrote inline image {fid} ({} bytes) from buffered header", plaintext.len());
+                                        hollow_log!("[HOLLOW-FILE] Wrote inline image {fid} ({size} bytes) from buffered header");
                                         let _ = event_tx.send(NetworkEvent::FileCompleted {
                                             file_id: fid.clone(),
                                             disk_path: disk_str,
@@ -14264,8 +14273,10 @@ async fn handle_incoming_request_inner(
                                     super::early_changes::land(early, post, event_tx, hands).await;
                                 }
                                 // Only a phone is woken for the relay's copy of it later.
-                                if cfg!(test) || super::call_book::own_device_kind() == "phone" {
-                                    super::fetch::note_post_read(db_path, db_passphrase, read.as_deref(), &ciphertext);
+                                if (cfg!(test) || super::call_book::own_device_kind() == "phone")
+                                    && super::fetch::post_stored(db_path, db_passphrase, read.as_deref())
+                                {
+                                    crypto_store.note_post_read(&ciphertext);
                                 }
                             }
                             MessageEnvelope::EditMessage { mid, text: new_text, ts, sig, pk, sid, cid, dev } => {

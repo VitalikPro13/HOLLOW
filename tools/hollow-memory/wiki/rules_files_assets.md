@@ -14,6 +14,10 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
   seals into a temp named by its own key; a read takes the header and the bytes from ONE
   handle. Two writers sharing one temp lost a file's key and a member was told "gone" for a
   file the poster held (9dca9022).
+- A content file's bytes are synced BEFORE it takes its name (0.16, `storage/durable.rs`): its
+  row says complete at once, and nobody asks for a complete file again. A new way for a file to
+  land goes through `at_rest::{write_all, seal_from, rename}`. Files left short by a power cut
+  heal at start (`reset_stale_file_paths`, `rust_storage_db`).
 - A zip from someone else goes through `zip_budget.rs`: a per-entry cap plus a whole-file
   budget counted in the bytes entries YIELD, and the index walked from the tail and refused
   before `ZipArchive::new` (HOL-SEC-205). A shards bundle names no sender: manifests only

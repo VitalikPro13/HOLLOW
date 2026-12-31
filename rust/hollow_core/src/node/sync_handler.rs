@@ -6749,6 +6749,8 @@ pub(crate) struct PageLanded {
     /// post, manifest JSON), judged against our stored cards by
     /// `vault_ops::hear_handed_manifests`.
     pub(crate) handed: Vec<(String, String, String)>,
+    /// The page's transaction failed, so none of its rows are here.
+    pub(crate) dropped: bool,
 }
 
 /// Reactions one synced item may carry into the verifier (HOL-SEC-255): the store keeps
@@ -7019,7 +7021,10 @@ pub(crate) fn receive_channel_page(
                 // What we dropped unjudged may differ: never a settle, never a check.
                 landing = Landing::default();
             }
-            let has_more = page.has_more == Some(true);
+            // A dropped page is one its holder did not give: the next holder is asked from
+            // where our rows end, never this one from past what was lost.
+            let served = if landed.dropped { 0 } else { served };
+            let has_more = page.has_more == Some(true) || landed.dropped;
             let heard = asks.hear_asc(&taken, served, has_more, page.held_from, next, now);
             if let Some(check) = taken.asked.check.as_ref() {
                 let our_device = state.and_then(|s| s.device_signer()).map(|k| k.peer_id());
@@ -7158,7 +7163,7 @@ pub(crate) fn receive_channel_page(
             asks.history.landed(sid, new_count, urgency, now);
             let below = store.channel_hole(sid, cid).map(|h| h.below);
             let fill = asks.history.line_page(sid, cid, page.messages.len(), new_count, below, || fill_span(store, state, sid, cid, before.as_ref()), now);
-            Some(PageLanded { new_count, events, next: None, progress: None, fill, completed: false, handed })
+            Some(PageLanded { new_count, events, next: None, progress: None, fill, completed: false, handed, dropped: false })
         }
     }
 }
@@ -7284,6 +7289,12 @@ pub(crate) struct Landing {
     pub(crate) quiet: bool,
 }
 
+/// Open a page's transaction. A page that gets none lands nothing: row by row, each would
+/// hold the event loop for its own wait and disk sync. The next catch-up brings it.
+fn page_begins(store: &crate::storage::MessageStore, cid: &str) -> bool {
+    store.begin_transaction().inspect_err(|e| hollow_log!("[HOLLOW-SYNC] Dropped a page of {cid}: {e}")).is_ok()
+}
+
 /// Land an ascending page's rows in one transaction (one fsync, not one per row).
 /// `judged` = the ask compared, so the landing reports what it applied (each held
 /// row's change key is computed before and after: at most a page of rows).
@@ -7300,7 +7311,10 @@ fn land_rows(
     let mids: Vec<&str> = if judged { messages.iter().filter_map(|m| m.mid.as_deref()).collect() } else { Vec::new() };
     let limit = crate::node::frame_auth::stored_stamp_limit(super::types::now_ms());
     let before = judged.then(|| store.change_snapshot(&mids, limit));
-    let _ = store.begin_transaction();
+    let dropped = || (PageLanded { dropped: true, ..PageLanded::default() }, Landing::default());
+    if !page_begins(store, cid) {
+        return dropped();
+    }
     let mut pk_cache = PkCache::new();
     let (mut new_count, mut events, mut refused, mut handed) = (0u32, Vec::new(), false, Vec::new());
     for msg in messages.iter() {
@@ -7313,7 +7327,7 @@ fn land_rows(
     if let Err(e) = store.commit_transaction() {
         hollow_log!("[HOLLOW-SYNC] Dropped a page of {cid}: {e}");
         let _ = store.rollback_transaction();
-        return (PageLanded::default(), Landing::default());
+        return dropped();
     }
     let applied_nothing = new_count == 0 && before.is_some_and(|b| b.is_ok_and(|b| store.change_snapshot(&mids, limit).is_ok_and(|a| a == b)));
     let landing = Landing { applied_nothing, quiet: applied_nothing && !filtered && !refused };
@@ -7413,7 +7427,9 @@ fn land_desc_rows(
     end_from: Option<i64>,
     eager_from: Option<i64>,
 ) -> (u32, Vec<NetworkEvent>, Option<(i64, String)>, Vec<(String, String, String)>) {
-    let _ = store.begin_transaction();
+    if !page_begins(store, cid) {
+        return (0, Vec::new(), None, Vec::new());
+    }
     let mut pk_cache = PkCache::new();
     let (mut new_count, mut events, mut bottom): (u32, Vec<NetworkEvent>, Option<(i64, String)>) = (0, Vec::new(), None);
     let mut handed = Vec::new();
@@ -9382,6 +9398,30 @@ mod w3_ar39 {
         serde_json::from_value(serde_json::json!({ "s": sender, "t": "x", "ts": ts, "mid": format!("m{ts}") })).unwrap()
     }
 
+
+    /// A page whose transaction could not begin lands nothing (as `dmh_tests` for DMs).
+    #[test]
+    fn a_page_that_could_not_begin_lands_nothing() {
+        use crate::storage::{power_cut::hold_the_write_lock, store_pool::meter::commits_on_this_thread};
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let j = store(tmp.path(), "j.db");
+        let path = j.db_path().unwrap();
+        let state = ServerState::new("srv".into(), "srv".into(), "owner".into());
+        let page = || (0..12).map(|i| signed(&kp(11), &format!("m{i:02}"), T + i)).collect::<Vec<_>>();
+        let rows = || j.get_channel_messages_since("srv", "ch", i64::MIN, 50).unwrap().len();
+        j.conn_execute_for_test("PRAGMA busy_timeout = 100;");
+        let before = commits_on_this_thread();
+        let busy = hold_the_write_lock(&path, KEY, 250);
+        let (landed, landing) = land_rows(&j, Some(&state), "srv", "ch", &mut page(), "us", true);
+        busy.join().unwrap();
+        assert_eq!((rows(), commits_on_this_thread() - before, landed.new_count, landed.events.len()), (0, 0, 0, 0), "rows, commits, told");
+        assert_eq!(landing, Landing::default(), "a page that did not land settled a compare");
+        let busy = hold_the_write_lock(&path, KEY, 250);
+        let (count, events, bottom, _) = land_desc_rows(&j, "srv", "ch", &page(), "us", true, false, None, None);
+        busy.join().unwrap();
+        assert_eq!((rows(), commits_on_this_thread() - before, count, events.len(), bottom), (0, 0, 0, 0, None), "rows, commits, told, newest first");
+        assert_eq!(land_rows(&j, Some(&state), "srv", "ch", &mut page(), "us", false).0.new_count, 12, "the same page lands once the database is free");
+    }
 }
 
 #[cfg(test)]

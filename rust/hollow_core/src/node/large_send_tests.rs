@@ -808,3 +808,15 @@ fn s7_a_plain_file_that_becomes_a_recording_after_the_plan_is_refused() {
     assert_eq!(err, super::super::media_strip::REFUSED);
     assert!(f.temps().is_empty(), "the refused copy is removed");
 }
+
+/// The event loop waits while a large copy takes its name, so its bytes are on disk before
+/// the pass, which nobody waits for, ends.
+#[test]
+fn a_large_copy_is_synced_in_its_pass() {
+    use crate::storage::durable::steps::{self, Step};
+    let f = Fix::new(3 << 20);
+    steps::take();
+    let sealed = f.run("bin");
+    let synced = steps::take();
+    assert!(sealed.is_ok() && synced.len() == 1 && synced[0].0 == Step::Bytes && synced[0].1.starts_with(TEMP_PREFIX), "{synced:?}");
+}

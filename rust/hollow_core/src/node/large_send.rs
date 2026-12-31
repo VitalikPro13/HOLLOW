@@ -659,6 +659,9 @@ pub(crate) fn seal_store_rename(
     if !super::strip_stream::rewalk_clean(&tmp, ext, kind).map_err(fail)? {
         return Err(fail(super::media_strip::REFUSED.into()));
     }
+    // Here, off the event loop: it waits while the copy takes its name, and the sync that
+    // belongs to that finds nothing left to write.
+    super::at_rest::sync_temp(&tmp).map_err(|e| fail(no_space(e)))?;
     let mut salt = [0u8; 16];
     getrandom::fill(&mut salt).map_err(|_| fail("Failed to read file".into()))?;
     let sha256 = hex::encode(sealed.plain_sha256);

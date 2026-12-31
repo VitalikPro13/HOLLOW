@@ -784,3 +784,65 @@ fn a_real_hole_replaces_a_probe() {
     assert!(!hole.probe && (hole.below, hole.below_mid.as_str()) == (T0 + 5, mid(5).as_str()));
     assert_eq!(s.dm_held_from(&b()), Some(T0 + 6));
 }
+
+/// A page whose transaction could not begin lands nothing: row by row it would hold the
+/// loop for a wait and a sync each, and leave the rows it lost above ones it kept.
+#[test]
+fn a_page_that_could_not_begin_lands_nothing() {
+    let _g = clean();
+    let tmp = crate::test_tmp::tempdir().unwrap();
+    let (path, pass) = (tmp.path().join("asker.db").to_string_lossy().into_owned(), "cd".repeat(32));
+    let (holder, asker) = (open(), MessageStore::open(&path, &pass).unwrap());
+    bobs_history(&holder, 12, T0);
+    let page = dm_history::desc_page(&holder, &a(), false, -1, None, Some(100), &b(), "asker").expect("a page");
+    asker.conn_execute_for_test("PRAGMA busy_timeout = 100;");
+    let busy = crate::storage::power_cut::hold_the_write_lock(&path, &pass, 250);
+    let before = crate::storage::store_pool::meter::commits_on_this_thread();
+    let landed = dm_sync::land_dm_items(&asker, &page.items, &b(), &a(), true, "b-dev", false);
+    busy.join().unwrap();
+    let commits = crate::storage::store_pool::meter::commits_on_this_thread() - before;
+    let rows = asker.load_all_dm_messages(&b()).unwrap().len();
+    assert_eq!((rows, commits, landed.new_count, landed.events.len()), (0, 0, 0, 0), "rows, commits, told");
+    let landed = dm_sync::land_dm_items(&asker, &page.items, &b(), &a(), true, "b-dev", false);
+    assert_eq!(landed.new_count, 12, "the same page lands once the database is free");
+}
+
+/// Neither page order goes on past rows that did not land: a newest-first page leaves its
+/// hole where it was, an oldest-first one asks for no next page.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // the resolver guard is process-global
+async fn a_dm_page_that_did_not_land_is_not_passed_over() {
+    use super::dm_change_asks::{with, DmSent};
+    let _g = clean();
+    let tmp = crate::test_tmp::tempdir().unwrap();
+    let (path, pass) = (tmp.path().join("asker.db").to_string_lossy().into_owned(), "cd".repeat(32));
+    let (holder, asker) = (open(), MessageStore::open(&path, &pass).unwrap());
+    bobs_history(&holder, 300, T0);
+    assert!(asker.open_dm_hole(&b(), (T0 + 250, &mid(250)), 0, false, T0).unwrap());
+    let desc = |s: &MessageStore| dm_history::desc_page(s, &a(), false, -1, Some((T0 + 250, &mid(250))), Some(50), &b(), "asker").unwrap().items;
+    let (events, mut told) = tokio::sync::mpsc::channel(256);
+    let (ws, mut sent) = tokio::sync::mpsc::unbounded_channel();
+    let mut book = HashMap::new();
+    let asks_sent = |rx: &mut tokio::sync::mpsc::UnboundedReceiver<super::ws_client::WsCommand>| std::iter::from_fn(|| rx.try_recv().ok()).count();
+    let below = || asker.dm_hole(&b()).expect("the hole").below;
+    for (free, nonce) in [(false, 7u64), (true, 8)] {
+        with(&path, |a| {
+            assert!(a.history.record(nonce, asked(AskKind::Fill, &b(), -1, Some((T0 + 250, &mid(250))))));
+            a.record("b-dev", &b(), DmSent::new(nonce + 10, false, false, Instant::now()));
+            a.grant_pages("b-dev", 1, Instant::now());
+        });
+        // Past the 4 s every connection waits for the lock, for one BEGIN after the other.
+        let hold = |ms| (!free).then(|| crate::storage::power_cut::hold_the_write_lock(&path, &pass, ms));
+        let busy = hold(4_500);
+        dm_history::receive_desc_page(&events, &path, &pass, "b-dev", &a(), &b(), desc(&holder), Some(true), None, Some(nonce), true).await;
+        busy.map(|b| b.join().unwrap());
+        assert_eq!(below(), if free { T0 + 200 } else { T0 + 250 }, "free: {free}: the hole's top");
+        let busy = hold(4_500);
+        let page = desc(&holder);
+        dm_sync::receive_friend_batch(&events, &ws, &mut book, &path, &pass, "b-dev", &a(), page, Some(true), (None, None), Some(nonce + 10), Default::default()).await;
+        busy.map(|b| b.join().unwrap());
+        assert_eq!(asks_sent(&mut sent) > 0, free, "free: {free}: a next page asked");
+        let ended = std::iter::from_fn(|| told.try_recv().ok()).any(|e| matches!(e, NetworkEvent::DmSyncCompleted { new_message_count: 0, .. }));
+        assert!(free || ended, "a chain ended untold");
+    }
+}

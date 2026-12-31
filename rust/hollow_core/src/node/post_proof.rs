@@ -936,7 +936,7 @@ mod tests {
     #[test]
     fn every_post_send_and_store_site_keeps_the_proof() {
         let node = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join("node");
-        for (file, sends_here, stores) in [("message_ops.rs", true, 2), ("file_handler.rs", true, 1), ("sync_handler.rs", false, 2), ("fetch.rs", false, 1)] {
+        for (file, sends_here, stores) in [("message_ops.rs", true, 3), ("file_handler.rs", true, 1), ("sync_handler.rs", false, 2), ("fetch.rs", false, 1)] {
             let src = std::fs::read_to_string(node.join(file)).expect("read node source").replace("\r\n", "\n");
             let prod = &src[..src.find("\n#[cfg(test)]\nmod tests").unwrap_or(src.len())];
             let sends = prod.matches("ChannelMessagePayload {\n").count();

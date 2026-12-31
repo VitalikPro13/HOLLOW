@@ -346,7 +346,8 @@ mod fetch_kept;
 mod media_budget;
 pub(crate) use media_budget::{file_completions, BudgetRow};
 pub(crate) use fetch_kept::{KeptFrame, KeptPool};
-mod posts_read;
+pub(crate) mod posts_read;
+mod log_sync;
 mod change_keys;
 mod dm_change_keys;
 pub(crate) use dm_change_keys::{DM_GAP_PAGE_ROWS, DM_UNREACTS_PER_PARTY};
@@ -369,6 +370,8 @@ pub(crate) use change_keys::{differing as differing_change_days, CHANGE_PAGE_ROW
 /// Encrypted SQLite message store.
 pub(crate) struct MessageStore {
     conn: Connection,
+    /// Commits here leave the sync of the log to `sync_log`.
+    log_apart: std::cell::Cell<bool>,
     #[cfg(test)]
     _counted: open_connections::Counted,
 }
@@ -1273,7 +1276,8 @@ fn erase_held_blob_ref(conn: &Connection, fid: &str) -> Result<(), String> {
 }
 
 /// Run `body` in one `BEGIN IMMEDIATE` transaction: committed whole, or rolled back
-/// whole on any error.
+/// whole on any error. Inside a transaction already open it is a part of that one, whole
+/// or not at all by itself.
 fn in_write_tx<T>(conn: &Connection, body: impl FnOnce(&Connection) -> Result<T, String>) -> Result<T, String> {
     in_write_tx_timed(conn, body).0
 }
@@ -1281,13 +1285,18 @@ fn in_write_tx<T>(conn: &Connection, body: impl FnOnce(&Connection) -> Result<T,
 /// [`in_write_tx`], with how long it held the write lock: from the lock taken (a wait for
 /// it is not this transaction's hold) through the commit, whose WAL writes hold it too.
 fn in_write_tx_timed<T>(conn: &Connection, body: impl FnOnce(&Connection) -> Result<T, String>) -> (Result<T, String>, std::time::Duration) {
-    if let Err(e) = conn.execute_batch("BEGIN IMMEDIATE") {
+    let (begin, commit, rollback) = if conn.is_autocommit() {
+        ("BEGIN IMMEDIATE", "COMMIT", "ROLLBACK")
+    } else {
+        ("SAVEPOINT write_part", "RELEASE write_part", "ROLLBACK TO write_part; RELEASE write_part")
+    };
+    if let Err(e) = conn.execute_batch(begin) {
         return (Err(format!("begin: {e}")), std::time::Duration::ZERO);
     }
     let started = std::time::Instant::now();
-    let done = body(conn).and_then(|out| conn.execute_batch("COMMIT").map(|_| out).map_err(|e| format!("commit: {e}")));
+    let done = body(conn).and_then(|out| conn.execute_batch(commit).map(|_| out).map_err(|e| format!("commit: {e}")));
     if done.is_err() {
-        let _ = conn.execute_batch("ROLLBACK");
+        let _ = conn.execute_batch(rollback);
     }
     (done, started.elapsed())
 }
@@ -2048,6 +2057,8 @@ impl MessageStore {
         let counted = open_connections::Counted::new(path);
         let conn =
             Connection::open(path).map_err(|e| format!("Failed to open database: {e}"))?;
+        #[cfg(test)]
+        super::store_pool::meter::count_commits(&conn);
 
         // Hex key format, so no quoting or injection question arises.
         conn.execute_batch(&format!("PRAGMA key = \"x'{}'\";", passphrase))
@@ -2069,9 +2080,14 @@ impl MessageStore {
         #[cfg(not(target_os = "ios"))]
         let journal_pragma = "PRAGMA journal_mode = WAL;";
 
+        // FULL: in WAL a NORMAL commit reaches the disk only at a later checkpoint, so a
+        // power cut took back minutes of them. A connection that leaves the sync to
+        // `log_sync` says so after this. Checkpoints go past the drive's cache on macOS
+        // (nothing elsewhere), since they retire the log that held synced commits.
         conn.execute_batch(&format!(
             "{journal_pragma}
-             PRAGMA synchronous = NORMAL;
+             PRAGMA synchronous = FULL;
+             PRAGMA checkpoint_fullfsync = ON;
              PRAGMA cache_size = -{};
              PRAGMA temp_store = MEMORY;
              PRAGMA busy_timeout = 4000;",
@@ -2103,13 +2119,21 @@ impl MessageStore {
                 )
                 .is_ok();
             if !ready.contains(path) || !has_core_table {
-                Self::init_schema(&conn)?;
+                if has_core_table {
+                    // Never in one transaction: an upgrade may rewrite much, and every
+                    // other connection and process would wait for the whole of it.
+                    Self::init_schema(&conn)?;
+                } else {
+                    // A new file is a few hundred statements, each its own disk sync.
+                    in_write_tx(&conn, Self::init_schema)?;
+                }
                 ready.insert(path.to_string());
             }
         }
 
         Ok(MessageStore {
             conn,
+            log_apart: std::cell::Cell::new(false),
             #[cfg(test)]
             _counted: counted,
         })
@@ -3374,6 +3398,8 @@ impl MessageStore {
         let _counted = open_connections::Counted::new(path);
         let conn = Connection::open(path)
             .map_err(|e| format!("Failed to open database for migration: {e}"))?;
+        #[cfg(test)]
+        super::store_pool::meter::count_commits(&conn);
         conn.execute_batch(&format!("PRAGMA key = \"x'{}'\";", passphrase))
             .map_err(|e| format!("Failed to set encryption key: {e}"))?;
         let _ = conn.execute_batch("PRAGMA busy_timeout = 4000;");
@@ -3580,6 +3606,11 @@ impl MessageStore {
         let _ = rows.next().unwrap();
         std::mem::forget(rows);
         std::mem::forget(stmt);
+    }
+
+    /// The rows this connection changed since it was opened.
+    pub(crate) fn changes(&self) -> u64 {
+        self.conn.total_changes()
     }
 
     /// Gives back this connection's unused page cache.
@@ -11181,8 +11212,8 @@ impl MessageStore {
         }
     }
 
-    /// Run `body`'s setting reads and writes as one write no other connection cuts in
-    /// between, kept whole or not at all.
+    /// Run `body`'s reads and writes as one write no other connection cuts in between, kept
+    /// whole or not at all, and one commit, so one disk sync.
     pub(crate) fn in_one_write<T>(&self, body: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
         in_write_tx(&self.conn, |_| body())
     }
@@ -12299,11 +12330,15 @@ impl MessageStore {
     /// (iOS container rotation, profile changes) while the file is still at the current
     /// `data_dir/files/{file_id}.{ext}`. Those rows are HEALED instead of nulled, since
     /// nulling them marked good files missing and re-downloaded bytes we already hold.
+    ///
+    /// A file a power cut left short is stale too, and what is left of it goes first, or
+    /// its name would count as the bytes ([`Self::filter_ids_not_on_disk`]).
     pub fn reset_stale_file_paths(&self) -> Result<u32, String> {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT file_id, file_ext, disk_path FROM files
+                "SELECT file_id, file_ext, disk_path, size_bytes,
+                        expired_at IS NOT NULL OR evicted_at IS NOT NULL OR hidden_at IS NOT NULL FROM files
                  WHERE completed_at IS NOT NULL AND disk_path IS NOT NULL",
             )
             .map_err(|e| format!("Failed to prepare stale files query: {e}"))?;
@@ -12314,9 +12349,14 @@ impl MessageStore {
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?.max(0) as u64,
+                    row.get::<_, bool>(4)?,
                 ))
             })
-            .map_err(|e| format!("Failed to query completed files: {e}"))?;
+            .map_err(|e| format!("Failed to query completed files: {e}"))?
+            // Read whole first: giving up a file's key below writes through a connection of
+            // its own, which a read still open would keep out under iOS's journal.
+            .collect::<Vec<_>>();
 
         let files_dir = crate::identity::data_dir().ok().map(|d| d.join("files"));
         if let Some(dir) = &files_dir {
@@ -12325,14 +12365,23 @@ impl MessageStore {
         let mut stale_ids = Vec::new();
         let mut healed: Vec<(String, String)> = Vec::new();
         for row in rows {
-            if let Ok((file_id, file_ext, disk_path)) = row {
-                if std::path::Path::new(&disk_path).exists() {
-                    continue;
-                }
+            if let Ok((file_id, file_ext, disk_path, size, given_up)) = row {
                 // Check the current canonical location before declaring the bytes missing.
                 let current = files_dir
                     .as_ref()
                     .map(|d| d.join(format!("{file_id}.{file_ext}")));
+                // Only our own copy is judged, never a file kept where the person has it.
+                if !given_up
+                    && let Some(own) = current.as_deref()
+                    && (own == std::path::Path::new(&disk_path) || !std::path::Path::new(&disk_path).exists())
+                    && Self::drop_cut_file(&file_id, own, size)
+                {
+                    stale_ids.push(file_id);
+                    continue;
+                }
+                if std::path::Path::new(&disk_path).exists() {
+                    continue;
+                }
                 match current {
                     Some(p) if p.exists() => {
                         healed.push((file_id, p.to_string_lossy().to_string()));
@@ -12373,6 +12422,29 @@ impl MessageStore {
         self.conn.execute_batch("COMMIT").map_err(|e| format!("COMMIT: {e}"))?;
 
         Ok(count)
+    }
+
+    /// Whether a power cut left the file at `path` short of the `size` its card names, and
+    /// what was left is gone now. An old id commits to no size, so its card may name a wrong
+    /// one: such a file goes only when it is empty or its end is missing.
+    fn drop_cut_file(file_id: &str, path: &std::path::Path, size: u64) -> bool {
+        use crate::node::{at_rest, file_commit};
+        let Some(len) = at_rest::cut_length(path, size) else { return false };
+        if !file_commit::is_committed_id(file_id) && at_rest::ends_whole(path) {
+            return false;
+        }
+        match at_rest::remove_cut(path, len) {
+            Ok(removed) => {
+                if removed {
+                    crate::hollow_log!("[HOLLOW-FILE] {file_id} was left cut short, its bytes are asked for again");
+                }
+                removed
+            }
+            Err(e) => {
+                crate::hollow_log!("[HOLLOW-FILE] {file_id} is cut short and stays so: {e}");
+                false
+            }
+        }
     }
 
     /// Forget every path an imported database names outside `data_root`: another
@@ -17611,5 +17683,276 @@ mod sr0_content_index {
         // A damaged value neither stops a write nor another card's lookup.
         store.conn.execute("UPDATE files SET video_thumb_json = '[' WHERE file_id = 'f30'", []).unwrap();
         assert!(store.posters_of_content(&format!("{:064x}", 30)).unwrap().is_empty());
+    }
+}
+
+// e16-power
+#[cfg(test)]
+mod e16_power {
+    use super::*;
+    use super::super::store_pool::meter::commits_on_this_thread;
+    use crate::node::at_rest;
+
+    const PASS: &str = "7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a";
+
+    /// A new database is one commit, not one per statement of its schema: each is a disk
+    /// sync, and there are a few hundred.
+    #[test]
+    fn a_new_database_is_one_commit() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let path = tmp.path().join("new.db").to_string_lossy().into_owned();
+        let before = commits_on_this_thread();
+        let _store = MessageStore::open(&path, PASS).unwrap();
+        // Turning the write-ahead log on is a commit of its own.
+        let commits = commits_on_this_thread() - before;
+        assert!(commits <= 2, "a new database took {commits} commits");
+    }
+
+    /// A write inside another is a part of it: its failure undoes itself alone, and what
+    /// both wrote is one commit. The schema's own upgrade steps are such writes.
+    #[test]
+    fn a_write_inside_a_write_stands_or_falls_by_itself() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let store = MessageStore::open(tmp.path().join("n.db").to_str().unwrap(), PASS).unwrap();
+        let before = commits_on_this_thread();
+        store
+            .in_one_write(|| {
+                store.save_setting("outer", "1")?;
+                store.in_one_write(|| store.save_setting("kept", "1"))?;
+                let failed: Result<(), String> = store.in_one_write(|| store.save_setting("lost", "1").and(Err("no".into())));
+                assert!(failed.is_err());
+                Ok(())
+            })
+            .unwrap();
+        let held = |key: &str| store.load_setting(key).unwrap().is_some();
+        assert_eq!((held("outer"), held("kept"), held("lost")), (true, true, false));
+        assert_eq!((commits_on_this_thread() - before, store.in_transaction()), (1, false));
+    }
+
+    /// What a database holds beside its rows: every column, index and trigger, whatever
+    /// order they came in, and the marks of the one-time steps already done.
+    fn shape(conn: &Connection) -> std::collections::BTreeSet<String> {
+        let mut out = std::collections::BTreeSet::new();
+        let strings = |sql: &str| -> Vec<String> {
+            conn.prepare(sql).unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+        };
+        // Removed Hollow Share's downloads still to unseal: only a database that had shares.
+        for table in strings("SELECT name FROM sqlite_master WHERE type = 'table' AND name <> 'share_unseal_pending'") {
+            out.extend(strings(&format!(
+                "SELECT '{table}.' || name || ' ' || type || ' notnull=' || \"notnull\" || ' default=' || COALESCE(dflt_value, '-') || ' pk=' || pk
+                 FROM pragma_table_info('{table}')"
+            )));
+        }
+        for sql in strings("SELECT type || ' ' || name || ': ' || COALESCE(sql, 'its own') FROM sqlite_master WHERE type IN ('index', 'trigger') AND tbl_name <> 'share_unseal_pending'") {
+            out.insert(sql.split_whitespace().collect::<Vec<_>>().join(" "));
+        }
+        out.extend(strings("SELECT 'mark ' || key FROM app_settings"));
+        // What 0.15 kept of refs it could not read yet: read out once, never made anew.
+        out.retain(|l| !["files.held_blob_ref ", "files.held_blob_from ", "files.node_pinned "].iter().any(|c| l.starts_with(c)));
+        out
+    }
+
+    /// One start of the app on the database at `path`: the startup window, then an open.
+    fn start(path: &std::path::Path) -> Result<MessageStore, String> {
+        let path = path.to_str().unwrap();
+        MessageStore::migrate_auto_vacuum_once(path, PASS)?;
+        MessageStore::open(path, PASS)
+    }
+
+    /// Released databases, each with a row, an upgrade of each cut after any of its commits
+    /// and a creation cut anywhere all end as a new database does, their rows kept.
+    #[test]
+    fn every_upgrade_ends_as_a_new_database() {
+        use super::super::store_pool::meter::refuse_commits_after;
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let at = |name: String| tmp.path().join(name);
+        // Three starts, as some steps wait for the one after their column was made, each
+        // under a new name: one process runs the schema once per path.
+        let settled = |path: &std::path::Path| {
+            let mut path = path.to_path_buf();
+            for _ in 0..2 {
+                drop(start(&path).unwrap());
+                let next = path.with_extension(format!("{}n", path.extension().unwrap().to_string_lossy()));
+                std::fs::rename(&path, &next).unwrap();
+                path = next;
+            }
+            start(&path).unwrap()
+        };
+        let new = shape(&settled(&at("new.db".into())).conn);
+        assert!(new.iter().any(|l| l.starts_with("channel_messages.dev_sig")), "precondition: the shape sees columns");
+        let raw = |path: &std::path::Path| {
+            let conn = Connection::open(path).unwrap();
+            conn.execute_batch(&format!("PRAGMA key = \"x'{PASS}'\";")).unwrap();
+            conn
+        };
+        let old = [
+            ("none", ""),
+            ("0.8.5", include_str!("testdata/schema_v0_8_5.sql")),
+            ("0.12.1", include_str!("testdata/schema_v0_12_1.sql")),
+            ("0.15.3", include_str!("testdata/schema_v0_15_3.sql")),
+        ];
+        for (version, sql) in old {
+            let made = at(format!("{version}.db"));
+            if !sql.is_empty() {
+                raw(&made).execute_batch(sql).unwrap();
+                raw(&made)
+                    .execute_batch(
+                        "INSERT INTO messages (peer_id, text, is_mine, timestamp) VALUES ('bob', 'an old dm', 0, 1000);
+                         INSERT INTO channel_messages (server_id, channel_id, sender_id, text, is_mine, timestamp) VALUES ('s', 'c', 'bob', 'an old post', 0, 1000);",
+                    )
+                    .unwrap();
+            }
+            let check = |path: &std::path::Path, how: String| {
+                let store = settled(path);
+                let got = shape(&store.conn);
+                let (lacks, extra): (Vec<_>, Vec<_>) = (new.difference(&got).collect(), got.difference(&new).collect());
+                assert!(lacks.is_empty() && extra.is_empty(), "{version}, {how}: lacks {lacks:#?}, extra {extra:#?}");
+                let rows = |table: &str| store.conn.query_row(&format!("SELECT COUNT(*) FROM {table} WHERE text LIKE 'an old %'"), [], |r| r.get::<_, i64>(0)).unwrap();
+                let kept = i64::from(!sql.is_empty());
+                assert_eq!((rows("messages"), rows("channel_messages")), (kept, kept), "{version}, {how}: the rows");
+            };
+            let whole = at(format!("{version}-whole.db"));
+            if made.exists() {
+                std::fs::copy(&made, &whole).unwrap();
+            }
+            let before = commits_on_this_thread();
+            drop(start(&whole).unwrap());
+            let commits = commits_on_this_thread() - before;
+            check(&whole, "whole".into());
+            for cut in (0..commits).step_by((commits as usize / 40).max(1)) {
+                let (dying, after) = (at(format!("{version}-{cut}.db")), at(format!("{version}-{cut}-after.db")));
+                if made.exists() {
+                    std::fs::copy(&made, &dying).unwrap();
+                }
+                refuse_commits_after(Some(cut));
+                let died = start(&dying);
+                refuse_commits_after(None);
+                drop(died);
+                // Under a new name, as a new process would open it: this one remembers the path.
+                if dying.exists() {
+                    std::fs::rename(&dying, &after).unwrap();
+                }
+                check(&after, format!("cut after {cut} of {commits} commits"));
+            }
+        }
+    }
+
+    /// An upgrade's disk syncs do not grow with the rows it finds.
+    #[test]
+    fn an_upgrade_does_not_commit_row_by_row() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let mut seen = Vec::new();
+        for (version, sql) in [("0.8.5", include_str!("testdata/schema_v0_8_5.sql")), ("0.12.1", include_str!("testdata/schema_v0_12_1.sql")), ("0.15.3", include_str!("testdata/schema_v0_15_3.sql"))] {
+            for n in [1, 5000] {
+                let mut path = tmp.path().join(format!("{version}-{n}.db"));
+                let conn = Connection::open(&path).unwrap();
+                conn.execute_batch(&format!("PRAGMA key = \"x'{PASS}'\";")).unwrap();
+                conn.execute_batch(sql).unwrap();
+                conn.execute_batch(&format!(
+                    "BEGIN; WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < {n})
+                       INSERT INTO messages (peer_id, text, is_mine, timestamp, message_id, edited_at) SELECT 'bob', 'dm ' || i, 0, 1000 + i, 'dm' || i, 5000 + i FROM c;
+                     WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < {n})
+                       INSERT INTO channel_messages (server_id, channel_id, sender_id, text, is_mine, timestamp, message_id, edited_at) SELECT 's', 'c', 'bob', 'post ' || i, 0, 1000 + i, 'ch' || i, 5000 + i FROM c;
+                     WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < {n})
+                       INSERT INTO message_reactions (message_id, emoji, peer_id, added_at) SELECT 'ch' || i, '+1', 'al', 6000 + i FROM c; COMMIT;"
+                )).unwrap();
+                drop(conn);
+                let mut commits = Vec::new();
+                for _ in 0..3 {
+                    let before = commits_on_this_thread();
+                    drop(start(&path).unwrap());
+                    commits.push(commits_on_this_thread() - before);
+                    let next = path.with_extension(format!("{}n", path.extension().unwrap().to_string_lossy()));
+                    std::fs::rename(&path, &next).unwrap();
+                    path = next;
+                }
+                seen.push(commits);
+            }
+        }
+        for pair in seen.chunks(2) {
+            assert!(pair[1].iter().sum::<u64>() < pair[0].iter().sum::<u64>() + 60, "{pair:?}");
+        }
+    }
+
+    /// Files on `dm`'s card, each complete at its place under files/.
+    fn card(store: &MessageStore, fid: &str, size: u64, path: &std::path::Path) {
+        store.insert_file_metadata(fid, "photo", "png", "image/png", size, 1, true, None, None, Some(fid), "dm", "bob", "bob", false, 1_000, None, None, None).unwrap();
+        store.conn.execute("INSERT INTO messages (peer_id, text, is_mine, timestamp, message_id, file_id) VALUES ('bob', '', 0, 1000, ?1, ?1)", [fid]).unwrap();
+        store.mark_file_complete(fid, path.to_str().unwrap()).unwrap();
+    }
+
+    /// A file a power cut left short is asked for again: the start-up check gives up the
+    /// card's bytes and what is left of them. Whole files, files kept elsewhere, a card
+    /// whose old id commits to no size, and what a person or a policy gave up stay as they are.
+    #[test]
+    fn a_file_cut_short_is_asked_for_again() {
+        let _turn = crate::node::resolver::test_lock();
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", tmp.path()) };
+        let root = crate::identity::data_dir().unwrap();
+        let files = root.join("files");
+        std::fs::create_dir_all(&files).unwrap();
+        let db = root.join("messages.db").to_string_lossy().into_owned();
+        at_rest::reset_for_test();
+        at_rest::init(&db, PASS).unwrap();
+        let store = MessageStore::open(&db, PASS).unwrap();
+        const LEN: u64 = 1_500_000;
+        let body = vec![7u8; LEN as usize];
+        let id = |tag: &str| tag.repeat(32);
+        let at = |fid: &str| files.join(format!("{fid}.png"));
+        let sealed = |fid: &str| {
+            at_rest::write_all(&at(fid), &body).unwrap();
+            card(&store, fid, LEN, &at(fid));
+        };
+        let cut_to = |fid: &str, len: u64| std::fs::OpenOptions::new().write(true).open(at(fid)).unwrap().set_len(len).unwrap();
+
+        let (whole, empty, half, swept) = (id("a0"), id("a1"), id("a2"), id("a3"));
+        for fid in [&whole, &empty, &half, &swept] {
+            sealed(fid);
+        }
+        cut_to(&empty, 0);
+        cut_to(&half, 1_100_000);
+        // The boot sweep sealed the empty file before anyone looked at it.
+        at_rest::write_all(&at(&swept), b"").unwrap();
+        // An old plaintext file, not swept yet.
+        let plain = id("a4");
+        std::fs::write(at(&plain), &body).unwrap();
+        card(&store, &plain, LEN, &at(&plain));
+        // Kept where the person has it: never ours to remove.
+        let (outside, theirs) = (id("a5"), tmp.path().join("theirs.png"));
+        std::fs::write(&theirs, b"short").unwrap();
+        card(&store, &outside, LEN, &theirs);
+        // An old id commits to no size, so its card may simply name a wrong one.
+        let (old, old_empty) = ("0dd1".repeat(8), "0dd2".repeat(8));
+        at_rest::write_all(&at(&old), b"what its card calls longer").unwrap();
+        card(&store, &old, LEN, &at(&old));
+        at_rest::write_all(&at(&old_empty), b"").unwrap();
+        card(&store, &old_empty, LEN, &at(&old_empty));
+        // Given up here, by the person, the budget or the server's rule, bytes still short.
+        let given_up = [(id("a6"), "expired_at"), (id("a7"), "evicted_at"), (id("a8"), "hidden_at")];
+        for (fid, column) in &given_up {
+            sealed(fid);
+            cut_to(fid, 0);
+            store.conn.execute(&format!("UPDATE files SET {column} = 5 WHERE file_id = ?1"), [fid]).unwrap();
+        }
+
+        let reset = store.reset_stale_file_paths().unwrap();
+        let mut missing = store.get_missing_file_ids_for_dm("bob").unwrap();
+        missing.sort();
+        let mut cut = vec![empty.clone(), half.clone(), swept.clone(), old_empty.clone()];
+        cut.sort();
+        assert_eq!((reset, missing), (4, cut.clone()), "the files asked for again");
+        assert!(given_up.iter().all(|(fid, _)| at(fid).exists()), "a file somebody gave up was judged");
+        assert!(cut.iter().all(|fid| !at(fid).exists()), "what is left of a cut file still counts as the file");
+        for fid in [&whole, &plain, &old, &outside] {
+            assert!(store.get_file_metadata(fid).unwrap().unwrap().completed_at.is_some(), "{fid} was given up");
+        }
+        assert_eq!(std::fs::read(&theirs).unwrap(), b"short", "a file outside our folder was touched");
+        assert_eq!(at_rest::read_all(&at(&whole)).unwrap(), body);
+        assert_eq!(store.reset_stale_file_paths().unwrap(), 0, "a second look found more");
+        at_rest::write_all(&at(&half), &body).unwrap();
+        store.mark_file_complete(&half, at(&half).to_str().unwrap()).unwrap();
+        assert_eq!(store.reset_stale_file_paths().unwrap(), 0, "the file that came back is given up again");
+        at_rest::reset_for_test();
     }
 }

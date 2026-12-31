@@ -977,7 +977,7 @@ fn a_dm_with_an_empty_message_id_is_refused_on_every_ingest_path() {
     let cases: [(&str, &str, &str, &str, &str); 4] = [
         ("fetch.rs", fetch, "fn handle_direct_message(", "persist_direct_message(", "if !crate::storage::messages::is_row_message_id(mid.as_deref()) {"),
         ("fetch.rs", fetch, "fn persist_inline_image(", "let _ = store.insert_dm(", "&& crate::storage::messages::is_row_message_id(p.mid.as_deref())"),
-        ("swarm.rs", swarm, "Ok(MessageEnvelope::DirectMessage { inner }) => {", "match store.insert_dm(", "if !crate::storage::messages::is_row_message_id(mid.as_deref()) {"),
+        ("swarm.rs", swarm, "Ok(MessageEnvelope::DirectMessage { inner }) => {", "let row = store.insert_dm(", "if !crate::storage::messages::is_row_message_id(mid.as_deref()) {"),
         ("swarm.rs", swarm, "let sentinel_text = format!(\"[file:{fid}]\");", "let inserted = store.insert_dm(", "&& crate::storage::messages::is_row_message_id(mid.as_deref())"),
     ];
     for (file, src, marker, write, gate) in cases {
