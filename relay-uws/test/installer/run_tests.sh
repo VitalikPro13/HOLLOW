@@ -459,6 +459,8 @@ t_gate() {
     ANS=([ssh_wait_secs]=1 [ssh_key_fingerprint]=SHA256:windowskey)
     no_ ssh_wait_login alice "$now" test
     jline "$now" "Accepted publickey for alice from 192.168.18.24 port 7 ssh2: ED25519 SHA256:windowskey"
+    # The wait counts whole seconds, so one second can be over before the first look.
+    ANS[ssh_wait_secs]=10
     yes_ ssh_wait_login alice "$now" test
 }
 in_sub t_gate
@@ -485,6 +487,8 @@ t0=$(date +%s)
 if ssh_wait_login carol 0 test >/dev/null; then bad "a wait with no login said yes"; else ok; fi
 if [ $(( $(date +%s) - t0 )) -le 20 ]; then ok; else bad "the wait ran past its time"; fi
 jline 5 "Accepted publickey for carol from 192.0.2.1 port 1 ssh2: ED25519 SHA256:carol"
+# The wait counts whole seconds, so one second can be over before the first look.
+ANS[ssh_wait_secs]=10
 yes_ ssh_wait_login carol 0 test
 PATH=${PATH#"$FAKE:"}
 
