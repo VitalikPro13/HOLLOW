@@ -6,7 +6,7 @@
 pub(crate) const MAX_CHANNELS: usize = 500;
 
 /// Channel ids the state holds stamps for, live and removed: a fresh id past it is
-/// refused, a remembered one still comes back. Lifetime until 0.16 compacts removed ones.
+/// refused, a remembered one still comes back. Lifetime until a later release compacts removed ones.
 pub(crate) const MAX_CHANNEL_SLOTS: usize = 1000;
 
 /// Characters of a channel name or category, and of a label name (the app writes 32).
@@ -170,7 +170,7 @@ pub(crate) const MAX_NICKNAME_CHARS: usize = 64;
 /// Live pins across the whole server (HOL-SEC-260); each channel keeps its own 50 too.
 pub(crate) const MAX_PINS_PER_SERVER: usize = 1000;
 
-/// Grant registers across the server, revoked ones included: lifetime until 0.16
+/// Grant registers across the server, revoked ones included: lifetime until a later release
 /// compacts revoked ones (HOL-SEC-260).
 pub(crate) const MAX_GRANTS: usize = 2048;
 
@@ -248,7 +248,7 @@ pub(crate) const BACKDATE_MS: u64 = 72 * 3600 * 1000;
 /// Whether the fold judges the span cap, the backdating clause and the pace. Off while a
 /// 0.14.x answerer can admit past them: its MLS add of that leaf would be held for good on
 /// 0.15 members and split the group (`sec264_a_014_admission_over_the_pace_forks_no_group`),
-/// so until the 0.16 relay floor only the answerer judges them.
+/// so until `FOLD_PACE` is on only the answerer judges them.
 pub(crate) const FOLD_PACE: bool = false;
 
 /// The pace and the backdating clause judge only fresh admissions dated at or after this,
