@@ -28081,7 +28081,9 @@ fn harness_fixed_sleep_budget_does_not_grow() {
     // (64.0 s), and one spawn stagger (1.5 s).
     // 2026-12-30 (the storage epic comes onto the 0.16 branch): 1_593_200 + the storage
     // epic's own 27_600.
-    const BUDGET_MS: u64 = 1_620_800;
+    // 2026-12-31 (e16-power): settles behind saves no event marks, and absence proofs that a
+    // held frame, a frame that never left and a post that was not kept tell nobody (15.0 s).
+    const BUDGET_MS: u64 = 1_635_800;
 
     let src = include_str!("test_harness.rs");
     // Built from pieces so this scan does not count its own source text.
