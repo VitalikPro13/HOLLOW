@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- The nightly relay fuzz run on the Mac mini (relay-uws/fuzz/nightly.sh). A template:
+<!-- The daily fuzz run on the Mac mini (relay-uws/fuzz/nightly.sh). A template:
      `nightly.sh install` writes it to ~/Library/LaunchAgents with __HOME__ filled in. -->
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -11,14 +11,10 @@
         <string>/bin/bash</string>
         <string>__HOME__/dev/fuzz-nightly/nightly.sh</string>
         <string>run</string>
+        <string>--daily</string>
     </array>
-    <key>StartCalendarInterval</key>
-    <dict>
-        <key>Hour</key>
-        <integer>3</integer>
-        <key>Minute</key>
-        <integer>30</integer>
-    </dict>
+    <key>RunAtLoad</key>
+    <true/>
     <key>EnvironmentVariables</key>
     <dict>
         <key>PATH</key>

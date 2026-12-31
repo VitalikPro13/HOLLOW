@@ -127,16 +127,17 @@ Binary name: `hollow-relay`
   **No public CI fuzzing** (Vitalik, 2026-10-22): a public repo's workflow artifacts
   would publish every crash input. `.clusterfuzzlite/` stays as dormant config (base
   image pinned by digest) for a private runner later.
-  **Nightly on the Mac mini**: `fuzz/nightly.sh` via launchd agent
+  **Daily on the Mac mini**: `fuzz/nightly.sh` via launchd agent
   `com.anonlisten.hollow.fuzz-nightly` (template `fuzz/com.anonlisten.hollow.fuzz-nightly.plist`,
-  03:30, nice 19, background QoS; launchd never starts it twice and a lock skips an
+  after login, once per date (`run --daily`), nice 19, background QoS; launchd never starts it twice and a lock skips an
   overlapping manual run). It copies `relay-uws/{src,test,fuzz}` of `~/src/HOLLOW` (only
-  read) to a snapshot, builds with Homebrew llvm, runs the nine targets 5 at a time for
+  read) to a snapshot, builds with Homebrew llvm, runs the ten targets 5 at a time for
   an hour in all from the persistent corpus, then minimizes each corpus (`-merge=1`).
   Everything lives in `~/dev/fuzz-nightly/`: `summary.txt` (last run: rev, execs, cov,
   corpus, crashes per target), `history.txt` (one line per run: ok, CRASH, skipped or
   BUILD FAILED), `logs/<date>/` (7 days), `crashes/<date>/<target>/`, and
-  `CRASH_<date>.txt` plus a macOS notification only when a target crashed (replay one:
+  `CRASH_<date>.txt` plus a macOS notification only when a target crashed; a `timeout-` or
+  `slow-unit-` input counts only if it is slow again on its own (a busy Mac stalls the job) (replay one:
   `~/dev/fuzz-nightly/build/<target> <input>`). The installed copy
   `~/dev/fuzz-nightly/nightly.sh` runs the tree's script whenever that changed.
   Install or refresh: `bash relay-uws/fuzz/nightly.sh install [--seed-corpus DIR]`;

@@ -972,7 +972,7 @@ worth keeping goes to `fuzz/regressions/<target>/` with its fix; the unit test
 (`HOLLOW_FUZZ_CORPUS=<root>/corpus`) sends every `haven_message` input as a sealed frame and
 every `message_envelope` input inside Olm and MLS into live nodes, as found and with their ids
 aimed at the real server, channel and sender, and fails if a node stops answering.
-**Nightly**: `relay-uws/fuzz/nightly.sh` runs the Rust stage after the relay targets
+**Daily**: `relay-uws/fuzz/nightly.sh` runs the Rust stage after the relay targets
 (`FUZZ_NIGHTLY_RUST_SECS` per target, default 120, 0 skips; own snapshot, target dir and
 corpus under `~/dev/fuzz-nightly/rust`, lines and crashes as `rust_<target>`). Never in
 public CI, as for the relay.
