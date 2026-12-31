@@ -345,8 +345,10 @@ async fn bulk_drop_of_a_sender_that_left_comes_on_its_return() {
     relay.set_online(&o.device_id, true);
     let left = bulk_missing(&mut b, &mut [&mut o], &sid, &burst, BULK_HEAL_SECS).await;
     assert_eq!(left, 0, "{left} posts never came back after their sender did");
+    // The return's catch-up and this ask can want the same next page within 2 s, which the
+    // sender answers once: the ask is then repeated about 24 s later, and that ends the drop.
     assert!(
-        wait_until(20, async || {
+        wait_until(40, async || {
             drain_events(&mut b);
             drain_events(&mut o);
             b.debug_snapshot().await.is_some_and(|s| s.drops_owed.is_empty())
