@@ -408,15 +408,15 @@ async fn admin_request(
 }
 
 pub(crate) fn refused(reply: &NodeReply) -> String {
-    let (status, code) = (reply.status, super::hbp_client::error_code(&reply.body));
-    hollow_log!("[HOLLOW-NODE] A storage node refused a request: {status} {code}");
+    let (status, word) = (reply.status, super::hbp_client::error_code(&reply.body));
+    hollow_log!("[HOLLOW-NODE] A storage node refused a request: {status} {word}");
     match status {
-        403 if code == "bad_token" => say::TOKEN,
+        403 if word == "bad_token" => say::TOKEN,
         409 => say::TAKEN,
         // An hour's wait for an address that was refused 32 times; the day's limits by the day;
         // anything else, a proxy's own word too, frees up in seconds.
-        429 if code == "too_many_refused" => say::BUSY,
-        429 if matches!(code.as_str(), "daily_writes" | "daily_bytes") => say::TODAY,
+        429 if word == "too_many_refused" => say::BUSY,
+        429 if matches!(word.as_str(), "daily_writes" | "daily_bytes") => say::TODAY,
         429 => say::SOON,
         500.. => say::TROUBLE,
         _ => say::REFUSED,
