@@ -35941,6 +35941,8 @@ async fn parked_join_is_judged_when_the_relay_never_marks_the_rings_end() {
     let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
     unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
     let relay = MockRelay::new();
+    // The drawn wait can end inside the ring's: J then asks live, which waits only `HOLD_WAIT`.
+    crate::crdt::limits::set_join_wait_for_test(Some(crate::crdt::limits::JOIN_WAIT_MAX_MS));
     relay.withhold_catchup_end();
     let mut o = spawn_node_with_friends(&relay, 230, 230, &[]).await;
     let server_id = create_server_and_wait(&mut o, "Old Relay Server").await;
@@ -35956,6 +35958,7 @@ async fn parked_join_is_judged_when_the_relay_never_marks_the_rings_end() {
     relay.set_online(&o.device_id, true);
     assert!(expect_joined(&mut j, &server_id, 100).await, "the owner admits J once the hold runs out");
     assert!(back.elapsed() >= super::join_hold::RING_WAIT, "and not before: the replay's end never came");
+    crate::crdt::limits::set_join_wait_for_test(None);
     expect_mls_leaf(&o, &server_id, &j.device_id, 30).await;
 }
 
