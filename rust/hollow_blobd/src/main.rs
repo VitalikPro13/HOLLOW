@@ -3,9 +3,14 @@
 //! `hollow-blobd node-key`         print this node's public key and fingerprint (minting the key on first use)
 //! `hollow-blobd setup-token`      mint the one-time claim token (unclaimed nodes only) and print it with the fingerprint
 //! `hollow-blobd release-owner`    forget the owner; the node waits for a new claim
+//! `hollow-blobd --version`        print the version, and the commit of a release build
 
 use hollow_blobd::config::{Config, Tls};
 use hollow_blobd::{Node, info, load_or_create_node_key, server, system_clock};
+
+/// The commit a release build was made from (scripts/build_relay_binaries.sh);
+/// a build by hand has none.
+const COMMIT: Option<&str> = option_env!("HOLLOW_BLOBD_COMMIT");
 
 fn fail(msg: &str) -> ! {
     hollow_blobd::log::emit("error", format_args!("{msg}"));
@@ -18,6 +23,15 @@ fn out(line: &str) {
 
 fn main() {
     let cmd = std::env::args().nth(1);
+    // Before the settings, so a box that does not start can still say what it is.
+    if matches!(cmd.as_deref(), Some("--version" | "-V")) {
+        let version = env!("CARGO_PKG_VERSION");
+        match COMMIT.filter(|c| !c.is_empty()) {
+            Some(commit) => out(&format!("hollow-blobd {version} ({commit})")),
+            None => out(&format!("hollow-blobd {version}")),
+        }
+        return;
+    }
     let cfg = Config::from_env().unwrap_or_else(|e| fail(&e));
     hollow_blobd::log::set_debug(cfg.debug_log);
     let offline_store = |cfg: &Config| {
@@ -56,7 +70,7 @@ fn main() {
             info!("owner released; mint a new setup token to claim the box again");
             return;
         }
-        Some(_) => fail("unknown command (serve, check, node-key, setup-token, release-owner)"),
+        Some(_) => fail("unknown command (serve, check, node-key, setup-token, release-owner, --version)"),
     }
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap_or_else(|_| fail("no runtime"));
     rt.block_on(async move {

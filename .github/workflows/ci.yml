@@ -384,6 +384,34 @@ jobs:
         working-directory: rust/hollow_blur
         run: cargo clippy --locked --all-targets -- -D warnings
 
+  # The storage box program is its own workspace, built with parts of
+  # hollow_core by path. hollow_core's suite talks to a real one but never runs
+  # its own tests (the store, the quota, passes, TLS).
+  hollow-blobd:
+    name: Storage box tests (rust/hollow_blobd)
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install "$HOLLOW_RUST_TOOLCHAIN" --profile minimal --no-self-update
+          rustup default "$HOLLOW_RUST_TOOLCHAIN"
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust/hollow_blobd -> target
+          key: hollow-blobd
+          save-if: ${{ github.event_name != 'pull_request' }}
+
+      - name: Storage box tests
+        working-directory: rust/hollow_blobd
+        run: cargo test --locked
+
   # The camera's blur gate in the forked flutter_webrtc (R-ME-27: with blur on, nothing
   # leaves the camera that did not go through the filter). Each port has a gate of its own,
   # and an upstream merge could take one away without any other test noticing.

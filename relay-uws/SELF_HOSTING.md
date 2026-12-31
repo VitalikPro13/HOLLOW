@@ -1427,41 +1427,146 @@ store files on it.
   name that holds your LAN address works for your own devices only. Your own
   devices may also reach it over your LAN or Tailscale.
 
-### Install it
+### Download it
 
-Build `hollow-blobd` on the box or on another machine of the same kind. You need a
-current stable Rust (from rustup), a C compiler and a full copy of this repository,
-because the program shares some of its code with the app. The submodules can stay
-empty. In the repository's folder:
+There is a ready-made program for 64-bit Linux, for Intel, AMD and ARM machines.
+It runs on Ubuntu 22.04, Debian 12 and anything newer than those. Systems that
+are older or built differently, Alpine and many NAS systems among them, need you
+to [build it from source](#build-it-from-source).
+
+The system has to be 64-bit too, not only the processor. Some Raspberry Pis run a
+32-bit system on a 64-bit kernel. `uname -m` prints `aarch64` there, but
+`getconf LONG_BIT` prints `32`, and this program doesn't start. It needs the
+64-bit edition of the system.
 
 ```bash
-cargo build --release --manifest-path rust/hollow_blobd/Cargo.toml
-# the program is rust/hollow_blobd/target/release/hollow-blobd
+box=hollow-blobd-0.1.0-linux-$(uname -m)
+release=hollow-0.16.0
+site=https://anonlisten.com/hollow/releases
+curl -f --fail-early --remote-name-all "$site/$box.tar.gz" "$site/$release.provenance.json" "$site/$release.provenance.json.sig"
 ```
 
-Every setting lives in one file. Copy
-[`deploy/hollow-blobd.env.example`](deploy/hollow-blobd.env.example) to
-`blobd.env` and set at least the address, the certificate and the space it may
-use. Then install the program, the settings and the service
-([`deploy/hollow-blobd.service`](deploy/hollow-blobd.service)), which runs the
-program under its own account and in its own sandbox:
+The program has a version of its own, so it doesn't match the app's. The other two
+files are the list of everything in that Hollow release, with a checksum for each
+file, and our signature on the list. The project's Releases page on GitHub has all
+three as well. Check the download before you unpack it, in the same terminal:
+
+```bash
+cat > hollow-release.pem <<'END'
+-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAtvy1tkzVMXtHCzGsCIklKLDVyegsbNqhNlSnyef4sJw=
+-----END PUBLIC KEY-----
+END
+base64 -d "$release.provenance.json.sig" > list.sig
+{ printf 'hollow-feed-sig-v1\0provenance\0'; cat "$release.provenance.json"; } > list.signed
+openssl pkeyutl -verify -pubin -inkey hollow-release.pem -rawin -in list.signed -sigfile list.sig &&
+  grep -F -A 2 "\"$box.tar.gz\"" "$release.provenance.json" |
+  sed -n "s/.*\"sha256\": \"\(.*\)\"/\1  $box.tar.gz/p" | sha256sum -c
+```
+
+It has to print `Signature Verified Successfully`, then the name of the file with
+`OK` after it. If it prints anything else, delete the files and tell us (see
+`SECURITY.md`). The key is the one every Hollow app checks its own updates with. You
+have it from this guide and not from the server the files came from, so someone who
+changed the files there can't make the check pass. It shows that you have the file we
+released. If you would rather trust only the source, build the program yourself.
+
+Then unpack it and go into its folder:
+
+```bash
+tar xzf "$box.tar.gz" && cd "$box"
+```
+
+Besides the program, the folder holds an example of the settings, the service file,
+Hollow's license (`LICENSE`) and the license notices of what the program has built
+in. `VERSION` names the commit it was built from.
+
+### Build it from source
+
+You need a current stable Rust (from rustup), a C compiler and a full [copy of this
+repository](#get-the-repository), because the program shares some of its code with
+the app. The submodules can stay empty. Build on the box or on another machine of the
+same kind, in the repository's folder:
+
+```bash
+cargo build --release --locked --manifest-path rust/hollow_blobd/Cargo.toml
+mkdir ~/hollow-blobd
+cp rust/hollow_blobd/target/release/hollow-blobd relay-uws/deploy/hollow-blobd.env.example relay-uws/deploy/hollow-blobd.service ~/hollow-blobd/
+cd ~/hollow-blobd
+```
+
+`--locked` builds it with the same library versions we test.
+
+### Install it
+
+Every setting lives in one file. Copy the example and set at least the address and
+the space the box may use:
+
+```bash
+cp hollow-blobd.env.example blobd.env
+nano blobd.env
+```
+
+Then install the program, the settings and the service, which runs the program under
+its own account and in its own sandbox:
 
 ```bash
 sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin hollow-blobd
 sudo install -m 0755 hollow-blobd /usr/local/bin/hollow-blobd
 sudo install -d -m 0750 -g hollow-blobd /etc/hollow-blobd
 sudo install -m 0640 -g hollow-blobd blobd.env /etc/hollow-blobd/blobd.env
-sudo install -m 0640 -g hollow-blobd /etc/hollow-relay/fullchain.pem /etc/hollow-relay/privkey.pem /etc/hollow-blobd/
-sudo cp relay-uws/deploy/hollow-blobd.service /etc/systemd/system/
-sudo systemctl daemon-reload && sudo systemctl enable --now hollow-blobd
-sudo ufw allow 8443/tcp
+sudo cp hollow-blobd.service /etc/systemd/system/
+sudo systemctl daemon-reload
 ```
 
-The fourth `install` line copies the relay's certificate. Without a relay on the
-same server, point `BLOBD_TLS_CERT` and `BLOBD_TLS_KEY` at your own pair. When
-certbot renews, copy the new pair to `/etc/hollow-blobd/` again, for example in
-the deploy hook that already copies it for the relay. The program picks up a
-changed pair by itself, with no restart.
+### Give it a certificate
+
+The program reads its own copy of the certificate, and that copy has to be replaced
+each time the certificate renews. Otherwise the box stops answering when the old one
+runs out, after three months at most. This script makes the copy, and certbot runs it
+after every renewal. Skip this step if a reverse proxy handles TLS for the box.
+
+```bash
+sudo tee /etc/letsencrypt/renewal-hooks/deploy/hollow-blobd.sh >/dev/null <<'END'
+#!/bin/sh
+# Gives the storage box a copy of the certificate, at first and after each renewal.
+set -eu
+live=/etc/letsencrypt/live/relay
+box=/etc/hollow-blobd
+install -o root -g hollow-blobd -m 0640 "$live/fullchain.pem" "$box/fullchain.pem.new"
+install -o root -g hollow-blobd -m 0640 "$live/privkey.pem" "$box/privkey.pem.new"
+mv -f "$box/privkey.pem.new" "$box/privkey.pem"
+mv -f "$box/fullchain.pem.new" "$box/fullchain.pem"
+END
+sudo chmod 0755 /etc/letsencrypt/renewal-hooks/deploy/hollow-blobd.sh
+sudo /etc/letsencrypt/renewal-hooks/deploy/hollow-blobd.sh
+if systemctl cat hollow-certbot-renew.service >/dev/null 2>&1; then
+  sudo mkdir -p /etc/systemd/system/hollow-certbot-renew.service.d
+  printf '[Service]\nReadWritePaths=-/etc/hollow-blobd\n' | sudo tee /etc/systemd/system/hollow-certbot-renew.service.d/hollow-blobd.conf
+  sudo systemctl daemon-reload
+fi
+```
+
+`live` is where certbot keeps the certificate. The folder above is the one the relay's
+setup uses. If you got the certificate yourself, `sudo certbot certificates` shows the
+right one. The box notices a new certificate within a minute and needs no restart.
+
+After the script is saved, it runs once for the first copy. The `if` part matters only
+where the relay's setup brought its own certbot. That one runs in a sandbox and can
+write only to the folders its service names, so the box's folder has to be added.
+
+If the relay runs in Docker, its certificate is in a Docker volume, and
+`sudo docker volume inspect hollow-relay_certs` prints the folder as `Mountpoint`. Set
+`live` to it and save the script as `/etc/cron.daily/hollow-blobd` (without `.sh`, or
+cron skips it), so it runs once a day. The same works for a certificate that another
+program renews, as long as the two files are called `fullchain.pem` and `privkey.pem`.
+
+### Start it
+
+```bash
+sudo systemctl enable --now hollow-blobd
+sudo ufw allow 8443/tcp
+```
 
 An unknown or mistyped setting stops the program from starting, so it never runs on
 a default you did not mean. `sudo journalctl -u hollow-blobd` says which one.
@@ -1496,6 +1601,31 @@ them sees an offer in your conversation and decides.
 space and its file size limit. In the app, **Settings**, then **Storage box**,
 shows whether the box is working, how full it is, and **Test connection**.
 
+### Update it
+
+`hollow-blobd --version` prints the version you have installed. The `version` in the
+answer from `/status` is the one that is running. Compare it with the one in the
+[download command](#download-it).
+
+[Download](#download-it) and check the new version, unpack it, and in its folder run:
+
+```bash
+sudo systemctl stop hollow-blobd
+sudo install -m 0755 hollow-blobd /usr/local/bin/hollow-blobd
+sudo cp hollow-blobd.service /etc/systemd/system/ && sudo systemctl daemon-reload
+sudo systemctl start hollow-blobd
+hollow-blobd --version
+```
+
+The files the box stores, its key and its owner stay in `/var/lib/hollow-blobd`, and
+your settings and the certificate in `/etc/hollow-blobd`. An update touches neither, so
+nobody has to connect to the box again. It does replace the service file. If you want
+to change something there, use `sudo systemctl edit hollow-blobd`, which keeps your
+change in a file of its own.
+
+Keep the old version's folder until you've seen the new one work. To go back, run the
+same commands in the old folder.
+
 ### Limits
 
 `BLOBD_QUOTA_GB` is the disk the box may fill. When it is full, the oldest copies
@@ -1519,10 +1649,23 @@ setup token. Run `hollow-blobd node-key` the same way as the setup token command
 above to see the fingerprint you compare.
 
 To hand a box to another person, stop the service, run `hollow-blobd release-owner`
-the same way, start the service again, and print a new setup token. To remove it,
-choose **Remove this box** in the app first, so friends who use it are told, then
-`sudo systemctl disable --now hollow-blobd` and delete
-`/var/lib/hollow-blobd`.
+the same way, start the service again, and print a new setup token.
+
+To remove the box, choose **Remove this box** in the app first, so friends who use it
+are told. Then run this on the box. It deletes the stored files and the box's key for
+good, the settings, and the script that copies the certificate together with the copy,
+which has the certificate's private key in it:
+
+```bash
+sudo systemctl disable --now hollow-blobd
+sudo rm -f /etc/letsencrypt/renewal-hooks/deploy/hollow-blobd.sh /etc/cron.daily/hollow-blobd
+sudo rm -f /etc/systemd/system/hollow-certbot-renew.service.d/hollow-blobd.conf
+sudo rm -rf /var/lib/hollow-blobd /etc/hollow-blobd /etc/systemd/system/hollow-blobd.service.d
+sudo rm -f /etc/systemd/system/hollow-blobd.service /usr/local/bin/hollow-blobd
+sudo systemctl daemon-reload
+sudo userdel hollow-blobd
+sudo ufw delete allow 8443/tcp
+```
 
 ## Reference
 

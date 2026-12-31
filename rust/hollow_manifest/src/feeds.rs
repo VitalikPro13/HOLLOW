@@ -597,9 +597,20 @@ pub const PROVENANCE_ARTIFACT_SUFFIXES: &[&str] = &[
     "-macos.zip",
 ];
 
+/// The storage box program's machine, when `name` is one of its two files. They carry
+/// the program's own version, not the release's (scripts/build_relay_binaries.sh).
+fn storage_box_file(name: &str) -> Option<(&str, &str)> {
+    let rest = name.strip_prefix("hollow-blobd-")?;
+    ["x86_64", "aarch64"].into_iter().find_map(|arch| {
+        let version = rest.strip_suffix(&format!("-linux-{arch}.tar.gz"))?;
+        is_release_version(version).then_some((version, arch))
+    })
+}
+
 /// The release statement scripts/release_provenance.py writes: an in-toto Statement v1
 /// with a SLSA Provenance v1 predicate whose subjects are release files of its version
-/// (and patch build, if any), each named once with a sha256. Returns (name, sha256) per
+/// (and patch build, if any), each named once with a sha256, and the storage box
+/// program for both machines or not at all. Returns (name, sha256) per
 /// subject, which feed-sign then finds and hashes in the artifact folder.
 pub fn check_provenance(root: &Value) -> Result<Vec<(String, String)>, String> {
     if root.get("_type").and_then(Value::as_str) != Some("https://in-toto.io/Statement/v1") {
@@ -637,11 +648,14 @@ pub fn check_provenance(root: &Value) -> Result<Vec<(String, String)>, String> {
         .filter(|s| !s.is_empty())
         .ok_or("`subject` must be a non-empty array")?;
     let mut out: Vec<(String, String)> = Vec::new();
+    let mut boxes: Vec<(&str, &str)> = Vec::new();
     for s in subjects {
         let name = s.get("name").and_then(Value::as_str).unwrap_or_default();
         let digest = s.pointer("/digest/sha256").and_then(Value::as_str).unwrap_or_default();
         // An exact release name never holds a separator, so it never leaves the folder.
-        if !PROVENANCE_ARTIFACT_SUFFIXES.iter().any(|suffix| name == format!("hollow-{tag}{suffix}")) {
+        if let Some(found) = storage_box_file(name) {
+            boxes.push(found);
+        } else if !PROVENANCE_ARTIFACT_SUFFIXES.iter().any(|suffix| name == format!("hollow-{tag}{suffix}")) {
             return Err(format!("subject {name:?} is not one of the hollow-{tag} release files"));
         }
         if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {
@@ -651,6 +665,13 @@ pub fn check_provenance(root: &Value) -> Result<Vec<(String, String)>, String> {
             return Err(format!("subject {name} is named twice"));
         }
         out.push((name.to_string(), digest.to_string()));
+    }
+    // Each name comes once, so two of one version are the two machines.
+    if !boxes.is_empty() && (boxes.len() != 2 || boxes[0].0 != boxes[1].0) {
+        return Err("the storage box program needs both machines' files, of one version".into());
+    }
+    if boxes.len() == out.len() {
+        return Err(format!("no subject is one of the hollow-{tag} release files"));
     }
     Ok(out)
 }

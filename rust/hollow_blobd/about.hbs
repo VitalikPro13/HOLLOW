@@ -1,0 +1,25 @@
+Third-party notices for the Hollow storage box program
+
+hollow-blobd is part of Hollow, licensed under the GNU Affero General Public
+License, version 3. The LICENSE file beside this one has the whole text. Its
+source is at https://github.com/VitalikPro13/HOLLOW, in the commit the VERSION
+file names.
+
+The program is built from the Rust crates listed below, at the versions its
+Cargo.lock pins, for 64-bit x86 and ARM Linux. Each license text is followed by
+the crates it covers, with each crate's source repository. The source code of
+every crate is available unchanged at
+https://crates.io/crates/<name>/<version>. The C code two of them build in
+follows at the end.
+
+{{#each licenses}}
+====LICENSE_START====
+License: {{{name}}} ({{{id}}})
+Used by:
+{{#each used_by}}
+  {{{crate.name}}} {{{crate.version}}} {{{crate.repository}}}
+{{/each}}
+---TEXT---
+{{{text}}}
+====LICENSE_END====
+{{/each}}
