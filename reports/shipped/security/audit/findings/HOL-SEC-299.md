@@ -14,7 +14,7 @@ Traces to:   R-AR-11, C-FILES-03
 Attacker:    any recipient
 Found:       2026-12-11 (a multi-device run of the 0.16 work: the header times), then the
              review of that fix (the other dates)
-Affected:    0.15.0 to 0.15.2 (0.14.4 and earlier cleaned no sound file at all, which is
+Affected:    0.15.0 to 0.15.3 (0.14.4 and earlier cleaned no sound file at all, which is
              HOL-SEC-283)
 Fix commit:  cf79310f, caabfbda (0.16.0)
 Disclosure:  published with 0.16.0

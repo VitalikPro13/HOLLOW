@@ -8,7 +8,7 @@
 **Author: Vitalii Rovinskyi**\
 *This report was generated with the assistance of Claude (AI), and the review it describes was carried out with Claude agents directed by the author. Every decision on what Hollow must allow, every severity and every conclusion is the author's. This is not an audit by an independent firm.*
 
-*Revision note: this edition was revised for 0.15.3 on December 25, 2026. It describes Hollow at the 0.15.3 release. The 20 advisories fixed in 0.15.3, the five fixed in 0.15.2, the three fixed in 0.15.1, the 37 published with 0.15.0, the 16 fixed in 0.14.4 and the 39 fixed in 0.14.1 to 0.14.3 sit in their sections, and every total counts them. Since December 12, 2026 this report lists advisories only, the flaws that reached a version someone could install. What the reviews caught before a release is kept in per-release review records (`reports/shipped/security/reviews/`), and the 26 such flaws that were given HOL-SEC numbers keep them there (section 3.10). The findings table lists every number from 001 to 330. A number whose fix has not shipped is marked reserved until the release that carries it; at this edition 298 and 299 are. The 0.15.2 edition of December 17, 2026 stays in the repository's history (commit c36de301), and so do the 0.15.1 edition of December 13, 2026 (commit 2055c320), the 0.15.0 edition of December 10, 2026, revised on December 12 to list advisories only (commit a525eab2), the 0.14.4 edition of December 5, 2026 (commit 87111789) and the 0.14.3 edition of November 25, 2026 (commit 76455bc9). The 0.14 edition of November 15, 2026 stays with the 0.14.0 release, and the 0.13 edition of October 30, 2026 with 0.13.0.*
+*Revision note: this edition was revised for 0.15.3 on December 25, 2026. It describes Hollow at the 0.15.3 release. The 20 advisories fixed in 0.15.3, the five fixed in 0.15.2, the three fixed in 0.15.1, the 37 published with 0.15.0, the 16 fixed in 0.14.4 and the 39 fixed in 0.14.1 to 0.14.3 sit in their sections, and every total counts them. Since December 12, 2026 this report lists advisories only, the flaws that reached a version someone could install. What the reviews caught before a release is kept in per-release review records (`reports/shipped/security/reviews/`), and the 26 such flaws that were given HOL-SEC numbers keep them there (section 3.10). The findings table lists every number from 001 to 337. A number whose fix has not shipped is marked reserved until the release that carries it; at this edition 331 to 334 are. The 0.15.2 edition of December 17, 2026 stays in the repository's history (commit c36de301), and so do the 0.15.1 edition of December 13, 2026 (commit 2055c320), the 0.15.0 edition of December 10, 2026, revised on December 12 to list advisories only (commit a525eab2), the 0.14.4 edition of December 5, 2026 (commit 87111789) and the 0.14.3 edition of November 25, 2026 (commit 76455bc9). The 0.14 edition of November 15, 2026 stays with the 0.14.0 release, and the 0.13 edition of October 30, 2026 with 0.13.0.*
 
 ---
 
@@ -32,9 +32,9 @@ released on 2026-12-13, 0.15.2 (2026-12-14 to 2026-12-17) and 0.15.3 (2026-12-18
 
 ### Headline numbers
 
-This edition reports 300 advisories, numbered between HOL-SEC-001 and HOL-SEC-330. Each
+This edition reports 303 advisories, numbered between HOL-SEC-001 and HOL-SEC-337. Each
 one was in a version of Hollow that people could install, or in the official relay while
-it ran the flawed code. The numbers 166 to 169 were never used, 331 to 333
+it ran the flawed code. The numbers 166 to 169 were never used, 331 to 334
 are reserved, and 26 numbers went to flaws the reviews caught before a release (see
 section 3.10).
 Every advisory reported here is fixed. What a fix did not remove is recorded as a residual
@@ -50,9 +50,9 @@ so the tables below leave them out, and the review records in
 | Critical | 8 |
 | High | 35 |
 | Medium | 118 |
-| Low | 135 |
+| Low | 138 |
 | Info | 4 |
-| Total | 300 |
+| Total | 303 |
 
 Every advisory also has a class, so that the totals do not read as if every bug were a
 break of confidentiality:
@@ -69,9 +69,9 @@ break of confidentiality:
 | Critical | 7 | 1 | 0 | 0 | 8 |
 | High | 29 | 6 | 0 | 0 | 35 |
 | Medium | 62 | 41 | 14 | 1 | 118 |
-| Low | 76 | 40 | 18 | 1 | 135 |
+| Low | 77 | 42 | 18 | 1 | 138 |
 | Info | 2 | 0 | 2 | 0 | 4 |
-| Total | 176 | 88 | 34 | 2 | 300 |
+| Total | 177 | 90 | 34 | 2 | 303 |
 
 Where the fixes shipped:
 
@@ -89,8 +89,8 @@ Where the fixes shipped:
 | 0.15.1 | 3 | 0 | 0 | 0 | 3 | 0 |
 | 0.15.2 | 5 | 0 | 0 | 3 | 2 | 0 |
 | 0.15.3 | 20 | 0 | 2 | 10 | 8 | 0 |
-| 0.16.0 (with relay 0.16.0) | 2 | 0 | 0 | 0 | 2 | 0 |
-| Total | 300 | 8 | 35 | 118 | 135 | 4 |
+| 0.16.0 (with relay 0.16.0) | 5 | 0 | 0 | 0 | 5 | 0 |
+| Total | 303 | 8 | 35 | 118 | 138 | 4 |
 
 ### Verdict
 
@@ -209,10 +209,14 @@ a decoder before the person tapped it (HOL-SEC-330). A member who sent a vault m
 could block another member's file (HOL-SEC-328). On Windows and Linux a connected peer could
 crash the app through the WebRTC library (HOL-SEC-329).
 
-0.16.0 adds two advisories, both Low, one class C and one class P. The relay refused a
-login from a lost device on 0.12.0 before handing it the destroy order waiting for it
+The storage work brought five advisories to 0.16.0, all Low. A lost device still on 0.12.0
+was turned away by the relay before it could hear the destroy order waiting for it
 (HOL-SEC-298). An M4A, M4B or 3GA recording still carried the time it was made
-(HOL-SEC-299).
+(HOL-SEC-299). When a member removes a device, the server's join lock has to move, and an app
+that was closed in between forgot to do it (HOL-SEC-335). Two devices that removed each other
+kept the lock moving without end, until it could not move for a kick or a ban either
+(HOL-SEC-336). Posts dropped in a rush of messages were not always asked for again
+(HOL-SEC-337).
 
 We believe Hollow 0.15.3 keeps the promises in `audit/claims.md` as far as
 tests can show, with the residuals listed per finding and in section 6. This belief rests
@@ -240,9 +244,15 @@ on an internal review, and the limits below are real.
 
 ### What changed since the 0.15.3 edition
 
-- **Two new advisories**, both Low and fixed in 0.16.0. The work on the relay's client floor
-  found HOL-SEC-298. A run of the 0.16 work on several devices and the review that followed
-  found HOL-SEC-299, which also closes a residual of HOL-SEC-283.
+- **Five new advisories from the storage work**, all Low and fixed in 0.16.0. The work on the
+  relay's client floor found HOL-SEC-298. A run of the 0.16 work on several devices and the
+  review that followed found HOL-SEC-299, which also closes a residual of HOL-SEC-283. Reading
+  the join lock found HOL-SEC-335 and 336. A check with 225 posts in one go found HOL-SEC-337.
+- **Requirements from the storage work.** R-CH-33, R-E2-13, R-RS-29 and R-SN-01 to R-SN-36 are
+  new, and R-RS-06, R-RS-24 and R-AR-11 were tightened.
+- **Storage boxes.** 0.16 is the first release in which a program other than the relay keeps
+  people's data. A storage box holds encrypted files for the person who runs it. Sections 10b
+  and 10c of `audit/requirements.md` hold its rules.
 
 ### What changed since the 0.15.2 edition
 
@@ -384,12 +394,15 @@ on an internal review, and the limits below are real.
 
 ### Published advisories
 
-These 300 findings were in a version of Hollow that people could install, or in the official relay while it ran the flawed code. Each one is an advisory, because anyone on an affected version was exposed until they updated. A flaw in the official relay counts as an advisory even when no released client used the feature it sits in, because the relay ran the flawed code. They are listed newest first, by the release that fixed them. The "Affected releases" column gives the released versions that had the flaw, as in the finding's file and its section 5 entry.
+These 303 findings were in a version of Hollow that people could install, or in the official relay while it ran the flawed code. Each one is an advisory, because anyone on an affected version was exposed until they updated. A flaw in the official relay counts as an advisory even when no released client used the feature it sits in, because the relay ran the flawed code. They are listed newest first, by the release that fixed them. The "Affected releases" column gives the released versions that had the flaw, as in the finding's file and its section 5 entry.
 
 | ID | Title | Severity | Affected releases | Fixed in |
 |-------------|--------------------------------|--------|----------------------|--------|
-| HOL-SEC-299 | A sound recording left with the time it was made | Low | 0.15.0 to 0.15.2 | 0.16.0 |
-| HOL-SEC-298 | The relay turned away a lost device on 0.12.0 before telling it to destroy itself | Low | the official relay and relay builds 0.15.0 to 0.15.2 | 0.16.0 |
+| HOL-SEC-337 | Posts dropped in a rush of messages were not always asked for again | Low | 0.12.1 to 0.15.3; earlier releases never asked again | 0.16.0 |
+| HOL-SEC-336 | Two devices that removed each other could keep a server's join lock moving without end | Low | 0.14.0 to 0.15.3 | 0.16.0 |
+| HOL-SEC-335 | After a restart, a removed device could keep the key to a server's room | Low | 0.14.0 to 0.15.3 | 0.16.0 |
+| HOL-SEC-299 | A sound recording left with the time it was made | Low | 0.15.0 to 0.15.3 | 0.16.0 |
+| HOL-SEC-298 | The relay turned away a lost device on 0.12.0 before telling it to destroy itself | Low | the official relay and relay builds 0.15.0 to 0.15.3 | 0.16.0 |
 | HOL-SEC-330 | Opening an imported archive could decode a video from someone else before a tap | Low | Windows and Linux 0.12.0 to 0.15.2; macOS and iPhone 0.14.1 to 0.15.2 | 0.15.3 |
 | HOL-SEC-329 | On Windows and Linux a connected peer could crash the app through the WebRTC library | Medium | Windows and Linux, 0.3.1 to 0.15.2 | 0.15.3 |
 | HOL-SEC-328 | A member's vault manifest, sent first, could block another member's file | Low | 0.12.0 to 0.15.2 | 0.15.3 |
@@ -720,6 +733,9 @@ records for those releases list them, and the findings table names each one's re
   flatpak repository (phase E+F distribution pass), and the macOS bundle's library load
   paths, signature and keychain use (0.14).
 - The push sidecar's handling of tokens and logs.
+- `rust/hollow_blobd`, the storage box program, and the app's side of it: who may write to a
+  box, what a stranger can make it hold, what it logs, and what a friend's box can send the
+  app (0.16).
 
 ### Out of scope or covered only in part
 
@@ -939,8 +955,8 @@ The findings of 0.14.4 took HOL-SEC-233 to 239 and 270 to 278. Those of 0.15.0 t
 289, and 0.15.0 also ships 310 and every number reserved at 0.14.4 (209, 210, 240 to 243,
 245 to 247, 250 to 266 and 300). Those of 0.15.1 took 290 to 292, those of
 0.15.2 took 293 to 297 and those of 0.15.3 took 311 to 330 and
-those of 0.16.0 took 298 and 299, all flaws in released code. At this edition 331 to 333 are
-reserved. A number taken by a finding
+those of 0.16.0 took 298, 299 and 335 to 337, all flaws in released code. At this edition 331
+to 334 are reserved. A number taken by a finding
 whose fix has not shipped is listed as reserved, with no detail. Its finding is added to
 this report, and its file published, with the release that fixes it.
 
@@ -972,7 +988,7 @@ this folder is written so that outside reviewers can start from it.
 
 ## 4. Findings table
 
-The table lists every number from HOL-SEC-001 to HOL-SEC-330 in order. Status is Fixed for
+The table lists every number from HOL-SEC-001 to HOL-SEC-337 in order. Status is Fixed for
 every finding reported here; a number whose fix has not shipped reads Reserved and carries
 no detail, and numbers never handed out read Not used (section 3.10). The 26 numbers given to flaws caught before a
 release read Not an advisory and name their review record. "Fixed in" names the first release that carries the
@@ -1311,6 +1327,10 @@ the client release.
 | HOL-SEC-328 | A member's vault manifest, sent first, could block another member's file | Low | A | Fixed | 0.15.3 (54b52853) |
 | HOL-SEC-329 | On Windows and Linux a connected peer could crash the app through the WebRTC library | Medium | A | Fixed | 0.15.3 (b1d33161, 444b90d6) |
 | HOL-SEC-330 | Opening an imported archive could decode a video from someone else before a tap | Low | C | Fixed | 0.15.3 (82c9056d) |
+| HOL-SEC-331 to 334 | Reserved | | | | |
+| HOL-SEC-335 | After a restart, a removed device could keep the key to a server's room | Low | C | Fixed | 0.16.0 (b01dcc7f) |
+| HOL-SEC-336 | Two devices that removed each other could keep a server's join lock moving without end | Low | A | Fixed | 0.16.0 (b01dcc7f) |
+| HOL-SEC-337 | Posts dropped in a rush of messages were not always asked for again | Low | A | Fixed | 0.16.0 (40cdfbe0, 85124786, bac2dd1e) |
 
 ## 5. Findings
 
@@ -4800,7 +4820,7 @@ One section per finding, condensed from its file in `reports/shipped/security/au
 
 ### HOL-SEC-298: The relay turned away a lost device on 0.12.0 before telling it to destroy itself
 
-**Severity:** Low (Impact M, Exploitability L). **Class:** C. **Fixed in:** 0.16.0 (47c416cb). **Affected:** the official relay and relay builds 0.15.0 to 0.15.2.
+**Severity:** Low (Impact M, Exploitability L). **Class:** C. **Fixed in:** 0.16.0 (47c416cb). **Affected:** the official relay and relay builds 0.15.0 to 0.15.3.
 
 **Impact.** A lost device still on 0.12.0 kept the identity and messages its owner had ordered erased. 0.12.1 replaced that version after eleven days, and no other version could miss the order.
 
@@ -4814,7 +4834,7 @@ One section per finding, condensed from its file in `reports/shipped/security/au
 
 ### HOL-SEC-299: A sound recording left with the time it was made
 
-**Severity:** Low (Impact L, Exploitability M). **Class:** P. **Fixed in:** 0.16.0 (cf79310f, caabfbda). **Affected:** 0.15.0 to 0.15.2. Earlier releases cleaned no sound file (HOL-SEC-283).
+**Severity:** Low (Impact L, Exploitability M). **Class:** P. **Fixed in:** 0.16.0 (cf79310f, caabfbda). **Affected:** 0.15.0 to 0.15.3. Earlier releases cleaned no sound file (HOL-SEC-283).
 
 **Impact.** Whoever received an M4A, M4B or 3GA recording could read when it was made, usually to the second. The relay could not, since the file is end-to-end encrypted.
 
@@ -5260,6 +5280,48 @@ One section per finding, condensed from its file in `reports/shipped/security/au
 
 **Test.** `archive_video_card_test` (`an_archived_video_claimed_as_mine_waits_for_a_tap`), with a mutation of the rule.
 
+### HOL-SEC-335: After a restart, a removed device could keep the key to a server's room
+
+**Severity:** Low (Impact M, Exploitability L). **Class:** C. **Fixed in:** 0.16.0 (b01dcc7f). **Affected:** 0.14.0 to 0.15.3. Earlier releases moved no lock when a device was removed (HOL-SEC-188).
+
+**Impact.** Whoever held a removed device could still see who was in the server's room and when, and answer people who were joining. No message could be read. It needs a modified app, and every staff app that heard of the removal had to stop in a wait of seconds to minutes.
+
+**Description.** When a member removes a device, a staff app gives the server's join lock a new key once the device is out of the server's encryption group. A phone in the background can make that wait longer, and a second removal by the same person waits up to 10 minutes. The app kept what it still had to do in memory only, so an app closed in that time forgot it, and nobody was told. The removed device kept the key until the lock moved for another reason, such as a kick or a member leaving.
+
+**Fix.** The moves an app still owes are stored and read back at its start, together with devices a recovery left out and removed devices still in the group. Where a member ever lost a device and the lock is older than the release, a staff app moves it once.
+
+**Residual.** A server is safe again once one of its staff runs the new version. A server whose saved state cannot be read at a start loses the move owed for it.
+
+**Test.** Harness `e16ld_a_due_lock_move_survives_a_restart`, `e16ld_a_lock_move_nobody_noted_is_found_by_the_leaf`, `e16ld_a_move_the_gap_holds_back_survives_a_restart`, `e16ld_an_older_door_moves_once_where_a_member_lost_a_device`; unit `lock_keeper::tests::a_due_lock_move_survives_a_restart`, with a mutation of each rule.
+
+### HOL-SEC-336: Two devices that removed each other could keep a server's join lock moving without end
+
+**Severity:** Low (Impact M, Exploitability L). **Class:** A. **Fixed in:** 0.16.0 (b01dcc7f). **Affected:** 0.14.0 to 0.15.3.
+
+**Impact.** The other staff apps sent a change to every member again and again. Once the relay's list for the lock was full, a kick or a ban no longer moved it, so that person kept seeing who was in the server's room. Messages stayed safe. It takes a moderator or above with two devices, or a device stolen from one.
+
+**Description.** A move of the join lock counted as done once no device marked as removed held the new key. Two devices of one person can remove each other, and both are then marked, while the rule that hands out the key still counts one of them. For an owner, admin or moderator the move was therefore never done and was repeated as soon as the relay had taken the last one. The relay keeps at most 256 moves, and the step in which the owner's app shortens the list came after the one that never finished.
+
+**Fix.** The app asks the rule that hands out the key which devices count. Whatever else keeps a move open gets one move in 10 minutes from the second one on, and the owner's app shortens a full list first. That also frees a server that is already stuck.
+
+**Residual.** A staff app on 0.15.3 or older repeats the move while it runs. Only the owner can shorten the list, so 256 ordinary moves while the owner is away still stop the lock until the owner returns.
+
+**Test.** Unit `lock_keeper::tests::a_mutual_removal_moves_the_lock_once`, `a_due_nothing_settles_never_takes_every_turn_of_the_lock`, `the_owner_shortens_a_full_chain_before_it_moves_the_lock`; harness `e16ld_a_mutual_removal_lets_the_lock_rest`, with a mutation of each rule.
+
+### HOL-SEC-337: Posts dropped in a rush of messages were not always asked for again
+
+**Severity:** Low (Impact L, Exploitability L). **Class:** A. **Fixed in:** 0.16.0 (40cdfbe0, 85124786, bac2dd1e). **Affected:** 0.12.1 to 0.15.3. Earlier releases have the same limit and never asked again.
+
+**Impact.** After more than about 50 posts in one go, some could stay missing on other members' devices, with nothing to show it. A member could make that last longer by coming and going, but could not cause the loss. Nothing was exposed or forged.
+
+**Description.** A device drops what one sender sends past a fixed rate and asks for it again a few seconds later. For channels that request went onto a list with one entry per server. An entry already worked off stayed for 30 seconds, and a request that landed on it was never sent. Any member coming online made such an entry.
+
+**Fix.** Posts past the rate wait on the receiving device and appear in order. What does not fit in that wait is asked for again from the sender, then from another member, each request only for the posts that were lost and spread over time in a large server.
+
+**Residual.** People on 0.15.3 or older keep losing posts this way. The list of lost posts is kept in memory, so after a restart the ordinary catch-up has to bring them.
+
+**Test.** Harness `bulk_burst_all_comes_live_and_nobody_asks_for_it`, `bulk_drop_of_a_second_member_is_asked_for_again`, `bulk_drop_just_after_another_member_came_online_is_asked_for_again`, `bulk_drops_of_two_members_at_once_are_asked_for_again`, `bulk_drop_of_a_sender_that_left_comes_from_another_member`.
+
 ## 6. Accepted risks and open items
 
 ### 6.1 Accepted risks
@@ -5696,7 +5758,9 @@ step, or a residual already stated in a finding or an accepted risk.
   device that still runs 0.15.2 or older. The microphone flaws (HOL-SEC-312, 315) are the
   reason to update first.
 - **From 0.16.0.** A recording time an app writes into a sound file's iTunes year tag still
-  leaves with it (HOL-SEC-299).
+  leaves with it (HOL-SEC-299). Until one of its staff updates, a server can still forget a
+  lock move (HOL-SEC-335) or repeat one (HOL-SEC-336). With the owner away for a very long
+  time, 256 lock moves still stop the lock (HOL-SEC-336).
 - **Assurance.** An external audit, a formal model of at least one protocol, and property
   tests for the Dart link parsers.
 
@@ -6516,6 +6580,9 @@ the full suites.
 | Microphone in calls and rooms | Every path that puts our microphone on a connection, before the key too, and what follows a failed seal | HOL-SEC-332 | R-ME-28 |
 | Mute and push-to-talk while the microphone is switched | Which audio tracks a mute reaches during a switch, in a call and in a room | HOL-SEC-333 | R-ME-28 |
 | Background blur of the camera, and what a press on Camera does | Every way a clear picture could leave the camera while blur is on, on five platforms, and what a press means when it has to wait | HOL-SEC-334 | R-ME-27, R-ME-29 |
+| Join lock | Whether a move the lock owes survives a stop, and what keeps one open for ever | HOL-SEC-335, 336 | R-RS-06 |
+| Rush of channel posts | What a device drops past its rate, and whether anybody asks for it again | HOL-SEC-337 | R-CH-33 |
+| Storage boxes | Who may write to a box, what it learns, what a friend's box can do to the app | R-0.16.0-01 | R-SN-01 to R-SN-36, R-E2-13 |
 
 #### Exit criteria against the record
 
