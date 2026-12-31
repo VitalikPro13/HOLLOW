@@ -18,7 +18,7 @@ use aes_gcm::aead::{Aead, Payload};
 use aes_gcm::{Aes256Gcm, Key, KeyInit, Nonce};
 use zeroize::Zeroizing;
 
-use crate::storage::MessageStore;
+use crate::storage::{durable, MessageStore};
 
 const MAGIC: [u8; 4] = *b"HFE1";
 const VERSION: u8 = 1;
@@ -229,7 +229,6 @@ fn plain_len_from(file_len: u64, chunk_size: u32) -> u64 {
     body.saturating_sub(n * TAG_LEN)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn cipher_len_for(total_len: u64, chunk_size: u32) -> u64 {
     let n = total_len.div_ceil(chunk_size as u64);
     HEADER_LEN + total_len + n * TAG_LEN
@@ -621,7 +620,14 @@ fn remove_orphan_temps(target: &Path, cutoff: SystemTime) {
 /// Encrypt `plaintext` to `path`, replacing whatever is there. Atomic: the
 /// ciphertext lands on a sibling temp and is renamed over the target.
 pub fn write_all(path: &Path, plaintext: &[u8]) -> Result<(), String> {
-    land_sealed(path, |tmp, uid, fk| write_sealed(tmp, uid, fk, DEFAULT_CHUNK_SIZE, plaintext))
+    land_sealed(path, true, |tmp, uid, fk| write_sealed(tmp, uid, fk, DEFAULT_CHUNK_SIZE, plaintext))
+}
+
+/// [`write_all`] for bytes somebody sent us, on the event loop's time: the sync of the name
+/// is not waited for. A cut that takes the name leaves a missing file, asked for again;
+/// a file only we hold, one we send, goes through [`write_all`].
+pub(crate) fn write_received(path: &Path, plaintext: &[u8]) -> Result<(), String> {
+    land_sealed(path, false, |tmp, uid, fk| write_sealed(tmp, uid, fk, DEFAULT_CHUNK_SIZE, plaintext))
 }
 
 /// Seal a copy of the plaintext file `src` (outside the data root) to `dest`, one chunk
@@ -634,21 +640,25 @@ pub fn seal_from(src: &Path, dest: &Path) -> Result<u64, String> {
         return Err("Not a regular file".to_string());
     }
     let len = meta.len();
-    land_sealed(dest, |tmp, uid, fk| write_sealed_from_reader(tmp, uid, fk, DEFAULT_CHUNK_SIZE, &mut file, len))?;
+    land_sealed(dest, true, |tmp, uid, fk| write_sealed_from_reader(tmp, uid, fk, DEFAULT_CHUNK_SIZE, &mut file, len))?;
     Ok(len)
 }
 
 /// `fill` seals into a temp under a new key, which then replaces whatever `path` held.
+/// `wait` = the caller goes on only once the name is on disk.
 fn land_sealed(
     path: &Path,
+    wait: bool,
     fill: impl FnOnce(&Path, &[u8; 16], &FileKey) -> Result<(), String>,
 ) -> Result<(), String> {
+    // What is kept outlives a power cut; an open archive view's copies go with the view.
+    let mut kept = true;
     if let Some(parent) = path.parent() {
         match archive_view_of(parent) {
             // A view folder lives only while its load holds it, and only that load makes
             // it: a poster cut ending after the viewer closed must not bring it back.
             Some(view) if !is_held_in_temp(&view) => return Err("This archive view is closed".to_string()),
-            Some(_) => {}
+            Some(_) => kept = false,
             None => {
                 let _ = std::fs::create_dir_all(parent);
             }
@@ -657,24 +667,54 @@ fn land_sealed(
     let (uid, fk) = mint_key()?;
     persist_key(&uid, &fk)?;
     let tmp = tmp_sibling(path, &uid);
-    if let Err(e) = fill(&tmp, &uid, &fk) {
+    if let Err(e) = fill(&tmp, &uid, &fk).and_then(|()| if kept { sync_temp(&tmp) } else { Ok(()) }) {
         let _ = std::fs::remove_file(&tmp);
         forget_key(&uid);
         return Err(e);
     }
     // The target may still be a legacy plaintext file or an older ciphertext:
     // its key row dies with it.
-    let _swap = swap_lock();
+    let swap = swap_lock();
     let old_uid = read_header(path).ok().flatten().map(|(h, _)| h.uid);
     std::fs::rename(&tmp, path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         forget_key(&uid);
         format!("Failed to replace file: {e}")
     })?;
-    if let Some(old) = old_uid {
-        forget_key(&old);
+    drop(swap);
+    // The replaced copy's key goes after the new name is on disk: a cut before that brings
+    // the old copy back, and without its key it would lie there whole and unreadable.
+    let forget_old = move || {
+        if let Some(old) = &old_uid {
+            forget_key(old);
+        }
+    };
+    match (kept, wait) {
+        (false, _) => forget_old(),
+        (true, true) => {
+            durable::sync_name(path, old_uid.is_some());
+            forget_old();
+        }
+        (true, false) => durable::sync_name_soon(path, old_uid.is_some(), forget_old),
     }
     Ok(())
+}
+
+/// A temp's bytes and its key row on disk before it takes a file's name: the row that calls
+/// the file complete is synced soon after, and nobody asks again for a complete file or for
+/// one lying there under a lost key. Both at once, as the event loop may be waiting.
+pub(crate) fn sync_temp(tmp: &Path) -> Result<(), String> {
+    std::thread::scope(|scope| {
+        let key = scope.spawn(sync_keys);
+        let bytes = durable::sync_file(tmp).map_err(|e| write_error("Failed to save the file", e));
+        bytes.and(key.join().unwrap_or_else(|_| Err("Failed to save the file key".to_string())))
+    })
+}
+
+/// The key rows written so far are on disk.
+fn sync_keys() -> Result<(), String> {
+    let target = write_target()?;
+    MessageStore::lease(&target.db_path, &target.passphrase)?.sync_log()
 }
 
 /// Seal `total_len` bytes read from `src`, one chunk in memory at a time. The
@@ -924,6 +964,37 @@ pub fn remove(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether a file that should hold `size` bytes lies at `path` in another length: a power
+/// cut can leave a file's name without its bytes, or with some of them. A length no whole
+/// copy has is told from the folder alone; only then is the file opened. `None` = whole, or
+/// not readable now; else its length on disk, for [`remove_cut`].
+pub(crate) fn cut_length(path: &Path, size: u64) -> Option<u64> {
+    let len = std::fs::metadata(path).ok()?.len();
+    let whole = len == size || len == cipher_len_for(size, DEFAULT_CHUNK_SIZE);
+    (!whole && plaintext_len(path).ok()? != size).then_some(len)
+}
+
+/// Whether the last byte of the file at `path` reads: a sealed file cut short has no last
+/// chunk that opens.
+pub(crate) fn ends_whole(path: &Path) -> bool {
+    plaintext_len(path).is_ok_and(|len| len > 0 && read_range(path, len - 1, 1).is_ok_and(|last| last.len() == 1))
+}
+
+/// [`remove`] what a power cut left at `path`, only while it still has the `len` bytes it
+/// was judged by: a whole copy landed there since is left alone.
+pub(crate) fn remove_cut(path: &Path, len: u64) -> Result<bool, String> {
+    let _swap = swap_lock();
+    if std::fs::metadata(path).map(|m| m.len()).ok() != Some(len) {
+        return Ok(false);
+    }
+    let uid = read_header(path).ok().flatten().map(|(h, _)| h.uid);
+    std::fs::remove_file(path).map_err(|e| format!("Failed to delete file: {e}"))?;
+    if let Some(uid) = uid {
+        forget_key(&uid);
+    }
+    Ok(true)
+}
+
 /// [`remove`], only while `path` still holds the sealed file `uid` names: a file written
 /// there since the caller judged it (a re-download landing) is left alone. `Ok(false)` =
 /// nothing removed.
@@ -945,10 +1016,13 @@ pub(crate) fn remove_if_uid(path: &Path, uid: &[u8; 16]) -> Result<bool, String>
 /// it replaces loses its key row with its bytes.
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn rename(from: &Path, to: &Path) -> Result<(), String> {
-    let _swap = swap_lock();
+    sync_temp(from)?;
+    let swap = swap_lock();
     let moved = read_header(from).ok().flatten().map(|(h, _)| h.uid);
     let replaced = read_header(to).ok().flatten().map(|(h, _)| h.uid).filter(|u| Some(*u) != moved);
     std::fs::rename(from, to).map_err(|e| format!("Failed to move file: {e}"))?;
+    drop(swap);
+    durable::sync_name(to, replaced.is_some());
     if let Some(old) = replaced {
         forget_key(&old);
     }
@@ -1163,8 +1237,9 @@ fn migrate_one_with(path: &Path, before_swap: &dyn Fn(), in_swap: &dyn Fn()) -> 
     persist_key(&uid, &fk)?;
     let tmp = tmp_sibling(path, &uid);
     let mut reader = std::io::BufReader::new(src);
-    if let Err(e) =
-        write_sealed_from_reader(&tmp, &uid, &fk, DEFAULT_CHUNK_SIZE, &mut reader, total_len)
+    // The copy replaces the only one there is.
+    if let Err(e) = write_sealed_from_reader(&tmp, &uid, &fk, DEFAULT_CHUNK_SIZE, &mut reader, total_len)
+        .and_then(|()| sync_temp(&tmp))
     {
         let _ = std::fs::remove_file(&tmp);
         forget_key(&uid);
@@ -1172,7 +1247,7 @@ fn migrate_one_with(path: &Path, before_swap: &dyn Fn(), in_swap: &dyn Fn()) -> 
     }
     drop(reader);
     before_swap();
-    let _swap = swap_lock();
+    let swap = swap_lock();
     // Sealing takes as long as the file is big: a write that replaced it meanwhile is
     // newer than what we sealed, and stays.
     let now = std::fs::metadata(path).ok();
@@ -1188,6 +1263,8 @@ fn migrate_one_with(path: &Path, before_swap: &dyn Fn(), in_swap: &dyn Fn()) -> 
         forget_key(&uid);
         return Err(format!("Failed to replace file: {e}"));
     }
+    drop(swap);
+    durable::sync_name(path, false);
     Ok(total_len)
 }
 
@@ -3099,5 +3176,112 @@ mod tests {
         r.read_to_end(&mut all).unwrap();
         assert_eq!(all, &data[..1000]);
         assert_eq!(r.plain_len(), 1000);
+    }
+
+    /// Every way a content file lands puts its bytes on disk before it takes its name: the
+    /// row that calls it complete survives a power cut, and nothing would ask for it again.
+    /// A copy for an open archive view is dropped with the view and costs no sync.
+    #[test]
+    fn a_file_is_on_disk_before_it_takes_its_name() {
+        use crate::storage::durable::steps::{self, Step};
+        let _g = guard();
+        let f = fixture();
+        let landed = |name: &str, target: &str| {
+            let steps = steps::take();
+            let bytes = steps.iter().find(|(s, _)| *s == Step::Bytes).map(|(_, n)| n.clone()).unwrap_or_default();
+            assert!(bytes.starts_with(name) && steps.len() == 2 && steps[1] == (Step::Name, target.to_string()), "{target}: {steps:?}");
+        };
+        let plain = f.root.join("plain.bin");
+        std::fs::write(&plain, body(3000)).unwrap();
+        steps::take();
+        write_all(&f.root.join("a.bin"), &body(10)).unwrap();
+        landed("a.bin.", "a.bin");
+        write_received(&f.root.join("r.bin"), &body(10)).unwrap();
+        let steps = steps::take();
+        assert!(steps.len() == 2 && steps[0].0 == Step::Bytes && steps[1] == (Step::Soon, "r.bin".to_string()), "{steps:?}");
+        seal_from(&plain, &f.root.join("b.bin")).unwrap();
+        landed("b.bin.", "b.bin");
+        migrate_one(&plain).unwrap();
+        landed("plain.bin.", "plain.bin");
+        rename(&f.root.join("a.bin"), &f.root.join("c.bin")).unwrap();
+        landed("a.bin", "c.bin");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", &f.root) };
+        let view = format!("{}{}", crate::archive::loader::VIEW_PREFIX, "0a".repeat(16));
+        hold_in_temp(&view);
+        std::fs::create_dir_all(f.root.join("temp").join(&view)).unwrap();
+        write_all(&f.root.join("temp").join(&view).join("d.bin"), &body(10)).unwrap();
+        release_in_temp(&view);
+        assert_eq!(steps::take(), [], "a copy that goes with its view was synced");
+    }
+
+    /// A whole copy that landed since a file was judged cut stays.
+    #[test]
+    fn a_file_replaced_since_it_was_judged_cut_stays() {
+        let _g = guard();
+        let f = fixture();
+        let p = f.root.join("a.bin");
+        std::fs::write(&p, b"").unwrap();
+        let judged = cut_length(&p, 10).expect("an empty file is cut");
+        write_all(&p, &body(10)).unwrap();
+        assert_eq!(remove_cut(&p, judged), Ok(false));
+        assert_eq!((cut_length(&p, 10), read_all(&p).unwrap()), (None, body(10)));
+    }
+
+    /// A file lands only once its key row is on disk: bytes under a lost key would lie
+    /// there for good, and their name would keep anyone from asking for them again.
+    #[test]
+    fn a_file_never_lands_before_its_key() {
+        let _g = guard();
+        let _watching = crate::storage::power_cut::watch();
+        let f = fixture();
+        let _pool = crate::storage::store_pool::enable(&f.db, &"7a".repeat(32));
+        let p = f.root.join("a.bin");
+        // A log just begun syncs its first page in the commit: past that one.
+        write_all(&f.root.join("first.bin"), &body(10)).unwrap();
+        crate::storage::power_cut::fail_syncs(&f.db, true);
+        assert!(write_all(&p, &body(10)).is_err() && !p.exists(), "a file landed and its key may be lost");
+        crate::storage::power_cut::fail_syncs(&f.db, false);
+        write_all(&p, &body(10)).unwrap();
+        assert_eq!(read_all(&p).unwrap(), body(10));
+    }
+
+    /// A second copy of a file lands over the first and a cut takes its name before the
+    /// folder is synced: the first copy is back, and its key must still be there, whichever
+    /// way the second landed. After that sync the first one's key is gone.
+    #[test]
+    fn a_lost_name_leaves_the_older_copy_readable() {
+        use crate::storage::durable::steps;
+        let _g = guard();
+        let f = fixture();
+        let p = f.root.join("a.bin");
+        type Land = fn(&Path, &[u8]) -> Result<(), String>;
+        let moved: Land = |p, b| {
+            let from = p.with_extension("part");
+            write_all(&from, b)?;
+            rename(&from, p)
+        };
+        for land in [write_all as Land, write_received as Land, moved] {
+            write_all(&p, &body(5000)).unwrap();
+            let first = std::fs::read(&p).unwrap();
+            let uid = read_header(&p).unwrap().unwrap().0.uid;
+            // Every name on the way: a move first lands the copy it then moves.
+            let (copy, there) = (f.root.join("back.bin"), std::rc::Rc::new(std::cell::Cell::new((0, 0))));
+            let (back, seen) = (copy.clone(), there.clone());
+            steps::before_names(Some(Box::new(move || {
+                std::fs::write(&back, &first).unwrap();
+                let (names, readable) = seen.get();
+                seen.set((names + 1, readable + u32::from(read_all(&back).is_ok_and(|b| b == body(5000)))));
+            })));
+            land(&p, &body(6000)).unwrap();
+            steps::before_names(None);
+            let (names, readable) = there.get();
+            assert!(names > 0 && readable == names, "the older copy came back without its key: {readable} of {names}");
+            let until = std::time::Instant::now() + Duration::from_secs(5);
+            while lookup_key(&uid).is_some() && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(lookup_key(&uid).is_none(), "the replaced copy's key stays for good");
+            assert_eq!(read_all(&p).unwrap(), body(6000));
+        }
     }
 }

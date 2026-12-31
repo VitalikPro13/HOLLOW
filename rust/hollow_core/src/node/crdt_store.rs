@@ -4,6 +4,9 @@ use tokio::sync::mpsc;
 use crate::crdt::operations::CrdtOp;
 use crate::storage::MessageStore;
 
+/// How often a flush asks for the write lock, each try as long as SQLite's busy wait (4 s).
+const BEGIN_TRIES: u32 = 15;
+
 pub(crate) enum CrdtStoreCmd {
     InsertOp(CrdtOp),
     SaveState { server_id: String, state_json: String },
@@ -97,6 +100,7 @@ impl CrdtStore {
                 }
             };
 
+            store.sync_log_apart();
             let mut pending_states: HashMap<String, PendingState> = HashMap::new();
             let mut pending_blobs: HashMap<(String, String), String> = HashMap::new();
             let mut backlog = crate::sentinel::BacklogLatch::new("crdt_store", 256);
@@ -178,7 +182,17 @@ impl CrdtStore {
         pending_states: &mut HashMap<String, PendingState>,
         pending_blobs: &mut HashMap<(String, String), String>,
     ) {
-        let _ = store.begin_transaction();
+        // Every write in the queue behind waits with these: one by one each would cost its
+        // own wait and disk sync. Only a lock nobody lets go of for a minute loses them.
+        let mut waited = 0;
+        while let Err(e) = store.begin_transaction() {
+            waited += 1;
+            hollow_log!("CrdtStore: {} write(s) wait for the database: {e}", writes.len());
+            if waited == BEGIN_TRIES {
+                hollow_log!("CrdtStore: {} write(s) dropped", writes.len());
+                return;
+            }
+        }
 
         for cmd in writes {
             Self::process_cmd(store, cmd, pending_states, pending_blobs);
@@ -205,7 +219,15 @@ impl CrdtStore {
                 hollow_log!("CrdtStore: failed to save blob {key} for {sid}: {e}");
             }
         }
-        let _ = store.commit_transaction();
+        if let Err(e) = store.commit_transaction().or_else(|_| store.commit_transaction()) {
+            // Left open it would keep every other writer out.
+            hollow_log!("CrdtStore: batch not committed: {e}");
+            let _ = store.rollback_transaction();
+        }
+        // Before a barrier behind these writes answers, and outside the write lock.
+        if let Err(e) = store.sync_log() {
+            hollow_log!("CrdtStore: a batch may not outlive a power cut yet: {e}");
+        }
     }
 
     fn process_cmd(
@@ -603,5 +625,40 @@ mod tests {
             }
         }
         assert!(found.is_empty(), "server rows written outside the CrdtStore actor: {found:?}");
+    }
+
+    /// Writes that find the database busy wait and land in one commit: one by one each
+    /// would cost its own wait and disk sync, and what a loaded state needs could be split.
+    #[test]
+    fn a_flush_that_could_not_begin_waits_and_lands_whole() {
+        use crate::storage::{power_cut::hold_the_write_lock, store_pool::meter::commits_on_this_thread};
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let (path, pass) = (tmp.path().join("flush.db").to_string_lossy().into_owned(), "ab".repeat(32));
+        let store = MessageStore::open(&path, &pass).unwrap();
+        store.conn_execute_for_test("PRAGMA busy_timeout = 100;");
+        let writes = (0..12).map(|i| CrdtStoreCmd::SaveBlob { server_id: format!("s{i}"), key: "k".into(), value: "v".into() }).collect();
+        let before = commits_on_this_thread();
+        let busy = hold_the_write_lock(&path, &pass, 250);
+        CrdtStore::flush(&store, writes, &mut HashMap::new(), &mut HashMap::new());
+        busy.join().unwrap();
+        let kept: u32 = store.conn_for_test().query_row("SELECT COUNT(*) FROM server_blobs", [], |r| r.get(0)).unwrap();
+        assert_eq!((kept, commits_on_this_thread() - before), (12, 1), "blobs kept, commits");
+        assert!(!store.in_transaction(), "the actor went on holding the write lock");
+    }
+
+    /// Whoever waits for the writes queued before it is answered once they are on disk.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_barrier_answers_once_the_writes_are_on_disk() {
+        let _watching = crate::storage::power_cut::watch();
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let (path, pass) = (tmp.path().join("barrier.db").to_string_lossy().into_owned(), "ab".repeat(32));
+        MessageStore::open(&path, &pass).unwrap().wal_checkpoint().unwrap();
+        let store = CrdtStore::open(path.clone(), pass.clone()).unwrap();
+        store.save_blob("srv".into(), "k".into(), "v".into());
+        store.committed().await;
+        let copy = tmp.path().join("copy.db").to_string_lossy().into_owned();
+        crate::storage::power_cut::cut(&path).restore(&copy);
+        let kept: i64 = MessageStore::open(&copy, &pass).unwrap().conn_for_test().query_row("SELECT COUNT(*) FROM server_blobs", [], |r| r.get(0)).unwrap();
+        assert_eq!(kept, 1, "told written, and a power cut takes it");
     }
 }

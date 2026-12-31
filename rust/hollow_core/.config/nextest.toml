@@ -44,6 +44,13 @@ test-group = 'os-keychain'
 filter = 'test(/s7_big_/)'
 slow-timeout = { period = "300s", terminate-after = 30 }
 
+# These two measure how long a write waits for the lock. Every commit of the other tests
+# syncs the same disk, and a full queue there took the wait past the bound with nothing
+# wrong in the code: they run with nothing beside them.
+[[profile.default.overrides]]
+filter = 'test(/^node::e15_release_steps_tests::a_write_lands_while_a_100k_/)'
+threads-required = "num-test-threads"
+
 # CI: same thing, plus retries. A harness test that fails once on a loaded
 # shared runner and passes on retry is a timing artifact of the runner, not a
 # regression — but it is still reported as flaky rather than hidden.

@@ -50324,6 +50324,8 @@ async fn ar29_remove_behind_fs_back(relay: &MockRelay, d1: &TestNode, s: &TestNo
     let o_master = d1.master_id.clone();
     relay.set_online(&f.device_id, false);
     assert!(wait_until(10, async || !relay.online_devices().contains(&f.device_id)).await);
+    // Until D1 sees F gone it sends F the removal, which then waits at the relay.
+    assert!(wait_until(10, async || !d1.sees_peer(&f.device_id).await).await);
     relay.swallow_direct(&d1.device_id, &s.device_id);
     relay.set_broadcast_deaf(&s.device_id, true);
     d1.cmd_tx.send(NodeCommand::RevokeDevice { device_peer_id: s.device_id.clone(), mode: super::roster_book::RemoveMode::Retire, with_dependents: false }).await.unwrap();
@@ -54739,7 +54741,7 @@ async fn g13c_a_carry_goes_on_until_every_contact_device_showed_it() {
     ar29_dm(&p1, &o_master, "g13c-m1-2", "P1 holds it now").await;
     assert!(ar29_got(&mut s1, "P1 holds it now", 20).await, "S1 gets P1's reply");
     assert!(
-        s1.store().carry_confirms(&p_master).contains_key(&p1.device_id),
+        wait_until(5, async || s1.store().carry_confirms(&p_master).contains_key(&p1.device_id)).await,
         "precondition: P1's reply showed S1 it holds the removal",
     );
 
@@ -54788,7 +54790,7 @@ async fn g13c_a_carried_removal_lands_before_the_digest_is_judged() {
     assert!(ar29_got(&mut f, "carry, then judge", 20).await, "F gets D1's DM");
     assert!(f.revoked_devices(&o_master).contains(&s.device_id), "precondition: D1's DM carried S's removal");
     assert!(
-        f.store().roster_confirmed_at(&o_master, &d1.device_id).is_some_and(|at| at > stamped_before),
+        wait_until(5, async || f.store().roster_confirmed_at(&o_master, &d1.device_id).is_some_and(|at| at > stamped_before)).await,
         "F judged D1's digest before the carried removal folded in: D1's slot is not stamped",
     );
     // ABSENCE: a jittered ask goes out within 300 ms.
@@ -61835,6 +61837,12 @@ async fn w3c1_cut_server_full(tags: [u8; 5], j_owner: Option<(u8, u8)>, d2_away:
             wait_until(30, async || n.live_server_state(&server_id).await.is_some_and(|s| s.is_member(&joiner) && s.cut)).await,
             "the member holds the server, cut in force",
         );
+    }
+    // The founder's sibling hears of both a moment later; a T taken before that is one from
+    // before its records begin, which it never settles.
+    if !d2_away && j_owner.is_none() {
+        let known = async || d2.live_server_state(&server_id).await.is_some_and(|s| s.is_member(&j_master)) && d2.store().op_first_seen_ms(&server_id).is_some();
+        assert!(wait_until(30, known).await, "the sibling holds the server and its member");
     }
     W3c1Cut { relay, master, d1, d2, j, server_id, _tmp: global_tmp }
 }
@@ -103259,4 +103267,318 @@ async fn a_dm_page_the_bucket_dropped_is_asked_for_again() {
 
     let missing = expect_dms(&mut b, &a_master, &ids, 25).await;
     assert_eq!(missing, 0, "{missing} of {} DMs stay missing with both friends online", ids.len());
+}
+
+// e16-power
+
+/// `node`'s device loses power now, just off the relay so nothing it sends later counts,
+/// and boots on what its disk kept.
+async fn power_cut(relay: &MockRelay, node: TestNode, tag: u8) -> TestNode {
+    relay.set_online(&node.device_id, false);
+    let left = crate::storage::power_cut::cut(&node.db_path);
+    restart_node_with(relay, node, tag, tag, |db_path, _| left.restore(db_path)).await
+}
+
+/// DMs one side sent are on its disk before the other reads them, and both devices lose
+/// power right after: no message key goes out twice and the next DMs are read at once. What
+/// the reader's last milliseconds had not brought to its disk comes back by catch-up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn e16pw_a_dm_is_on_disk_before_it_is_read() {
+    let _g = test_guard();
+    let _watching = crate::storage::power_cut::watch();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    relay.start_wiretap();
+    let (a_tag, b_tag) = (231, 232);
+    relay.set_recording(&NativeKeypair::from_secret_bytes(&seed_bytes(a_tag)).peer_id(), true);
+    let (mut a, mut b) = friend_pair(&relay, a_tag, b_tag).await;
+    dm_read(&a, &mut b, "before").await;
+    dm_read(&b, &mut a, "answer").await;
+    // Everything so far is on disk whatever the commits below do.
+    sleep_ms(500).await; // the session saves behind the answer: nothing to poll
+    a.store().wal_checkpoint().unwrap();
+    b.store().wal_checkpoint().unwrap();
+
+    send_dm_burst(&a, &b, "read", 5).await;
+    assert_eq!(read_dm_burst(&mut b, "read", 5, 15).await.0, 5, "precondition: B read them");
+    // A writes before it hears B again, whose newer chain would hide a session gone back.
+    relay.hold_direct(&b.device_id, &a.device_id);
+    let mut b = power_cut(&relay, b, b_tag).await;
+    let a = power_cut(&relay, a, a_tag).await;
+    let kept = |node: &TestNode, friend: &str| node.dm_thread(friend).iter().filter(|r| r.text.starts_with("read-")).count();
+    assert_eq!(kept(&a, &b.master_id), 5, "the sender's own DMs");
+
+    let b_dev = b.device_id.clone();
+    assert!(wait_until(15, async || a.sees_peer(&b_dev).await).await, "precondition: A is back in a room with B");
+    send_dm_burst(&a, &b, "next", 3).await;
+    let (read, events) = read_dm_burst(&mut b, "next", 3, 15).await;
+    let keys = olm_keys_used(&relay, &a.device_id, &b);
+    assert!(reused_keys(&keys).is_empty(), "a message key went out twice: {:?}", reused_keys(&keys));
+    assert!(stale_session_errors(&events).is_empty(), "B failed a frame: {:?}", stale_session_errors(&events));
+    assert_eq!(read, 3, "the next DMs are read live");
+    relay.release_held(&b.device_id, &a.device_id);
+    assert!(wait_until(20, async || kept(&b, &a.master_id) == 5).await, "the DMs its friend read: {}", kept(&b, &a.master_id));
+}
+
+/// The same for a server: posts a member read and a channel it saw made are still the
+/// owner's after a power cut, and the member reads the owner's next posts live.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn e16pw_a_post_is_on_disk_before_it_is_read() {
+    let _g = test_guard();
+    let _watching = crate::storage::power_cut::watch();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, mut m, server_id) = owner_and_member_on(&relay, 233, 234).await;
+    let general = general_channel_of(&server_id);
+    post_in(&o, &server_id, &general, "warm up").await;
+    assert!(reads_live(&mut m, "warm up").await);
+    o.crdt_committed().await;
+    sleep_ms(1000).await; // the group saves behind the join: nothing to poll
+    o.store().wal_checkpoint().unwrap();
+
+    let made = crate::node::new_channel_id(&server_id);
+    o.cmd_tx
+        .send(NodeCommand::CreateChannel {
+            server_id: server_id.clone(),
+            channel_id: made.clone(),
+            name: "made".to_string(),
+            category: None,
+            channel_type: "text".to_string(),
+        })
+        .await
+        .unwrap();
+    let shown = async |node: &TestNode| node.live_server_state(&server_id).await.is_some_and(|s| s.channels.contains_key(&made));
+    assert!(wait_until(15, async || shown(&m).await).await, "precondition: M sees the new channel");
+    for i in 0..4 {
+        post_in(&o, &server_id, &general, &format!("read {i}")).await;
+    }
+    assert!(reads_live(&mut m, "read 3").await, "precondition: M read them");
+
+    let o = power_cut(&relay, o, 233).await;
+    let kept = o.channel_messages(&server_id, &general).iter().filter(|r| r.text.starts_with("read ")).count();
+    assert_eq!(kept, 4, "the owner's own posts");
+    assert!(shown(&o).await, "the channel the owner made");
+    let m_dev = m.device_id.clone();
+    assert!(wait_until(15, async || o.sees_peer(&m_dev).await).await, "precondition: O is back in a room with M");
+    drain_events(&mut m);
+    post_in(&o, &server_id, &general, "next").await;
+    assert!(reads_live(&mut m, "next").await, "the member reads the owner's next post live");
+}
+
+/// Every message costs the event loop ONE commit, its card and device proof included, and
+/// no disk sync: one takes 10 to 30 ms on a hard drive, and a backlog brings hundreds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn e16pw_a_message_costs_the_loop_one_commit() {
+    use std::sync::atomic::Ordering;
+    const EACH: u64 = 20;
+    // What the loop writes on its own meanwhile, far below one more commit a message.
+    const SPARE: u64 = 5;
+    let _g = test_guard();
+    let _watching = crate::storage::power_cut::watch();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, m, server_id) = owner_and_member_on(&relay, 235, 236).await;
+    let general = general_channel_of(&server_id);
+    let mm = m.master_id.clone();
+    let om = o.master_id.clone();
+    post_in(&o, &server_id, &general, "warm up").await;
+    send_dm_burst(&o, &m, "warmdm", 1).await;
+    assert!(wait_until(15, async || m.channel_messages(&server_id, &general).len() == 1 && m.dm_thread(&om).len() == 1).await);
+    sleep_ms(3000).await; // the join's own writes behind it: nothing to poll
+
+    let card = || serde_json::from_value::<crate::node::LinkPreviewRef>(serde_json::json!({ "url": "https://example.com", "title": "Card" })).ok();
+    let commits = |n: &TestNode| crate::storage::store_pool::meter::for_path(&n.db_path).commits.load(Ordering::Relaxed);
+    let (o0, m0) = (commits(&o), commits(&m));
+    let syncs = crate::storage::power_cut::syncs_on_loops();
+    for i in 0..EACH {
+        let (text, message_id) = (format!("counted {i}"), format!("counted-{i}"));
+        let (server_id, channel_id) = (server_id.clone(), general.clone());
+        o.cmd_tx.send(NodeCommand::SendChannelMessage { server_id, channel_id, text, message_id, reply_to_mid: None, link_preview: card() }).await.unwrap();
+    }
+    assert!(wait_until(30, async || m.channel_messages(&server_id, &general).len() as u64 == EACH + 1).await, "precondition: M holds the posts");
+    sleep_ms(500).await; // a note behind the last one: nothing to poll
+    let (o1, m1) = (commits(&o), commits(&m));
+    for i in 0..EACH {
+        let (text, message_id) = (format!("dm {i}"), format!("counteddm-{i}"));
+        o.cmd_tx.send(NodeCommand::SendMessage { peer_id: mm.clone(), text, message_id, reply_to_mid: None, link_preview: card() }).await.unwrap();
+    }
+    assert!(wait_until(30, async || m.dm_thread(&om).len() as u64 == EACH + 1).await, "precondition: M holds the DMs");
+    sleep_ms(500).await; // as above
+    let (o2, m2) = (commits(&o), commits(&m));
+    // A log that starts over syncs its first page there; nothing else does.
+    let syncs = crate::storage::power_cut::syncs_on_loops() - syncs;
+    assert!(syncs <= 8, "{syncs} syncs on the loops for {} messages", 4 * EACH);
+
+    let store = m.store();
+    let first = store.get_dm_message_sig_row("counteddm-0").expect("the DM");
+    assert!(first.link_preview.is_some(), "a DM lost its card");
+    assert_eq!(store.channel_post_proofs(&["counted-0"]).len(), 1, "a post lost its proof");
+    let own = o.store();
+    assert_eq!(own.channel_post_proofs(&["counted-0"]).len(), 1, "our own post lost its proof");
+    let spent = [("a sent post", o1 - o0), ("a received post", m1 - m0), ("a sent DM", o2 - o1), ("a received DM", m2 - m1)];
+    assert!(spent.iter().all(|(_, n)| (EACH..=EACH + SPARE).contains(n)), "commits on the loop for {EACH} of each: {spent:?}");
+    // What left the loop still lands: the roster's confirmation and the read note.
+    assert!(wait_until(10, async || m.store().roster_confirmed_at(&om, &o.device_id).is_some_and(|at| at > 0)).await, "the DMs confirmed no roster");
+    assert!(wait_until(10, async || m.store().carry_confirms(&om).contains_key(&o.device_id)).await, "the DMs confirmed nothing we carry");
+    let noted = || m.store().conn_for_test().query_row("SELECT COUNT(*) FROM channel_posts_read", [], |r| r.get::<_, i64>(0)).unwrap() as u64;
+    assert!(wait_until(10, async || noted() == EACH + 1).await, "a post read live is not noted as read: {}", noted());
+}
+
+/// A post never stands without its device proof: they are one commit, on both sides.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn e16pw_a_post_never_stands_without_its_proof() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, m, server_id) = owner_and_member_on(&relay, 235, 236).await;
+    let general = general_channel_of(&server_id);
+    post_in(&o, &server_id, &general, "warm up").await;
+    assert!(wait_until(15, async || m.channel_messages(&server_id, &general).len() == 1).await);
+    let unproven = |n: &TestNode| {
+        let store = n.store();
+        let held: Vec<String> = store.get_channel_messages_since(&server_id, &general, i64::MIN, 50).unwrap().into_iter().filter_map(|r| r.message_id).collect();
+        let proofs = store.channel_post_proofs(&held.iter().map(String::as_str).collect::<Vec<_>>());
+        held.into_iter().filter(|mid| !proofs.contains_key(mid)).collect::<Vec<_>>()
+    };
+    for n in [&o, &m] {
+        n.store().conn_execute_for_test("CREATE TRIGGER no_proof BEFORE UPDATE OF dev_device ON channel_messages BEGIN SELECT RAISE(ABORT, 'refused'); END;");
+    }
+    post_in(&o, &server_id, &general, "no room for a proof").await;
+    sleep_ms(2000).await; // nothing tells of a post that was not kept
+    assert_eq!((unproven(&o), unproven(&m)), (vec![], vec![]), "a post stands without its proof");
+    for n in [&o, &m] {
+        n.store().conn_execute_for_test("DROP TRIGGER no_proof;");
+    }
+    post_in(&o, &server_id, &general, "after").await;
+    assert!(wait_until(15, async || [&o, &m].iter().all(|n| n.channel_messages(&server_id, &general).iter().any(|r| r.text == "after"))).await, "the next post is not kept");
+    assert_eq!((unproven(&o), unproven(&m)), (vec![], vec![]));
+}
+
+/// A DM of ours this device could not keep is not sent, and the person hears so: a friend
+/// serves only its own side, so the row would never come back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn e16pw_a_dm_that_was_not_kept_is_not_sent() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (mut a, mut b) = friend_pair(&relay, 235, 236).await;
+    dm_read(&a, &mut b, "before").await;
+    drain_events(&mut a);
+    a.store().conn_execute_for_test("CREATE TRIGGER no_dm BEFORE INSERT ON messages BEGIN SELECT RAISE(ABORT, 'refused'); END;");
+
+    send_dm_burst(&a, &b, "lost", 1).await;
+    let bm = b.master_id.clone();
+    let told = wait_event(&mut a, std::time::Duration::from_secs(10), |ev| matches!(ev, NetworkEvent::MessageSendFailed { to_peer, .. } if *to_peer == bm)).await;
+    let src = global_tmp.path().join("kept.txt");
+    std::fs::write(&src, b"a file").unwrap();
+    a.cmd_tx
+        .send(NodeCommand::SendFile(Box::new(super::types::SendFilePayload {
+            peer_id: Some(bm.clone()),
+            server_id: None,
+            channel_id: None,
+            file_path: src.to_str().unwrap().to_string(),
+            message_id: "lost-file".to_string(),
+            message_text: String::new(),
+            vthumb: None,
+            override_width: None,
+            override_height: None,
+            voice: false,
+            poster: None,
+            album: None,
+            read: None,
+        })))
+        .await
+        .unwrap();
+    let file_told = wait_event(&mut a, std::time::Duration::from_secs(10), |ev| matches!(ev, NetworkEvent::FileFailed { file_id, .. } if file_id == "lost-file")).await;
+    sleep_ms(1500).await; // nothing tells of a frame that never left
+    let got: Vec<String> = b.dm_thread(&a.master_id).into_iter().map(|r| r.text).collect();
+    assert_eq!(got, ["before-0"], "a DM its sender does not hold was sent");
+    assert!(told, "nobody told the person their DM was not kept");
+    assert!(file_told, "nobody told the person their file was not kept");
+
+    a.store().conn_execute_for_test("DROP TRIGGER no_dm;");
+    dm_read(&a, &mut b, "after").await;
+    assert!(a.dm_thread(&bm).iter().any(|r| r.text == "after-0"));
+}
+
+/// While the disk has not answered, nothing a node wrote leaves it, a DM or a post, and
+/// its event loop goes on: the rows are there and it still answers. Then both arrive.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn e16pw_nothing_leaves_before_the_disk_has_answered() {
+    let _g = test_guard();
+    let _watching = crate::storage::power_cut::watch();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, mut m, server_id) = owner_and_member_on(&relay, 235, 236).await;
+    let general = general_channel_of(&server_id);
+    post_in(&o, &server_id, &general, "warm up").await;
+    assert!(reads_live(&mut m, "warm up").await);
+    dm_read(&o, &mut m, "warmdm").await;
+    sleep_ms(1500).await; // saves behind these: nothing to poll
+
+    crate::storage::power_cut::stall_syncs(&o.db_path, true);
+    send_dm_burst(&o, &m, "held", 1).await;
+    post_in(&o, &server_id, &general, "held post").await;
+    let (mm, om) = (m.master_id.clone(), o.master_id.clone());
+    let own = async || o.dm_thread(&mm).iter().any(|r| r.text == "held-0") && o.channel_messages(&server_id, &general).iter().any(|r| r.text == "held post");
+    let kept = wait_until(2, own).await;
+    let m_dev = m.device_id.clone();
+    let answers = tokio::time::timeout(std::time::Duration::from_secs(1), o.sees_peer(&m_dev)).await.is_ok();
+    sleep_ms(2000).await; // nothing tells of a frame that is held
+    let left = (m.dm_thread(&om).iter().any(|r| r.text == "held-0"), m.channel_messages(&server_id, &general).iter().any(|r| r.text == "held post"));
+    crate::storage::power_cut::stall_syncs(&o.db_path, false);
+    assert_eq!(left, (false, false), "a DM, a post left before its save was on disk");
+    assert!(kept && answers, "the event loop waited for the disk: kept {kept}, answers {answers}");
+    assert!(reads_live(&mut m, "held post").await, "the post never left");
+    assert!(wait_until(15, async || m.dm_thread(&om).iter().any(|r| r.text == "held-0")).await, "the DM never left");
+}
+
+/// What the loop wrote with nothing to send behind it, a DM to a friend who is away, a
+/// reaction, a new channel and a setting, is on disk a second later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn e16pw_what_stays_here_is_on_disk_soon() {
+    let _g = test_guard();
+    let _watching = crate::storage::power_cut::watch();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, m, server_id) = owner_and_member_on(&relay, 233, 234).await;
+    let general = general_channel_of(&server_id);
+    post_in(&o, &server_id, &general, "mine").await;
+    assert!(wait_until(10, async || m.channel_messages(&server_id, &general).len() == 1).await);
+    relay.set_online(&m.device_id, false);
+    relay.set_online(&o.device_id, false);
+    sleep_ms(1500).await; // the drop's own writes: nothing to poll
+
+    send_dm_burst(&o, &m, "away", 1).await;
+    o.cmd_tx
+        .send(NodeCommand::AddChannelReaction { server_id: server_id.clone(), channel_id: general.clone(), message_id: "mine".into(), emoji: "+1".into() })
+        .await
+        .unwrap();
+    let made = crate::node::new_channel_id(&server_id);
+    o.cmd_tx
+        .send(NodeCommand::CreateChannel { server_id: server_id.clone(), channel_id: made.clone(), name: "made".into(), category: None, channel_type: "text".into() })
+        .await
+        .unwrap();
+    let mm = m.master_id.clone();
+    let reacted = |n: &TestNode| n.store().load_reactions_for_messages(&["mine".into()]).is_ok_and(|r| r.contains_key("mine"));
+    assert!(wait_until(10, async || reacted(&o) && o.dm_thread(&mm).len() == 1 && o.live_server_state(&server_id).await.is_some_and(|s| s.channels.contains_key(&made))).await);
+    sleep_ms(1000).await; // the bound this test is about
+    let o = power_cut(&relay, o, 233).await;
+    assert_eq!(o.dm_thread(&mm).iter().filter(|r| r.text == "away-0").count(), 1, "our DM to a friend who is away");
+    assert!(reacted(&o), "our reaction");
+    assert!(o.live_server_state(&server_id).await.is_some_and(|s| s.channels.contains_key(&made)), "our new channel");
 }

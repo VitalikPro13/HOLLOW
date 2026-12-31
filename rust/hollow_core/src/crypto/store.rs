@@ -7,6 +7,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use super::mls_storage::MlsSave;
 use crate::node::frame_auth::{LIVE_SKEW_MS, NONCE_LEN};
+use crate::node::roster_reach::Confirmed;
 use super::olm_manager::{Pickle, SessionVersion, StoredSession};
 use crate::storage::MessageStore;
 
@@ -21,6 +22,12 @@ pub(crate) enum CryptoStoreCmd {
     /// the master of a sender we know (see [`LiveNonceSink::note`]).
     NoteLiveNonce { sender: String, nonce: [u8; NONCE_LEN], expires_ms: i64, placed: Option<String> },
     PruneLiveNonces { now_ms: i64 },
+    /// What a DM the loop read confirmed of a roster.
+    NoteConfirmed(Confirmed),
+    /// A stored channel post's ciphertext, by its digest.
+    NotePostRead(Vec<u8>),
+    /// Rows were committed that no save here follows: the batch's sync covers them.
+    SyncLog,
     /// The live-frame nonces still fresh at `now_ms`; the reply closes unanswered when
     /// they cannot be read.
     ReadLiveNonces { now_ms: i64, reply: oneshot::Sender<Vec<(String, Vec<u8>, i64)>> },
@@ -301,6 +308,16 @@ fn write(
                 hollow_log!("CryptoStore: failed to note a live frame from {sender}: {e}");
             }
         }
+        CryptoStoreCmd::NoteConfirmed(confirmed) => {
+            if let Err(e) = confirmed.write(store) {
+                hollow_log!("CryptoStore: failed to note a confirmed roster: {e}");
+            }
+        }
+        CryptoStoreCmd::NotePostRead(digest) => {
+            if let Err(e) = store.note_channel_post_digest(&digest) {
+                hollow_log!("CryptoStore: failed to note a channel post as read: {e}");
+            }
+        }
         CryptoStoreCmd::PruneLiveNonces { now_ms } => {
             let (oldest, latest) = nonce_window(now_ms);
             if let Err(e) = store.prune_live_frame_nonces(oldest, latest) {
@@ -330,7 +347,7 @@ fn write(
             return saved.map(|tx| (tx, outcome));
         }
         // The actor answers these apart from the writes.
-        CryptoStoreCmd::ReadNewer { .. } | CryptoStoreCmd::ReadLiveNonces { .. } | CryptoStoreCmd::Flush(_) => {}
+        CryptoStoreCmd::ReadNewer { .. } | CryptoStoreCmd::ReadLiveNonces { .. } | CryptoStoreCmd::Flush(_) | CryptoStoreCmd::SyncLog => {}
     }
     None
 }
@@ -357,7 +374,8 @@ fn read_newer(store: &MessageStore, held: &HashMap<String, SessionVersion>) -> N
 }
 
 /// Write a batch inside one transaction, so one commit covers it, and tell each
-/// waiting frame what became of its save only once the commit returned.
+/// waiting frame what became of its save only once that commit is on disk. The sync covers
+/// every row the event loop committed before it too.
 fn write_batch(store: &MessageStore, batch: Vec<CryptoStoreCmd>, shared: &MlsShared, mls: &mut MlsDisk, book: &mut NonceBook) {
     let in_transaction = store.begin_transaction().is_ok();
     let newest_mls = batch.iter().filter_map(|cmd| match cmd {
@@ -368,9 +386,12 @@ fn write_batch(store: &MessageStore, batch: Vec<CryptoStoreCmd>, shared: &MlsSha
     for cmd in batch {
         outcomes.extend(write(store, cmd, shared, mls, book));
     }
-    if in_transaction && let Err(e) = store.commit_transaction() {
-        hollow_log!("CryptoStore: batch not committed: {e}");
+    let committed = if in_transaction { store.commit_transaction() } else { Ok(()) };
+    if committed.is_err() {
         let _ = store.rollback_transaction();
+    }
+    if let Err(e) = committed.and_then(|()| store.sync_log()) {
+        hollow_log!("CryptoStore: batch not on disk: {e}");
         book.recount(store);
         if let Some(take) = newest_mls {
             mls.broken = true;
@@ -420,6 +441,19 @@ impl LiveNonceSink {
     }
 }
 
+/// The running actor of each database, for [`sync_log_soon`]; weak, so none outlives its node.
+fn with_syncers<T>(f: impl FnOnce(&mut HashMap<String, mpsc::WeakUnboundedSender<CryptoStoreCmd>>) -> T) -> T {
+    static SYNCERS: std::sync::Mutex<Option<HashMap<String, mpsc::WeakUnboundedSender<CryptoStoreCmd>>>> = std::sync::Mutex::new(None);
+    f(SYNCERS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new))
+}
+
+/// Ask the node's actor to sync what the event loop just committed to `db_path`. False
+/// when no actor runs there: the caller syncs.
+pub(crate) fn sync_log_soon(db_path: &str) -> bool {
+    let syncer = with_syncers(|syncers| syncers.get(db_path).and_then(mpsc::WeakUnboundedSender::upgrade));
+    syncer.is_some_and(|tx| tx.send(CryptoStoreCmd::SyncLog).is_ok())
+}
+
 /// A fire-and-forget persistence actor for Olm state.
 ///
 /// Owns a `!Send` rusqlite connection inside a `spawn_blocking` task. The
@@ -441,6 +475,7 @@ impl CryptoStore {
         let shared = mls.clone();
         let notes_queued = Arc::new(AtomicUsize::new(0));
         let mut book = NonceBook::new(notes_queued.clone());
+        with_syncers(|syncers| syncers.insert(db_path.clone(), cmd_tx.downgrade()));
 
         tokio::task::spawn_blocking(move || {
             let store = match MessageStore::open(&db_path, &passphrase) {
@@ -451,9 +486,9 @@ impl CryptoStore {
                     return;
                 }
             };
-            // Commits keep the NORMAL sync: a committed save outlives the process being
-            // killed, which is what a waiting frame needs; a full sync per commit held
-            // every Olm frame, and the pacing behind it, on the disk.
+            // One sync after a batch's commit, not in it: a frame waits for it, the event
+            // loop's own commits never do.
+            store.sync_log_apart();
             #[cfg(test)]
             let _held = held_saves::Guard(db_path.clone());
 
@@ -472,6 +507,7 @@ impl CryptoStore {
                 // write lock is what a suspended process gets killed for holding.
                 let mut writes = Vec::new();
                 let mut flushes = Vec::new();
+                let mut sync = false;
                 for cmd in batch {
                     match cmd {
                         CryptoStoreCmd::ReadNewer { held, reply } => {
@@ -488,6 +524,7 @@ impl CryptoStore {
                             }
                         }
                         CryptoStoreCmd::Flush(done) => flushes.push(done),
+                        CryptoStoreCmd::SyncLog => sync = true,
                         write => writes.push(write),
                     }
                 }
@@ -495,6 +532,8 @@ impl CryptoStore {
                 let writes = held_saves::intercept(&db_path, writes);
                 if !writes.is_empty() {
                     write_batch(&store, writes, &shared, &mut mls_disk, &mut book);
+                } else if sync && let Err(e) = store.sync_log() {
+                    hollow_log!("CryptoStore: the event loop's rows are not on disk yet: {e}");
                 }
                 for done in flushes {
                     let _ = done.send(());
@@ -539,6 +578,18 @@ impl CryptoStore {
     /// Fire-and-forget: raise a sending device's read mark.
     pub fn save_read_mark(&self, peer_id: String, sealed_ms: i64) {
         let _ = self.cmd_tx.send(CryptoStoreCmd::SaveReadMark { peer_id, sealed_ms });
+    }
+
+    /// Fire-and-forget: what a DM confirmed. Here and not on the event loop, where every
+    /// commit is a disk sync a backlog repeats: this one rides the batch of the session
+    /// save its DM queued.
+    pub fn note_confirmed(&self, confirmed: Confirmed) {
+        let _ = self.cmd_tx.send(CryptoStoreCmd::NoteConfirmed(confirmed));
+    }
+
+    /// Fire-and-forget: remember the ciphertext of a channel post already stored.
+    pub fn note_post_read(&self, ciphertext: &[u8]) {
+        let _ = self.cmd_tx.send(CryptoStoreCmd::NotePostRead(crate::storage::messages::posts_read::digest(ciphertext)));
     }
 
     /// Where the replay guard writes the live frames it saw.
@@ -691,6 +742,90 @@ pub(crate) mod held_saves {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a waiting frame is told is stored is on disk, not only committed.
+    #[tokio::test]
+    async fn a_save_told_stored_is_on_disk() {
+        let _watching = crate::storage::power_cut::watch();
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let (path, pass) = (tmp.path().join("cut.db").to_string_lossy().into_owned(), "ab".repeat(32));
+        MessageStore::open(&path, &pass).unwrap().wal_checkpoint().unwrap();
+        let store = CryptoStore::open(path.clone(), pass.clone()).unwrap();
+        assert_eq!(store.save_session_awaited("bob".into(), pickle("p1"), v(1, 0)).settled(SOON).await, Saved::Stored);
+        let session = crate::storage::power_cut::cut(&path);
+        assert_eq!(store.save_mls(mls_save(b"one")).settled(SOON).await, Saved::Stored);
+        let group = crate::storage::power_cut::cut(&path);
+        #[cfg(target_os = "macos")]
+        assert!(crate::storage::power_cut::went_past_the_cache(&path, "-wal"), "the save may still sit in the drive's cache");
+
+        let copy = |name: &str, left: crate::storage::power_cut::Left| {
+            let path = tmp.path().join(name).to_string_lossy().into_owned();
+            left.restore(&path);
+            MessageStore::open(&path, &pass).unwrap()
+        };
+        assert_eq!(copy("session.db", session).load_olm_session("bob").unwrap(), Some((pickle("p1"), 1, 0)));
+        assert!(!copy("group.db", group).load_mls_rows().unwrap().is_empty(), "the group save is gone");
+    }
+
+    /// A save whose sync fails is a failed save, and the next one is not told stored on
+    /// the strength of a sync that proves nothing about the pages of the first.
+    #[tokio::test]
+    async fn a_save_whose_sync_failed_is_not_told_stored() {
+        use crate::storage::power_cut::{cut, fail_syncs, watch};
+        let _watching = watch();
+        let (tmp, path, pass) = temp_db();
+        let store = CryptoStore::open(path.clone(), pass.clone()).unwrap();
+        assert_eq!(store.save_session_awaited("bob".into(), pickle("p1"), v(1, 0)).settled(SOON).await, Saved::Stored);
+        fail_syncs(&path, true);
+        assert_eq!(store.save_session_awaited("bob".into(), pickle("p2"), v(2, 0)).settled(SOON).await, Saved::Failed);
+        assert_eq!(store.save_mls(mls_save(b"one")).settled(SOON).await, Saved::Failed);
+        fail_syncs(&path, false);
+        assert_eq!(store.save_session_awaited("carol".into(), pickle("c1"), v(1, 0)).settled(SOON).await, Saved::Stored);
+        let copy = tmp.path().join("copy.db").to_string_lossy().into_owned();
+        cut(&path).restore(&copy);
+        let left = MessageStore::open(&copy, &pass).unwrap();
+        assert_eq!(left.load_olm_session("carol").unwrap(), Some((pickle("c1"), 1, 0)), "told stored, and gone");
+    }
+
+    /// A row the loop committed with no save behind it is on disk soon: the actor is asked
+    /// when the lease ends, still does it when the node lets go of the actor right after,
+    /// and with no actor the lease does it itself.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_row_with_no_save_behind_it_is_on_disk_soon() {
+        use crate::storage::power_cut::{cut, watch};
+        let _watching = watch();
+        let (tmp, path, pass) = temp_db();
+        let _pool = crate::storage::store_pool::enable(&path, &pass);
+        let write = |key: &str| MessageStore::lease(&path, &pass).unwrap().save_setting(key, "kept").unwrap();
+        let left = |key: &str| {
+            let copy = tmp.path().join("copy.db").to_string_lossy().into_owned();
+            for part in ["", "-wal"] {
+                let _ = std::fs::remove_file(format!("{copy}{part}"));
+            }
+            cut(&path).restore(&copy);
+            MessageStore::open(&copy, &pass).unwrap().load_setting(key).unwrap().is_some()
+        };
+        let soon = async |key: &str| {
+            let until = std::time::Instant::now() + Duration::from_secs(5);
+            while !left(key) && std::time::Instant::now() < until {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            left(key)
+        };
+        let store = CryptoStore::open(path.clone(), pass.clone()).unwrap();
+        assert!(store.flushed(SOON).await);
+        write("beside the actor");
+        assert!(soon("beside the actor").await, "a row waits for a save that may never come");
+        write("as the node stops");
+        drop(store);
+        assert!(soon("as the node stops").await, "a stopping node left a row behind");
+        let until = std::time::Instant::now() + SOON;
+        while sync_log_soon(&path) && std::time::Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        write("with no actor");
+        assert!(left("with no actor"), "nobody synced a row written with no actor");
+    }
 
     fn v(sends: u64, reads: u64) -> SessionVersion {
         SessionVersion { sends, reads }

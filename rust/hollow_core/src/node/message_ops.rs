@@ -201,6 +201,9 @@ pub(crate) fn apply_verified_dm_deletion(
     landed == Ok(true) && !already_hidden
 }
 
+/// What the person reads when their DM could not be kept here, so was not sent.
+pub(crate) const DM_NOT_KEPT: &str = "Hollow could not save this message on your device";
+
 // ── 1. SendMessage (DM) ──────────────────────────────────────────────
 
 #[allow(clippy::too_many_arguments)]
@@ -283,21 +286,28 @@ pub(crate) async fn handle_send_message(
     let sibling_envelope_json = serde_json::to_string(&build_dm(Some(recipient_master.clone())))
         .unwrap_or_else(|_| text.clone());
 
-    // Same Rust-generated timestamp as sent, so DM sync timestamps agree.
-    {
-        if let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) {
-            let _ = store.insert_dm(
+    // Same Rust-generated timestamp as sent, so DM sync timestamps agree. Row and card are
+    // one commit: each is a disk sync the event loop waits for.
+    let kept = crate::storage::MessageStore::lease(db_path, db_passphrase).and_then(|store| {
+        store.in_one_write(|| {
+            store.insert_dm(
                 &local_peer, &peer_id_str, &text, true, dm_timestamp,
                 sig.as_deref(), pk.as_deref(), Some(&message_id),
                 reply_to_mid.as_deref(), None, Some(dm_order_us), None,
                 crate::storage::messages::RowV4::of(&extras),
-            );
-            if let Some(lp) = &link_preview {
-                if let Ok(lp_json) = serde_json::to_string(lp) {
-                    let _ = store.update_link_preview(&message_id, &lp_json);
-                }
+            )?;
+            if let Some(lp_json) = link_preview.as_ref().and_then(|lp| serde_json::to_string(lp).ok()) {
+                store.update_link_preview(&message_id, &lp_json)?;
             }
-        }
+            Ok(())
+        })
+    });
+    // A DM that is not kept never leaves: a friend serves only its own side, so our row
+    // would be gone for good while the friend reads it.
+    if let Err(e) = kept {
+        hollow_log!("[HOLLOW-SWARM] DM mid={message_id} not sent, it could not be kept: {e}");
+        let _ = event_tx.send(NetworkEvent::MessageSendFailed { to_peer: peer_id_str, error: DM_NOT_KEPT.to_string() }).await;
+        return;
     }
 
     // ── Multi-device fan-out (Phase 6, Step 3) ──────────────────────────
@@ -1196,18 +1206,24 @@ fn persist_sent_channel_message(
     let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) else {
         return;
     };
-    let stored = store.insert_channel_message(
-        server_id, channel_id, local_peer, text, true, timestamp,
-        sig, pk, Some(message_id),
-        reply_to_mid, None, Some(order_us), None, v4,
-    );
-    if let (Ok(1), Some(dev)) = (stored, dev) {
-        let _ = store.set_channel_post_proof(message_id, dev);
-    }
-    if let Some(lp) = link_preview {
-        if let Ok(lp_json) = serde_json::to_string(lp) {
-            let _ = store.update_channel_link_preview(message_id, &lp_json);
+    // One commit: a post never stands without its proof, and the event loop waits for one
+    // disk sync, not three.
+    let kept = store.in_one_write(|| {
+        let stored = store.insert_channel_message(
+            server_id, channel_id, local_peer, text, true, timestamp,
+            sig, pk, Some(message_id),
+            reply_to_mid, None, Some(order_us), None, v4,
+        )?;
+        if let (1, Some(dev)) = (stored, dev) {
+            store.set_channel_post_proof(message_id, dev)?;
         }
+        if let Some(lp_json) = link_preview.as_ref().and_then(|lp| serde_json::to_string(lp).ok()) {
+            store.update_channel_link_preview(message_id, &lp_json)?;
+        }
+        Ok(())
+    });
+    if let Err(e) = kept {
+        hollow_log!("[HOLLOW-SWARM] Our post mid={message_id} was not kept here, a member's copy brings it back: {e}");
     }
 }
 
@@ -2970,10 +2986,30 @@ fn persist_incoming_channel_message(
     let stored = if already {
         ChannelInsert::Duplicate
     } else {
-        store.insert_channel_message_judged(
-            sid, cid, sender_peer_id, text, is_mine, ts,
-            sig, pk, mid, reply_to, file_id, order_us, album, v4,
-        ).unwrap_or(ChannelInsert::Refused)
+        // One commit: a post never stands without its proof, and the event loop waits for
+        // one disk sync, not three.
+        store.in_one_write(|| {
+            let stored = store.insert_channel_message_judged(
+                sid, cid, sender_peer_id, text, is_mine, ts,
+                sig, pk, mid, reply_to, file_id, order_us, album, v4,
+            )?;
+            if let (ChannelInsert::Stored, Some(message_id)) = (stored, mid) {
+                if let Some(dev) = dev {
+                    store.set_channel_post_proof(message_id, dev)?;
+                }
+                if let Some(lp) = link_preview.as_ref()
+                    && super::link_preview::card_within_bounds(lp)
+                    && let Ok(lp_json) = serde_json::to_string(lp)
+                {
+                    store.update_channel_link_preview(message_id, &lp_json)?;
+                }
+            }
+            Ok(stored)
+        })
+        .unwrap_or_else(|e| {
+            hollow_log!("[HOLLOW-SWARM] An incoming post in {sid}/{cid} was not kept, catch-up brings it: {e}");
+            ChannelInsert::Refused
+        })
     };
     // A copy of a held id counts as a duplicate only when the held row is this message
     // (HOL-SEC-300): anyone else's copy is refused, never shown.
@@ -2995,16 +3031,10 @@ fn persist_incoming_channel_message(
         })
     };
     if let (Some(dev), Some(message_id)) = (dev, mid)
-        && (stored == ChannelInsert::Stored || stored == ChannelInsert::Duplicate && held_as_sent(message_id))
+        && stored == ChannelInsert::Duplicate
+        && held_as_sent(message_id)
     {
         let _ = store.set_channel_post_proof(message_id, dev);
-    }
-    if stored == ChannelInsert::Stored
-        && let (Some(lp), Some(message_id)) = (link_preview.as_ref(), mid)
-        && super::link_preview::card_within_bounds(lp)
-        && let Ok(lp_json) = serde_json::to_string(lp)
-    {
-        let _ = store.update_channel_link_preview(message_id, &lp_json);
     }
     Some((stored, reply_author))
 }

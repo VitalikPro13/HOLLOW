@@ -476,3 +476,21 @@ fn a_returns_fill_line_counts_landed_rows_and_ends_with_its_hole() {
     assert!(w.s.channel_hole(&w.sid, &w.general).is_none(), "precondition: the hole closed at its floor");
     assert_eq!(last, crate::node::history_fill::FillLine { rows: 200, reached: Some(1.0), done: true });
 }
+
+/// A page whose rows could not be written ends the chain with that holder: the next one is
+/// asked from where our rows end, never this one from past what was lost.
+#[test]
+fn a_page_that_did_not_land_is_not_passed_over() {
+    let _g = resolver::test_lock();
+    let mut w = world(5);
+    let page = first_page(&w, 400);
+    // A transaction already open is one of the ways BEGIN fails.
+    w.s.begin_transaction().unwrap();
+    let landed = land(&mut w, page);
+    w.s.rollback_transaction().unwrap();
+    assert_eq!((landed.new_count, landed.next.is_some(), landed.completed), (0, false, false), "new rows, a next page, the chain ended");
+    let other = w.okp.peer_id();
+    let holder = |_: &str, _: &str| vec![Holder { device: other.clone(), master: other.clone(), standing: Standing::Established }];
+    let moved = w.asks.sweep_asks(std::time::Instant::now(), &|_| true, &holder);
+    assert_eq!(moved, [(w.sid.clone(), w.general.clone(), other.clone())], "nobody else is asked for the rows we lack");
+}

@@ -259,7 +259,7 @@ fn parse_file_metadata(file_meta_entries: &BTreeMap<String, Vec<u8>>) -> Vec<Arc
 }
 
 /// Names a viewer load's folder under `data_dir()/temp`: the prefix and 32 hex digits.
-const VIEW_PREFIX: &str = "archive_view_";
+pub(crate) const VIEW_PREFIX: &str = "archive_view_";
 
 pub(crate) fn is_view_name(name: &str) -> bool {
     name.strip_prefix(VIEW_PREFIX)

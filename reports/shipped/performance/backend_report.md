@@ -65,7 +65,7 @@ if !fts_done {
 
 SQLite defaults to DELETE journal mode. No performance PRAGMAs are set. Missing:
 - `journal_mode = WAL` — 2-5x faster writes, concurrent readers while writing
-- `synchronous = NORMAL` — reduces fsync calls (safe with WAL)
+- `synchronous = NORMAL` — reduces fsync calls (safe with WAL) (superseded in 0.16: FULL, since NORMAL keeps the file whole but loses the newest commits in a power cut; wiki `rust_storage_db`)
 - `cache_size = -8000` — 8MB page cache vs default 2MB
 - `temp_store = MEMORY` — temp tables in memory instead of disk
 
@@ -75,7 +75,7 @@ Note: `mmap_size` is NOT supported with SQLCipher (encrypted pages can't be memo
 ```rust
 conn.execute_batch(
     "PRAGMA journal_mode = WAL;
-     PRAGMA synchronous = NORMAL;
+     PRAGMA synchronous = NORMAL; -- FULL since 0.16, see above
      PRAGMA cache_size = -8000;
      PRAGMA temp_store = MEMORY;"
 )?;

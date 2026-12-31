@@ -156,6 +156,19 @@ The GAP between the two layers is where multi-device bugs hide, so both exist on
   mid-assert by a parallel test's `clear_all` (a real intermittent failure, 2026-07-02). ANY new test
   touching the global resolver must hold `resolver::test_lock()`. The guard is held across the whole
   async test (intentional; `#[allow(clippy::await_holding_lock)]`).
+- **Power cuts (0.16):** `let _watching = storage::power_cut::watch();` BEFORE the first node, then
+  `power_cut(&relay, node, tag)` takes the node off the relay and boots it on only the bytes its
+  database files held at their last sync (a wrapper around SQLite's own file layer notes them).
+  `restart_node` keeps everything a killed process wrote. Call `node.store().wal_checkpoint()` first
+  so the cut takes only what came after it. A deleted journal counts as gone from the next sync of
+  any file on; without that a journal deleted long ago comes back and SQLite rolls the database back to it.
+  It takes what was synced and nothing else: no write torn half-way, none landed out of order.
+- **Counting commits (0.16):** `store_pool::meter::for_path(&node.db_path).commits` counts the write
+  transactions a node's event loop committed; `commits_on_this_thread()` does it for
+  a plain unit test. A write transaction that changed no row counts too. For a busy database,
+  `power_cut::hold_the_write_lock(path, pass, ms)`; every connection waits 4 s for the lock.
+  `power_cut::syncs_on_loops()`, `stall_syncs` and `fail_syncs` count, hold and fail the syncs themselves; a
+  failed one leaves its pages unwritten though the system calls them written, as Linux does.
 - Tests set `HOLLOW_DATA_DIR` to a throwaway tempdir so no stray global-data-dir path touches the
   developer's real `~/.hollow` DB.
 

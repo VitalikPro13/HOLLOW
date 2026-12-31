@@ -908,6 +908,8 @@ pub(crate) struct Landed {
     pub events: Vec<NetworkEvent>,
     pub new_count: u32,
     pub heard: Heard,
+    /// The page's transaction failed, so none of it is here: the next catch-up brings it.
+    pub dropped: bool,
 }
 
 /// Land one DM page's items into `convo`. `invert` = the items come from a friend, whose
@@ -923,7 +925,13 @@ pub(crate) fn land_dm_items(store: &MessageStore, items: &[DmSyncItem], convo: &
     let before = store.dm_change_snapshot(&held, local_peer, key_limit).ok();
     let mut landed = Landed::default();
     let mut inserted = false;
-    let _ = store.begin_transaction();
+    let dropped = |e: String| {
+        hollow_log!("[HOLLOW-SYNC] Dropped a page of DMs from {peer_str}: {e}");
+        Landed { dropped: true, ..Landed::default() }
+    };
+    if let Err(e) = store.begin_transaction() {
+        return dropped(e);
+    }
     let mut pk_cache = PkCache::new();
     for msg in items {
         let is_mine = if invert { !msg.mine } else { msg.mine };
@@ -1043,7 +1051,10 @@ pub(crate) fn land_dm_items(store: &MessageStore, items: &[DmSyncItem], convo: &
         }
         landed.events.extend(message_ops::land_synced_dm_reactions(store, convo, mid, &msg.reactions, &msg.unreacts, local_peer, limit));
     }
-    let _ = store.commit_transaction();
+    if let Err(e) = store.commit_transaction() {
+        let _ = store.rollback_transaction();
+        return dropped(e);
+    }
     let after = store.dm_change_snapshot(&held, local_peer, key_limit).ok();
     landed.heard = Heard { applied_nothing: !cut && !inserted && before.is_some() && before == after, inserted };
     landed
@@ -1103,6 +1114,11 @@ pub(crate) async fn receive_friend_batch(
     let cut = cap_dm_page_changes(&mut messages);
     let Ok(store) = MessageStore::lease(db_path, db_passphrase) else { return };
     let landed = land_dm_items(&store, &messages, &convo, local_peer_str, !from_sibling, peer_str, cut);
+    if landed.dropped {
+        // Ends the chain: a next page past rows that are not here would leave them out.
+        let _ = event_tx.send(NetworkEvent::DmSyncCompleted { peer_id: convo, new_message_count: 0 }).await;
+        return;
+    }
     if has_more != Some(true) {
         store.answered_mid_reask("dm", &convo, "");
     }
@@ -1222,6 +1238,11 @@ pub(crate) async fn receive_sibling_batch(
     let cut = cap_dm_page_changes(&mut messages);
     let Ok(store) = MessageStore::lease(db_path, db_passphrase) else { return };
     let landed = land_dm_items(&store, &messages, &convo, local_peer_str, false, peer_str, cut);
+    if landed.dropped {
+        // Ends the chain: a next page past rows that are not here would leave them out.
+        let _ = event_tx.send(NetworkEvent::DmSyncCompleted { peer_id: convo, new_message_count: 0 }).await;
+        return;
+    }
     for ev in landed.events {
         let _ = event_tx.send(ev).await;
     }
