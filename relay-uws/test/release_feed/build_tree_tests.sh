@@ -132,7 +132,7 @@ out=$(bash "$script" --box-version "$root/loose" 2>&1) && bad "a loose version s
 # throwaway repository with just what the statement reads.
 src=$root/box_src
 mkdir -p "$src/rust/hollow_blobd/src/node" "$src/rust/hollow_core/src/node" "$src/relay-uws/deploy"
-cp "$repo/rust/hollow_blobd/Cargo.toml" "$src/rust/hollow_blobd/"
+cp "$repo"/rust/hollow_blobd/Cargo.{toml,lock} "$src/rust/hollow_blobd/"
 cp "$repo/LICENSE" "$src/" && cp "$repo"/relay-uws/deploy/hollow-blobd.* "$src/relay-uws/deploy/"
 printf '#[path = "../../../hollow_core/src/node/shared.rs"]\npub mod shared;\n' > "$src/rust/hollow_blobd/src/node/mod.rs"
 echo one > "$src/rust/hollow_core/src/node/shared.rs" && echo one > "$src/rust/hollow_core/src/node/other.rs"
@@ -181,12 +181,41 @@ export PYTHONDONTWRITEBYTECODE=1
 [ "$(prov "$root/b1")" = "hollow-blobd-$box_v-linux-x86_64.tar.gz $commit
 hollow-blobd-$box_v-linux-aarch64.tar.gz $commit" ] && ok "the statement takes both files and their commit" || bad "the statement takes both files and their commit" "$(prov "$root/b1")"
 mkdir -p "$root/b0"
-[[ $(prov "$root/b0") == *"NOTE: no hollow-blobd-$box_v tarballs"* ]] && ok "a release without them says so" || bad "a release without them says so" "$(prov "$root/b0")"
+# <expected text> <label> <arguments>: the whole script, on seven stand-in apps and no native pins.
+main_case() {
+    local out want=$1 label=$2
+    shift 2
+    out=$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import release_provenance as r
+r.REPO = sys.argv[2]; r.native_dependencies = lambda *a: []; r.tool_version = lambda *a: "x"; r.main(sys.argv[3:])' "$repo/scripts" "$src" "$@" 2>&1)
+    [[ $out == *"$want"* ]] && ok "$label" || bad "$label" "$out"
+}
+python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import release_provenance as r
+for p, *_ in r.ARTIFACTS: open(sys.argv[2] + "/" + p.format(v="9.8.7"), "w").write("x")
+open(sys.argv[2] + "/hollow-9.8.7-b5-win64.zip", "w").write("x")' "$repo/scripts" "$root/b0"
+main_case "no hollow-blobd-$box_v tarballs" "a release without the storage box's files stops" 9.8.7 "$root/b0"
+[ ! -e "$root/b0/hollow-9.8.7.provenance.json" ] && ok "and writes no statement" || bad "and writes no statement"
+echo x > "$root/b0/hollow-blobd-0.0.9-linux-x86_64.tar.gz"
+main_case "(only hollow-blobd-0.0.9-linux-x86_64.tar.gz): people check" "so does one with another version's, and names them" 9.8.7 "$root/b0"
+main_case "(7 subjects" "--no-box says a release has none" 9.8.7 "$root/b0" --no-box
+main_case "subjects, commit" "a quick patch needs none" 9.8.7 "$root/b0" --build 5
+cp "$root/b1/"* "$root/b0/"
+main_case "(9 subjects" "a release names the seven files and the box's two" 9.8.7 "$root/b0"
+main_case "--no-box, but hollow-blobd-$box_v" "--no-box beside the files is refused" 9.8.7 "$root/b0" --no-box
+# The box's commit is not HEAD here, and a Windows checkout gives the lockfile CRLF.
+lock_case() { python3 -c 'import json, sys; print(*[d["digest"]["sha256"] for d in json.load(open(sys.argv[1]))["predicate"]["buildDefinition"]["resolvedDependencies"] if d.get("name") == "rust/hollow_blobd/Cargo.lock"])' "$root/b0/hollow-9.8.7.provenance.json"; }
+lock=$(git -C "$src" show HEAD:rust/hollow_blobd/Cargo.lock | sha256sum | cut -d ' ' -f 1)
+[ "$(lock_case)" = "$lock" ] && ok "the statement names the box's lockfile, whatever commit the box is from" || bad "the statement names the box's lockfile, whatever commit the box is from" "$(lock_case)"
+git -C "$src" config core.autocrlf true && sed -i.bak 's/$/\r/' "$src/rust/hollow_blobd/Cargo.lock" && rm "$src/rust/hollow_blobd/Cargo.lock.bak"
+main_case "(9 subjects" "a Windows checkout is not a changed box" 9.8.7 "$root/b0"
+[ "$(lock_case)" = "$lock" ] && ok "and its lockfile has the digest of the file in git" || bad "and its lockfile has the digest of the file in git" "$(lock_case)"
+git -C "$src" config core.autocrlf false && git -C "$src" checkout -q -- rust/hollow_blobd/Cargo.lock
 [[ $(prov "$root/b2") == *"needs both machines' files"* ]] && ok "one machine alone is refused" || bad "one machine alone is refused" "$(prov "$root/b2")"
 box_case "$root/b2" 022 aarch64 "$(printf '%040d' 8)"
 [[ $(prov "$root/b2") == *"different commits"* ]] && ok "two commits are refused" || bad "two commits are refused" "$(prov "$root/b2")"
 cp "$root/b1/$box.tar.gz" "$root/b2/hollow-blobd-$box_v-linux-aarch64.tar.gz"
 [[ $(prov "$root/b2") == *"no readable VERSION"* ]] && ok "a file under the wrong name is refused" || bad "a file under the wrong name is refused" "$(prov "$root/b2")"
+head -c 300 "$root/b1/$box.tar.gz" > "$root/b2/$box.tar.gz"
+[[ $(prov "$root/b2") == "$box.tar.gz has no readable VERSION"* ]] && ok "a cut-off tarball is refused by name" || bad "a cut-off tarball is refused by name" "$(prov "$root/b2")"
 mkdir -p "$root/b3"
 box_case "$root/b3" 022 x86_64 "$(printf '%040d' 7)" && box_case "$root/b3" 022 aarch64 "$(printf '%040d' 7)"
 [[ $(prov "$root/b3") == *"not part of this branch"* ]] && ok "a commit this repository does not have is refused" || bad "a commit this repository does not have is refused" "$(prov "$root/b3")"

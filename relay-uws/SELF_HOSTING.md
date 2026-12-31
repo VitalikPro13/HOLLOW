@@ -1526,6 +1526,14 @@ each time the certificate renews. Otherwise the box stops answering when the old
 runs out, after three months at most. This script makes the copy, and certbot runs it
 after every renewal. Skip this step if a reverse proxy handles TLS for the box.
 
+Two things change if the relay runs in Docker, or if another program than certbot
+renews the certificate. Save the script as `/etc/cron.daily/hollow-blobd` instead, in
+all three places below, and it runs once a day (without `.sh`, or cron skips it). And
+set `live` to the folder that holds `fullchain.pem` and `privkey.pem`. For Docker that
+is a volume, `hollow-relay_certs` if the setup installed the relay or `relay-uws_certs`
+if you did it by hand. `sudo docker volume inspect` and that name print the folder as
+`Mountpoint`.
+
 ```bash
 sudo tee /etc/letsencrypt/renewal-hooks/deploy/hollow-blobd.sh >/dev/null <<'END'
 #!/bin/sh
@@ -1550,16 +1558,12 @@ fi
 `live` is where certbot keeps the certificate. The folder above is the one the relay's
 setup uses. If you got the certificate yourself, `sudo certbot certificates` shows the
 right one. The box notices a new certificate within a minute and needs no restart.
+If you uninstall the relay later, its certificate stops renewing, and a box that uses
+it needs a certificate of its own.
 
 After the script is saved, it runs once for the first copy. The `if` part matters only
 where the relay's setup brought its own certbot. That one runs in a sandbox and can
 write only to the folders its service names, so the box's folder has to be added.
-
-If the relay runs in Docker, its certificate is in a Docker volume, and
-`sudo docker volume inspect hollow-relay_certs` prints the folder as `Mountpoint`. Set
-`live` to it and save the script as `/etc/cron.daily/hollow-blobd` (without `.sh`, or
-cron skips it), so it runs once a day. The same works for a certificate that another
-program renews, as long as the two files are called `fullchain.pem` and `privkey.pem`.
 
 ### Start it
 
@@ -1570,9 +1574,12 @@ sudo ufw allow 8443/tcp
 
 An unknown or mistyped setting stops the program from starting, so it never runs on
 a default you did not mean. `sudo journalctl -u hollow-blobd` says which one.
-Behind a reverse proxy that handles TLS, set `BLOBD_TLS=off`. The program then
-listens on `127.0.0.1:8090` and the proxy sends it the requests unchanged, with
-no path in front of them.
+Behind a reverse proxy that handles TLS, set `BLOBD_TLS=off` in
+`/etc/hollow-blobd/blobd.env` and take out three lines: `BLOBD_TLS_CERT`,
+`BLOBD_TLS_KEY` and `BLOBD_LISTEN`. With a certificate set the program doesn't start,
+and with the example's `BLOBD_LISTEN` it would serve plain HTTP on every address.
+Without that line it listens on `127.0.0.1:8090`, and the proxy sends it the requests
+unchanged, with no path in front of them.
 Switch off the proxy's access log for this name: nginx otherwise writes down the
 address of everyone who fetches a file, and which file it was. Don't let the
 proxy cache answers either, or a file you delete stays in its cache.
