@@ -11,6 +11,7 @@ import 'package:hollow/src/core/album_grouping.dart';
 import 'package:hollow/src/core/file_send_limit.dart';
 import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/moderation_format.dart';
+import 'package:hollow/src/rust/api/storage_node.dart' as node_api;
 import 'package:hollow/src/theme/hollow_spacing.dart';
 import 'package:hollow/src/theme/hollow_theme.dart';
 import 'package:hollow/src/theme/hollow_typography.dart';
@@ -51,13 +52,16 @@ const _mediaPick = MethodChannel('hollow/media_pick');
 
 /// Android's system photo picker, pictures and videos (`MediaPick.kt`), at
 /// most [maxItems]; null when cancelled. Each pick arrives as a copy in the
-/// picker folder `PickedCopies` sweeps; one over the send limit is not kept and
-/// comes with no path, for `admitStagedAttachments` to refuse by its size, and
-/// one that could not be copied comes back by name in `failed`.
+/// picker folder `PickedCopies` sweeps; one over [maxBytes] (the send limit, or
+/// what our storage node takes in this DM) is not kept and comes with no path,
+/// for `admitStagedAttachments` to refuse by its size, and one that could not be
+/// copied comes back by name in `failed`.
 Future<({List<StagedAttachment> picks, List<String> failed})?>
-    pickPhotosAndVideos({int maxItems = kMaxAlbumItems}) async {
+    pickPhotosAndVideos(
+        {int maxItems = kMaxAlbumItems,
+        int maxBytes = kMaxFileSendBytes}) async {
   final picked = await _mediaPick.invokeListMethod<Map<Object?, Object?>>(
-      'pick', {'maxBytes': kMaxFileSendBytes, 'maxItems': maxItems});
+      'pick', {'maxBytes': maxBytes, 'maxItems': maxItems});
   if (picked == null) return null;
   PickedCopies.notePicked([
     for (final m in picked)
@@ -77,8 +81,8 @@ Future<({List<StagedAttachment> picks, List<String> failed})?>
           StagedAttachment(
             path: '',
             name: m['name'] as String? ?? 'picked',
-            sizeBytes: max((m['size'] as num?)?.toInt() ?? 0,
-                kMaxFileSendBytes + 1),
+            sizeBytes:
+                max((m['size'] as num?)?.toInt() ?? 0, maxBytes + 1),
           ),
     ],
     failed: [
@@ -100,6 +104,10 @@ class StagedAttachment {
   final String name;
   final int sizeBytes;
 
+  /// Over the send limit and carried by our storage node (S7): the only way a
+  /// file that large is sent.
+  final bool viaNode;
+
   /// The file picker's own copy of what was picked, deleted once its use is
   /// over ([forgetPickedCopies]); never the person's original.
   final bool picked;
@@ -108,8 +116,16 @@ class StagedAttachment {
     required this.path,
     required this.name,
     required this.sizeBytes,
+    this.viaNode = false,
     this.picked = false,
   });
+
+  StagedAttachment throughNode() => StagedAttachment(
+      path: path,
+      name: name,
+      sizeBytes: sizeBytes,
+      viaNode: true,
+      picked: picked);
 
   /// Reads the size from disk; 0 when the file cannot be stat'ed.
   factory StagedAttachment.fromPath(String path, {String? name}) {
@@ -134,11 +150,24 @@ class StagedAttachment {
 /// send size limit and the album cap. Toasts what it leaves out. Append with
 /// [appendStaged], which re-applies the cap against whatever the list became
 /// meanwhile.
+///
+/// Past the limit only our own storage node carries a file, in a DM or Saved
+/// messages ([dmPeerId], never a channel): Rust's route says which large files
+/// it takes, and every other one is left out with the reason ([friendName]
+/// names that peer). With no answer from Rust every large file is left out.
+/// A file left out because that friend was never offered our node gets an
+/// Offer on its toast when [offerNode] is given (the friend's choice lets
+/// them in, `nodeOfferableProvider`); [openNodeSetting] is given while nobody
+/// may use our node, and the toast then points to that setting and opens it.
 Future<List<StagedAttachment>> admitStagedAttachments(
   BuildContext context, {
   required List<StagedAttachment> current,
   required List<StagedAttachment> incoming,
   bool mediaOnly = false,
+  String? dmPeerId,
+  String friendName = '',
+  Future<bool> Function()? offerNode,
+  VoidCallback? openNodeSetting,
 }) async {
   var accepted = incoming;
   if (mediaOnly) {
@@ -155,26 +184,63 @@ Future<List<StagedAttachment>> admitStagedAttachments(
     }
   }
 
-  final tooLarge = [
+  final large = [
     for (final a in accepted)
       if (fileTooLargeToSend(a.sizeBytes)) a,
   ];
-  if (tooLarge.isNotEmpty) {
+  if (large.isNotEmpty) {
+    final routes = dmPeerId == null ? null : await _routesFor(dmPeerId, large);
+    final byNode = <StagedAttachment>{
+      if (routes != null)
+        for (var i = 0; i < large.length; i++)
+          // A pick the phone's picker did not keep has no bytes to send.
+          if (routes[i].friend == 'node' && large[i].path.isNotEmpty) large[i],
+    };
+    final refused = [
+      for (var i = 0; i < large.length; i++)
+        if (!byNode.contains(large[i])) (large[i], routes?[i]),
+    ];
     accepted = [
       for (final a in accepted)
-        if (!fileTooLargeToSend(a.sizeBytes)) a,
+        if (byNode.contains(a))
+          a.throughNode()
+        else if (!fileTooLargeToSend(a.sizeBytes))
+          a,
     ];
-    if (context.mounted) {
+    if (refused.isNotEmpty && context.mounted) {
+      final (file, route) = refused.first;
+      final notOffered = refused.length == 1 && route?.why == 'not_offered';
+      final offer = notOffered ? offerNode : null;
+      final setting = notOffered ? openNodeSetting : null;
+      final overlay = Overlay.of(context);
       HollowToast.show(
         context,
-        tooLarge.length == 1
-            ? fileTooLargeNotice(tooLarge.single.name)
-            : filesTooLargeNotice(tooLarge.length),
+        refused.length == 1
+            ? largeFileRefusedNotice(
+                fileName: file.name,
+                why: route?.why,
+                limitBytes: route?.limitBytes?.toInt(),
+                friendName: friendName,
+                nodeForNobody: setting != null,
+              )
+            : _nodeAnswered(routes)
+                ? nodeFilesRefusedNotice(refused.length)
+                : filesTooLargeNotice(refused.length),
         type: HollowToastType.info,
+        // Longer when there is something to press.
+        duration: Duration(seconds: offer != null || setting != null ? 8 : 5),
+        actionLabel: offer != null ? kNodeOfferAction : kNodeOpenSettings,
+        actionSemanticLabel: offer != null
+            ? nodeOfferActionLabel(friendName)
+            : kNodeOpenSettingsLabel,
+        onAction: offer != null
+            ? () => _offerNode(overlay, offer, friendName)
+            : setting,
       );
     }
   }
 
+  if (!context.mounted) return const [];
   final room = kMaxAlbumItems - current.length;
   if (accepted.length > room) {
     HollowToast.show(
@@ -185,6 +251,47 @@ Future<List<StagedAttachment>> admitStagedAttachments(
     accepted = accepted.take(room < 0 ? 0 : room).toList();
   }
   return accepted;
+}
+
+/// Answers on [overlay]: the chat may be closed by the time this is pressed.
+Future<void> _offerNode(OverlayState overlay,
+    Future<bool> Function() offer, String friendName) async {
+  try {
+    if (await offer() && overlay.mounted) {
+      HollowToast.show(overlay.context, nodeOfferedNotice(friendName),
+          overlayState: overlay,
+          type: HollowToastType.success,
+          duration: const Duration(seconds: 5));
+    }
+  } catch (e) {
+    if (overlay.mounted) {
+      HollowToast.show(overlay.context, friendlyError(e),
+          overlayState: overlay, type: HollowToastType.error);
+    }
+  }
+}
+
+/// Whether [routes] show a storage node of ours: then a count of refused files
+/// names no 34 MB cap, since other large files go through the node.
+bool _nodeAnswered(List<node_api.SendRouteFfi>? routes) =>
+    routes != null &&
+    routes.any((r) => r.friend == 'node' || (r.why != null && r.why != 'no_node'));
+
+/// Rust's route for each of [large], in order; null (every one refused) when
+/// the answer is missing or does not line up.
+Future<List<node_api.SendRouteFfi>?> _routesFor(
+    String peerId, List<StagedAttachment> large) async {
+  try {
+    final routes = await node_api.storageNodeSendRoutes(peerId: peerId, files: [
+      for (final a in large)
+        node_api.SendRouteAsk(
+            name: a.name, path: a.path, size: BigInt.from(a.sizeBytes)),
+    ]);
+    return routes.length == large.length ? routes : null;
+  } catch (e) {
+    debugPrint('[HOLLOW] storage node routes unavailable: $e');
+    return null;
+  }
 }
 
 /// Deletes the picker copies behind [gone] that no item of [kept] still
@@ -218,8 +325,9 @@ List<StagedAttachment> reorderStaged(
 /// then run ONE AT A TIME: the send stamp and relay arrival follow the strip's
 /// order only if each file waits for the one before it. The caption rides the
 /// first item. Returns how many items failed, with the first failure's cause;
-/// the rest still went out. An item over the send limit (a pack shared
-/// straight to the chat skips the admit step) fails before its row lands.
+/// the rest still went out. An item over the send limit that our storage node
+/// does not carry (a pack shared straight to the chat skips the admit step)
+/// fails before its row lands.
 Future<({int failed, Object? firstError})> sendStagedAttachments({
   required List<StagedAttachment> items,
   required String caption,
@@ -233,12 +341,12 @@ Future<({int failed, Object? firstError})> sendStagedAttachments({
 }) async {
   final tooLarge = [
     for (final i in items)
-      if (fileTooLargeToSend(i.sizeBytes)) i,
+      if (fileTooLargeToSend(i.sizeBytes) && !i.viaNode) i,
   ];
   if (tooLarge.isNotEmpty) {
     final rest = [
       for (final i in items)
-        if (!fileTooLargeToSend(i.sizeBytes)) i,
+        if (!tooLarge.contains(i)) i,
     ];
     final sent = await sendStagedAttachments(
         items: rest,

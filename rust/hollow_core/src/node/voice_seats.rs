@@ -52,6 +52,7 @@ pub(crate) struct SeatBook {
     returned: HashSet<(String, String)>,
     /// When we were last seen off screen.
     hidden_at: Option<Instant>,
+    pub(crate) moves: super::voice_move::MoveBook,
 }
 
 fn listed(ws_room_peers: &HashMap<String, HashSet<String>>, room: &str, device: &str) -> bool {
@@ -59,7 +60,7 @@ fn listed(ws_room_peers: &HashMap<String, HashSet<String>>, room: &str, device: 
 }
 
 /// The (room, channel) of a participant key; a meeting's room holds a colon of its own.
-fn split_seat(vc_key: &str) -> Option<(&str, &str)> {
+pub(crate) fn split_seat(vc_key: &str) -> Option<(&str, &str)> {
     if super::conference::is_conference_sid(vc_key) { vc_key.rsplit_once(':') } else { vc_key.split_once(':') }
 }
 
@@ -76,7 +77,8 @@ impl SeatBook {
     }
 
     pub(crate) fn on_session_lost(&mut self) {
-        *self = Self::default();
+        // Whom the person refused outlives a socket.
+        *self = Self { moves: std::mem::take(&mut self.moves), ..Self::default() };
     }
 
     /// The relay just listed `room` to us.

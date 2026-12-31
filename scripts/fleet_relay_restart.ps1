@@ -365,7 +365,8 @@ ws.addEventListener('message', (ev) => {
       type: 'auth', v: control ? 3 : 2, peer_id: peerId, public_key: proto.toString('base64'),
       timestamp, signature, nonce, domain, guest: !control,
     };
-    if (control) Object.assign(auth, { session: 'new', in_h: 0 });
+    // The control names an app version (relay old_clients.h client floor) as 0.15.1+ apps do.
+    if (control) Object.assign(auth, { session: 'new', in_h: 0, app: '0.16.0' });
     ws.send(JSON.stringify(auth));
     return;
   }

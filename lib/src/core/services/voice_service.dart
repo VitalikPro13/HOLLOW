@@ -1,10 +1,13 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io' show Platform;
 import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter_webrtc/flutter_webrtc.dart';
+import 'camera_blur.dart';
+import 'camera_lane.dart';
+import 'camera_open.dart';
+import 'camera_quality.dart';
 
 import '../../rust/api/network.dart' as network_api;
 import '../call_setup_trace.dart';
@@ -19,6 +22,7 @@ import '../voice/voice_chain_settings.dart';
 import '../providers/voice_level_provider.dart';
 import 'call_delay.dart';
 import 'local_speaking_detector.dart';
+import 'mic_seal.dart';
 import 'mic_swap.dart';
 import 'overlay_mic.dart';
 import 'pending_ice_queue.dart';
@@ -87,7 +91,55 @@ class VoiceService {
   MediaStream? _localVideoStream;
   bool _isVideoEnabled = false;
   bool _useFrontCamera = true;
-  /// Serializes [toggleVideo] so two `getUserMedia` calls cannot overlap on
+
+  /// The running camera was flipped, so it is no longer the device it was
+  /// opened by.
+  bool _flipped = false;
+
+  /// Nobody looks at this phone ([setAway]).
+  bool _away = false;
+
+  /// The saved camera choice, asked before every capture.
+  Future<CameraMode> Function()? cameraModeFor;
+
+  late final CameraLane _camera =
+      CameraLane(log: (line) => _log('[HOLLOW-VOICE] $line'));
+
+  /// The rungs our camera is sent on.
+  List<VideoRung> get cameraLadderNow => _camera.ladder();
+
+  /// The saved blur choice, asked before every capture.
+  Future<bool> Function()? cameraBlurFor;
+
+  /// The running camera's blur; null while no camera runs.
+  void Function(CameraBlurLive? live)? onCameraBlur;
+  void Function(CameraBlurProblem problem)? onCameraBlurProblem;
+
+  /// The person lets this call see them without blur, or it ended.
+  void Function(bool waived)? onCameraBlurWaived;
+
+  late final CameraBlur _blur = CameraBlur(
+    onLive: (live) => onCameraBlur?.call(live),
+    onProblem: (problem) => onCameraBlurProblem?.call(problem),
+    onDead: (id) => unawaited(_withCamera(() => _endFailedCamera(id))
+        .catchError((Object e) => _log(
+            '[HOLLOW-VOICE] Turning off the camera without its blur: $e'))),
+    onWaived: (waived) => onCameraBlurWaived?.call(waived),
+    onReading: (reading) =>
+        _takeBlurAdvice(_camera.noteBlur(reading, viewers: 1)),
+    log: (line) => _log('[HOLLOW-VOICE] $line'),
+  );
+
+  /// The camera's ladder moved; [started] when its sender is new, which begins
+  /// at the start rung instead of the last one's place.
+  void Function(List<VideoRung> ladder, {required bool started})?
+      onCameraLadder;
+
+  /// The camera was opened again by itself, or is off because it could not be;
+  /// either way the call owner renegotiates.
+  void Function(CameraChange change)? onCameraChange;
+
+  /// Serializes [setVideo] so two `getUserMedia` calls cannot overlap on
   /// the same V4L2 device: that races the old capturer's teardown against the
   /// new one's start, which libwebrtc's RaceChecker aborts on Linux and which
   /// leaks the orphaned capture thread elsewhere.
@@ -151,6 +203,11 @@ class VoiceService {
   FrameCryptorService? _frameCryptor;
   FrameCryptorService? get frameCryptor => _frameCryptor;
 
+  /// Builds the call's connection; tests hand in a fake.
+  @visibleForTesting
+  Future<RTCPeerConnection> Function(Map<String, dynamic> config) pcFactory =
+      createPeerConnection;
+
   /// The native cryptor side a call builds on; tests hand in a fake.
   @visibleForTesting
   FrameCryptorFactory? debugCryptorFactory;
@@ -194,8 +251,10 @@ class VoiceService {
   void debugAdoptPeerConnection(RTCPeerConnection? pc,
       {String? callId, MediaStream? localStream, String? peerId}) {
     _pc = pc;
+    if (pc != null) _tearingDown = false;
     if (callId != null) _activeCallId = callId;
     if (localStream != null) _localStream = localStream;
+    if (pc != null) _activePeerId ??= 'peer';
     if (pc != null && peerId != null) {
       _activePeerId = peerId;
       _watchTracks(pc, peerId);
@@ -259,20 +318,16 @@ class VoiceService {
 
   // SDP: offer / answer / ICE
 
-  /// Creates the initial SDP offer for a DM call. Audio is always captured,
-  /// the camera only when [withVideo]: an audio-only call deliberately does
-  /// NOT pre-add a video transceiver, so a later [toggleVideo] creates a fresh
-  /// one and the remote `onTrack` fires reliably.
+  /// Creates the initial SDP offer for a DM call. Audio only, always: the
+  /// call's key comes after its connection, so a camera could not be sealed
+  /// yet, and [setVideo] on a fresh transceiver makes the remote `onTrack`
+  /// fire reliably.
   ///
   /// Media is captured BEFORE the peer connection exists, so ICE gathering
   /// starts with tracks already available and the PC-to-offer window stays
   /// under about 15 ms.
-  Future<String> createOffer(
-    String peerId,
-    String callId, {
-    bool withVideo = false,
-  }) async {
-    _log('[HOLLOW-VOICE] Creating offer for $peerId call=$callId withVideo=$withVideo');
+  Future<String> createOffer(String peerId, String callId) async {
+    _log('[HOLLOW-VOICE] Creating offer for $peerId call=$callId');
 
     // Tear down any prior session's media BEFORE capturing new media: capture
     // overwrites the stream fields, so a re-entrant call would orphan the
@@ -288,23 +343,11 @@ class VoiceService {
       await _captureLocalAudio(build);
       _checkBuild(build);
       CallSetupTrace.markCurrent(CallSetupTrace.kGumAudio);
-      if (withVideo) {
-        await _captureLocalVideo(build);
-        _checkBuild(build);
-        CallSetupTrace.markCurrent(CallSetupTrace.kGumVideo);
-      }
 
       await _initPeerConnection(build, peerId, callId);
       CallSetupTrace.markCurrent(CallSetupTrace.kPc);
-      await _addLocalAudioTracks();
+      await _addLocalAudioTracks(build);
       _checkBuild(build);
-
-      if (withVideo && _localVideoStream != null) {
-        await _addLocalVideoTracks();
-        _checkBuild(build);
-        _isVideoEnabled = true;
-        await _initLocalRenderer(build);
-      }
 
       final offer = await _pc!.createOffer();
       _checkBuild(build);
@@ -331,17 +374,15 @@ class VoiceService {
   }
 
   /// Handles an incoming SDP offer (answerer side) and returns the answer.
-  /// The camera is captured only when [withVideo]; with a video m-line and no
-  /// camera libwebrtc answers `a=recvonly`, which still carries RTP one way.
+  /// Audio only, as [createOffer].
   ///
   /// Media is captured BEFORE the peer connection is created (see
   /// createOffer).
   Future<String> handleOffer(
     String peerId,
     String callId,
-    String sdp, {
-    bool withVideo = false,
-  }) async {
+    String sdp,
+  ) async {
     _log('[HOLLOW-VOICE] Handling offer from $peerId call=$callId');
     // Before any teardown or capture: a refused offer changes nothing here.
     checkSdpSections(sdp);
@@ -362,23 +403,11 @@ class VoiceService {
       await _captureLocalAudio(build);
       _checkBuild(build);
       CallSetupTrace.markCurrent(CallSetupTrace.kGumAudio);
-      if (withVideo) {
-        await _captureLocalVideo(build);
-        _checkBuild(build);
-        CallSetupTrace.markCurrent(CallSetupTrace.kGumVideo);
-      }
 
       await _initPeerConnection(build, peerId, callId);
       CallSetupTrace.markCurrent(CallSetupTrace.kPc);
-      await _addLocalAudioTracks();
+      await _addLocalAudioTracks(build);
       _checkBuild(build);
-
-      if (withVideo && _localVideoStream != null) {
-        await _addLocalVideoTracks();
-        _checkBuild(build);
-        _isVideoEnabled = true;
-        await _initLocalRenderer(build);
-      }
 
       // Record the BASELINE ICE credentials even though this is not a
       // restart: without one the callee has no remembered ufrag, its FIRST
@@ -452,11 +481,40 @@ class VoiceService {
     // default fmtp each time, and the peer's encoder follows what we ask.
     final offer =
         RTCSessionDescription(_mungeOpusParams(created.sdp!), created.type);
-    await _offerStep(pc, seq, _audioGuard(pc).setLocal(offer));
+    await _offerStep(pc, seq, _describe(pc, offer));
 
     _log('[HOLLOW-VOICE] Renegotiation offer created, SDP length=${offer.sdp?.length}');
     _dumpSdp('RENEG-OFFER-OUT', offer.sdp!);
     return _outgoingSdp(offer.sdp!);
+  }
+
+  /// Per connection: a camera or microphone between `addTrack` and its cryptor.
+  final Expando<Future<void>> _sealing = Expando('sealing');
+
+  /// Applies our own description [d]. One made while a sender was on its way to
+  /// its cryptor may let it out, so it waits for the seal, and fails when that
+  /// never comes.
+  Future<void> _describe(RTCPeerConnection pc, RTCSessionDescription d) async {
+    await _sealing[pc]?.timeout(nativeStepBound);
+    await _audioGuard(pc).setLocal(d);
+  }
+
+  /// Runs [body], which adds a sender to [pc] and seals it, with our own
+  /// descriptions held back. A camera and a microphone may be under way at once.
+  Future<T> _whileSealing<T>(
+      RTCPeerConnection pc, Future<T> Function() body) async {
+    final mine = Completer<void>();
+    final before = _sealing[pc];
+    final all = before == null
+        ? mine.future
+        : Future.wait([before, mine.future]).then<void>((_) {});
+    _sealing[pc] = all;
+    try {
+      return await body();
+    } finally {
+      mine.complete();
+      if (identical(_sealing[pc], all)) _sealing[pc] = null;
+    }
   }
 
   /// Per connection: re-offers begun, so a native step that answers late
@@ -522,11 +580,12 @@ class VoiceService {
         final created = await pc.createAnswer();
         answer =
             RTCSessionDescription(_mungeOpusParams(created.sdp!), created.type);
-        await _audioGuard(pc).setLocal(answer);
+        await _describe(pc, answer);
       } finally {
         _applyingRemote[pc] = (_applyingRemote[pc] ?? 1) - 1;
       }
       if (peerVoiceLost) _watchPeerVoice(pc);
+      _holdCameraRung();
       _scheduleMicHeal(pc);
 
       // The transport was rebuilt under us, so the frame cryptors are stale.
@@ -690,6 +749,7 @@ class VoiceService {
     }
     _remoteDescriptionSet = true;
     await _flushPendingCandidates();
+    _holdCameraRung();
     _scheduleMicHeal(pc);
 
     // Answering an ICE restart obliges fresh credentials on this side too,
@@ -737,12 +797,147 @@ class VoiceService {
     if (audioTracks.isEmpty) return;
     if (_isMuted == muted && !force) return;
     _isMuted = muted;
-    audioTracks.first.enabled = !_isMuted;
+    _applyMic();
     // Freeze the capture processor's dynamic servo while muted: the APM keeps
     // processing real mic input with the track disabled, and adapting to room
     // bleed buries the voice on unmute.
     Helper.setCaptureMuted(_isMuted).catchError((_) {});
     _log('[HOLLOW-VOICE] Mute set: $_isMuted');
+    if (!_isMuted) _micTries.restart();
+  }
+
+  /// Our track carries sound only unmuted, and never while its sender may send
+  /// it unsealed.
+  void _applyMic() {
+    final stuck = _micStuckOn != null && identical(_micStuckOn, _pc);
+    final track = _localStream?.getAudioTracks().firstOrNull;
+    if (track != null) track.enabled = !_isMuted && !stuck;
+  }
+
+  /// The connection that would not let go of an unsealed microphone.
+  RTCPeerConnection? _micStuckOn;
+
+  late final MicSealTries _micTries = MicSealTries(
+      again: () => unawaited(_sendMicAgain().catchError((Object e) =>
+          _log('[HOLLOW-VOICE] Sending the mic again failed: $e'))),
+      rebuild: () => onMediaRebuildWanted?.call(),
+      onGiveUp: () {
+        _log('[HOLLOW-SECURITY] The mic could not be sealed; it stays off');
+        onMicUnsealed?.call();
+      });
+
+  /// Our microphone could not be sealed and stays off this call until the
+  /// person unmutes ([setMuted] tries again) or the connection is rebuilt.
+  void Function()? onMicUnsealed;
+
+  /// Runs [body] once every earlier change of the microphone's sender is done.
+  Future<T> _withMic<T>(String what, Future<T> Function() body) {
+    final run = _micSwapLock.then((_) => body());
+    _micSwapLock = _releasedAfter(run, what);
+    return run;
+  }
+
+  /// Puts the microphone on a sender of its own, sealed before a description of
+  /// ours may let it out; before the key its cryptor drops every frame. False
+  /// when it could not be sealed (off [pc] again, and [_micTries] goes on) or
+  /// [superseded] took over.
+  ///
+  /// EVERY microphone sender of a call is made here.
+  Future<bool> _sendMic(
+          RTCPeerConnection pc, MediaStreamTrack track, MediaStream stream,
+          {bool Function()? superseded}) =>
+      _whileSealing(pc, () async {
+        final sender = await pc.addTrack(track, stream);
+        if (superseded?.call() ?? false) {
+          // The newer one may have read the call before our sender landed.
+          await pc.removeTrack(sender);
+          return false;
+        }
+        return _sealMic(pc, sender, fresh: true);
+      });
+
+  /// Seals [sender], which carries the microphone, or takes it off [pc].
+  Future<bool> _sealMic(RTCPeerConnection pc, RTCRtpSender sender,
+      {bool fresh = false}) async {
+    if (!identical(_pc, pc)) return false;
+    _micTries.sealing();
+    var bind = SframeBind.failed;
+    try {
+      final fc = await _cryptor();
+      final peerId = _activePeerId;
+      // A connection on its way out must not take the next one's cryptor.
+      if (!identical(_pc, pc)) return false;
+      if (peerId != null) {
+        bind = await fc.rebindSender(peerId, sender,
+            kind: 'audio', fresh: fresh, beforeKey: true);
+      }
+    } catch (e) {
+      _log('[HOLLOW-VOICE] SFrame mic sender bind failed: $e');
+    }
+    if (!identical(_pc, pc)) return false;
+    if (bind != SframeBind.failed) {
+      _micTries.stop();
+      return true;
+    }
+    _log('[HOLLOW-SECURITY] The mic could not be sealed; taking it off');
+    var off = false;
+    try {
+      _sectionBook(pc).retired.add(sender.senderId);
+      off = await pc.removeTrack(sender);
+    } catch (e) {
+      _log('[HOLLOW-VOICE] Removing the unsealed mic failed: $e');
+    }
+    if (!off) {
+      // Whatever it still sends is silence. Its track may not be the call's yet.
+      _micStuckOn = pc;
+      sender.track?.enabled = false;
+    }
+    if (identical(_pc, pc)) _micTries.failed();
+    return false;
+  }
+
+  /// The sender carrying the microphone now.
+  Future<RTCRtpSender?> _micSender(RTCPeerConnection pc) async =>
+      (await pc.getSenders())
+          .where((s) => s.track?.kind == 'audio')
+          .firstOrNull;
+
+  Future<void> _sendMicAgain() async {
+    final sent = await _withMic('retry', () async {
+      final pc = _pc;
+      final stream = _localStream;
+      final track = stream?.getAudioTracks().firstOrNull;
+      // Whatever held the lock before may have sealed one.
+      if (pc == null || track == null || !_micTries.off) return false;
+      if (identical(_micStuckOn, pc)) {
+        // A second sender beside it would need the sound the first must not get.
+        _micTries.failed();
+        return false;
+      }
+      try {
+        // One is there when a step before landed and its answer did not.
+        final there = await _micSender(pc);
+        return there == null
+            ? await _sendMic(pc, track, stream!)
+            : await _whileSealing(pc, () => _sealMic(pc, there));
+      } catch (e) {
+        _log('[HOLLOW-VOICE] Sending the mic again failed: $e');
+        if (identical(_pc, pc)) _micTries.failed();
+        return false;
+      }
+    });
+    if (sent) onMicResent?.call();
+  }
+
+  /// A native step of a microphone switch threw or said no. An old microphone
+  /// that stayed goes on; a call left with none is as badly off as after a
+  /// failed seal.
+  Future<void> _afterFailedSwap(RTCPeerConnection pc) async {
+    var sends = false;
+    try {
+      sends = await _micSender(pc) != null;
+    } catch (_) {}
+    if (!sends && identical(_pc, pc)) _micTries.failed();
   }
 
   void toggleMute() => setMuted(!_isMuted);
@@ -808,7 +1003,10 @@ class VoiceService {
     if (_pc != null) await setRemoteAudioVolume(_remoteVolume);
   }
 
-  /// Toggles the camera and returns the new state.
+  /// Turns the camera on or off and returns the new state. The caller says
+  /// which the person pressed: "the other way" would be read once the camera is
+  /// free, and an off pressed while it ended by itself would open it again.
+  /// [withoutBlur] = their own press for no blur in this call.
   ///
   /// Every enable creates a fresh transceiver and every disable removes it:
   /// the receiver-side `replaceTrack` reuse pattern fails silently on
@@ -816,25 +1014,54 @@ class VoiceService {
   /// and never recovers when sender RTP resumes. The caller must trigger an
   /// SDP renegotiation after a successful return.
   ///
-  /// Serialized so concurrent toggles cannot open two V4L2 capturers at once
+  /// Serialized so concurrent presses cannot open two V4L2 capturers at once
   /// (see [_videoToggleLock]).
-  Future<bool> toggleVideo() async {
+  Future<bool> setVideo(bool on, {bool withoutBlur = false}) async {
+    // A call keeps its id until its teardown is through, and what is pressed
+    // meanwhile would stay for the next one: a camera, or a picture without blur.
+    if (_tearingDown) return false;
+    final pressedIn = _activeCallId;
+    if (withoutBlur) await _blur.waive();
+    return _withCamera(() async =>
+        !_tearingDown &&
+        _activeCallId == pressedIn &&
+        await _setVideoLocked(on));
+  }
+
+  @visibleForTesting
+  Future<bool> toggleVideo() => setVideo(!_isVideoEnabled);
+
+  /// While [away] no camera opens, and one that runs or is being opened is
+  /// closed (R-ME-30). True when a camera went off the connection: the caller
+  /// MUST renegotiate. A return that comes first leaves the camera running.
+  Future<bool> setAway(bool away) async {
+    _away = away;
+    if (!away) return false;
+    return _withCamera(() async {
+      if (!_away || !_isVideoEnabled) return false;
+      await _turnCameraOff();
+      return true;
+    });
+  }
+
+  /// Runs [body] once every earlier use of the camera is done.
+  Future<T> _withCamera<T>(Future<T> Function() body) async {
     final prev = _videoToggleLock;
     final completer = Completer<void>();
     _videoToggleLock = completer.future;
     try {
-      // Wait for any in-flight toggle to finish before we touch the camera.
       try {
         await prev;
       } catch (_) {}
-      return await _toggleVideoInner();
+      return await body();
     } finally {
       completer.complete();
     }
   }
 
-  Future<bool> _toggleVideoInner() async {
+  Future<bool> _setVideoLocked(bool on) async {
     if (_pc == null) return false;
+    if (on == _isVideoEnabled) return on;
     final build = _build;
 
     // LINUX: the prebuilt V4L2 capturer's StopCapture() does NOT join its
@@ -844,100 +1071,101 @@ class VoiceService {
     // first enable and toggled purely via `track.enabled`, torn down at
     // endCall where nothing reopens. The tradeoff is a camera LED that may
     // stay lit while "off"; Windows and macOS keep addTrack/removeTrack.
-    if (Platform.isLinux) {
-      return await _toggleVideoLinux(build);
-    }
-
-    if (_isVideoEnabled) {
-      await _disableVideoDesktop();
-    } else if (!await _enableVideoDesktop(build)) {
+    if (!on) {
+      await _turnCameraOff();
       return false;
     }
-    return _isVideoEnabled;
+    if (CameraLane.deviceStaysOpen &&
+        _localVideoStream?.getVideoTracks().isNotEmpty == true) {
+      return _resumeCamera(build);
+    }
+    return _turnCameraOn(build);
   }
 
-  /// Desktop video-disable branch of [toggleVideo].
-  Future<void> _disableVideoDesktop() async {
-    // removeTrack, not replaceTrack(null): the section goes send-free at the
-    // next renegotiation, which the remote reads as "no more video", and that
-    // offer judges and stops it like a retired mic's (a sender that once sent
-    // is never reused, so each toggle would leave one more for good).
-    try {
-      final pc = _pc!;
-      final senders = await pc.getSenders();
-      for (final s in senders) {
-        if (s.track?.kind == 'video') {
-          _sectionBook(pc).retired.add(s.senderId);
-          await pc.removeTrack(s);
-          _log('[HOLLOW-VOICE] toggleVideo: removed video sender');
-          break;
-        }
-      }
-      final peerId = _activePeerId;
-      if (peerId != null) {
-        await _frameCryptor?.disableSender(peerId, kind: 'video');
-      }
-    } catch (e) {
-      _log('[HOLLOW-VOICE] toggleVideo: removeTrack failed: $e');
-    }
-
-    // Stop & dispose the camera stream (turns off the camera light).
-    if (_localVideoStream != null) {
-      await _stopTracksAndDispose(_localVideoStream!);
+  /// Camera off. On Linux the device, its sender and the m-line stay.
+  Future<void> _turnCameraOff() async {
+    if (CameraLane.deviceStaysOpen) {
+      _localVideoStream?.getVideoTracks().firstOrNull?.enabled = false;
+      _blur.running = false;
+    } else {
+      final pc = _pc;
+      if (pc != null) await _takeCameraOff(pc);
+      // Turns off the camera light, and before the cryptor goes: a sender that
+      // would not let go of its track still sends.
+      final stream = _localVideoStream;
       _localVideoStream = null;
+      if (stream != null) await _stopTracksAndDispose(stream);
+      _camera.closed();
+      final peerId = _activePeerId;
+      try {
+        if (peerId != null) {
+          await _frameCryptor?.disableSender(peerId, kind: 'video');
+        }
+      } catch (e) {
+        _log('[HOLLOW-VOICE] Dropping the camera cryptor failed: $e');
+      }
     }
 
-    if (_localRenderer != null) {
-      _localRenderer!.srcObject = null;
-      await _localRenderer!.dispose();
-      _localRenderer = null;
+    // No frozen last frame in the self-preview.
+    final preview = _localRenderer;
+    _localRenderer = null;
+    if (preview != null) {
+      preview.srcObject = null;
+      await preview.dispose();
     }
 
     _isVideoEnabled = false;
-    _log('[HOLLOW-VOICE] Video disabled, camera released');
+    _log('[HOLLOW-VOICE] Video disabled');
   }
 
-  /// Desktop video-enable branch of [toggleVideo]. False when capture fails
-  /// or no camera is available.
-  Future<bool> _enableVideoDesktop(int build) async {
-    // addTrack a brand new sender: a fresh transceiver with a fresh ssrc, so
-    // the remote gets a new onTrack event and builds a new renderer.
+  /// Takes the camera off its sender. removeTrack, not replaceTrack(null): the
+  /// section goes send-free at the next renegotiation, which the remote reads
+  /// as "no more video", and that offer judges and stops it like a retired
+  /// mic's (a sender that once sent is never reused, so each toggle would
+  /// leave one more for good).
+  Future<void> _takeCameraOff(RTCPeerConnection pc) async {
+    MediaStreamTrack? on;
+    try {
+      for (final s in await pc.getSenders()) {
+        if (s.track?.kind != 'video') continue;
+        on = s.track;
+        _sectionBook(pc).retired.add(s.senderId);
+        await pc.removeTrack(s);
+        _log('[HOLLOW-VOICE] Removed the video sender');
+      }
+    } catch (e) {
+      _log('[HOLLOW-VOICE] Removing the video sender failed: $e');
+      // Whatever it still sends is black.
+      on?.enabled = false;
+    }
+  }
+
+  /// Camera on with a fresh capture. False when it fails, no camera is
+  /// available or it could not be sealed.
+  Future<bool> _turnCameraOn(int build) async {
     _log('[HOLLOW-VOICE] Capturing camera for video enable');
     try {
-      final constraints = _videoCaptureConstraints(preferredCameraDeviceId);
       // Clean up any stream leaked by a previous failed enable.
-      if (_localVideoStream != null) {
-        await _stopTracksAndDispose(_localVideoStream!);
-        _localVideoStream = null;
-      }
-      _localVideoStream = await _capture(build, constraints);
-      _capturedCameraDeviceId = preferredCameraDeviceId;
-      final videoTracks = _localVideoStream!.getVideoTracks();
-      if (videoTracks.isEmpty) {
-        _log('[HOLLOW-VOICE] No camera available');
-        await _localVideoStream!.dispose();
-        _localVideoStream = null;
+      final leaked = _localVideoStream;
+      _localVideoStream = null;
+      if (leaked != null) await _stopTracksAndDispose(leaked);
+
+      if (!await _openChosenCamera(build)) return false;
+      final stream = _localVideoStream!;
+      final sent = await _sendCamera(_pc!, stream);
+      _checkBuild(build);
+      if (!sent) {
+        if (CameraLane.deviceStaysOpen) {
+          stream.getVideoTracks().first.enabled = false;
+          _blur.running = false;
+        } else {
+          _localVideoStream = null;
+          _camera.closed();
+          await _stopTracksAndDispose(stream);
+        }
         return false;
       }
-      final videoTrack = videoTracks.first;
-
-      await _pc!.addTrack(videoTrack, _localVideoStream!);
-      _log('[HOLLOW-VOICE] toggleVideo: added new video track via addTrack');
-      // Before the renegotiation that lets its first frame out.
-      await _bindSframeVideoSender(fresh: true);
-
-      // Constrain the offer to universal codecs (VP8 first): desktop builds
-      // otherwise advertise H.265/AV1 payload types that break the iOS
-      // answerer, and Apple's H.264 profile does not decode on Windows.
-      if (videoTrack.id != null) {
-        await _constrainCameraCodecs(videoTrack.id!);
-      }
-
-      // Hold the fresh sender to whatever rung this call has fallen to.
-      // Best-effort: the sender is not negotiated yet and a pre-negotiation
-      // setParameters is dropped natively, so the sampler re-asserts it.
-      await applyVideoRung(_videoRung);
-
+      await _startCameraLadder();
       _checkBuild(build);
       _isVideoEnabled = true;
       await _initLocalRenderer(build);
@@ -950,107 +1178,273 @@ class VoiceService {
     }
   }
 
-  /// Linux video toggle that NEVER closes the V4L2 device, which would race
-  /// the libwebrtc CaptureThread into an abort. The camera opens ONCE on the
-  /// first enable and is paused via `enabled` thereafter; the device is
-  /// released only at endCall.
-  Future<bool> _toggleVideoLinux(int build) async {
-    if (_isVideoEnabled) {
-      // Pause frames WITHOUT stopping the track or closing the device; keep
-      // the sender and the m-line in place.
-      final track = _localVideoStream?.getVideoTracks().firstOrNull;
-      if (track != null) track.enabled = false;
-      _isVideoEnabled = false;
-      // Drop the self-preview so the UI shows no frozen last frame. The
-      // capture stream stays alive.
-      if (_localRenderer != null) {
-        _localRenderer!.srcObject = null;
-        await _localRenderer!.dispose();
-        _localRenderer = null;
-      }
-      _log('[HOLLOW-VOICE] Video paused (Linux: device kept open)');
-      return false;
-    }
-
+  /// Linux: the device is still open from an earlier enable this call.
+  Future<bool> _resumeCamera(int build) async {
     try {
-      if (_localVideoStream != null) {
-        // Camera already open from a prior enable this call — just resume frames.
-        final track = _localVideoStream!.getVideoTracks().firstOrNull;
-        if (track != null) {
-          track.enabled = true;
-          _isVideoEnabled = true;
-          // Make sure the local preview is showing again.
-          await _initLocalRenderer(build);
-          _log('[HOLLOW-VOICE] Video resumed (Linux: reused open device)');
-          _scheduleVideoStatsProbes('send');
-          return true;
-        }
-        // Track somehow gone — fall through to a fresh capture.
-        await _localVideoStream!.dispose();
-        _localVideoStream = null;
-      }
-
-      // First enable of the call: open the device ONCE.
-      final constraints = _videoCaptureConstraints(preferredCameraDeviceId,
-          useFacingFallback: false);
-      _localVideoStream = await _capture(build, constraints);
-      _capturedCameraDeviceId = preferredCameraDeviceId;
-      final videoTracks = _localVideoStream!.getVideoTracks();
-      if (videoTracks.isEmpty) {
-        _log('[HOLLOW-VOICE] No camera available');
-        await _localVideoStream!.dispose();
-        _localVideoStream = null;
-        return false;
-      }
-      final videoTrack = videoTracks.first;
-      await _pc!.addTrack(videoTrack, _localVideoStream!);
-      _log('[HOLLOW-VOICE] toggleVideo: opened camera + added track (Linux)');
-      await _bindSframeVideoSender(fresh: true);
-      if (videoTrack.id != null) {
-        await _constrainCameraCodecs(videoTrack.id!);
-      }
-      await applyVideoRung(_videoRung);
+      final stream = _localVideoStream!;
+      if (!await _blur.confirm()) return false;
+      _checkBuild(build);
+      final senders = await _pc!.getSenders();
+      final sealed = senders.any((s) => s.track?.kind == 'video')
+          ? await _sealCamera()
+          : await _sendCamera(_pc!, stream);
+      if (!sealed) return false;
+      stream.getVideoTracks().first.enabled = true;
+      _blur.running = true;
+      await _startCameraLadder();
       _checkBuild(build);
       _isVideoEnabled = true;
       await _initLocalRenderer(build);
-      _log('[HOLLOW-VOICE] Video enabled, camera active');
+      _log('[HOLLOW-VOICE] Video resumed (Linux: reused open device)');
       _scheduleVideoStatsProbes('send');
       return true;
     } catch (e) {
-      _log('[HOLLOW-VOICE] Failed to capture camera (Linux): $e');
+      _log('[HOLLOW-VOICE] Failed to resume the camera: $e');
       return false;
     }
+  }
+
+  /// Opens the preferred camera in the chosen mode, or as calls always did
+  /// when it will not have that. False when there is none.
+  Future<bool> _openChosenCamera(int build) async {
+    await _camera.refresh(cameraModeFor);
+    _checkBuild(build);
+    final device = preferredCameraDeviceId;
+    final target = _camera.modeToOpen(_cameraKey(device));
+    final opened = await _openCamera(
+        build, device, [target, const CameraMode(CameraResolution.p480)],
+        refusal: CameraBlurProblem.notStarted);
+    if (opened == null) {
+      _log('[HOLLOW-VOICE] No camera available');
+      return false;
+    }
+    _adoptCamera(opened, device, asked: target);
+    return true;
+  }
+
+  /// What [CameraLane] knows a camera by.
+  String _cameraKey(String? deviceId) =>
+      deviceId ?? (_useFrontCamera ? 'front' : 'back');
+
+  /// Opens the camera in the first of [modes] it takes; null when it takes
+  /// none. EVERY camera capture of a call goes through here. [refusal] = what a
+  /// camera that will not blur means for the person here.
+  Future<OpenedCamera?> _openCamera(
+      int build, String? deviceId, List<CameraMode> modes,
+      {required CameraBlurProblem refusal}) async {
+    await _blur.refresh(cameraBlurFor,
+        starting: refusal == CameraBlurProblem.notStarted);
+    _checkBuild(build);
+    _blur.wanted ? _camera.blurStarts() : _camera.blurOff();
+    final (camera: opened, :noBlur) = await openCameraCapture(
+      blur: _blur,
+      modes: modes,
+      deviceId: deviceId,
+      front: _useFrontCamera,
+      maxFps: _camera.captureFps,
+      current: () => build == _build && !_away,
+      log: (line) => _log('[HOLLOW-VOICE] $line'),
+    );
+    if (build != _build && opened != null) {
+      await closeCameraCapture(_blur, opened.stream);
+    }
+    _checkBuild(build);
+    if (noBlur) _blur.refused(refusal);
+    return opened;
+  }
+
+  void _adoptCamera(OpenedCamera opened, String? deviceId,
+      {required CameraMode asked}) {
+    _localVideoStream = opened.stream;
+    _blur.running = true;
+    _flipped = false;
+    _capturedCameraDeviceId = deviceId;
+    _camera.opened(opened.mode, _cameraKey(deviceId),
+        lines: cameraLinesOf(opened.stream.getVideoTracks().first),
+        refused: opened.mode == asked ? null : asked,
+        fps: opened.fps);
+  }
+
+  /// Puts the camera on a sender of its own (a fresh transceiver with a fresh
+  /// ssrc, so the remote gets a new onTrack event), sealed and VP8 only, all
+  /// before the renegotiation that lets its first frame out. False when it
+  /// could not be sealed: it is off the connection again.
+  ///
+  /// EVERY camera sender of a call is made here, under [_withCamera].
+  Future<bool> _sendCamera(RTCPeerConnection pc, MediaStream stream) async {
+    final track = stream.getVideoTracks().first;
+    final sealed = await _whileSealing(pc, () async {
+      await pc.addTrack(track, stream);
+      return _sealCamera(fresh: true);
+    });
+    if (!sealed) return false;
+    // Desktop builds otherwise advertise H.265/AV1 payload types that break
+    // the iOS answerer, and Apple's H.264 profile does not decode on Windows.
+    if (track.id != null) await _constrainCameraCodecs(track.id!);
+    return true;
+  }
+
+  /// Seals the camera's current sender, or takes the camera off it: a camera
+  /// is never sent in clear, not even for want of a key.
+  Future<bool> _sealCamera({bool fresh = false}) async {
+    if (await _bindSframeVideoSender(fresh: fresh)) return true;
+    _log('[HOLLOW-SECURITY] The camera could not be sealed; taking it off');
+    final pc = _pc;
+    if (pc != null) await _takeCameraOff(pc);
+    return false;
+  }
+
+  /// A new sender begins at the start rung. Best-effort before it is
+  /// negotiated ([_holdCameraRung] follows).
+  Future<void> _startCameraLadder() async {
+    final ladder = cameraLadderNow;
+    _videoRung = cameraStartRung(ladder);
+    onCameraLadder?.call(ladder, started: true);
+    await applyVideoRung(_videoRung);
+  }
+
+  /// Holds the camera to its rung again once a negotiation settled: what was
+  /// set before that never reached native, and an unheld 1080p sender takes
+  /// the uplink from the voice.
+  void _holdCameraRung() {
+    if (_isVideoEnabled) unawaited(applyVideoRung(_videoRung));
+  }
+
+  /// The saved mode changed. A smaller one is a smaller ladder at once; a
+  /// bigger one than the camera runs in opens it again, except on Linux,
+  /// where it waits for the next call.
+  Future<void> setCameraMode(CameraMode mode) async {
+    _camera.choose(mode);
+    if (_isVideoEnabled) onCameraLadder?.call(cameraLadderNow, started: false);
+    if (CameraLane.deviceStaysOpen) return;
+    // Behind the lock: a camera still turning on was asked for in the old mode.
+    await _withCamera(_reopenCamera);
+  }
+
+  /// The person switched the blur, camera on or off; not [pressed] = only the
+  /// saved choice was read, which never turns it off. In force when this
+  /// returns, or the camera is on its way off. Not behind the camera's lock:
+  /// that may wait for a sender, and the room would show meanwhile.
+  Future<void> setCameraBlur(bool on, {bool pressed = true}) async {
+    await (pressed ? _blur.choose(on) : _blur.loaded(on));
+    if (_blur.wanted || _camera.blurOff() == CameraAdvice.none) return;
+    if (_isVideoEnabled) onCameraLadder?.call(cameraLadderNow, started: false);
+    _slowOrFreeCamera();
+  }
+
+  /// Behind the lock, so a camera being opened right now is judged as well.
+  void _slowOrFreeCamera() {
+    if (CameraLane.deviceStaysOpen) return;
+    unawaited(_withCamera(_reopenCamera).catchError((Object e) =>
+        _log('[HOLLOW-VOICE] Another frame rate for the blur: $e')));
+  }
+
+  /// True when something is done about the filter's speed.
+  bool _takeBlurAdvice(CameraAdvice advice) {
+    if (advice == CameraAdvice.none || !_isVideoEnabled) return false;
+    onCameraLadder?.call(cameraLadderNow, started: false);
+    if (advice == CameraAdvice.reopen) _slowOrFreeCamera();
+    return true;
+  }
+
+  /// Whether an offer made now would be the only one under way; a connection
+  /// that never negotiated has no state yet.
+  bool get negotiationSettled {
+    final now = _pc?.signalingState;
+    return now == null || now == RTCSignalingState.RTCSignalingStateStable;
+  }
+
+  /// What the link watch read about our camera.
+  Future<void> noteCameraReading(CameraReading reading) async {
+    if (!_isVideoEnabled) return;
+    final advice = _camera.note('call', reading, {'call': _videoRung});
+    if (advice == CameraAdvice.none) return;
+    onCameraLadder?.call(cameraLadderNow, started: false);
+    if (advice == CameraAdvice.reopen && !CameraLane.deviceStaysOpen) {
+      await _withCamera(_reopenCamera);
+    }
+  }
+
+  /// Opens the running camera again in the mode it should have, back in the
+  /// old one when it refuses, off when it takes neither.
+  Future<void> _reopenCamera() async {
+    final pc = _pc;
+    final old = _localVideoStream;
+    final before = _camera.openedMode;
+    if (pc == null || !_isVideoEnabled || old == null || before == null ||
+        !_camera.needsReopen) {
+      return;
+    }
+    final build = _build;
+    final device = _flipped ? null : _capturedCameraDeviceId;
+    final target = _camera.modeToOpen(_cameraKey(device));
+    _log('[HOLLOW-VOICE] Opening the camera again: $before to $target');
+    // One camera cannot run in two modes, and native keeps a capture alive
+    // while a sender or a renderer holds its track.
+    _localVideoStream = null;
+    _localRenderer?.srcObject = null;
+    await _takeCameraOff(pc);
+    try {
+      await _stopTracksAndDispose(old);
+    } catch (_) {}
+    var sent = false;
+    try {
+      _checkBuild(build);
+      final opened = await _openCamera(build, device, [target, before],
+          refusal: CameraBlurProblem.stopped);
+      if (opened != null) {
+        _adoptCamera(opened, device, asked: target);
+        sent = await _sendCamera(pc, opened.stream);
+        _checkBuild(build);
+      }
+      if (sent) {
+        await _startCameraLadder();
+        _checkBuild(build);
+        _localRenderer?.srcObject = opened!.stream;
+      }
+    } on MediaSuperseded {
+      return;
+    } catch (e) {
+      _log('[HOLLOW-VOICE] Opening the camera again failed: $e');
+      sent = false;
+    }
+    if (build != _build) return;
+    if (sent) {
+      onCameraChange?.call(CameraChange.reopened);
+    } else {
+      await _loseCamera();
+    }
+  }
+
+  /// The camera with this track id does not blur any more: off, unless another
+  /// one took its place while this waited for the lock.
+  Future<void> _endFailedCamera(String id) async {
+    final failure = _blur.failureOf(id);
+    if (!_isVideoEnabled || failure == null) return;
+    onCameraBlurProblem?.call(failure);
+    await _loseCamera();
+  }
+
+  /// The camera cannot go on: off, and the call owner is told.
+  Future<void> _loseCamera() async {
+    if (!_isVideoEnabled) return;
+    _log('[HOLLOW-VOICE] The camera is off: it did not open or seal');
+    final pc = _pc;
+    if (pc != null) await _takeCameraOff(pc);
+    await _turnCameraOff();
+    onCameraChange?.call(CameraChange.lost);
   }
 
   /// Stops every track on [stream], then disposes it. Callers wrap this in
   /// their own try/catch where failures must be swallowed or logged.
   Future<void> _stopTracksAndDispose(MediaStream stream) async {
+    _blur.released(stream);
+    final camera = stream.getVideoTracks().isNotEmpty;
     for (final t in stream.getTracks()) {
       await t.stop();
     }
     await stream.dispose();
-  }
-
-  /// Builds getUserMedia constraints for a camera capture. flutter_webrtc
-  /// native uses 'sourceId' in the optional array; 'deviceId' is ignored by
-  /// GetUserVideo(). With [useFacingFallback] and no device id, facingMode
-  /// picks front or back; the Linux toggle path omits it entirely.
-  Map<String, dynamic> _videoCaptureConstraints(String? deviceId,
-      {bool useFacingFallback = true}) {
-    final videoConstraints = <String, dynamic>{
-      'width': {'ideal': 640},
-      'height': {'ideal': 480},
-      'frameRate': {'ideal': 30},
-    };
-    if (deviceId != null) {
-      videoConstraints['optional'] = [
-        {'sourceId': deviceId}
-      ];
-    } else if (useFacingFallback) {
-      videoConstraints['facingMode'] =
-          _useFrontCamera ? 'user' : 'environment';
-    }
-    return {'audio': false, 'video': videoConstraints};
+    if (camera) noteCameraClosed();
   }
 
   /// Local camera facing (true = front); the UI mirrors only the front one.
@@ -1058,14 +1452,19 @@ class VoiceService {
 
   /// Switches front/back camera and returns the new facing from the NATIVE
   /// side: with more than two cameras a blind toggle drifts out of sync.
-  Future<bool> switchCamera() async {
-    if (!_isVideoEnabled || _localVideoStream == null) return _useFrontCamera;
-    final videoTracks = _localVideoStream!.getVideoTracks();
-    if (videoTracks.isEmpty) return _useFrontCamera;
-    _useFrontCamera = await Helper.switchCamera(videoTracks.first);
-    _log('[HOLLOW-VOICE] Camera switched, front=$_useFrontCamera');
-    return _useFrontCamera;
-  }
+  Future<bool> switchCamera() => _withCamera(() async {
+        final track = _localVideoStream?.getVideoTracks().firstOrNull;
+        if (!_isVideoEnabled || track == null) return _useFrontCamera;
+        _useFrontCamera =
+            await _blur.flipping(() => Helper.switchCamera(track));
+        _log('[HOLLOW-VOICE] Camera switched, front=$_useFrontCamera');
+        if (_camera.openedMode != null) {
+          _flipped = true;
+          _camera.flipped(_cameraKey(null));
+          onCameraLadder?.call(cameraLadderNow, started: false);
+        }
+        return _useFrontCamera;
+      });
 
   // Live device switching (Settings picker changed mid-call)
 
@@ -1095,9 +1494,7 @@ class VoiceService {
   /// flip. Same renegotiation contract as [setAudioInputDevice].
   Future<bool> _recaptureMic(String? deviceId) {
     final seq = ++_micSwapsQueued;
-    final run = _micSwapLock.then((_) => _recaptureMicNow(deviceId, seq));
-    _micSwapLock = _releasedAfter(run, 're-capture');
-    return run;
+    return _withMic('re-capture', () => _recaptureMicNow(deviceId, seq));
   }
 
   /// Re-captures queued, and the newest that began: one that answers after
@@ -1138,6 +1535,7 @@ class VoiceService {
 
     final oldStream = _localStream;
     _localStream = newStream;
+    _applyMic();
     _capturedAudioInputDeviceId = deviceId;
 
     // Re-assert the capture chain (process-global, but defensive).
@@ -1145,8 +1543,6 @@ class VoiceService {
       await VoiceChainNative.apply(voiceChain);
       await InputGate.reapply();
     } catch (_) {}
-
-    await _rebindSframeSenderTo(newTrack);
 
     if (oldStream != null) {
       try {
@@ -1194,10 +1590,11 @@ class VoiceService {
   }
 
   /// Swaps the PC's audio sender to [newTrack] via removeTrack + addTrack;
-  /// NEVER replaceTrack, which fails silently on Windows libwebrtc. On
-  /// failure, or once [superseded] (checked after every native step, which
-  /// the newer swap's steps queue behind), the new capture is released and
-  /// false is returned.
+  /// NEVER replaceTrack, which fails silently on Windows libwebrtc. True also
+  /// when the new one could not be sealed: the old one is gone, and the peer
+  /// must hear so. On failure, or once [superseded] (checked after every native
+  /// step, which the newer swap's steps queue behind), the new capture is
+  /// released and false is returned.
   Future<bool> _swapAudioSender(MediaStreamTrack newTrack,
       MediaStream newStream, bool Function() superseded) async {
     Future<bool> release() async {
@@ -1208,52 +1605,28 @@ class VoiceService {
       return false;
     }
 
+    final pc = _pc!;
     try {
-      final pc = _pc!;
       final senders = await pc.getSenders();
       if (superseded()) return await release();
       for (final s in senders) {
         if (s.track?.kind == 'audio') {
           // Judged and stopped at the caller's offer (mic_swap.dart).
           _sectionBook(pc).retired.add(s.senderId);
-          await pc.removeTrack(s);
+          // Still sending, it would lose its cryptor to the new one.
+          if (!await pc.removeTrack(s)) throw StateError('the old mic stays');
+          _micStuckOn = null;
           break;
         }
       }
       if (superseded()) return await release();
-      final mine = await pc.addTrack(newTrack, newStream);
-      if (superseded()) {
-        // The newer swap may have read the call before our sender landed.
-        await pc.removeTrack(mine);
-        return await release();
-      }
+      await _sendMic(pc, newTrack, newStream, superseded: superseded);
+      if (superseded()) return await release();
       return true;
     } catch (e) {
       _log('[HOLLOW-VOICE] Mic switch: sender swap failed: $e');
+      if (!superseded()) await _afterFailedSwap(pc);
       return release();
-    }
-  }
-
-  /// Re-binds SFrame to the NEW audio sender. enableForSender is idempotent
-  /// per (peer, kind), so the cryptor bound to the removed sender must be
-  /// dropped first or the new track is never encrypted.
-  Future<void> _rebindSframeSenderTo(MediaStreamTrack newTrack) async {
-    if (_frameCryptor == null ||
-        !_frameCryptor!.isEnabled ||
-        _activePeerId == null) {
-      return;
-    }
-    try {
-      await _frameCryptor!.disableSender(_activePeerId!);
-      final senders = await _pc!.getSenders();
-      for (final sender in senders) {
-        if (sender.track?.id == newTrack.id) {
-          await _frameCryptor!.enableForSender(_activePeerId!, sender);
-          break;
-        }
-      }
-    } catch (e) {
-      _log('[HOLLOW-VOICE] Mic switch: SFrame re-bind failed: $e');
     }
   }
 
@@ -1263,56 +1636,52 @@ class VoiceService {
   /// renegotiation offer.
   Future<bool> setCameraDevice(String? deviceId) async {
     preferredCameraDeviceId = deviceId;
-    if (_pc == null || !_isVideoEnabled) return false; // next enable uses it
-    if (Platform.isLinux) return false;
-    if (_capturedCameraDeviceId == deviceId) return false;
-
-    final prev = _videoToggleLock;
-    final completer = Completer<void>();
-    _videoToggleLock = completer.future;
-    try {
-      try {
-        await prev;
-      } catch (_) {}
-      return await _switchCameraDeviceLocked(deviceId);
-    } finally {
-      completer.complete();
-    }
+    if (CameraLane.deviceStaysOpen) return false;
+    return _withCamera(() => _switchCameraDeviceLocked(deviceId));
   }
 
   /// Body of [setCameraDevice], run under [_videoToggleLock].
   Future<bool> _switchCameraDeviceLocked(String? deviceId) async {
-    if (_pc == null || !_isVideoEnabled) return false;
+    if (_pc == null || !_isVideoEnabled) return false; // next enable uses it
+    if (_capturedCameraDeviceId == deviceId) return false;
     final build = _build;
 
     // Capture the NEW camera first — on failure keep the old one.
-    MediaStream newStream;
+    final CameraMode target;
+    final OpenedCamera? opened;
     try {
-      newStream = await _capture(build, _videoCaptureConstraints(deviceId));
-    } catch (e) {
-      _log('[HOLLOW-VOICE] Camera switch: getUserMedia failed: $e');
+      await _camera.refresh(cameraModeFor);
+      _checkBuild(build);
+      target = _camera.modeToOpen(_cameraKey(deviceId));
+      opened = await _openCamera(build, deviceId, [target],
+          refusal: CameraBlurProblem.kept);
+    } on MediaSuperseded {
       return false;
     }
-    final videoTracks = newStream.getVideoTracks();
-    if (videoTracks.isEmpty) {
-      await newStream.dispose();
-      return false;
-    }
-    final newTrack = videoTracks.first;
+    if (opened == null) return false;
 
-    if (!await _swapVideoSender(newTrack, newStream)) return false;
-    if (build != _build) {
+    // removeTrack + addTrack, never replaceTrack (see [setVideo]).
+    var sent = false;
+    try {
+      await _takeCameraOff(_pc!);
+      sent = await _sendCamera(_pc!, opened.stream);
+    } catch (e) {
+      _log('[HOLLOW-VOICE] Camera switch: sender swap failed: $e');
+    }
+    if (!sent || build != _build) {
       try {
-        await _stopTracksAndDispose(newStream);
+        await _stopTracksAndDispose(opened.stream);
       } catch (_) {}
+      if (build == _build) await _loseCamera();
       return false;
     }
 
     final oldStream = _localVideoStream;
-    _localVideoStream = newStream;
-    _capturedCameraDeviceId = deviceId;
+    _adoptCamera(opened, deviceId, asked: target);
 
     try {
+      await _startCameraLadder();
+      _checkBuild(build);
       await _initLocalRenderer(build);
     } on MediaSuperseded {
       // The new camera went with its call; the old one is still ours to free.
@@ -1326,38 +1695,6 @@ class VoiceService {
     if (build != _build) return false;
     _log('[HOLLOW-VOICE] Camera switched live to ${deviceId ?? "default"}');
     return true;
-  }
-
-  /// Swaps the PC's video sender to [newTrack] via removeTrack + addTrack,
-  /// then re-applies the codec constraint. On failure the new capture is
-  /// released and false is returned.
-  Future<bool> _swapVideoSender(
-      MediaStreamTrack newTrack, MediaStream newStream) async {
-    try {
-      final pc = _pc!;
-      final senders = await pc.getSenders();
-      for (final sender in senders) {
-        if (sender.track?.kind == 'video') {
-          _sectionBook(pc).retired.add(sender.senderId);
-          await pc.removeTrack(sender);
-          break;
-        }
-      }
-      await pc.addTrack(newTrack, newStream);
-      // Same VP8-first constraint as every camera enable (iOS answerer).
-      if (newTrack.id != null) {
-        await _constrainCameraCodecs(newTrack.id!);
-      }
-      await _bindSframeVideoSender(fresh: true);
-      return true;
-    } catch (e) {
-      _log('[HOLLOW-VOICE] Camera switch: sender swap failed: $e');
-      try {
-        await newTrack.stop();
-        await newStream.dispose();
-      } catch (_) {}
-      return false;
-    }
   }
 
   /// Live audio output (speaker) switch. selectAudioOutput is process-global
@@ -1537,6 +1874,7 @@ class VoiceService {
   /// have trickled candidates for the call being set up.
   Future<void> _teardownMedia({String? keepCandidatesForCallId}) async {
     final build = _build;
+    _micTries.pause();
     // From here on a candidate is for the next connection: the one going away
     // would swallow it, and the peer sends each one once.
     _remoteDescriptionSet = false;
@@ -1565,6 +1903,7 @@ class VoiceService {
     final video = _localVideoStream;
     _localStream = null;
     _localVideoStream = null;
+    _camera.closed();
     for (final stream in [?audio, ?video]) {
       try {
         await _stopTracksAndDispose(stream);
@@ -1641,7 +1980,7 @@ class VoiceService {
       _log('[HOLLOW-VOICE] frame cryptor dispose failed (ignored): $e');
     }
     _frameCryptor = null;
-    _cryptorInited = false;
+    _cryptorReady = null;
     _lastSframeHealPing = null;
   }
 
@@ -1657,6 +1996,11 @@ class VoiceService {
   Future<void> endCall() async {
     final keep = _rebuildCallId;
     _rebuildCallId = null;
+    if (keep == null) {
+      _camera.callEnded();
+      _blur.ended();
+      _micTries.stop();
+    }
     _log('[HOLLOW-VOICE] Ending call with $_activePeerId');
     _peerVoiceWatch?.cancel();
     _peerVoiceWatch = null;
@@ -1677,6 +2021,7 @@ class VoiceService {
     _redirect.reset();
     Helper.setCaptureMuted(false).catchError((_) {});
     _useFrontCamera = true;
+    _flipped = false;
   }
 
   /// Per connection: the mic sections re-captures retired and stopped.
@@ -1738,22 +2083,27 @@ class VoiceService {
       }).catchError((_) {});
 
   void _scheduleMicHeal(RTCPeerConnection pc) {
-    final run = _micSwapLock.then((_) => _healLostMic(pc));
-    _micSwapLock = _releasedAfter(run, 'heal');
+    // Whoever queues behind this must not wait for a failure of it.
+    unawaited(_withMic('heal', () => _healLostSection(pc, 'audio'))
+        .catchError((Object e) => _log('[HOLLOW-VOICE] Mic heal: $e')));
+    if (!_isVideoEnabled) return;
+    // Behind the camera's own lock: a change under way adds a sender too.
+    unawaited(_withCamera(() => _healLostSection(pc, 'video'))
+        .catchError((Object e) => _log('[HOLLOW-VOICE] Camera heal: $e')));
   }
 
   /// The peer stopped the section our mic or camera rides: that track goes on
   /// a fresh sender and the call owner offers again; past its budget the
   /// media session is rebuilt instead.
-  Future<void> _healLostMic(RTCPeerConnection pc) async {
-    final mic = await _healLostTrack(pc, 'audio');
-    final camera = await _healLostTrack(pc, 'video');
-    if (mic || camera) onMicResent?.call();
+  Future<void> _healLostSection(RTCPeerConnection pc, String kind) async {
+    if (await _healLostTrack(pc, kind)) onMicResent?.call();
   }
 
   Future<bool> _healLostTrack(RTCPeerConnection pc, String kind) async {
     final audio = kind == 'audio';
     if (!audio && !_isVideoEnabled) return false;
+    // On no section because it could not be sealed: not a lost one.
+    if (audio && _micTries.off) return false;
     final stream = audio ? _localStream : _localVideoStream;
     final tracks = (audio ? stream?.getAudioTracks() : stream?.getVideoTracks()) ??
         const <MediaStreamTrack>[];
@@ -1773,17 +2123,16 @@ class VoiceService {
       if (loss.stale != null) await pc.removeTrack(loss.stale!);
     } catch (_) {}
     try {
-      await pc.addTrack(tracks.first, stream);
+      if (audio) {
+        if (!await _sendMic(pc, tracks.first, stream)) return false;
+      } else if (!await _sendCamera(pc, stream)) {
+        await _loseCamera();
+        return false;
+      }
     } catch (e) {
       _log('[HOLLOW-VOICE] Re-adding the $what failed: $e');
       onMediaRebuildWanted?.call();
       return false;
-    }
-    if (audio) {
-      await _rebindSframeSenderTo(tracks.first);
-    } else {
-      await _bindSframeVideoSender(fresh: true);
-      if (tracks.first.id != null) await _constrainCameraCodecs(tracks.first.id!);
     }
     return true;
   }
@@ -1793,7 +2142,44 @@ class VoiceService {
   /// almost always a wedged binding or a lost key apply.
   void Function()? onSframeHealNeeded;
   DateTime? _lastSframeHealPing;
-  bool _cryptorInited = false;
+
+  /// The init of [_frameCryptor], begun once per connection.
+  Future<void>? _cryptorReady;
+
+  /// The connection's cryptor service, made with its first sender. Throws when
+  /// native refuses it or the call moved on meanwhile.
+  Future<FrameCryptorService> _cryptor() async {
+    final fc = _frameCryptor ??= FrameCryptorService(factory: debugCryptorFactory);
+    try {
+      await (_cryptorReady ??= _initCryptor(fc));
+    } catch (_) {
+      // The next try begins afresh.
+      if (identical(_frameCryptor, fc)) _cryptorReady = null;
+      rethrow;
+    }
+    if (!identical(_frameCryptor, fc)) {
+      await fc.dispose();
+      throw const MediaSuperseded();
+    }
+    return fc;
+  }
+
+  Future<void> _initCryptor(FrameCryptorService fc) async {
+    await fc.init(sharedKey: true);
+    fc.onCryptorStateChanged = (participantId, kind, isReceiver, st) {
+      if (!FrameCryptorService.isFailureState(st)) return;
+      final now = DateTime.now();
+      if (_lastSframeHealPing != null &&
+          now.difference(_lastSframeHealPing!) < const Duration(seconds: 5)) {
+        return;
+      }
+      _lastSframeHealPing = now;
+      _log('[HOLLOW-VOICE] SFrame cryptor failing ($kind '
+          '${isReceiver ? 'rx' : 'tx'}: $st) — healing');
+      unawaited(rebindSframeReceivers());
+      onSframeHealNeeded?.call();
+    };
+  }
 
   /// Public rebind for the heal path: re-binds the receiver cryptor to the
   /// newest inbound audio receiver.
@@ -1807,41 +2193,12 @@ class VoiceService {
   Future<void> setSframeKey(String peerId, Uint8List key) async {
     if (_pc == null) return;
 
-    _frameCryptor ??= FrameCryptorService(factory: debugCryptorFactory);
-    if (!_cryptorInited) {
-      _cryptorInited = true;
-      await _frameCryptor!.init(sharedKey: true);
-      _frameCryptor!.onCryptorStateChanged =
-          (participantId, kind, isReceiver, st) {
-        if (!FrameCryptorService.isFailureState(st)) return;
-        final now = DateTime.now();
-        if (_lastSframeHealPing != null &&
-            now.difference(_lastSframeHealPing!) < const Duration(seconds: 5)) {
-          return;
-        }
-        _lastSframeHealPing = now;
-        _log('[HOLLOW-VOICE] SFrame cryptor failing ($kind '
-            '${isReceiver ? 'rx' : 'tx'}: $st) — healing');
-        unawaited(rebindSframeReceivers());
-        onSframeHealNeeded?.call();
-      };
-    }
+    final fc = await _cryptor();
+    if (_pc == null) return;
     _audioGuard(_pc!).attach();
     // rotateKey, not setSharedKey: it also updates the key index on existing
     // cryptors, so a re-keyed call never leaves one pointed at a stale index.
-    await _frameCryptor!.rotateKey(0, key);
-
-    try {
-      final senders = await _pc!.getSenders();
-      for (final sender in senders) {
-        if (sender.track?.kind == 'audio') {
-          await _frameCryptor!.enableForSender(peerId, sender);
-          break;
-        }
-      }
-    } catch (e) {
-      _log('[HOLLOW-VOICE] Failed to enable SFrame sender: $e');
-    }
+    await fc.rotateKey(0, key);
 
     try {
       final voice = await _audioGuard(_pc!)
@@ -1852,8 +2209,17 @@ class VoiceService {
     } catch (e) {
       _log('[HOLLOW-VOICE] Failed to enable SFrame receiver: $e');
     }
-    await _bindSframeVideoSender();
+    if (!await _sealCamera()) unawaited(_withCamera(_loseCamera));
     await _bindSframeVideoReceiver(null);
+    // [_sendMic] sealed it before the key; a sender that came another way is
+    // sealed here, behind the lock, or a switch under way loses its cryptor.
+    if (!fc.sealedKinds(peerId).contains('audio')) {
+      await _withMic('seal', () async {
+        final pc = _pc;
+        final sender = pc == null ? null : await _micSender(pc);
+        if (sender != null) await _sealMic(pc!, sender);
+      });
+    }
 
     _log('[HOLLOW-VOICE] SFrame E2EE enabled for DM call with $peerId');
   }
@@ -1879,20 +2245,15 @@ class VoiceService {
     return changed;
   }
 
-  /// Re-asserts SFrame after the ICE transport was rebuilt underneath us.
+  /// Makes the decryptors again after the ICE transport was rebuilt underneath
+  /// us: no new transceiver appears then, so `onTrack` never fires and the
+  /// ordinary rebind path is never reached.
   ///
-  /// An ICE restart keeps the same SSRC and msid, so no new transceiver
-  /// appears, `onTrack` never fires and the ordinary rebind path is never
-  /// reached; the cryptor is detached rather than FAILING, so the heal ping
-  /// does not fire either, and a recovered call came back as pure noise.
-  /// Cryptors are idempotent per (peer, kind), so the binding has to be
-  /// DROPPED first, which is why this is a ladder and not a call.
-  ///
-  /// NOT run on every renegotiation: disableSender disposes the cryptor, and
-  /// between the drop and the re-enable outbound frames carry no SFrame
-  /// layer, which on the forwarder lane is exactly what SFrame defends
-  /// against. A camera toggle does not rebuild the transport and does not
-  /// need this.
+  /// Our own senders are left alone. libwebrtc keeps a frame transformer on the
+  /// RtpSender, and an ICE restart changes neither the sender nor its SSRC, so
+  /// the cryptors go on sealing (m150 `RtpSenderBase::SetSsrcTask`). Making one
+  /// again would send frames as they are until the new one is switched on, and
+  /// silencing the microphone for that long closes the device.
   Future<void> healSframeAfterTransportRebuild() async {
     final peerId = _activePeerId;
     final fc = _frameCryptor;
@@ -1910,49 +2271,24 @@ class VoiceService {
     }
     _lastSframeHeal = now;
 
-    _log('[HOLLOW-VOICE] Transport rebuilt — re-asserting SFrame on both '
-        'directions');
+    _log('[HOLLOW-VOICE] Transport rebuilt — making the decryptors again');
     try {
-      RTCRtpSender? outbound;
-      final senders = await _pc?.getSenders() ?? const <RTCRtpSender>[];
-      for (final sender in senders) {
-        if (sender.track?.kind == 'audio') {
-          outbound = sender;
-          break;
-        }
-      }
-
-      final receivers = await _pc?.getReceivers() ?? const <RTCRtpReceiver>[];
       final pc = _pc;
       final inbound = pc == null
           ? null
           : await _audioGuard(pc).voiceToOpen(fc.boundReceiver(peerId));
-
-      // WHICH objects we bound to, not just that we bound: a re-assert that
+      // WHICH object we bound to, not just that we bound: a re-assert that
       // reports success and still decrypts to noise is almost always bound
-      // to a stale transceiver, and without the ids that is unanswerable
+      // to a stale transceiver, and without the id that is unanswerable
       // from a log.
-      final audioSenders =
-          senders.where((x) => x.track?.kind == 'audio').length;
-      final audioReceivers =
-          receivers.where((x) => x.track?.kind == 'audio').length;
-      _log('[HOLLOW-VOICE] SFrame re-assert targets: '
-          'senders=$audioSenders receivers=$audioReceivers '
-          'sendTrack=${outbound?.track?.id} recv=${inbound?.receiverId} '
-          'recvMuted=${inbound?.track?.muted}');
-
-      // One atomic ladder, not five separate mutations: the heal ping and a
-      // device switch can both be touching these cryptors at the same moment.
-      await fc.reassert(peerId: peerId, sender: outbound, receiver: inbound);
-      RTCRtpSender? camOut;
-      for (final sender in senders) {
-        if (sender.track?.kind == 'video') camOut = sender;
+      _log('[HOLLOW-VOICE] SFrame re-assert target: '
+          'recv=${inbound?.receiverId} recvMuted=${inbound?.track?.muted}');
+      if (inbound == null) {
+        await fc.disableReceiver(peerId);
+      } else {
+        await fc.rebindReceiver(peerId, inbound, kind: 'audio', fresh: true);
       }
-      final camIn = pc == null ? null : await _cameraToOpen(pc);
-      if (camOut != null || camIn != null) {
-        await fc.reassert(
-            peerId: peerId, sender: camOut, receiver: camIn, kind: 'video');
-      }
+      await _bindSframeVideoReceiver(null, fresh: true);
       _log('[HOLLOW-VOICE] SFrame re-asserted after transport rebuild');
     } catch (e) {
       _log('[HOLLOW-VOICE] SFrame re-assert failed: $e');
@@ -1962,12 +2298,13 @@ class VoiceService {
   /// Puts the camera's SFrame cryptor on its CURRENT sender (each enable or
   /// device switch adds a new one), or drops it when the camera is off.
   /// [fresh]: the caller just added it, whose id can repeat the replaced
-  /// sender's (libwebrtc names a sender after its track).
-  Future<void> _bindSframeVideoSender({bool fresh = false}) async {
+  /// sender's (libwebrtc names a sender after its track). False when a camera
+  /// is left without a cryptor ([_sealCamera] acts on it).
+  Future<bool> _bindSframeVideoSender({bool fresh = false}) async {
     final peerId = _activePeerId;
     final fc = _frameCryptor;
     final pc = _pc;
-    if (peerId == null || fc == null || pc == null || !fc.isEnabled) return;
+    if (peerId == null || fc == null || pc == null) return false;
     try {
       RTCRtpSender? live;
       for (final s in await pc.getSenders()) {
@@ -1975,12 +2312,16 @@ class VoiceService {
       }
       if (live == null) {
         await fc.disableSender(peerId, kind: 'video');
-        return;
+        return true;
       }
-      await fc.rebindSender(peerId, live, kind: 'video', fresh: fresh);
-      _log('[HOLLOW-VOICE] SFrame on the camera sender ${live.senderId}');
+      final bind =
+          await fc.rebindSender(peerId, live, kind: 'video', fresh: fresh);
+      _log('[HOLLOW-VOICE] SFrame on the camera sender ${live.senderId}: '
+          '${bind.name}');
+      return bind != SframeBind.failed && bind != SframeBind.unkeyed;
     } catch (e) {
       _log('[HOLLOW-VOICE] SFrame camera sender bind failed: $e');
+      return false;
     }
   }
 
@@ -2053,7 +2394,7 @@ class VoiceService {
     _relayOnly = isRelayOnlyConfig(config);
     _logIceServerConfig(config);
 
-    final pc = await createPeerConnection(config);
+    final pc = await pcFactory(config);
     if (build != _build) {
       await _closePeerConnection(pc);
       throw const MediaSuperseded();
@@ -2374,52 +2715,15 @@ class VoiceService {
 
   /// Adds pre-captured audio tracks, immediately after _initPeerConnection.
   /// Awaited: Windows publishes on a worker, so the offer must wait for it.
-  Future<void> _addLocalAudioTracks() async {
-    if (_localStream == null || _pc == null) return;
-    for (final track in _localStream!.getAudioTracks()) {
-      await _pc!.addTrack(track, _localStream!);
-    }
+  Future<void> _addLocalAudioTracks(int build) async {
+    final pc = _pc;
+    final stream = _localStream;
+    final track = stream?.getAudioTracks().firstOrNull;
+    if (pc == null || track == null) return;
+    await _sendMic(pc, track, stream!, superseded: () => build != _build);
   }
 
   // Private: video
-
-  /// Captures camera video into [_localVideoStream] BEFORE the peer
-  /// connection, the same pre-capture pattern as audio. Initial call setup
-  /// only; a mid-call enable goes through [toggleVideo].
-  Future<void> _captureLocalVideo(int build) async {
-    _log('[HOLLOW-VOICE] Capturing camera (front=$_useFrontCamera, '
-        'preferred=${preferredCameraDeviceId ?? "default"})');
-    final constraints = _videoCaptureConstraints(preferredCameraDeviceId);
-
-    try {
-      _localVideoStream = await _capture(build, constraints);
-      _capturedCameraDeviceId = preferredCameraDeviceId;
-      final videoTracks = _localVideoStream!.getVideoTracks();
-      if (videoTracks.isEmpty) {
-        _log('[HOLLOW-VOICE] No video tracks — camera not available');
-        await _localVideoStream!.dispose();
-        _localVideoStream = null;
-        return;
-      }
-      _log('[HOLLOW-VOICE] Got camera track: ${videoTracks.first.id}');
-    } catch (e) {
-      _log('[HOLLOW-VOICE] Failed to capture camera: $e');
-    }
-  }
-
-  /// Adds pre-captured video tracks BEFORE the offer is created, so the codec
-  /// constraint shapes the initial m-line too.
-  Future<void> _addLocalVideoTracks() async {
-    if (_localVideoStream == null || _pc == null) return;
-    for (final track in _localVideoStream!.getVideoTracks()) {
-      await _pc!.addTrack(track, _localVideoStream!);
-      if (track.id != null) {
-        await _constrainCameraCodecs(track.id!);
-      }
-    }
-    await _bindSframeVideoSender(fresh: true);
-    _log('[HOLLOW-VOICE] Added video track via addTrack');
-  }
 
   Future<void> _handleRemoteVideoTrack(
       String peerId, RTCTrackEvent event) async {
@@ -2751,7 +3055,7 @@ class VoiceService {
   /// The rung the camera sender is currently held to. Kept so a sender built
   /// later in the call inherits the ladder position instead of springing back
   /// to full quality on a link that has already proved it cannot carry it.
-  VideoRung _videoRung = kCameraLadder.first;
+  VideoRung _videoRung = cameraStartRung(kCameraLadder);
 
   VideoRung get videoRung => _videoRung;
 
@@ -2769,6 +3073,8 @@ class VoiceService {
     if (pc == null) return false;
     try {
       final senders = await pc.getSenders();
+      // A newer rung asked for meanwhile is the one to hold.
+      rung = _videoRung;
       for (final sender in senders) {
         if (sender.track?.kind != 'video') continue;
         final params = sender.parameters;

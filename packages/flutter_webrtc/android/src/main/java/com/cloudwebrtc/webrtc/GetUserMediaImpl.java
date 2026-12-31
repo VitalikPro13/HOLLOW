@@ -50,6 +50,7 @@ import com.cloudwebrtc.webrtc.utils.EglUtils;
 import com.cloudwebrtc.webrtc.utils.MediaConstraintsUtils;
 import com.cloudwebrtc.webrtc.utils.ObjectType;
 import com.cloudwebrtc.webrtc.utils.PermissionUtils;
+import com.cloudwebrtc.webrtc.video.CameraFilter;
 import com.cloudwebrtc.webrtc.video.LocalVideoTrack;
 import com.cloudwebrtc.webrtc.video.VideoCapturerInfo;
 
@@ -108,7 +109,8 @@ public class GetUserMediaImpl {
 
     static final String TAG = FlutterWebRTCPlugin.TAG;
 
-    private final Map<String, VideoCapturerInfoEx> mVideoCapturers = new HashMap<>();
+    @VisibleForTesting
+    final Map<String, VideoCapturerInfoEx> mVideoCapturers = new HashMap<>();
     private final Map<String, SurfaceTextureHelper> mSurfaceTextureHelpers = new HashMap<>();
     private final StateProvider stateProvider;
     private final Context applicationContext;
@@ -702,10 +704,17 @@ public class GetUserMediaImpl {
         ConstraintsMap[] trackParams = new ConstraintsMap[2];
 
         // If we fail to create either, destroy the other one and fail.
-        if ((grantedPermissions.contains(PERMISSION_AUDIO)
-                && (trackParams[0] = getUserAudio(constraints, mediaStream)) == null)
-                || (grantedPermissions.contains(PERMISSION_VIDEO)
-                && (trackParams[1] = getUserVideo(constraints, mediaStream)) == null)) {
+        boolean failed;
+        boolean noBlur = false;
+        try {
+            failed = (grantedPermissions.contains(PERMISSION_AUDIO)
+                    && (trackParams[0] = getUserAudio(constraints, mediaStream)) == null)
+                    || (grantedPermissions.contains(PERMISSION_VIDEO)
+                    && (trackParams[1] = getUserVideo(constraints, mediaStream)) == null);
+        } catch (BlurUnavailable e) {
+            failed = noBlur = true;
+        }
+        if (failed) {
             for (MediaStreamTrack track : mediaStream.audioTracks) {
                 if (track != null) {
                     track.dispose();
@@ -720,7 +729,11 @@ public class GetUserMediaImpl {
             // specified by
             // https://www.w3.org/TR/mediacapture-streams/#dom-mediadevices-getusermedia
             // with respect to distinguishing the various causes of failure.
-            resultError("getUserMedia", "Failed to create new track.", result);
+            if (noBlur) {
+                blurUnavailable("the filter could not be made", result);
+            } else {
+                resultError("getUserMedia", "Failed to create new track.", result);
+            }
             return;
         }
 
@@ -787,7 +800,34 @@ public class GetUserMediaImpl {
         return null;
     }
 
-    private ConstraintsMap getUserVideo(ConstraintsMap constraints, MediaStream mediaStream) {
+    /** Hollow fork: blur was asked for and this app cannot give it. */
+    @VisibleForTesting
+    static final class BlurUnavailable extends Exception {}
+
+    /** The {@code backgroundBlur} of a camera request: null = not named, and anything but a
+     *  clear "off" is the wish that keeps the room private. */
+    @Nullable
+    @VisibleForTesting
+    static Boolean blurWish(@Nullable ConstraintsMap video) {
+        if (video == null || !video.hasKey("backgroundBlur")) return null;
+        return !(video.getType("backgroundBlur") == ObjectType.Boolean
+                && !video.getBoolean("backgroundBlur"));
+    }
+
+    /**
+     * Makes {@code filter} able to blur and fit the wish of one more track on its camera.
+     * Never turns blur off: a track already there may count on it.
+     */
+    @VisibleForTesting
+    static void prepareFilter(CameraFilter filter, @Nullable Boolean wish) throws BlurUnavailable {
+        if (wish == null) return;
+        // The filter first: a refusal must not hold the camera of a track that runs.
+        final boolean works = filter.loadBlur();
+        if (wish && !(works && filter.setOn(true))) throw new BlurUnavailable();
+    }
+
+    private ConstraintsMap getUserVideo(ConstraintsMap constraints, MediaStream mediaStream)
+            throws BlurUnavailable {
         ConstraintsMap videoConstraintsMap = null;
         ConstraintsMap videoConstraintsMandatory = null;
         if (constraints.getType("video") == ObjectType.Map) {
@@ -799,6 +839,7 @@ public class GetUserMediaImpl {
         }
 
         Log.i(TAG, "getUserMedia(video): " + videoConstraintsMap);
+        final Boolean blurWish = blurWish(videoConstraintsMap);
 
         // NOTE: to support Camera2, the device should:
         //   1. Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP
@@ -848,13 +889,19 @@ public class GetUserMediaImpl {
             if (sameCamera) {
                 Log.w(TAG, "getUserMedia(video): camera already active (track=" + entry.getKey()
                         + "), reusing VideoSource to prevent concurrent camera access");
-                return buildSharedVideoTrack(existing, entry.getKey(), mediaStream);
+                prepareFilter(existing.filter, blurWish);
+                growCapture(existing, videoConstraintsMap);
+                return buildSharedVideoTrack(existing, entry.getKey(), mediaStream, blurWish);
             }
         }
+        // Before anything of the camera is touched: a refusal lights no camera.
+        CameraFilter filter = new CameraFilter();
+        prepareFilter(filter, blurWish);
         CameraEventsHandler cameraEventsHandler = new CameraEventsHandler();
         Pair<String, VideoCapturer> result = createVideoCapturer(cameraEnumerator, isFacing, deviceId, cameraEventsHandler);
 
         if (result == null) {
+            filter.close();
             return null;
         }
 
@@ -876,6 +923,7 @@ public class GetUserMediaImpl {
 
         if (surfaceTextureHelper == null) {
             Log.e(TAG, "surfaceTextureHelper is null");
+            filter.close();
             return null;
         }
 
@@ -919,6 +967,8 @@ public class GetUserMediaImpl {
         info.fps = targetFps;
         info.capturer = videoCapturer;
         info.cameraName = deviceId;
+        info.askedWidth = targetWidth;
+        info.askedHeight = targetHeight;
 
         // Find actual capture format.
         Size actualSize = null;
@@ -938,22 +988,24 @@ public class GetUserMediaImpl {
         info.cameraEventsHandler = cameraEventsHandler;
         info.videoSource = videoSource;
         info.facingMode = facingMode;
+        info.filter = filter;
+
+        // Hollow fork: the gate stands before the first picture comes.
+        String trackId = stateProvider.getNextTrackUUID();
+        VideoTrack track = pcFactory.createVideoTrack(trackId, videoSource);
+        LocalVideoTrack localVideoTrack = new LocalVideoTrack(track, filter);
+        videoSource.setVideoProcessor(localVideoTrack);
+
         videoCapturer.startCapture(targetWidth, targetHeight, targetFps);
 
         cameraEventsHandler.waitForCameraOpen();
 
-
-        String trackId = stateProvider.getNextTrackUUID();
         mVideoCapturers.put(trackId, info);
         mSurfaceTextureHelpers.put(trackId, surfaceTextureHelper);
 
         Log.d(TAG, "Target: " + targetWidth + "x" + targetHeight + "@" + targetFps + ", Actual: " + info.width + "x" + info.height + "@" + info.fps);
 
-        VideoTrack track = pcFactory.createVideoTrack(trackId, videoSource);
         mediaStream.addTrack(track);
-
-        LocalVideoTrack localVideoTrack = new LocalVideoTrack(track);
-        videoSource.setVideoProcessor(localVideoTrack);
 
         stateProvider.putLocalTrack(track.id(),localVideoTrack);
 
@@ -973,9 +1025,35 @@ public class GetUserMediaImpl {
         settings.putInt("height", info.height);
         settings.putInt("frameRate", info.fps);
         if (facingMode != null) settings.putString("facingMode", facingMode);
+        if (blurWish != null) settings.putBoolean("backgroundBlur", filter.isOn());
         trackParams.putMap("settings", settings.toMap());
 
         return trackParams;
+    }
+
+    /**
+     * Hollow fork: a reused source keeps running in the mode it was opened in, so a bigger ask
+     * would be lost in silence. Moves the running capture up to it; never down, since the first
+     * track may still need its size.
+     */
+    private void growCapture(VideoCapturerInfoEx running, ConstraintsMap video) {
+        Integer width = getConstrainInt(video, "width");
+        Integer height = getConstrainInt(video, "height");
+        Integer fps = getConstrainInt(video, "frameRate");
+        if (running.capturer == null || width == null || height == null || fps == null) return;
+        boolean larger = width * height > running.askedWidth * running.askedHeight;
+        if (!larger && fps <= running.fps) return;
+        if (larger) {
+            running.askedWidth = width;
+            running.askedHeight = height;
+            // What native picks is read from the stats; this is only the first guess.
+            running.width = width;
+            running.height = height;
+        }
+        running.fps = Math.max(running.fps, fps);
+        Log.i(TAG, "getUserMedia(video): moving the running camera to " + running.askedWidth + "x"
+                + running.askedHeight + "@" + running.fps);
+        running.capturer.changeCaptureFormat(running.askedWidth, running.askedHeight, running.fps);
     }
 
     /**
@@ -984,7 +1062,7 @@ public class GetUserMediaImpl {
      * The returned entry in mVideoCapturers has primaryTrackId set so that removeVideoCapturer
      * knows not to stop the underlying capturer when only this secondary track is removed.
      */
-    private ConstraintsMap buildSharedVideoTrack(VideoCapturerInfoEx primary, String primaryTrackId, MediaStream mediaStream) {
+    private ConstraintsMap buildSharedVideoTrack(VideoCapturerInfoEx primary, String primaryTrackId, MediaStream mediaStream, @Nullable Boolean blurWish) {
         PeerConnectionFactory pcFactory = stateProvider.getPeerConnectionFactory();
         String trackId = stateProvider.getNextTrackUUID();
 
@@ -1021,6 +1099,7 @@ public class GetUserMediaImpl {
         settings.putInt("height", primary.height);
         settings.putInt("frameRate", primary.fps);
         if (primary.facingMode != null) settings.putString("facingMode", primary.facingMode);
+        if (blurWish != null) settings.putBoolean("backgroundBlur", primary.filter.isOn());
         trackParams.putMap("settings", settings.toMap());
 
         Log.d(TAG, "buildSharedVideoTrack: created shared track " + trackId
@@ -1101,6 +1180,7 @@ public class GetUserMediaImpl {
             promoted.primaryTrackId = null;
             promoted.capturer = info.capturer;
             promoted.cameraEventsHandler = info.cameraEventsHandler;
+            promoted.filter = info.filter;
 
             SurfaceTextureHelper helper = mSurfaceTextureHelpers.remove(id);
             if (helper != null) mSurfaceTextureHelpers.put(newPrimaryId, helper);
@@ -1122,6 +1202,9 @@ public class GetUserMediaImpl {
             // inside stopCapture, so the audio tap must go down FIRST).
             if (info.isScreenCapture) {
                 stopScreenShareAudioCapture();
+            }
+            if (info.filter != null) {
+                info.filter.close();
             }
             try {
                 info.capturer.stopCapture();
@@ -1293,6 +1376,12 @@ public class GetUserMediaImpl {
         public CameraEventsHandler cameraEventsHandler;
         /** The VideoSource used to create the VideoTrack for this capturer. */
         public VideoSource videoSource;
+        /** Hollow fork: the camera's gate and blur, on its primary entry only; null for a
+         *  screen share. Reach it through {@link #cameraFilter}. */
+        public CameraFilter filter;
+        /** The size the capture was asked for; width and height are what the camera has nearest. */
+        public int askedWidth;
+        public int askedHeight;
         /**
          * Non-null when this is a shared (secondary) track that reuses an existing camera session.
          * Points to the trackId of the primary capturer entry. Null for primary entries.
@@ -1300,6 +1389,44 @@ public class GetUserMediaImpl {
         public String primaryTrackId;
         /** Facing mode resolved at camera open time: "user", "environment", or null if unknown. */
         public String facingMode;
+    }
+
+    /** The filter of the camera behind any of its tracks, null for a track that is no camera. */
+    @Nullable
+    CameraFilter cameraFilter(@Nullable String trackId) {
+        VideoCapturerInfoEx info = mVideoCapturers.get(trackId);
+        if (info != null && info.primaryTrackId != null) {
+            info = mVideoCapturers.get(info.primaryTrackId);
+        }
+        return info == null ? null : info.filter;
+    }
+
+    /** {@code cameraBlurSet}. */
+    void setCameraBlur(@Nullable String trackId, boolean on, Result result) {
+        CameraFilter filter = cameraFilter(trackId);
+        if (filter == null || !filter.setOn(on)) {
+            blurUnavailable(filter == null ? "no such camera" : "the camera's filter does not work",
+                    result);
+            return;
+        }
+        Map<String, Object> answer = new HashMap<>();
+        answer.put("on", on);
+        result.success(answer);
+    }
+
+    /** {@code cameraBlurStats}. */
+    void cameraBlurStats(@Nullable String trackId, Result result) {
+        CameraFilter filter = cameraFilter(trackId);
+        if (filter == null) {
+            blurUnavailable("no such camera", result);
+        } else {
+            result.success(filter.stats());
+        }
+    }
+
+    private static void blurUnavailable(String why, Result result) {
+        // Dart's getUserMedia passes on the message only, so the code is in it too.
+        result.error("blur_unavailable", "blur_unavailable: " + why, null);
     }
 
     public VideoCapturerInfoEx getCapturerInfo(String trackId) {

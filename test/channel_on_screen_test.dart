@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:hollow/src/core/models/file_attachment.dart';
 import 'package:hollow/src/core/providers/channel_chat_provider.dart';
 import 'package:hollow/src/core/providers/channel_on_screen_provider.dart';
 import 'package:hollow/src/core/providers/channel_provider.dart';
@@ -243,6 +244,23 @@ void main() {
     test('off pulls only voice notes', () {
       expect(sweepTakes(limitMb: 0, sizeBytes: 10, voiceNote: false), isFalse);
       expect(sweepTakes(limitMb: 0, sizeBytes: 10, voiceNote: true), isTrue);
+    });
+
+    test('a file the media budget removed waits for a tap', () {
+      FileAttachment att({int? evictedAt, bool complete = false}) => FileAttachment(
+            fileId: 'f',
+            fileName: 'a.jpg',
+            fileExt: 'jpg',
+            mimeType: 'image/jpeg',
+            sizeBytes: 10,
+            totalChunks: 1,
+            isImage: true,
+            isComplete: complete,
+            evictedAt: evictedAt,
+          );
+      expect(viewportSweepWants(att()), isTrue, reason: 'never downloaded');
+      expect(viewportSweepWants(att(evictedAt: 1764000000000)), isFalse);
+      expect(viewportSweepWants(att(complete: true)), isFalse);
     });
 
     test('a file over the limit waits for a tap', () {

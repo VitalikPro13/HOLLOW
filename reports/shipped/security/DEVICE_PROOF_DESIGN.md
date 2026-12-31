@@ -114,7 +114,7 @@ Vitalik's rule for 0.14: close every stolen-device hole, in 0.14, never postpone
 | R31-3 (the thief makes an honest sibling a "vouchee after T") | Only devices outside the valid closure computed without the dropped devices are removed with them; the first-seen test applies only to those; a dropped device's vouch for a device with another valid path is ignored. Section 8.6 |
 | R31-4 (a removed device's vouch flood uncounts an honest device; SHIPPING code) | The vouch cap ranks vouches by their signer's validity under the walk first, then signer rank, and each device's tree vouch comes from its best VALID voucher. Rust and `roster.h`, vectors regenerated. Probe GREEN with the change, 46 of 47 roster tests (`probe3_a_...` superseded as before), `.team/devproof3/rev32_vouch.log`. A track I item, HOL-SEC-189 (embargoed). Section 4 |
 | R31-5 (retiring the device that settled lifts the confinement) | The settling id hashes the stamp without `device` and `sig`; a mark is keyed by that id, holds any number of signatures (8 kept) and counts if any signer is counted. Retire co-signs held stamps, lost or stolen those first seen before T. A mark counts only when its generation is its parent's plus one, and the mark row pins that parent. Sections 7, 8.5 |
-| R31-6 (retire re-signed only held DRs) | Retire also re-signs every `cp_endorsed` and `cp_posts_until` entry of the base signed by the retired device (lost or stolen: entries whose carrying base was first folded before T). Section 8.5 |
+| R31-6 (retire re-signed only held DRs) | Retire also re-signs every `cp_endorsed` and `cp_posts_until` entry of the base signed by the retired device (lost or stolen: entries whose carrying base was first folded before T). Not built for retires, endorsements and windows; section 8.5 says what is |
 | R31-7 (a join box over 16 KiB was refused) | The box carries only the subset of the roster that places the asking device, omitted when it does not fit; a box is never refused for it; every join box pads to fixed size buckets. Section 8.7 |
 | R31-8 (a stranger's `RosterNotice` in a room fills the book) | A `RosterNotice` that arrives through a server room is kept only if its master is in that server's authority set held here; elsewhere only for our own master, friends and pending friends and the existing first-party paths under their own bounds. Closes section 21's unbounded book rows. Sections 8.7, 9 |
 | R31-9 (F's first member list can come from the stolen device) | F's ask list is the union of every answerer's state and every friend's `SharedServers` entry, which now names the member identities the friend holds for that server; members named by friends are asked first. Section 8.7 |
@@ -812,9 +812,17 @@ Validity and effect:
   *Build note:* an entry also carries `author`, as an `Endorsement` does, so rule 3 judges
   `by` for that identity.
 
-The writer builds both carried sets by four rules:
+- `cp_decided: Vec<DecidedDevice>` with `DecidedDevice { device, id, on }` (after 0.15.3): the
+  owner's devices the writer does not count and says are decided, by the retire or settling
+  `id`; the reading rule is in section 8.3 ("After a retire is compacted"). At most 64, what the
+  writer remembers itself first, the newest first, each resting on at most 8 devices. A reader
+  takes the first 64 and nothing past them (`base_of`), whatever the writer signed.
 
-1. **Inherit** the entries of its base, minus refs this checkpoint dominates.
+The writer builds the first two carried sets by four rules:
+
+1. **Inherit** the entries of its base, minus refs this checkpoint dominates and minus every
+   entry about the device that wrote the base: no device retires itself, so a stolen one said
+   that.
 2. **Add** entries from every DR it holds and counts that the base does not carry.
 3. **Drop** every entry whose `by` its view does not count: a removed signer's
    endorsements end with it.
@@ -835,7 +843,10 @@ Readers: an op that an entry of the base names reads as `Counted` when its proof
 for `device` and the entry's `by` is `Counted` in the reader's view (section 10, step 6).
 Eligibility rule 2 reads the entries of eligible checkpoints (section 7). So a replica whose
 base dropped a DR as dominated still reads its endorsements and post window from the base,
-across any number of generations, and an op it names that arrives later folds there too. A
+across any number of generations, and an op it names that arrives later folds there too. No
+reader takes an entry or a window about the device that wrote the checkpoint, neither for an op
+nor for eligibility rule 2 (`Base::endorsements`, `Base::post_windows`): that device may still be
+the base's writer when the owner removes it the ordinary way. A
 base never needs an endorsement it made redundant: an op it dominates drops at the door
 before the verdict is asked.
 
@@ -1281,6 +1292,69 @@ and the decision 20 and
 A phrase recovery on an existing device that holds servers does the same for every dropped
 device, with the one T.
 
+**A settling after a settling.** The owner loses A and settles, later loses B and settles
+again. Each stamp names what that settling drops, by its own T, and nothing of an earlier
+one. Up to 0.15.3 everybody read the newest stamp alone, so A was open again. A reader now
+follows the line back: the base's `cp_settled`, the mark of that id, the parent the mark
+pins, that parent's `cp_settled`, and so on. A settling on that line drops its devices only
+while a device the view counts, and that the stamp does not name itself, signed it: a stolen
+device that settles its own loss decides nothing, in the newest settling either. A settling
+on a point from before the first does
+not reach it, and A stays open until a settling names it. A merge of two settlings leaves out
+the devices an earlier one on the line dropped: it counts what it drops up to its one T,
+later than theirs.
+
+**A device lost twice.** A settling decides the loss it was written for. A device let back in
+since (approved after a recovery, for instance) and lost again is open again:
+
+- a member's hold records, per device of the owner, what already stood below the fold that
+  held the device's ops (`Recovery.known`: settlings on the line, what the base's writer said
+  of the device). Those decide nothing for this hold. A hold a build up to 0.15.3 opened has
+  no such record and is judged by date: an earlier settling, or the base's word, ends it only
+  when it is later than every op of the device the hold keeps;
+- the owner's device records which decisions stood while its view counted the device
+  (`OwnerMark.counted`).
+
+**After a retire is compacted.** A `DeviceRetired` leaves the log about two checkpoints on, and
+the owner's own copy of it 30 days later, while older ops of its device (the founding op above
+all) stay. What remains in every base, `cp_posts_until` and `cp_endorsed`, carries no
+signature. A stolen device that still counts can write an entry there about itself or about a
+second device of the owner, naming any signer, and the next honest checkpoint carries it on:
+nothing in it tells where it came from. So those entries decide nothing. What decides is
+`cp_decided`, the word of the writer itself:
+
+- a writer names a device its own view does not count, from signed evidence it holds or
+  remembers (`OwnerMark.decided`), with the signer in `on`;
+- or it passes on the word of its base's writer, and adds that writer to `on`;
+- a reader takes it only while the base's writer and every device in `on` count, and only the
+  first 64 entries. An honest writer signs no more, so what is cut is only a stolen device's, and
+  a word lost behind its junk leaves that device undecided, as if the thief had left it out. The
+  next honest checkpoint puts what its writer remembers first. Reading checks no signature: the
+  writer is the device whose proof verified when the checkpoint came in.
+
+A writer never repeats an entry about a device it counts, so what a stolen device writes of
+itself, or of a device not lost yet, goes no further than its own checkpoint. What it writes
+of a device already lost is passed on with its own id in `on` and ends with its removal. While
+it counts it could sign that retire anyway. The owner's device that remembers a decision which
+neither a served op nor the base says any more writes a checkpoint for it, an hour after the
+last at the earliest (`word_due`): a server retired under an older build tells its members
+that way.
+
+**What an owner's device waits for.** `settle_owed` stops checkpoints and leaf asks while a
+settling of ours is due. The ops held cannot say that alone, since the master key signs ops of
+any number of made-up devices. So only these can be owed one: a device our roster removed, one
+our view counted here before, and, until a settling written under our current recovery stands
+below us (signed by a device we count), any device that recovery left uncounted. The last
+holds only when the server is older than the recovery. A founding device that the recovery
+dropped shows it without a clock, so a fresh install with a slow one still waits. Only where
+the founder counts, or was removed since, do the dates decide: as they stand for a founder the
+recovery kept, with a day of slack for one linked or approved since. `OwnerMark` keeps this in
+the saved state, never in a checkpoint, together with the devices a retire or settling decided
+and who signed it, and only for devices that can be asked about. The mark rides device links
+and backups. What it remembers of a device our roster lists as removed counts only for the
+roster base that removal was in when the device was noted: a copy from before the device came
+back under a later recovery says nothing of its new loss.
+
 ### 8.4 Lost or stolen with no device that holds the server: witnesses
 
 A person whose only device was stolen recovers by phrase on a fresh install F. F holds no
@@ -1427,6 +1501,10 @@ owner op:
 
 - a child of X, with `cp_settles` (its `SettleStamp`), `cp_settled` and `cp_roster` (the
   recovery);
+- its stamp names every device of ours F's view does not count that proved an op F holds, one
+  F's fold refuses and keeps only in memory included (members that folded it hold for that
+  device), at most 64, the writers of what it stands on first. A device that comes to light
+  only later is named by a further settling (below);
 - state = the fold of X plus every op it got, with the dropped devices uncounted;
 - the carried sets by rule 4 of section 8.2 (F holds no records, so no ref to a dropped
   device's op survives unless X's own carried entries name it from a counted signer).
@@ -1435,6 +1513,34 @@ It sends X with it, since replicas may have dropped X and the core needs the par
 From then on it is the ordinary consensus object: the greatest eligible checkpoint by a
 counted writer, and the thief's later checkpoints are off the line its settle mark holds.
 The relay lock follows section 8.7, step 7.
+
+**What a settling left out.** A member that folded an op of a lost device the stamp does not
+name holds for good. So once the restore is over, one caught-up device of the owner writes a
+further settling by itself: a child of its current base, folding that base and what it counts,
+naming what is missing by the T of the current recovery's settling. Caught up = its newest door
+is the relay's and a member's digest round ended on this connection. Not while a recovery, a
+lost removal or a restore choice still waits for its own settling. Another device of ours may
+be the one that waits, so the state decides too: nothing goes out while any device the further
+settling would not name is still owed one. A further settling is a checkpoint, so it would
+bake that loss in; and signed under a roster that lists the removal, it would make a join key
+the lost device knew admit again (HOL-SEC-235).
+
+A device our roster removed is named only once our base decides every op of it we hold, the
+founding op aside. Its remover may wait for witnesses or for the person's choice much longer
+than a week, and members hold what the device did since the base until then. Left out by a
+settling under the current recovery, it is named by that settling's T. Otherwise it is named
+once this device has known the removal for 7 days, by the post window the base holds for it
+but never past the removal, or by T = 0 where there is none (0.14.3 and 0.14.4 wrote none for
+a device that never posted there). Devices of another date wait for the next one.
+
+The join key stays when it was set after every device still open was cut off and the member
+list does not change, since a fresh one ends every open invite link. A hold that grows by a
+device of the owner moves its cut to that moment, so a key set between two losses waits too.
+So does one that loses the same device again after it was let back in, and the cut never moves
+back when the member's clock does.
+The master key signs ops of made-up devices for free and nothing tells one from a lost device
+that was never heard of, so there are at most three per server and recovery, an hour apart,
+counted on disk before each is written; one that could not be written gives its try back.
 
 ### 8.5 Re-signing what the dropped device signed (N3, C3, R31-5, R31-6)
 
@@ -1448,8 +1554,12 @@ walks before the remover. A device A removed a year ago would count again.
   vouches (R3-5), written on every merge, and kept 30 days after its statement drops from
   the roster, so a removal that comes back through a merge keeps its first sight (LOW). A
   removal A signed after T was the thief's and is not re-signed.
-- **Endorsements** follow the same split (R3-6, rule 3 of section 8.2 ends a removed
-  signer's entries). Retiring A re-signs, as DRs of the remover naming the same ops (on the
+- **Endorsements** were to follow the same split (R3-6, rule 3 of section 8.2 ends a removed
+  signer's entries). *Build note:* this part was not built. The remover names the ops A itself
+  proved (section 8.2), not what A had retired: a retire A signed, its carried entries and
+  windows, and a word resting on A (`cp_decided`) end with A. A device only A had retired is then
+  open again until a further settling names it (section 8.4). The design was: retiring A
+  re-signs, as DRs of the remover naming the same ops (on the
   retire answer the remover takes A's word for ops it may not have folded itself; that is
   what retiring means):
   - every counted `DeviceRetired` A signed that the remover holds; and
@@ -1475,8 +1585,8 @@ walks before the remover. A device A removed a year ago would count again.
   the pair then re-folds once more: what the owner undid no longer carries the dropped
   lane's stamp and is not listed again, what it kept is listed again once (section 17).
 - **Phrase recovery** starts a new base with an explicit `keep`; old removals do not carry
-  over and nothing needs re-signing. A kept device re-signs the dropped devices' DRs it
-  first saw before T.
+  over and nothing needs re-signing. A kept device was to re-sign the dropped devices' DRs it
+  first saw before T (not built, as above).
 
 ### 8.6 Vouchees (R3-5, R31-3)
 
@@ -1997,6 +2107,11 @@ or without a floor (a killed floor still steps back).
   fold is F0's and standing reads it as usual. Two members' pre-trigger states can
   differ, so they can elect different leaders for a while; that is the fork case
   standing already resolves (probes carry the digest, the authority's fork stays).
+- **At a restart.** The hold is a row of its own and stays. A restart that folds again may
+  open one only for ops the fold held when the node stopped: rows the base decided, marks
+  and rival checkpoints are stored like folded ones, so what counts as held is what the base
+  the rows last folded on does not decide (`folded_on`). Else an op of a device made up
+  after the settling opened a hold nothing ends at the first start of a new build.
 - The server stays in the list. When there is no floor, members see the banner of
   appendix A.
 - The hold grants no authority. It gates local seat removal, teardown and the liveness
@@ -2496,6 +2611,7 @@ title and description caps, 4 KiB fields, 512 KiB thumbnail). Push fetch stores 
 | `cp_retired` | the DR ids since the parent | bounded by the line above |
 | `cp_endorsed` | 256 refs, each entry with its DR id and signer (HOL-SEC-260); no ref dated after its retire | fair by author: the author naming the most loses its oldest first, standing breaks a tie |
 | `cp_posts_until` | 16 per author identity, 1,024 in all, each with its DR id and signer (HOL-SEC-260) | per author the smallest go; past 1,024 the authors lowest by standing |
+| `cp_decided` | 64 devices, each resting on at most 8 (HOL-SEC-260) | what the writer remembers itself first, the newest first, then its base's order; a reader ignores what lies past the 64th |
 | `SettleSign` (settle marks) | one op per (settling id, signing device), the lower (ms, counter, id) kept; at most 8 per settling id, 32 settling ids per server, about 1 KB each | marks with no counted signer first; then each mark charged to its lightest counted signer, the device charged the most loses its smallest (generation, settling id) first (RC32-9, R33-6) |
 | `SettlePin` | one stored copy per parent content id, 32 MiB per server | evicted with the last `SettleSign` naming it |
 | `FloorMark` | stored only from a member of the named checkpoint with that checkpoint held; at most 4 per member identity (counted first, then the lowest named), 512 authors per server, in the author's quota group | per identity the order's tail; past 512 authors, by (counted, names a kept pin, lowest named, id) (RC32-6) |
@@ -2541,6 +2657,7 @@ title and description caps, 4 KiB fields, 512 KiB thumbnail). Push fetch stores 
 | `SettleSign { stamp }` | `CrdtPayload`, owner-authored, device proof, never folded, classified before the door | a `SettleStamp` with exactly one signature, by the op's `dev.device`; travels with the stamp's parent op | 0.13: unread, kept |
 | `cp_lineage`, `cp_cut`, `cp_retired`, `cp_endorsed`, `cp_posts_until` | 0.14 checkpoint state | `#[serde(default)]` | ignored |
 | `cp_settles {devices, t_ms, stamp}`, `cp_roster` | settling checkpoint state | `#[serde(default)]`; `SettleStamp {server, parent, generation, devices, t_ms, sigs}`, settling id = SHA-256 of `hollow-settle-id1\n` + the fields before `sigs`; each sig a device key over `hollow-settle1\n` + the id | ignored |
+| `cp_decided: Vec<DecidedDevice {device, id, on}>` | owner checkpoint state, after 0.15.3 | `#[serde(default)]`; a build up to 0.15.3 neither reads nor passes it on | ignored |
 | `cp_settled` | 0.14 checkpoint state | `#[serde(default)]`, a settling id | ignored |
 | `cp_refolded` | 0.14 checkpoint state, inherited from the parent (a settling: R's) | `#[serde(default)]`, `Vec<Refolded { member, device, dr, r, at, opened, below, review, unpublished, by, sig, answered }>`, at most 1,024; `review: Vec<{ key, stamp }>` at most 256, `unpublished: Vec<{ channel, stamp }>` at most 64, `opened` and `below` optional, `answered: Option<{ by, undone, kept, put_back, timeout, sig }>`, each `#[serde(default)]`; `sig` = `by`'s device key over `hollow-refold1\n` + canonical JSON of (server, member, device, dr, r, at, opened, below, review, unpublished); `answered.sig` = `answered.by`'s device key over `hollow-refold-answer1\n` + (server, member, device, dr, below, undone, kept, put_back, timeout); a failed `sig` voids the entry, a failed `answered.sig` voids the answer | ignored |
 | `Endorsement {dr, by, device, refs}`, `PostsUntil {device, until_ms, dr, by}` | `cp_endorsed`, `cp_posts_until` | `#[serde(default)]` | ignored |
@@ -3145,7 +3262,8 @@ button, on the same three platforms, before and after in one image; widget test
 - Fresh install: `SharedServers` counted-asker gate, shared-only filter and `members`; the
   union member list and its ask order (the R31-9 harness test); the join box
   `asker_roster` check and never-refuse; `fan_out` over recovering servers.
-- Retire carry (R31-6): re-signing from `cp_endorsed` and `cp_posts_until` (C37).
+- Retire carry (R31-6): re-signing from `cp_endorsed` and `cp_posts_until` (C37; not built,
+  section 8.5).
 - Re-fold (R31-10, RC32-3): the member-clock T (C35), the 30-day reach, the retry until
   `cp_refolded` holds the pair; the `restore.is_some()` trigger (drop it:
   `a_member_retire_never_refolds` must fail); the on-line test for `restore`; the lane
@@ -3212,10 +3330,11 @@ round.
 | **R: relay lock** (`builder-secure`, committed on `security/0.14` 5af8f7b7 from `~/dev/wt/t14-lock`) | section 12 items 1 to 8 incl. N11 and N12: `node/join_lock.rs`, `relay-uws/src/join_lock.h`, `ws_handler.cpp` put arm, `test_join_lock.cpp`, `lock_keeper.rs`, `lock_state.rs` grants, relay tests and SANITIZE on the VPS, relay deploy | done; the relay deploys before any client, and that deploy carries track I's `roster.h` |
 | **R2: lock by the walk** (follow-up, decided 2026-11-01) | section 12 items 9 to 11: the `LockCounted` closure on `roster::authority`, the Rust model, the lock keeper's grant devices and the recovery trigger, the lock put price `2 * SIG_W * n` (`plan_text`, `relay_pace.rs`, `breaker_vectors.json`), the tests, VPS run | after I's `roster.h` walk; same relay deploy if it is ready, else the next |
 | **I: identity** (`builder-secure`, BUILDING in `~/dev/wt/t14-ident`) | FIRST the vouch cap (R31-4, HOL-SEC-189, a shipping bug, embargoed) with its own walk and RC32-10's turn-time sort and idempotence property test, in `roster.rs` and `roster.h`; then `roster.rs` (`authority()`, the walk with clause 2, reserved slots with clause 2 per tier, `within_caps`, `placing_subset`), `relay-uws/src/roster.h` + `roster_vectors.json` (VPS runner), `roster_book.rs` (re-signing, `roster_seen` for removals, vouches and stamps with the 30-day keep, the before-T filter, the dependent-vouchee closure and after-T removal, `server_rosters`, the `RosterNotice` book gates, `ignore_for_test`), both dialogs, the T question, the vouchee naming, the restore chooser UI (named supporters, the wait, the list as a normal screen, "before the 0.14 update", "ask a member for an invite"), the member banner, the 0.13-relay warning, FFI + codegen, copy via `sepia`, fleet proof | now, in parallel with R; `roster.h` lands in R's relay deploy |
-| **C: CRDT authority** (`builder-secure`) | `DevProof`, verdict, cut + `CutMark`, park, stratified eligibility (4a to 4c), `DeviceRetired` + carried sets with provenance and the retire carry re-sign, `cp_lineage`/`cp_cut`/`cp_settled`, settling (T, `seen_ms`, restore points, `cp_seen`, `cp_roster`, `SettleSign` ops and `SettlePin` with lightest-signer eviction, the upgrade seed), own-op retention, the witness protocol (every-P continuity), FLOOR MARKS (the round's candidate filter, `floor_base` = the pre-trigger base, ingest before the door) and THE HOLD (section 8.8: `floor_pending` with the fixed pre-trigger state, the trigger leaves per group and `floor_b`, `recovery_hold` with KEEP (R34-9's subgroup ladder) and per-group SEAT (R34-3), `GroupRules::Server.held` in `mls_authority.rs` and its builders, the teardown sites with the shell and its door, chain record, direct sync asks and Leave (R34-2), the liveness reads incl. the sync paths, the sibling re-announce and the MLS heal and Olm gates (R34-11), the silent re-ask gate in the core's batch tick, standing over the pre-trigger state), the fresh-install path (union list, `SharedServers.members`, the join box subset and padding), the roster trade + `asker_roster` + `base_unknown` + responders + re-run, the owner re-fold (the trigger with R33-2 and R34-4, `refold_class` with Excluded, the settings allowlist, Unpublish and `may_write_now` through `op_allowed`, `rederive` with R34-8's skip and role cap, existence with sub-stamps and R34-7's most restrictive access, signed `cp_refolded` entries and answers with listed and waiting entries by standing, the settling's R entries and same-checkpoint re-run (D35-1), `RefoldPin` for R and the DR, `refold_answer`, the confirm with Put back and the timeout rule, the guests' closed notice, the settler's direct settling and door grant, the FFI, the review screen and the shell banner with copy via `sepia` and fleet proof), committing nonce, channel post proof and gate, tests and wiki rows | after the core lands; uses I's `authority()` and `placing_subset` |
+| **C: CRDT authority** (`builder-secure`) | `DevProof`, verdict, cut + `CutMark`, park, stratified eligibility (4a to 4c), `DeviceRetired` + carried sets with provenance and the retire carry re-sign (the re-sign not built, section 8.5), `cp_lineage`/`cp_cut`/`cp_settled`, settling (T, `seen_ms`, restore points, `cp_seen`, `cp_roster`, `SettleSign` ops and `SettlePin` with lightest-signer eviction, the upgrade seed), own-op retention, the witness protocol (every-P continuity), FLOOR MARKS (the round's candidate filter, `floor_base` = the pre-trigger base, ingest before the door) and THE HOLD (section 8.8: `floor_pending` with the fixed pre-trigger state, the trigger leaves per group and `floor_b`, `recovery_hold` with KEEP (R34-9's subgroup ladder) and per-group SEAT (R34-3), `GroupRules::Server.held` in `mls_authority.rs` and its builders, the teardown sites with the shell and its door, chain record, direct sync asks and Leave (R34-2), the liveness reads incl. the sync paths, the sibling re-announce and the MLS heal and Olm gates (R34-11), the silent re-ask gate in the core's batch tick, standing over the pre-trigger state), the fresh-install path (union list, `SharedServers.members`, the join box subset and padding), the roster trade + `asker_roster` + `base_unknown` + responders + re-run, the owner re-fold (the trigger with R33-2 and R34-4, `refold_class` with Excluded, the settings allowlist, Unpublish and `may_write_now` through `op_allowed`, `rederive` with R34-8's skip and role cap, existence with sub-stamps and R34-7's most restrictive access, signed `cp_refolded` entries and answers with listed and waiting entries by standing, the settling's R entries and same-checkpoint re-run (D35-1), `RefoldPin` for R and the DR, `refold_answer`, the confirm with Put back and the timeout rule, the guests' closed notice, the settler's direct settling and door grant, the FFI, the review screen and the shell banner with copy via `sepia` and fleet proof), committing nonce, channel post proof and gate, tests and wiki rows | after the core lands; uses I's `authority()` and `placing_subset` |
 
 Inside C, in build order: proof and store upsert; verdict, cut, park and stratification;
-`DeviceRetired` and carried sets with provenance, with the retire carry re-sign (R31-6);
+`DeviceRetired` and carried sets with provenance, with the retire carry re-sign (R31-6; not
+built, section 8.5);
 settling with restore points, first-fold records, settle marks as `SettleSign` ops with
 `SettlePin` and lightest-signer eviction (R31-5, RC32-4, RC32-9, R33-6), `cp_settled` and
 the upgrade seed; own-op retention; witnesses (ages, every-P continuity and its property

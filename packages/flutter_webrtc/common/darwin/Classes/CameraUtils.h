@@ -35,7 +35,11 @@
 
 - (nullable AVCaptureDeviceFormat*)selectFormatForDevice:(nonnull AVCaptureDevice*)device
                                     targetWidth:(NSInteger)targetWidth
-                                   targetHeight:(NSInteger)targetHeight;
+                                   targetHeight:(NSInteger)targetHeight
+                                      targetFps:(NSInteger)targetFps;
+
+/// Hollow fork: where the capturer's pictures come from, nil without one.
+- (nullable AVCaptureVideoDataOutput*)videoOutputOf:(nullable RTCCameraVideoCapturer*)capturer;
 
 - (nullable AVCaptureDevice*)findDeviceForPosition:(AVCaptureDevicePosition)position;
 

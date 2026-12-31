@@ -82,20 +82,20 @@ fn desc_pages_walk_a_conversation_down_by_its_cursor() {
     let _g = clean();
     let s = open();
     bobs_history(&s, 250, T0);
-    let first = dm_history::desc_page(&s, &a(), false, -1, None, Some(100), &b()).expect("a page");
+    let first = dm_history::desc_page(&s, &a(), false, -1, None, Some(100), &b(), "asker").expect("a page");
     assert_eq!(mids(&first.items), (150..250).map(mid).collect::<Vec<_>>(), "the newest 100, oldest first");
     assert_eq!((first.has_more, first.held_from), (Some(true), None));
     let top = &first.items[0];
-    let second = dm_history::desc_page(&s, &a(), false, -1, Some((top.ts, top.mid.as_deref().unwrap())), Some(200), &b()).unwrap();
+    let second = dm_history::desc_page(&s, &a(), false, -1, Some((top.ts, top.mid.as_deref().unwrap())), Some(200), &b(), "asker").unwrap();
     assert_eq!(mids(&second.items), (0..150).map(mid).collect::<Vec<_>>(), "the rest, strictly below the cursor");
     assert_eq!((second.has_more, second.held_from), (None, None), "the stretch's start says neither");
     // The floor: rows strictly after `since`.
-    let floored = dm_history::desc_page(&s, &a(), false, T0 + 239, None, Some(100), &b()).unwrap();
+    let floored = dm_history::desc_page(&s, &a(), false, T0 + 239, None, Some(100), &b(), "asker").unwrap();
     assert_eq!(mids(&floored.items), (240..250).map(mid).collect::<Vec<_>>());
     // Our own sends only, when asked one way; a malformed cursor id gets nothing.
-    let mine = dm_history::desc_page(&s, &a(), true, -1, None, Some(20), &b()).unwrap();
+    let mine = dm_history::desc_page(&s, &a(), true, -1, None, Some(20), &b(), "asker").unwrap();
     assert!(mine.items.iter().all(|m| m.mine), "a one-way ask carries the responder's own sends");
-    assert!(dm_history::desc_page(&s, &a(), false, -1, Some((T0 + 5, "bad id!")), Some(20), &b()).is_none());
+    assert!(dm_history::desc_page(&s, &a(), false, -1, Some((T0 + 5, "bad id!")), Some(20), &b(), "asker").is_none());
 }
 
 #[test]
@@ -103,9 +103,9 @@ fn desc_page_limit_is_clamped() {
     let _g = clean();
     let s = open();
     bobs_history(&s, 300, T0);
-    assert_eq!(dm_history::desc_page(&s, &a(), false, -1, None, Some(5), &b()).unwrap().items.len(), 20);
-    assert_eq!(dm_history::desc_page(&s, &a(), false, -1, None, Some(5_000), &b()).unwrap().items.len(), 200);
-    assert_eq!(dm_history::desc_page(&s, &a(), false, -1, None, None, &b()).unwrap().items.len(), 100);
+    assert_eq!(dm_history::desc_page(&s, &a(), false, -1, None, Some(5), &b(), "asker").unwrap().items.len(), 20);
+    assert_eq!(dm_history::desc_page(&s, &a(), false, -1, None, Some(5_000), &b(), "asker").unwrap().items.len(), 200);
+    assert_eq!(dm_history::desc_page(&s, &a(), false, -1, None, None, &b(), "asker").unwrap().items.len(), 100);
 }
 
 #[test]
@@ -117,14 +117,14 @@ fn a_partial_holder_serves_from_x_and_says_so() {
     // Bob lacks what lies below row 200: a hole topped by that row.
     assert!(s.open_dm_hole(&a(), (T0 + 200, &mid(200)), 0, false, T0).unwrap());
     assert_eq!(s.dm_held_from(&a()), Some(T0 + 201), "a composite top vouches from the next millisecond");
-    let p = dm_history::desc_page(&s, &a(), false, -1, Some((T0 + 260, &mid(260))), Some(200), &b()).unwrap();
+    let p = dm_history::desc_page(&s, &a(), false, -1, Some((T0 + 260, &mid(260))), Some(200), &b(), "asker").unwrap();
     assert_eq!(mids(&p.items), (201..260).map(mid).collect::<Vec<_>>(), "nothing below X rides");
     assert_eq!((p.has_more, p.held_from), (None, Some(T0 + 201)), "the page that reached X says so");
-    let above = dm_history::desc_page(&s, &a(), false, T0 + 250, None, Some(100), &b()).unwrap();
+    let above = dm_history::desc_page(&s, &a(), false, T0 + 250, None, Some(100), &b(), "asker").unwrap();
     assert_eq!(above.held_from, None, "a stretch above X says nothing of it");
     // A catch-up reaching below X starts at X and says so; one above it does not.
     let mut book = DmChangeAsks::default();
-    let req = FriendAsk { since: T0, both: true, gap: None, changes: None, changes_after: None, gap_after: None, ask: Some(7), newest_first: false, limit: None, until: None };
+    let req = FriendAsk { since: T0, both: true, gap: None, changes: None, changes_after: None, gap_after: None, ask: Some(7), newest_first: false, limit: None, until: None, refs: Vec::new() };
     let pages = dm_sync::answer_friend(&s, &mut book, "a-dev", &b(), &req, Instant::now()).pages;
     let MessageEnvelope::DmSyncBatch { messages, held_from, total, .. } = &pages[0] else { panic!("a DM page") };
     assert_eq!(messages.first().and_then(|m| m.mid.clone()), Some(mid(201)));
@@ -160,14 +160,14 @@ fn settle_opens_lowers_and_closes_only_on_landed_rows() {
     bobs_history(&bs, 300, T0);
     let land = |items: &[DmSyncItem]| dm_sync::land_dm_items(&asker, items, &b(), &a(), true, "b-dev", false);
     // A tail sent holding nothing opens the hole at its landed bottom.
-    let tail = dm_history::desc_page(&bs, &a(), false, -1, None, Some(100), &b()).unwrap();
+    let tail = dm_history::desc_page(&bs, &a(), false, -1, None, Some(100), &b(), "asker").unwrap();
     land(&tail.items);
     let t = asked(AskKind::Tail, &b(), -1, None);
     let s = dm_history::settle(&asker, &b(), &t, &tail.items, true, None, T0);
     assert!(s.opened, "{s:?}");
     assert_eq!(asker.dm_hole(&b()).map(|h| (h.below, h.below_mid)), Some((T0 + 200, mid(200))));
     // A fill below it lowers it, but only through rows that landed.
-    let fill = dm_history::desc_page(&bs, &a(), false, -1, Some((T0 + 200, &mid(200))), Some(100), &b()).unwrap();
+    let fill = dm_history::desc_page(&bs, &a(), false, -1, Some((T0 + 200, &mid(200))), Some(100), &b(), "asker").unwrap();
     let f = asked(AskKind::Fill, &b(), -1, Some((T0 + 200, &mid(200))));
     let mut forged = fill.items.clone();
     forged[60].t.push_str(" forged");
@@ -177,13 +177,13 @@ fn settle_opens_lowers_and_closes_only_on_landed_rows() {
     assert_eq!(asker.dm_hole(&b()).map(|h| h.below), Some(T0 + 161), "the chain stops above the refused row");
     // An unasked-for stretch never moves it: a page asked from below the top.
     let low = asked(AskKind::Fill, &b(), -1, Some((T0 + 50, &mid(50))));
-    let deep = dm_history::desc_page(&bs, &a(), false, -1, Some((T0 + 50, &mid(50))), Some(100), &b()).unwrap();
+    let deep = dm_history::desc_page(&bs, &a(), false, -1, Some((T0 + 50, &mid(50))), Some(100), &b(), "asker").unwrap();
     land(&deep.items);
     assert_eq!(dm_history::settle(&asker, &b(), &low, &deep.items, false, None, T0), dm_history::Settled::default());
     assert!(asker.dm_hole(&b()).is_some());
     // The rest down to the start closes it.
     let top = asker.dm_hole(&b()).unwrap();
-    let rest = dm_history::desc_page(&bs, &a(), false, -1, Some((top.below, &top.below_mid)), Some(200), &b()).unwrap();
+    let rest = dm_history::desc_page(&bs, &a(), false, -1, Some((top.below, &top.below_mid)), Some(200), &b(), "asker").unwrap();
     land(&rest.items);
     let r = asked(AskKind::Fill, &b(), -1, Some((top.below, &top.below_mid)));
     assert!(dm_history::settle(&asker, &b(), &r, &rest.items, rest.has_more == Some(true), rest.held_from, T0).closed);
@@ -197,11 +197,11 @@ fn a_short_holder_lowers_but_never_closes() {
     let (bs, asker) = (open(), open());
     bobs_history(&bs, 300, T0);
     assert!(bs.open_dm_hole(&a(), (T0 + 120, &mid(120)), 0, false, T0).unwrap());
-    let tail = dm_history::desc_page(&bs, &a(), false, -1, None, Some(100), &b()).unwrap();
+    let tail = dm_history::desc_page(&bs, &a(), false, -1, None, Some(100), &b(), "asker").unwrap();
     dm_sync::land_dm_items(&asker, &tail.items, &b(), &a(), true, "b-dev", false);
     dm_history::settle(&asker, &b(), &asked(AskKind::Tail, &b(), -1, None), &tail.items, true, None, T0);
     let top = asker.dm_hole(&b()).unwrap();
-    let p = dm_history::desc_page(&bs, &a(), false, -1, Some((top.below, &top.below_mid)), Some(200), &b()).unwrap();
+    let p = dm_history::desc_page(&bs, &a(), false, -1, Some((top.below, &top.below_mid)), Some(200), &b(), "asker").unwrap();
     assert_eq!(p.held_from, Some(T0 + 121));
     dm_sync::land_dm_items(&asker, &p.items, &b(), &a(), true, "b-dev", false);
     let s = dm_history::settle(&asker, &b(), &asked(AskKind::Fill, &b(), -1, Some((top.below, &top.below_mid))), &p.items, false, p.held_from, T0);
@@ -214,7 +214,7 @@ fn a_tail_reaching_the_start_opens_nothing() {
     let _g = clean();
     let (bs, asker) = (open(), open());
     bobs_history(&bs, 40, T0);
-    let tail = dm_history::desc_page(&bs, &a(), false, -1, None, Some(100), &b()).unwrap();
+    let tail = dm_history::desc_page(&bs, &a(), false, -1, None, Some(100), &b(), "asker").unwrap();
     dm_sync::land_dm_items(&asker, &tail.items, &b(), &a(), true, "b-dev", false);
     let s = dm_history::settle(&asker, &b(), &asked(AskKind::Tail, &b(), -1, None), &tail.items, false, None, T0);
     // The tail's hole opens at the top and closes at once on the friend's word.
@@ -228,10 +228,10 @@ fn a_page_outside_its_ask_does_not_fit() {
     let _g = clean();
     let s = open();
     bobs_history(&s, 120, T0);
-    let p = dm_history::desc_page(&s, &a(), false, -1, Some((T0 + 100, &mid(100))), Some(50), &b()).unwrap();
+    let p = dm_history::desc_page(&s, &a(), false, -1, Some((T0 + 100, &mid(100))), Some(50), &b(), "asker").unwrap();
     let ask = asked(AskKind::Fill, &b(), T0 + 49, Some((T0 + 100, &mid(100))));
     assert!(dm_history::page_fits(&ask, &p.items));
-    let above = dm_history::desc_page(&s, &a(), false, -1, None, Some(20), &b()).unwrap();
+    let above = dm_history::desc_page(&s, &a(), false, -1, None, Some(20), &b(), "asker").unwrap();
     assert!(!dm_history::page_fits(&ask, &above.items), "rows at or above the cursor");
     let below = asked(AskKind::Fill, &b(), T0 + 90, Some((T0 + 100, &mid(100))));
     assert!(!dm_history::page_fits(&below, &p.items), "rows at or below the floor");
@@ -379,6 +379,7 @@ fn a_sibling_fill_ask_serves_only_its_conversations_and_tails_serve_the_unnamed(
         per_convo_since: vec![(a(), 10)], gaps: HashMap::new(), changes: HashMap::new(), changes_after: HashMap::new(), gap_after: HashMap::new(),
         ask: Some(3), tails: false, limit: Some(50),
         desc: HashMap::from([(a(), DescCursor { since: -1, until: Some(RowCursor { ts: T0 + 100, mid: mid(100) }) })]),
+        refs: Vec::new(),
     };
     let pages = dm_sync::answer_sibling(&s, &mut book, "sib-dev", &me, &fill, Instant::now());
     assert_eq!(pages.len(), 1, "only the named conversation");
@@ -396,13 +397,13 @@ fn a_sibling_fill_ask_serves_only_its_conversations_and_tails_serve_the_unnamed(
 fn a_device_holding_nothing_vouches_for_nothing() {
     let _g = clean();
     let (empty, asker) = (open(), open());
-    let p = dm_history::desc_page(&empty, &a(), false, -1, None, Some(100), &b()).expect("a page");
+    let p = dm_history::desc_page(&empty, &a(), false, -1, None, Some(100), &b(), "asker").expect("a page");
     assert!(p.items.is_empty());
     assert_eq!((p.has_more, p.held_from), (None, Some(i64::MAX)), "an empty holder never says the conversation starts");
     // Its word never closes the hole a whole holder's tail opened.
     let bs = open();
     bobs_history(&bs, 300, T0);
-    let tail = dm_history::desc_page(&bs, &a(), false, -1, None, Some(100), &b()).unwrap();
+    let tail = dm_history::desc_page(&bs, &a(), false, -1, None, Some(100), &b(), "asker").unwrap();
     dm_sync::land_dm_items(&asker, &tail.items, &b(), &a(), true, "b-dev", false);
     assert!(dm_history::settle(&asker, &b(), &asked(AskKind::Tail, &b(), -1, None), &tail.items, true, None, T0).opened);
     let s = dm_history::settle(&asker, &b(), &asked(AskKind::Tail, &b(), -1, None), &p.items, false, p.held_from, T0);
@@ -431,7 +432,7 @@ fn only_a_page_reaching_the_holes_floor_closes_it_and_only_a_tail_opens_one() {
     bobs_history(&bs, 300, T0);
     // A return's hole: rows from 100 on may be missing below row 250.
     assert!(asker.open_dm_hole(&b(), (T0 + 250, &mid(250)), T0 + 100, true, T0).unwrap());
-    let p = dm_history::desc_page(&bs, &a(), false, T0 + 199, Some((T0 + 250, &mid(250))), Some(200), &b()).unwrap();
+    let p = dm_history::desc_page(&bs, &a(), false, T0 + 199, Some((T0 + 250, &mid(250))), Some(200), &b(), "asker").unwrap();
     dm_sync::land_dm_items(&asker, &p.items, &b(), &a(), true, "b-dev", false);
     let high = asked(AskKind::Fill, &b(), T0 + 199, Some((T0 + 250, &mid(250))));
     let s = dm_history::settle(&asker, &b(), &high, &p.items, false, None, T0);
@@ -439,7 +440,7 @@ fn only_a_page_reaching_the_holes_floor_closes_it_and_only_a_tail_opens_one() {
     // A fill or walk answered after its hole closed opens none.
     asker.close_dm_hole(&b()).unwrap();
     let f = asked(AskKind::Fill, &b(), -1, Some((T0 + 200, &mid(200))));
-    let q = dm_history::desc_page(&bs, &a(), false, -1, Some((T0 + 200, &mid(200))), Some(50), &b()).unwrap();
+    let q = dm_history::desc_page(&bs, &a(), false, -1, Some((T0 + 200, &mid(200))), Some(50), &b(), "asker").unwrap();
     dm_sync::land_dm_items(&asker, &q.items, &b(), &a(), true, "b-dev", false);
     assert!(!dm_history::settle(&asker, &b(), &f, &q.items, true, None, T0).opened);
     assert!(asker.dm_hole(&b()).is_none());
@@ -474,14 +475,14 @@ fn a_siblings_start_claim_waits_for_the_friend() {
     let (sib, asker, friend) = (open(), open(), open());
     alices_rows(&sib, 150..300, T0);
     bobs_history(&friend, 300, T0);
-    let page = dm_history::desc_page(&sib, &b(), false, -1, None, Some(200), &a()).unwrap();
+    let page = dm_history::desc_page(&sib, &b(), false, -1, None, Some(200), &a(), "asker").unwrap();
     assert_eq!((page.has_more, page.held_from), (None, None), "precondition: the sibling claims the start");
     dm_sync::land_dm_items(&asker, &page.items, &b(), &a(), false, "a-sib", false);
     let s = dm_history::settle(&asker, &b(), &sib_asked(AskKind::TailAll { named: HashSet::new(), seen: HashSet::new() }, &b(), -1, None), &page.items, false, None, T0);
     assert!(!s.closed && s.short, "a sibling's claim alone ended the fill: {s:?}");
     let hole = asker.dm_hole(&b()).expect("the hole stays for the friend to confirm");
     assert!(!asker.dm_held_whole(&b()));
-    let below = dm_history::desc_page(&friend, &a(), false, -1, Some((hole.below, &hole.below_mid)), Some(200), &b()).unwrap();
+    let below = dm_history::desc_page(&friend, &a(), false, -1, Some((hole.below, &hole.below_mid)), Some(200), &b(), "asker").unwrap();
     assert_eq!(below.items.len(), 150, "the friend holds what the sibling lacked");
     dm_sync::land_dm_items(&asker, &below.items, &b(), &a(), true, "b-dev", false);
     let f = asked(AskKind::Fill, &b(), -1, Some((hole.below, &hole.below_mid)));
@@ -532,7 +533,7 @@ fn a_tail_hole_opens_at_the_top_and_moves_only_on_a_landed_chain() {
     let _g = clean();
     let (bs, asker) = (open(), open());
     bobs_history(&bs, 300, T0);
-    let tail = dm_history::desc_page(&bs, &a(), false, -1, None, Some(100), &b()).unwrap();
+    let tail = dm_history::desc_page(&bs, &a(), false, -1, None, Some(100), &b(), "asker").unwrap();
     let mut items = tail.items.clone();
     items.last_mut().unwrap().t.push_str(" (refused)");
     dm_sync::land_dm_items(&asker, &items, &b(), &a(), true, "b-dev", false);
@@ -548,7 +549,7 @@ fn a_tail_hole_opens_at_the_top_and_moves_only_on_a_landed_chain() {
 fn an_empty_tail_opens_no_hole() {
     let _g = clean();
     let (empty, asker) = (open(), open());
-    let tail = dm_history::desc_page(&empty, &a(), false, -1, None, Some(100), &b()).unwrap();
+    let tail = dm_history::desc_page(&empty, &a(), false, -1, None, Some(100), &b(), "asker").unwrap();
     assert!(tail.items.is_empty() && tail.held_from == Some(i64::MAX));
     let s = dm_history::settle(&asker, &b(), &asked(AskKind::Tail, &b(), -1, None), &tail.items, false, tail.held_from, T0);
     assert!(!s.opened && asker.dm_hole(&b()).is_none(), "{s:?}");
@@ -656,7 +657,7 @@ fn a_probe_never_walks_an_old_app_through_the_whole_conversation() {
     let pass = "cd".repeat(32);
     let (bs, store) = (open(), MessageStore::open(&path, &pass).unwrap());
     bobs_history(&bs, 40, T0);
-    let page = dm_history::desc_page(&bs, &a(), false, -1, None, Some(20), &b()).unwrap().items;
+    let page = dm_history::desc_page(&bs, &a(), false, -1, None, Some(20), &b(), "asker").unwrap().items;
     alices_rows(&store, 30..31, T0);
     assert_eq!(store.open_dm_probes(T0).unwrap(), 1);
     drop(store);
@@ -782,4 +783,66 @@ fn a_real_hole_replaces_a_probe() {
     let hole = s.dm_hole(&b()).unwrap();
     assert!(!hole.probe && (hole.below, hole.below_mid.as_str()) == (T0 + 5, mid(5).as_str()));
     assert_eq!(s.dm_held_from(&b()), Some(T0 + 6));
+}
+
+/// A page whose transaction could not begin lands nothing: row by row it would hold the
+/// loop for a wait and a sync each, and leave the rows it lost above ones it kept.
+#[test]
+fn a_page_that_could_not_begin_lands_nothing() {
+    let _g = clean();
+    let tmp = crate::test_tmp::tempdir().unwrap();
+    let (path, pass) = (tmp.path().join("asker.db").to_string_lossy().into_owned(), "cd".repeat(32));
+    let (holder, asker) = (open(), MessageStore::open(&path, &pass).unwrap());
+    bobs_history(&holder, 12, T0);
+    let page = dm_history::desc_page(&holder, &a(), false, -1, None, Some(100), &b(), "asker").expect("a page");
+    asker.conn_execute_for_test("PRAGMA busy_timeout = 100;");
+    let busy = crate::storage::power_cut::hold_the_write_lock(&path, &pass, 250);
+    let before = crate::storage::store_pool::meter::commits_on_this_thread();
+    let landed = dm_sync::land_dm_items(&asker, &page.items, &b(), &a(), true, "b-dev", false);
+    busy.join().unwrap();
+    let commits = crate::storage::store_pool::meter::commits_on_this_thread() - before;
+    let rows = asker.load_all_dm_messages(&b()).unwrap().len();
+    assert_eq!((rows, commits, landed.new_count, landed.events.len()), (0, 0, 0, 0), "rows, commits, told");
+    let landed = dm_sync::land_dm_items(&asker, &page.items, &b(), &a(), true, "b-dev", false);
+    assert_eq!(landed.new_count, 12, "the same page lands once the database is free");
+}
+
+/// Neither page order goes on past rows that did not land: a newest-first page leaves its
+/// hole where it was, an oldest-first one asks for no next page.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // the resolver guard is process-global
+async fn a_dm_page_that_did_not_land_is_not_passed_over() {
+    use super::dm_change_asks::{with, DmSent};
+    let _g = clean();
+    let tmp = crate::test_tmp::tempdir().unwrap();
+    let (path, pass) = (tmp.path().join("asker.db").to_string_lossy().into_owned(), "cd".repeat(32));
+    let (holder, asker) = (open(), MessageStore::open(&path, &pass).unwrap());
+    bobs_history(&holder, 300, T0);
+    assert!(asker.open_dm_hole(&b(), (T0 + 250, &mid(250)), 0, false, T0).unwrap());
+    let desc = |s: &MessageStore| dm_history::desc_page(s, &a(), false, -1, Some((T0 + 250, &mid(250))), Some(50), &b(), "asker").unwrap().items;
+    let (events, mut told) = tokio::sync::mpsc::channel(256);
+    let (ws, mut sent) = tokio::sync::mpsc::unbounded_channel();
+    let mut book = HashMap::new();
+    let asks_sent = |rx: &mut tokio::sync::mpsc::UnboundedReceiver<super::ws_client::WsCommand>| std::iter::from_fn(|| rx.try_recv().ok()).count();
+    let below = || asker.dm_hole(&b()).expect("the hole").below;
+    for (free, nonce) in [(false, 7u64), (true, 8)] {
+        with(&path, |a| {
+            assert!(a.history.record(nonce, asked(AskKind::Fill, &b(), -1, Some((T0 + 250, &mid(250))))));
+            a.record("b-dev", &b(), DmSent::new(nonce + 10, false, false, Instant::now()));
+            a.grant_pages("b-dev", 1, Instant::now());
+        });
+        // Past the 4 s every connection waits for the lock, for one BEGIN after the other.
+        let hold = |ms| (!free).then(|| crate::storage::power_cut::hold_the_write_lock(&path, &pass, ms));
+        let busy = hold(4_500);
+        dm_history::receive_desc_page(&events, &path, &pass, "b-dev", &a(), &b(), desc(&holder), Some(true), None, Some(nonce), true).await;
+        busy.map(|b| b.join().unwrap());
+        assert_eq!(below(), if free { T0 + 200 } else { T0 + 250 }, "free: {free}: the hole's top");
+        let busy = hold(4_500);
+        let page = desc(&holder);
+        dm_sync::receive_friend_batch(&events, &ws, &mut book, &path, &pass, "b-dev", &a(), page, Some(true), (None, None), Some(nonce + 10), Default::default()).await;
+        busy.map(|b| b.join().unwrap());
+        assert_eq!(asks_sent(&mut sent) > 0, free, "free: {free}: a next page asked");
+        let ended = std::iter::from_fn(|| told.try_recv().ok()).any(|e| matches!(e, NetworkEvent::DmSyncCompleted { new_message_count: 0, .. }));
+        assert!(free || ended, "a chain ended untold");
+    }
 }

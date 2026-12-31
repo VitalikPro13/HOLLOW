@@ -696,10 +696,17 @@ it to a device that is up (in the room, in grace, or logged in and not joined ye
 never parks it for one that is away, never wakes for it, and never hands it from a ring
 to the mailbox. A copy kept for an app that was up (`BufferedMsg::quiet`) never keeps a
 held wake alive either: not as unread at `go_offline`, not when a push fetch takes it, not
-from a ring it was replayed into, and no snapshot keeps it. Today that is the restore hold's ask (`settled_out`, HOL-SEC-286, through
+from a ring it was replayed into, and no snapshot keeps it. Today that is a storage node's health note (`NodeHealth`, `NoSession::DropQuiet`), and
+the restore hold's ask (`settled_out`, HOL-SEC-286, through
 the pinned server room, `NoSession::Reach`) and its key request: the member often cannot
 see the owner's devices (the locked room hides them), and the owner drops a late ask
 unread, so a parked copy only woke the phone (about 10 wakes in 8.5 h, then 4 a day).
+A storage node OFFER and its answer (`NodeOffer`, `NodeChoice`) are ordinary directs on purpose
+(Dec 22): each waits at the relay for a friend who is away, which wakes that phone once. The fetch
+keeps them and shows nothing; with App Lock on the extension fetches nothing, so the wake shows
+as the neutral "New message". Our own node settings (`NodeBookSync`) go only to our own devices,
+whose phones list our device ids in `~dm`. Harness
+`e16cu_offers_and_answers_wake_a_phone_health_and_own_statements_do_not`.
 Traps: decide quiet where the message is typed (`olm_lane::deliver`, `OlmFrame::direct_as`),
 the relay cannot read inside Olm; never make a call signal or anything the phone must act
 on quiet (an away phone hears of a call only through the deposited `CallSignal`'s wake); a quiet
@@ -1143,4 +1150,5 @@ Android keeps the FULL node registered while backgrounded, so `start_fetch_node`
 - The relay replays buffered ciphertext on room join; a doze-killed zombie WS reconnects via the queued command. The live node decrypts + persists + emits; the MAIN isolate posts the real notification through normal routing (mute/prefs/mentions + message-id dedup respected).
 - **The wake is silent because a row landed, so every row a live frame makes must be told to the app** (Dec 23, 0.15.3). A photo with no caption sent to a sleeping device travels as its FileHeader alone; the live node filed the row and emitted only `FileCompleted`/`FileHeaderReceived`, so the wake saw the row, stayed quiet, and nobody posted a banner or counted it unread (v0.8.0 to 0.15.2). The FileHeader arm now emits `MessageReceived` for the copy that made the row, after `FileHeaderReceived`; a held row, a refused signature, a blocked sender and a sibling's copy tell nothing. The event's text is the `[file:id]` marker, so `EventStreamNotifier._notifyDm` reads the card and says "Photo", as the fetch's banner does ("File" when the card is not there yet). Harness `photo_alert_*`, `test/dm_photo_announce_test.dart`.
 - **Resumable sessions (wave 2):** a backgrounded phone suspends its socket 10 s after leaving the screen and stays closed until told otherwise, so both nudges go through `rejoinThroughLiveNode`, which sends `relay_nudge('push')` FIRST: the session resumes, the relay replays its ring (where a DM to a device in grace lands, not `offline_buffer`), and `RelayTriggers.onRelayConnected` closes the socket again 10 s later. A fetch socket (iOS NSE, an Android fetch node in a dead process) finds a DM to a device in grace only once the relay shows it that session's ring (a relay change requested in wave 2); until then it gets nothing and the banner falls back to name only.
-- The handler only CONFIRMS delivery by polling SQLCipher (`_waitForLiveDmArrival` / `_waitForLiveChannelArrival` in push_notification_service.dart: baseline max rowid, 500ms poll up to 10s, 60s already-arrived recency check) and stays silent on success. Placeholder = timeout fallback only.
+- The handler only CONFIRMS delivery and stays silent on success: 500ms poll up to 10s, and an already-arrived check over the last 60s. A DM (`_waitForLiveDmArrival` in push_notification_service.dart) asks the live node, below; a channel post (`_waitForLiveChannelArrival`) is looked for in SQLCipher (baseline max rowid). Placeholder = timeout fallback only.
+- For a DM both the already-arrived check and every poll ask `dm_landed_live_within` (`node/live_dm.rs`, 0.16): when the live node handed Dart a new DM of that friend, the event Dart posts its banner for. Never the message's own time: a large file's DM carries the time its upload began, so a pass over a minute gave a second alert over the real banner. And never a new row in the store: a row a catch-up page landed was never announced (the live copy that follows is a duplicate, which posts nothing), and counting it during the wait left the DM with no alert at all (v0.8.0 to 0.15.2). Rust notes the DM just before the event goes to Dart, so the note is there before the banner. A DM held in the event queue past the 10 s gets the fallback first; its real banner then replaces it (same notification id). The channel check still judges by the post's own time.

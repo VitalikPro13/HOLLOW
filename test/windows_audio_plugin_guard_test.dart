@@ -106,6 +106,48 @@ void main() {
     );
   });
 
+  test('a source still loading keeps its player, and its callbacks end first', () {
+    // integration_test/windows_audio_dispose_test.dart runs it on Windows.
+    final plugin = _read(
+      '$_pluginDir/windows/audioplayers_windows_plugin.cpp',
+    );
+    expect(plugin, contains('std::map<std::string, std::shared_ptr<AudioPlayer>>'));
+    expect(
+      RegExp(r'\bAudioPlayer\* ').hasMatch(plugin),
+      isFalse,
+      reason: 'a loading thread would hold a player that "dispose" frees',
+    );
+    final dispose = _blockAfter(
+      _read('$_pluginDir/windows/audio_player.cpp'),
+      'void AudioPlayer::Dispose()',
+    );
+    final order = [
+      for (final step in [
+        '_disposed = true',
+        '_eventHandler = nullptr',
+        'DetachCallbacks()',
+        'ReleaseMediaSource()',
+        'Shutdown()',
+      ])
+        dispose.indexOf(step),
+    ];
+    expect(order, everyElement(isNonNegative));
+    expect(order, orderedEquals([...order]..sort()));
+  });
+
+  test('bytes that are no sound never reach the engine as a missing source', () {
+    final bytes = _blockAfter(
+      _read('$_pluginDir/windows/audio_player.cpp'),
+      'void AudioPlayer::SetSourceBytes(',
+    );
+    for (final call in [
+      'MFCreateMFByteStreamOnStream(',
+      'sourceResolver->CreateObjectFromByteStream(',
+    ]) {
+      expect(bytes, contains('THROW_IF_FAILED($call'));
+    }
+  });
+
   test('local_auth is never called on Windows', () {
     // local_auth_windows 2.0.x awaits Windows Hello outside any try in a
     // fire_and_forget coroutine, so a WinRT failure there ends the process.

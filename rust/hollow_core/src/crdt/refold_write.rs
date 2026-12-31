@@ -72,6 +72,7 @@ fn op_keys(p: &CrdtPayload) -> Vec<ElementKey> {
         P::ChannelMediaOnlyChanged { channel_id, .. } => vec![field(channel_id, ChannelField::Media)],
         P::ChannelVoiceChatChanged { channel_id, .. } => vec![field(channel_id, ChannelField::Voice)],
         P::ChannelNsfwChanged { channel_id, .. } => vec![K::Setting(super::limits::nsfw_key(channel_id))],
+        P::VoiceAfkChanged { .. } => vec![K::Setting(super::limits::AFK_VOICE_KEY.to_string())],
         P::ChannelPostingChanged { channel_id, .. } => vec![field(channel_id, ChannelField::Posting)],
         P::ChannelPostingLabelsChanged { channel_id, .. } => vec![field(channel_id, ChannelField::PostLabels)],
         P::ChannelVisibilityChanged { channel_id, .. } => vec![field(channel_id, ChannelField::Visibility)],

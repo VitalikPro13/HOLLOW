@@ -570,6 +570,23 @@ Provider: `cameraDeviceProvider` -- `AsyncNotifierProvider<CameraDeviceNotifier,
 - Default: `null` (system default).
 - `setDevice(String? deviceId)` -- Persists empty string for null. Uses `sourceId` constraint.
 
+### Background blur (#31)
+File: `lib/src/core/providers/camera_blur_provider.dart`. Local to this device (`camera_blur`, off until chosen;
+unreadable = ERROR state = counts as on). `choose` is in force before it saves. `cameraBlurLiveProvider` = what
+the running camera does, `cameraBlurViewProvider` = what a switch shows, `cameraBlurNewsProvider` = one-off
+problems (`hollow_shell` toasts them; not "too slow" or "can't find you" while the setting itself is on screen,
+`cameraBlurRowShownProvider`), `cameraBlurLines(ref)` wires an owner. `cameraBlurPressProvider` = every press as an
+event of its own (a press for what is already saved counts too), `cameraBlurWaivedProvider` = this call or room goes
+without blur while the saved choice stays on.
+
+### Camera Resolution and Frame Rate
+File: `lib/src/core/providers/camera_quality_provider.dart`. Both local to this device.
+- `cameraResolutionProvider` (`AsyncNotifier<CameraResolution>`), key `'camera_resolution'`, stored `480` / `720` / `1080`. Default `cameraResolutionDefault`: 1080p on a computer, 720p on a phone or tablet (Vitalik, Dec 24).
+- `cameraFrameRateProvider` (`AsyncNotifier<CameraFrameRate>`), key `'camera_frame_rate'`, stored `30` / `60`. Default 30 everywhere.
+- An unknown stored value reads as the default. `choose(value)` saves first, then shows it, and rethrows a failed save.
+- `cameraModeProvider` (`Provider<CameraMode>`) joins them. It holds the DEFAULT while a stored value is still loading, so a capture asks `loadCameraMode(ref)`, which awaits both and reads again after a failure.
+- `CallNotifier` and `VoiceChannelNotifier` listen to it for a change during a call (`setCameraMode`). Ladders and the live change: `services_voice_webrtc` "Camera modes and their ladders".
+
 ### Image Quality
 Provider: `imageQualityProvider` -- `AsyncNotifierProvider<ImageQualityNotifier, ImageQuality>`
 - Key: `'image_quality'`
@@ -650,13 +667,6 @@ Provider: `autoDownloadOverridesProvider` -- `AsyncNotifierProvider<AutoDownload
 - `setOverride(contextKey, bool?)` -- null removes; re-pushes config to Rust. UI: per-conversation menu on Files & storage rows (`_AutoDownloadOverrideButton`, server-level for channel rows).
 - Helpers `effectiveAutoDownloadMb(WidgetRef, key)` / `effectiveAutoDownloadMbRead(Ref, key)` return `kAutoDownloadOnMb` or 0 (a not-yet-loaded setting counts as ON) and mirror Rust's `effective_auto_download_mb` — keep in sync.
 - `pushAutoDownloadConfig(on:, overrides:)` → `set_auto_download_config` FFI (threshold 34 or 0); pushed explicitly in `_bootstrap` next to `setRelayUrl` (never rely on lazy provider builds reaching Rust) and on every change.
-
-### Vault Cache Capacity
-Provider: `vaultCacheCapProvider` -- `AsyncNotifierProvider<VaultCacheCapNotifier, int>`
-- Key: `'vault_cache_cap_mb'`
-- Default: `1024` MB (1 GB). Minimum: `256` MB. Maximum: `10240` MB (10 GB).
-- Controls LRU eviction limit for `~/.hollow/vault_cache/`. Eviction runs every 30 minutes.
-- `setCap(int mb)` -- Clamps to [256, 10240] before persisting.
 
 ### Anti-Censorship Proxy (REMOVED 2026-09-30)
 The REALITY tunnel (`proxyConfigProvider`, `ProxyConfig`, `kDefaultProxy*`, `setProxyConfig`, the bundled `shoes` client) is gone from the app and Xray from the relay VPS: it never worked for the Russian tester, whose network passed the plain relay connection. Old installs keep six orphaned `proxy_*` keys in `app_settings`; nothing reads them. See `project_anti_censorship_transport`.

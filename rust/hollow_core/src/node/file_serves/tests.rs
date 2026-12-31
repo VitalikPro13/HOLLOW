@@ -3,7 +3,7 @@ use crate::node::file_handler::WebrtcSend;
 use crate::node::ws_stream_transfer::{hold_relay_answer, hold_relay_places, HeldRelayPlaces, StreamKind, MAX_RELAY_STREAMS};
 
 fn send(to: &str, bytes: u64, rank: RelayRank, kind: StreamKind) -> WebrtcSend {
-    WebrtcSend { target: to.into(), kind, path: "x".into(), total_size: bytes, rank, since: Instant::now(), asked_file: None }
+    WebrtcSend { target: to.into(), kind, path: "x".into(), total_size: bytes, rank, since: Instant::now(), asked_file: None, shard_of: None }
 }
 
 /// `n` files `to` asked for, on their way over its data channel.
@@ -770,6 +770,7 @@ async fn a_dropped_answer_waits_for_a_relay_place() {
     let _g = crate::node::resolver::test_lock();
     let dir = crate::test_tmp::tempdir().unwrap();
     let (us, bob) = ("fs-drop-us", "fs-drop-bob");
+    let (db, pass) = (dir.path().join("m.db").to_string_lossy().into_owned(), "ab".repeat(32));
     let (event_tx, _events) = tokio::sync::mpsc::channel(8);
     let (ws_tx, _ws_rx) = tokio::sync::mpsc::unbounded_channel();
     let places = hold_relay_places(us, bob);
@@ -788,7 +789,7 @@ async fn a_dropped_answer_waits_for_a_relay_place() {
         let mut sends = WebrtcSends::from([(id.to_string(), sent)]);
         crate::node::file_handler::handle_webrtc_transfer_failed(
             id.into(), bob.into(), "closed".into(), us, &mut set(&[bob]), &mut sends,
-            &mut HashMap::new(), &mut Default::default(), &ws_tx, &rooms(&[bob]), &event_tx, &mut waiting,
+            &mut HashMap::new(), &mut Default::default(), &ws_tx, &rooms(&[bob]), &event_tx, &mut waiting, &HashMap::new(), us, &db, &pass,
         )
         .await;
         assert!(sends.is_empty() && !path.exists(), "{id} outlived its data channel");
@@ -799,6 +800,20 @@ async fn a_dropped_answer_waits_for_a_relay_place() {
     crate::node::ws_stream_transfer::end_relay_streams_to(us, bob);
     drop(places);
 
+    // Its card cannot be read: it neither goes on nor waits.
+    let path = dir.path().join("unread");
+    std::fs::write(&path, b"x").unwrap();
+    let mut sent = send(bob, 1, RelayRank::Member, StreamKind::File);
+    (sent.path, sent.asked_file) = (path.clone(), Some("file-unread".into()));
+    let folder = dir.path().to_string_lossy().into_owned();
+    let mut waiting = WaitingFileAsks::default();
+    crate::node::file_handler::handle_webrtc_transfer_failed(
+        "unread".into(), bob.into(), "closed".into(), us, &mut set(&[bob]), &mut WebrtcSends::from([("unread".to_string(), sent)]),
+        &mut HashMap::new(), &mut Default::default(), &ws_tx, &rooms(&[bob]), &event_tx, &mut waiting, &HashMap::new(), us, &folder, &pass,
+    )
+    .await;
+    assert!(waiting.is_empty() && relay_stream_rank(us, "unread").is_none() && !path.exists());
+
     // With room it goes on over the relay, and cut short there it still waits again.
     let path = dir.path().join("on");
     std::fs::write(&path, b"x").unwrap();
@@ -807,7 +822,7 @@ async fn a_dropped_answer_waits_for_a_relay_place() {
     let mut waiting = WaitingFileAsks::default();
     crate::node::file_handler::handle_webrtc_transfer_failed(
         "on".into(), bob.into(), "closed".into(), us, &mut set(&[bob]), &mut WebrtcSends::from([("on".to_string(), sent)]),
-        &mut HashMap::new(), &mut Default::default(), &ws_tx, &rooms(&[bob]), &event_tx, &mut waiting,
+        &mut HashMap::new(), &mut Default::default(), &ws_tx, &rooms(&[bob]), &event_tx, &mut waiting, &HashMap::new(), us, &db, &pass,
     )
     .await;
     assert!(waiting.is_empty() && relay_stream_rank(us, "on").is_some(), "it waits though there is room");
@@ -832,6 +847,8 @@ fn every_file_answer_is_judged() {
     let arm = &swarm[swarm.find("HavenMessage::FileRequest { file_id, chunks, offset: _ } => {").expect("the arm")..];
     let arm = &arm[..arm.find("HavenMessage::FileUnavailable { file_id, reason } => {").expect("its end")];
     let judged = arm.find("vault_shard_asks.files.judge(").expect("a file leaves unjudged");
-    assert!(arm.find("if !requester_is_member").expect("the gate") < judged);
+    for gate in ["blocklist::is_blocked(peer_str)", "relay_denial::denied", "if !requester_is_member", "if let Some(reason) = unservable"] {
+        assert!(arm.find(gate).unwrap_or_else(|| panic!("the arm lost {gate}")) < judged, "a file waits before {gate}");
+    }
     assert!(judged < arm.find("servable_file_bytes(").expect("the read"));
 }

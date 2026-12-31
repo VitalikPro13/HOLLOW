@@ -218,6 +218,39 @@ pub(crate) fn wall_clock_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+        + test_ahead_ms()
+}
+
+#[cfg(not(test))]
+fn test_ahead_ms() -> u64 {
+    0
+}
+
+/// Harness: how far every node's CRDT clock in this process runs ahead, for what takes
+/// weeks (the expiry of own rows). [`ClockAhead`] puts it back.
+#[cfg(test)]
+static AHEAD_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
+fn test_ahead_ms() -> u64 {
+    AHEAD_MS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+pub(crate) struct ClockAhead;
+
+#[cfg(test)]
+impl ClockAhead {
+    pub(crate) fn pass(&self, ms: u64) {
+        AHEAD_MS.fetch_add(ms, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+impl Drop for ClockAhead {
+    fn drop(&mut self) {
+        AHEAD_MS.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 #[cfg(test)]

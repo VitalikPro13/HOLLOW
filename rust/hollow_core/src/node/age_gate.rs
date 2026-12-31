@@ -291,6 +291,18 @@ pub(crate) fn channel_hidden_in(store: &MessageStore, platform: Platform, server
         .is_some_and(|s| channel_hidden(store, platform, &s, channel_id))
 }
 
+/// Whether this device keeps a room off its screen, for a caller holding the server's state
+/// (`server_nsfw`, `room_nsfw`): its 18+ server or its NSFW channel. What cannot be read
+/// hides: the caller acts on someone else's word.
+pub(crate) fn room_hidden_at(db_path: &str, db_passphrase: &str, platform: Platform, server_id: &str, server_nsfw: bool, room_nsfw: bool) -> bool {
+    let Ok(store) = MessageStore::lease(db_path, db_passphrase) else { return true };
+    match allowed_here_read(&store, platform) {
+        None => true,
+        Some(false) => server_nsfw || room_nsfw || is_settled_read(&store, server_id) != Some(true),
+        Some(true) => room_nsfw && !matches!(store.load_setting(SHOW_CHANNELS_KEY), Ok(Some(on)) if on == "true"),
+    }
+}
+
 /// Start tracking settled servers: the ones held now were held fully by an older build.
 pub(crate) fn init_settled<'a>(store: &MessageStore, held: impl Iterator<Item = &'a str>) {
     if store.load_setting(SETTLED_INIT_KEY).ok().flatten().is_some() {
@@ -1449,5 +1461,28 @@ mod tests {
         }
         note_settled(&st, &sid);
         assert_eq!(out(marked, Platform::Ios), out(plain, Platform::Ios));
+    }
+    /// #109: nobody else's word takes this device into a room it keeps off its screen, and
+    /// what cannot be read counts as hidden.
+    #[test]
+    fn vmove_a_room_this_device_hides_takes_no_one_elses_word() {
+        let (t, st) = store();
+        let path = t.path().join("age.db").to_string_lossy().into_owned();
+        let pass = "ab".repeat(32);
+        let hidden = |p, sid: &str, server, room| room_hidden_at(&path, &pass, p, sid, server, room);
+        init_settled(&st, ["sid"].into_iter());
+        assert!(!hidden(Platform::Desktop, "sid", true, false), "a computer shows an 18+ server");
+        assert!(hidden(Platform::Desktop, "sid", false, true), "its NSFW channels wait for the switch");
+        set_show_channels(&st, Platform::Desktop, true).unwrap();
+        assert!(!hidden(Platform::Desktop, "sid", false, true));
+        // A phone with 18+ closed, whatever the switch says.
+        assert!(!hidden(Platform::Ios, "sid", false, false), "control");
+        assert!(hidden(Platform::Ios, "sid", true, false) && hidden(Platform::Ios, "sid", false, true));
+        assert!(hidden(Platform::Ios, "new", false, false), "a server it has not heard out yet");
+        assert!(room_hidden_at(&path, &"cd".repeat(32), Platform::Desktop, "sid", false, false), "a store that will not open");
+        st.save_setting(PHONES_KEY, "{broken").unwrap();
+        assert!(hidden(Platform::Ios, "sid", false, false), "an unreadable 18+ entry");
+        st.conn_for_test().execute_batch("DROP TABLE app_settings").unwrap();
+        assert!(hidden(Platform::Desktop, "sid", false, true), "a switch that will not read");
     }
 }

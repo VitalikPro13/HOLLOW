@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart'
     show defaultTargetPlatform, visibleForTesting;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:hollow/src/core/file_send_limit.dart';
 import 'package:hollow/src/core/providers/app_shortcuts_provider.dart';
 import 'package:hollow/src/core/services/hotkeys/hotkey_binding.dart';
 import 'package:super_clipboard/super_clipboard.dart';
@@ -312,7 +313,8 @@ class _ComposerContextMenuState extends State<_ComposerContextMenu> {
 bool get canCopyImageToClipboard =>
     usesAppleClipboard || SystemClipboard.instance != null;
 
-/// Copies image bytes to the system clipboard.
+/// Copies image bytes to the system clipboard; false when it cannot, a file
+/// too big for Hollow to show included.
 Future<bool> copyImageToClipboard(String filePath) async {
   final apple = usesAppleClipboard;
   final clipboard = apple ? null : SystemClipboard.instance;
@@ -320,7 +322,8 @@ Future<bool> copyImageToClipboard(String filePath) async {
 
   if (!File(filePath).existsSync()) return false;
 
-  final bytes = await AtRest.read(filePath);
+  if (!AtRest.fitsRead(filePath, maxBytes: kMaxShownImageBytes)) return false;
+  final bytes = await AtRest.read(filePath, maxBytes: kMaxShownImageBytes);
   final ext = filePath.split('.').last.toLowerCase();
 
   final SimpleFileFormat format;

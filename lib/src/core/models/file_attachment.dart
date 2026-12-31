@@ -1,4 +1,5 @@
 import '../../rust/api/network.dart' as network_api;
+import '../byte_size_format.dart';
 
 /// File attachment metadata for messages.
 class FileAttachment {
@@ -18,15 +19,13 @@ class FileAttachment {
   /// for the vault-stored video at [videoThumb.cid], so the UI draws a play button.
   final network_api.VideoThumbRef? videoThumb;
   final int? expiredAt;
+  /// When the media budget removed the bytes to save space (S10); the card stays
+  /// and only a tap fetches them again.
+  final int? evictedAt;
   /// Tiny base64 WebP placeholder thumbnail riding the FileHeader (issue #41
   /// carry-over) — rendered blurred under the Download button while the real
   /// image bytes are gated/undownloaded.
   final String? thumbB64;
-
-  /// A DM file a newer Hollow also put on a storage node (its author's verified
-  /// post says so). It is pulled from its author like any file; when no peer
-  /// holds it, the card asks for an update.
-  final bool nodePinned;
 
   const FileAttachment({
     required this.fileId,
@@ -43,22 +42,19 @@ class FileAttachment {
     this.diskPath,
     this.videoThumb,
     this.expiredAt,
+    this.evictedAt,
     this.thumbB64,
-    this.nodePinned = false,
   });
 
   bool get isExpired => expiredAt != null;
 
+  /// Removed by the media budget and not back yet.
+  bool get isEvicted => evictedAt != null && !isComplete;
+
   double get progress =>
       totalChunks > 0 ? chunksReceived / totalChunks : 0;
 
-  String get formattedSize {
-    if (sizeBytes < 1024) return '$sizeBytes B';
-    if (sizeBytes < 1024 * 1024) {
-      return '${(sizeBytes / 1024).toStringAsFixed(1)} KB';
-    }
-    return '${(sizeBytes / (1024 * 1024)).toStringAsFixed(1)} MB';
-  }
+  String get formattedSize => formatByteSize(sizeBytes);
 
   FileAttachment copyWith({
     int? chunksReceived,
@@ -66,6 +62,7 @@ class FileAttachment {
     String? diskPath,
     network_api.VideoThumbRef? videoThumb,
     int? expiredAt,
+    int? evictedAt,
     String? thumbB64,
   }) {
     return FileAttachment(
@@ -83,8 +80,8 @@ class FileAttachment {
       diskPath: diskPath ?? this.diskPath,
       videoThumb: videoThumb ?? this.videoThumb,
       expiredAt: expiredAt ?? this.expiredAt,
+      evictedAt: evictedAt ?? this.evictedAt,
       thumbB64: thumbB64 ?? this.thumbB64,
-      nodePinned: nodePinned,
     );
   }
 }

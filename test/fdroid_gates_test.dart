@@ -599,6 +599,12 @@ void main() {
         'api/shop.rs', 'api/updater.rs', 'node/twitch.rs', //
         // fetchLinkPreview, and the check of the preview proxy's address.
         'api/network.rs', 'node/link_preview.rs',
+        // A storage box: a machine of the person or of a friend whose offer
+        // they took, never a service of ours. Every build talks to it.
+        'api/storage_node.rs', 'node/hbp_client.rs', 'node/node_addr.rs',
+        // Tests alone.
+        'node/hbp_client_scan.rs', 'node/hbp_client_tests.rs',
+        'node/test_harness.rs',
       });
     });
 
@@ -685,6 +691,7 @@ void main() {
         'about_shared.dart': {'hollow.anonlisten.com'},
         'hollow_link_utils.dart': {'hollow.anonlisten.com'},
         'network_section.dart': {'embed.example.com'},
+        'storage_node_copy.dart': {'box.example.org'},
         'unified_push_service.dart': {'push.example'},
       });
     });

@@ -23,6 +23,7 @@ fn header(sender: &str, since: Instant) -> PendingFileStream {
         retry_count: 0,
         size: 1,
         pushed: true,
+        tapped: false,
         stale_push: None,
         stopped: false,
         reasks: 0,
@@ -202,6 +203,31 @@ fn a_channel_push_is_asked_for_only_while_its_channel_is_on_screen() {
     assert_eq!(ask(&mut PushRepair::default(), &mut held, t), ["a01"]);
     super::super::on_screen::set_channels_on_screen([("srv".to_string(), "general".to_string())]);
     assert_eq!(ask(&mut PushRepair::default(), &mut held, t), ["a00"], "back on screen");
+}
+
+/// An ask the app's sweep made is kept for a channel on screen; one somebody tapped goes out
+/// wherever they look now.
+#[test]
+fn e16mg3_a_kept_sweep_waits_for_the_screen_and_a_tap_does_not() {
+    let _g = super::super::resolver::test_lock();
+    let _screen = super::super::on_screen::OnScreenReset;
+    let t = Instant::now();
+    let mut r = PushRepair::default();
+    let mut held = album("a", 2, t);
+    for p in held.values_mut() {
+        (p.server_id, p.channel_id) = ("srv".into(), "general".into());
+    }
+    for f in ["a00", "a01"] {
+        assert!(r.keep_ask(&mut held, f, "a", |_| false, |_| false, t + s(1)).is_some(), "SETUP {f} is kept");
+    }
+    held.get_mut("a01").unwrap().tapped = true;
+    super::super::on_screen::set_channels_on_screen([]);
+    let gone = due(&mut PushRepair::default(), &held, &HashMap::<String, ()>::new(), |_| true, |_| false, |_| false, t + s(2));
+    assert_eq!(gone.into_iter().map(|(f, _)| f).collect::<Vec<_>>(), ["a01"], "their holder went");
+    assert_eq!(ask(&mut r, &mut held, t + s(6)), ["a01"]);
+    assert!(none(&mut r, &held, t + s(60)));
+    super::super::on_screen::set_channels_on_screen([("srv".to_string(), "general".to_string())]);
+    assert_eq!(ask(&mut r, &mut held, t + s(61)), ["a00"], "back on screen");
 }
 
 /// A 0.15.2 holder on a slow uplink sends an album one file after another, 12 s each: no

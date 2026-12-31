@@ -85,8 +85,8 @@ void main() {
 
     testWidgets('$where: no size to pick and no MB figure', (t) async {
       await pump(t, touch: touch);
-      // The one slider left is the downloads cache cap.
-      expect(find.byType(HollowSlider), findsOneWidget);
+      // No slider is left: the server media limit (0.16) is a menu.
+      expect(find.byType(HollowSlider), findsNothing);
       expect(find.text('169 MB'), findsNothing);
       expect(find.textContaining('Bigger files'), findsNothing);
     });

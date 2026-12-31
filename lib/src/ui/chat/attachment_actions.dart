@@ -16,8 +16,25 @@ import 'package:hollow/src/ui/media/fullscreen_media_chrome.dart'
     show isMobileMediaPlatform;
 
 const kGettingVideo = 'Getting the video from other members...';
+const kStillDownloading =
+    'This file is still downloading. Save it once the download is done.';
 
 bool _saving = false;
+
+/// The file whose Save has been at work for a while: its card shows it.
+final savingFileProvider = StateProvider<String?>((_) => null);
+
+/// What that Save said it is doing.
+String? _busyWith;
+
+/// The toast is no place for minutes of work, since it sits over the composer:
+/// a file's own card goes on showing it. A picture has no such card, and is
+/// converted within its minute.
+void _sayBusy(OverlayState overlay, String message) =>
+    _toast(overlay, message, HollowToastType.info,
+        duration: message == kPreparingPicture
+            ? const Duration(minutes: 1)
+            : const Duration(seconds: 6));
 
 /// Saves a copy of a file Hollow holds to a place the person picks. False when
 /// none of it is here to save.
@@ -51,26 +68,37 @@ Future<bool> saveAttachment(
     if (video == null) return true;
     file = video!;
   }
+  if (file.diskPath == null) {
+    // A viewer opened on a storage node's stream holds a row from before the
+    // download finished.
+    final landed = ref.read(fileTransferProvider)[file.fileId];
+    if (landed?.isComplete == true) {
+      file = file.copyWith(diskPath: landed!.diskPath);
+    }
+  }
   final path = file.diskPath;
   if (path == null) return false;
-  if (_saving) return true;
+  if (_saving) {
+    if (_busyWith case final doing?) _sayBusy(overlay, doing);
+    return true;
+  }
   _saving = true;
+  final shown = container.read(savingFileProvider.notifier);
+  void onBusy(String? doing) {
+    _busyWith = doing;
+    if (shown.mounted) shown.state = doing == null ? null : file.fileId;
+    doing == null ? HollowToast.dismissCurrent() : _sayBusy(overlay, doing);
+  }
+
   try {
     if (isMobileMediaPlatform) {
-      var preparing = false;
-      final saved = await saveFromPhone(container, file, onPreparing: () {
-        preparing = true;
-        _toast(overlay, kPreparingPicture, HollowToastType.info,
-            duration: const Duration(minutes: 1));
-      });
+      final saved = await saveFromPhone(container, file, onBusy: onBusy);
       final message = phoneSaveMessage(saved);
       final refused = saved.notPhotos != null || saved.busy;
       if (message != null) {
         _toast(overlay, message,
             refused ? HollowToastType.info : HollowToastType.success,
             duration: refused ? const Duration(seconds: 6) : null);
-      } else if (preparing) {
-        HollowToast.dismissCurrent();
       }
       return true;
     }
@@ -78,24 +106,24 @@ Future<bool> saveAttachment(
       container,
       saveAsDefaultName(file),
       dialogTitle: file.videoThumb != null ? 'Save video' : 'Save file',
-      allowedExtensions: file.isImage
-          ? ['png', 'jpg', 'jpeg', 'webp', 'gif']
-          : [file.fileExt],
+      allowedExtensions: saveAsExtensions(file),
     );
     if (savePath == null) return true;
 
     final targetExt = savePath.contains('.')
         ? savePath.split('.').last.toLowerCase()
         : file.fileExt;
-    if (file.isImage && targetExt != 'webp' && file.fileExt == 'webp') {
-      final converted = await network_api.convertImageFormat(
-        sourcePath: path,
-        targetFormat: targetExt,
-      );
-      await File(savePath).writeAsBytes(converted);
-    } else {
-      await exportAttachmentTo(path, savePath);
-    }
+    await sayingWhenSlow(kSavingFile, onBusy, () async {
+      if (file.isImage && targetExt != 'webp' && file.fileExt == 'webp') {
+        final converted = await network_api.convertImageFormat(
+          sourcePath: path,
+          targetFormat: targetExt,
+        );
+        await File(savePath).writeAsBytes(converted);
+      } else {
+        await exportAttachmentTo(path, savePath);
+      }
+    });
     downloads.recordSavedFile(
       savedPath: savePath,
       isImage: file.isImage,
@@ -112,6 +140,15 @@ Future<bool> saveAttachment(
     _saving = false;
   }
   return true;
+}
+
+/// Save from the media viewer, which can show a video a storage node is still
+/// filling: then there is nothing to save yet, and the press says so.
+Future<void> saveFromViewer(
+    BuildContext context, WidgetRef ref, FileAttachment attachment) async {
+  final overlay = Overlay.of(context);
+  if (await saveAttachment(context, ref, attachment)) return;
+  _toast(overlay, kStillDownloading, HollowToastType.info);
 }
 
 void _toast(OverlayState overlay, String message, HollowToastType type,

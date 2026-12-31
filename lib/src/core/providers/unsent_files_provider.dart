@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:hollow/src/core/file_send_limit.dart';
 import 'package:hollow/src/core/models/file_attachment.dart';
 import 'package:hollow/src/core/providers/channel_chat_provider.dart';
 import 'package:hollow/src/core/providers/chat_provider.dart';
@@ -17,7 +18,8 @@ import 'package:hollow/src/rust/api/storage.dart' as storage_api;
 import 'package:path/path.dart' as p;
 
 /// A file of ours the node did not send. Rust stores no row for it and tells
-/// nobody, so this is the only record that it was ever tried.
+/// nobody, so this is the only record that it was ever tried. Never one meant for
+/// our storage node, whose failed send lives in [FileTransferNotifier].
 @immutable
 class UnsentFile {
   final String messageId;
@@ -236,7 +238,11 @@ class UnsentFilesNotifier extends Notifier<Map<String, UnsentFile>> {
 
   /// Moves a file only Hollow has out of the folders the next launch empties.
   Future<void> _keep(UnsentFile file) async {
-    if (UnsentCopies.holds(file.path)) return;
+    // One over the send limit cannot go out a second time, so a copy of it would
+    // only take its space again.
+    if (UnsentCopies.holds(file.path) || fileTooLargeToSend(file.sizeBytes)) {
+      return;
+    }
     try {
       if (!await UnsentCopies.isOurs(file.path)) return;
       final kept = await UnsentCopies.keep(file.path);
@@ -274,11 +280,7 @@ class UnsentFilesNotifier extends Notifier<Map<String, UnsentFile>> {
     final unread = ref.read(unreadProvider);
     final peer = file.peerId;
     if (peer != null) {
-      if (unread.dmLastSeen[peer] != file.messageId) return;
-      ref
-          .read(unreadProvider.notifier)
-          .markDmSeen(peer, file.messageId, late: false)
-          .catchError((_) {});
+      ref.read(unreadProvider.notifier).unmarkUnposted(peer, file.messageId);
     } else if (unread.channelLastSeen['${file.serverId}:${file.channelId}'] ==
         file.messageId) {
       ref
@@ -361,7 +363,10 @@ class UnsentFilesNotifier extends Notifier<Map<String, UnsentFile>> {
   Future<void> sendAgain(String messageId) async {
     await _keeping[messageId];
     final file = state[messageId];
-    if (file == null) return;
+    // A large one is not in this list: the chat sends it through our node again.
+    if (file == null) {
+      return ref.read(chatProvider.notifier).resendFile(messageId);
+    }
     // Awaited, never a guess: from six members on the vault is a file's only
     // holder, and a send that takes the server for a small one leaves it out.
     final server = file.serverId;
@@ -416,9 +421,33 @@ final unsentFilesProvider =
     NotifierProvider<UnsentFilesNotifier, Map<String, UnsentFile>>(
         UnsentFilesNotifier.new);
 
+/// The ids no read marker, menu or chat list may use: our files that were not sent,
+/// and those [FileTransferNotifier] follows, which are the files waiting for their
+/// turn and the large sends through our storage node, on their way or not sent. No
+/// other device knows such an id. An ordinary file the node has is not among them:
+/// it counts as sent until it is refused. Whether a row has a post is another
+/// question ([hasNoPost]).
+final notSentIdsProvider =
+    NotifierProvider<NotSentIdsNotifier, Set<String>>(NotSentIdsNotifier.new);
+
+class NotSentIdsNotifier extends Notifier<Set<String>> {
+  @override
+  Set<String> build() => {
+        ...ref.watch(unsentFilesProvider).keys,
+        for (final t in ref.watch(fileTransferProvider).values)
+          if (t.hasNoPost) t.fileId,
+      };
+
+  // Every chunk of every transfer lands here; the set moves with a send.
+  @override
+  bool updateShouldNotify(Set<String> previous, Set<String> next) =>
+      !setEquals(previous, next);
+}
+
 /// Whether a row is the card of a file of ours still on its way: named by its
 /// message until the node has the file's own id, and not among the ones that were
-/// not sent ([unsent]). Only memory knows it.
+/// not sent ([unsent]). Only memory knows it. A large send through our storage node
+/// is one too, failed or not: Rust keeps its row, which only a reload reads.
 bool isOnItsWay(
         Map<String, UnsentFile> unsent, String? messageId, FileAttachment? file) =>
     messageId != null &&
@@ -427,7 +456,8 @@ bool isOnItsWay(
 
 /// Whether a row is the card of a file of ours without a post: one that was not
 /// sent, or one on its way. No store holds it and its time may lie far from the
-/// rows around it, so no page is ever read from it and no range ends at it.
+/// rows around it, so no page is ever read from it and no range ends at it. THE
+/// question about a row; [notSentIdsProvider] answers what an id may be used for.
 bool hasNoPost(
         Map<String, UnsentFile> unsent, String? messageId, FileAttachment? file) =>
     unsent.containsKey(messageId) || isOnItsWay(unsent, messageId, file);

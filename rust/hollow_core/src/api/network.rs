@@ -447,6 +447,9 @@ pub enum NetworkEvent {
     /// ROUTABLE DEVICE id, and id-form guessing caused the self-ghost dial bug.
     VoiceChannelJoined { server_id: String, channel_id: String, peer_id: String, is_self: bool },
     VoiceChannelLeft { server_id: String, channel_id: String, peer_id: String, is_self: bool },
+    /// `by` (a master) moves this device from the room it sits in to `to` (#109). The node
+    /// judged it: the app makes the one switch, unasked, and says who did it.
+    VoiceMoveAsked { server_id: String, from: String, to: String, by: String },
     VoiceChannelSignal { server_id: String, channel_id: String, peer_id: String, signal_type: String, payload: String },
     // -- Media forwarder events (media forwarding step 3) --
     /// Client-bound `fwd_*` signal from a media forwarder. Dart must gate on "from the
@@ -561,6 +564,20 @@ pub enum NetworkEvent {
         /// For `Busy`: when to ask again.
         retry_ms: u32,
     },
+    // -- Storage node offers --
+    /// A friend offered its storage node; show the offer (notification and chat card).
+    NodeOfferReceived { owner: String },
+    /// The storage node link with `peer` changed: re-read `node_link_status`.
+    NodeLinkChanged { peer: String },
+    /// Our storage node was changed on another of our devices.
+    OwnNodeChanged { by_device: String },
+    /// `friend` answered a storage node offer we never made. The friend's word only, at
+    /// most once per friend a day: the alert says the friend reported it.
+    NodeForeignOffer { friend: String },
+    // -- Media budget (S10) --
+    /// The media budget took these files' bytes: reload their cards (removed from this
+    /// device, a tap fetches them again) and drop their decoded images.
+    MediaEvicted { file_ids: Vec<String> },
     // -- Live changes to peeked rows (e15-t5b) --
     /// The author deleted (`deleted_at` set) or edited (`new_text` and `edited_at` set) a
     /// row shown from a peek, verified as a change to a kept row would be. For the peek
@@ -585,6 +602,13 @@ pub enum NetworkEvent {
         end: PeekEndFfi,
         retry_ms: u32,
     },
+    // -- Storage node placement (S7) --
+    /// One of this device's own files moved on its way to our storage node. `state`:
+    /// queued, uploading, waiting, placed, failed or dropped; `why` names the reason.
+    FilePlacement { file_id: String, state: String, why: Option<String>, sent: u64, total: u64, node_only: bool },
+    /// A large send's one pass runs (`done` false; progress at most once a second) or
+    /// ended. Quitting meanwhile loses the send.
+    LargePass { message_id: String, name: String, sent: u64, total: u64, done: bool },
 }
 
 /// One channel a prune took rows from, all dated in `[from_ms, to_ms]`. `whole` = no row
@@ -776,6 +800,10 @@ fn built_once<T>(
 fn to_ffi_event(event: node::NetworkEvent) -> NetworkEvent {
     match &event {
         node::NetworkEvent::Error { message } => hollow_log!("[HOLLOW] {message}"),
+        // Every landing of a file passes here, so a node stream of it never outlives it.
+        node::NetworkEvent::FileCompleted { file_id, disk_path } => {
+            node::blob_stream::file_landed(file_id, std::path::Path::new(disk_path));
+        }
         node::NetworkEvent::PeerDiscovered { peer } => {
             hollow_log!("[HOLLOW] Peer discovered: {} at {:?}", peer.peer_id, peer.addresses);
         }
@@ -788,8 +816,12 @@ fn to_ffi_event(event: node::NetworkEvent) -> NetworkEvent {
         node::NetworkEvent::SessionEstablished { peer_id } => {
             hollow_log!("[HOLLOW] Session established: {peer_id}");
         }
-        node::NetworkEvent::MessageReceived { from_peer, .. } => {
+        node::NetworkEvent::MessageReceived { from_peer, is_own, duplicate, .. } => {
             hollow_log!("[HOLLOW] Message received from: {from_peer}");
+            // Only these does Dart post a banner for.
+            if !is_own && !duplicate {
+                node::live_dm::note(&node::resolver::resolve(from_peer), node::types::now_ms());
+            }
         }
         node::NetworkEvent::ChannelMessageReceived { server_id, channel_id, from_peer, .. } => {
             hollow_log!("[HOLLOW] Channel message from {from_peer} in {channel_id} ({server_id})");
@@ -1328,6 +1360,7 @@ fn to_ffi_event(event: node::NetworkEvent) -> NetworkEvent {
         node::NetworkEvent::VoiceChannelLeft { server_id, channel_id, peer_id, is_self } => {
             NetworkEvent::VoiceChannelLeft { server_id, channel_id, peer_id, is_self }
         }
+        node::NetworkEvent::VoiceMoveAsked { server_id, from, to, by } => NetworkEvent::VoiceMoveAsked { server_id, from, to, by },
         node::NetworkEvent::VoiceChannelSignal { server_id, channel_id, peer_id, signal_type, payload } => {
             NetworkEvent::VoiceChannelSignal { server_id, channel_id, peer_id, signal_type, payload }
         }
@@ -1439,6 +1472,17 @@ fn to_ffi_event(event: node::NetworkEvent) -> NetworkEvent {
             };
             NetworkEvent::ChannelPeekedChanged { server_id, channel_id, message_id, deleted_at, new_text, edited_at }
         }
+        node::NetworkEvent::NodeOfferReceived { owner } => NetworkEvent::NodeOfferReceived { owner },
+        node::NetworkEvent::NodeLinkChanged { peer } => NetworkEvent::NodeLinkChanged { peer },
+        node::NetworkEvent::OwnNodeChanged { by_device } => NetworkEvent::OwnNodeChanged { by_device },
+        node::NetworkEvent::NodeForeignOffer { friend } => NetworkEvent::NodeForeignOffer { friend },
+        node::NetworkEvent::MediaEvicted { file_ids } => NetworkEvent::MediaEvicted { file_ids },
+        node::NetworkEvent::FilePlacement { file_id, state, why, sent, total, node_only } => {
+            NetworkEvent::FilePlacement { file_id, state, why, sent, total, node_only }
+        }
+        node::NetworkEvent::LargePass { message_id, name, sent, total, done } => {
+            NetworkEvent::LargePass { message_id, name, sent, total, done }
+        }
     }
 }
 
@@ -1476,6 +1520,10 @@ pub fn relay_nudge(reason: String) {
 #[frb]
 pub fn relay_set_background(background: bool) {
     crate::node::ws_client::set_background(background);
+    if background {
+        // An app sent away may never come back: the views it showed reach the database now.
+        get_runtime().spawn_blocking(crate::node::media_budget::flush_now);
+    }
 }
 
 /// Flush what is queued and close the relay socket cleanly; the relay holds the
@@ -2711,6 +2759,7 @@ pub fn resolve_link_code(code: String, kind: String) -> Result<(), String> {
 /// target device. Build scope is chosen here (files/vault).
 #[frb]
 pub fn accept_link_push(target_peer: String, include_vault: bool, include_files: bool) -> Result<(), String> {
+    let include_vault = include_vault && super::storage::link_takes_vault();
     send_node_command(node::NodeCommand::AcceptLinkPush { target_peer, include_vault, include_files })
 }
 
@@ -2899,6 +2948,13 @@ pub fn nudge_live_dm_fetch(sender_peer_id: String) -> Result<bool, String> {
     rt.block_on(state.cmd_tx.send(node::NodeCommand::JoinRoom { room_code: room }))
         .map_err(|e| format!("Failed to send command: {e}"))?;
     Ok(true)
+}
+
+/// Whether the live node handed the app a new DM of `peer_id` in the last `within_ms`: its
+/// banner is then the app's to post, and a push wake posts none.
+#[frb(sync)]
+pub fn dm_landed_live_within(peer_id: String, within_ms: i64) -> bool {
+    node::live_dm::landed_within(&node::resolver::resolve(&peer_id), within_ms, node::types::now_ms())
 }
 
 /// Channel-wake sibling of [`nudge_live_dm_fetch`]: ask the LIVE full node to
@@ -3408,7 +3464,8 @@ pub fn request_older_channel_history(server_id: String, channel_id: String) -> R
 /// be passed as the matching `avatar_bytes` / `banner_bytes`. A still-only pick must
 /// pass `Some("")` so a previous animation is dropped.
 /// `name_color` is `""` (the hashed colour) or a version 1 field, `1:` and one to
-/// three lowercase `rrggbb` stops (`node::name_color`).
+/// three lowercase `rrggbb` stops (`node::name_color`). `background` is `""` or the value
+/// [`process_and_store_background`] answered.
 #[frb]
 #[allow(clippy::too_many_arguments)]
 pub fn update_profile(
@@ -3425,6 +3482,7 @@ pub fn update_profile(
     banner_anim: Option<String>,
     support_creds: Option<String>,
     name_color: Option<String>,
+    background: Option<String>,
 ) -> Result<(), String> {
     // Every receiver refuses a profile over these whole, so it would go nowhere.
     if node::social::profile_text_oversized(&display_name, &status, &about_me, &twitch_username) {
@@ -3432,6 +3490,17 @@ pub fn update_profile(
     }
     if name_color.as_deref().is_some_and(|c| !node::name_color::valid_own(c)) {
         return Err("That name colour can't be used".into());
+    }
+    if let Some(value) = background.as_deref() {
+        let usable = node::profile_background::valid_own(value) && {
+            let store = super::storage::get_store();
+            let guard = store.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
+            let ms = guard.as_ref().ok_or("Message store is not open")?;
+            node::profile_background::may_publish(ms, value)
+        };
+        if !usable {
+            return Err("That background can't be used".into());
+        }
     }
     let node = get_node();
     let guard = node.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
@@ -3504,6 +3573,7 @@ pub fn update_profile(
             banner_anim,
             support_creds,
             name_color,
+            background,
         }),
     )
     .map_err(|e| format!("Failed to send command: {e}"))?;
@@ -3601,6 +3671,65 @@ fn store_profile_media(bytes: Vec<u8>, still: Vec<u8>) -> Result<ProcessedProfil
         ms.save_asset_blob(&hash, &bytes, true, "profile")?;
     }
     Ok(ProcessedProfileMedia { hash, bytes, still })
+}
+
+/// Process a picked image into a profile BACKGROUND (16:10) and cache its blobs. Answers
+/// the value to name in `update_profile(background: ...)`.
+#[frb]
+pub fn process_and_store_background(raw_bytes: Vec<u8>) -> Result<String, String> {
+    let (still, animation) = crate::node::image_convert::process_profile_background(&raw_bytes)?;
+    let hash = crate::node::image_gate::digest;
+    let (still_hash, animation) = (hash(&still), animation.map(|a| (hash(&a), a)));
+    let store = super::storage::get_store();
+    let guard = store.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
+    let ms = guard.as_ref().ok_or("Message store is not open")?;
+    let kind = node::assets::AssetKind::BackgroundStill.db_kind();
+    ms.save_asset_blob(&still_hash, &still, false, kind)?;
+    if let Some((h, bytes)) = &animation {
+        ms.save_asset_blob(h, bytes, true, kind)?;
+    }
+    Ok(node::profile_background::encode_v1(&still_hash, animation.as_ref().map(|(h, _)| h.as_str())))
+}
+
+/// The pictures behind a `UserProfile.background` value.
+pub struct BackgroundArt {
+    pub still: Vec<u8>,
+    /// Present once held; the still shows until then.
+    pub animation: Option<Vec<u8>>,
+}
+
+/// The pictures of a stored background value, each past the image check and within what
+/// we author ourselves; `None` while the still is not held or was refused.
+///
+/// Reads only what this device holds; [`request_profile_background`] asks for the rest.
+#[frb]
+pub fn get_profile_background(value: String) -> Result<Option<BackgroundArt>, String> {
+    let Some(art) = node::profile_background::parse_v1(&value) else { return Ok(None) };
+    let part = |hash: &str, animation: bool| -> Result<Option<Vec<u8>>, String> {
+        let bytes = crate::node::image_gate::rail_blob_shown(hash)?;
+        Ok(bytes.filter(|b| crate::node::image_convert::received_background_fits(b, animation)))
+    };
+    let Some(still) = part(&art.still, false)? else { return Ok(None) };
+    let animation = art.animation.map(|h| part(&h, true)).transpose()?.flatten();
+    Ok(Some(BackgroundArt { still, animation }))
+}
+
+/// Pull what this device lacks of `peer_id`'s background, for a card on screen: from our
+/// other devices, the owner, online friends, then others in `server_ids`, one at a time.
+/// Fire-and-forget; pictures arrive as `EmoteAssetsReceived`, the still first, and asking
+/// again while it waits costs nothing.
+///
+/// PRIVACY: whoever is asked learns that this device is opening that card, so call it
+/// only for a picture about to be drawn, never for a list or a blocked person.
+#[frb]
+pub fn request_profile_background(peer_id: String, server_ids: Vec<String>) -> Result<(), String> {
+    let node = get_node();
+    let guard = node.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
+    let cmd_tx = guard.as_ref().ok_or("Node is not running")?.cmd_tx.clone();
+    drop(guard);
+    get_runtime()
+        .block_on(cmd_tx.send(node::NodeCommand::RequestProfileBackground { owner: peer_id, server_ids }))
+        .map_err(|e| format!("Failed to send command: {e}"))
 }
 
 // ── Artist shop: `.hollowpack` import ─────────────────────────────────
@@ -3867,6 +3996,7 @@ pub fn migrate_profile_media_once() -> Result<bool, String> {
         migrated_banner.map(|(hash, _)| hash),
         None,
         None,
+        None,
     )?;
     mark();
     hollow_log!("[HOLLOW-PROFILE] Moved our animated profile media onto the asset rail");
@@ -3946,6 +4076,7 @@ pub fn stop_node() -> Result<(), String> {
             } else {
                 hollow_log!("[HOLLOW] === Node stop timed out: its event loop was still going ===");
             }
+            crate::node::media_budget::flush_now();
             Ok(())
         }
         None => Err("Node is not running".to_string()),
@@ -4029,6 +4160,7 @@ pub fn request_file_from_peer(
     file_id: String,
     peer_id: String,
     chunks: Vec<u32>,
+    explicit: bool,
 ) -> Result<(), String> {
     let node = get_node();
     let guard = node.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
@@ -4038,10 +4170,11 @@ pub fn request_file_from_peer(
     rt.block_on(
         state
             .cmd_tx
-            .send(node::NodeCommand::RequestFile {
-                file_id,
-                peer_id,
-                chunks,
+            .send(if explicit {
+                // A tap: it may start a storage-node fill of any size (R-SN-22).
+                node::NodeCommand::RequestFileTapped { file_id, peer_id, chunks }
+            } else {
+                node::NodeCommand::RequestFile { file_id, peer_id, chunks }
             }),
     )
     .map_err(|e| format!("Failed to send command: {e}"))?;
@@ -4079,7 +4212,9 @@ pub fn convert_image_format(
     source_path: String,
     target_format: String,
 ) -> Result<Vec<u8>, String> {
-    let data = crate::node::at_rest::read_all(std::path::Path::new(&source_path))?;
+    let p = std::path::Path::new(&source_path);
+    let data = crate::node::image_gate::file_bytes(p)?.ok_or(crate::node::image_gate::SAVE_UNSAFE)?;
+    crate::node::media_budget::note_view(p);
     // A peer's bytes: the image gate's verdict, slots and death marks, never a bare decode.
     crate::node::image_gate::save_as(&data, &target_format)
 }
@@ -4296,6 +4431,19 @@ pub fn voice_channel_leave(
     }))
     .map_err(|e| format!("Failed to send command: {e}"))?;
     Ok(())
+}
+
+/// Ask `device`, seated in `from`, to go to the voice room `to` (#109). Nothing answers: the
+/// move shows as that device's ordinary leave and join, or not at all.
+#[frb]
+pub fn voice_move_member(server_id: String, from: String, to: String, device: String) -> Result<(), String> {
+    send_node_command(node::NodeCommand::VoiceMoveMember { server_id, from, to, device })
+}
+
+/// The person went back on a move by `mover`: its moves are refused here for 10 minutes.
+#[frb]
+pub fn voice_refuse_mover(mover: String) -> Result<(), String> {
+    send_node_command(node::NodeCommand::VoiceRefuseMover { mover })
 }
 
 /// Send a voice channel signaling message (SDP/ICE) to a specific peer (Phase 5C).
@@ -4716,6 +4864,21 @@ mod link_preview_ffi_tests {
         node::NetworkEvent::ChannelOlderPage(Box::new(PeekPage { server_id: "s".into(), channel_id: "c".into(), request: 1, dir: PeekDir::Older, rows, next: None, end: PeekEnd::More, missing: Vec::new() }))
     }
 
+    /// A push wake stays silent only for a DM Dart was told is new: not for our own echo, nor
+    /// for one a catch-up page had stored without a word.
+    #[test]
+    fn p2_only_a_new_dm_of_the_friend_counts_as_landed() {
+        let dm = |from: &str, is_own: bool, duplicate: bool| node::NetworkEvent::MessageReceived {
+            from_peer: from.into(), text: "x".into(), timestamp: 1, message_id: "m".into(), reply_to_mid: String::new(), link_preview: None,
+            signature: None, public_key: None, album_id: None, is_own, duplicate,
+        };
+        for (from, is_own, duplicate, landed) in [("p2-new", false, false, true), ("p2-own", true, false, false), ("p2-dup", false, true, false)] {
+            assert!(!dm_landed_live_within(from.into(), 60_000), "premise");
+            to_ffi_event(dm(from, is_own, duplicate));
+            assert_eq!(dm_landed_live_within(from.into(), 60_000), landed, "{from}");
+        }
+    }
+
     /// T5: a peeked card's thumb crosses to Dart through the same conversion.
     #[test]
     fn a_peeked_card_thumb_is_re_encoded_or_dropped() {
@@ -4904,16 +5067,32 @@ mod tests_t17_name_color {
         for bad in ["1:FF0000", "2:later", "red", "1:ff0000,", "1:ff0000,00ff00,0000ff,ffffff"] {
             let refused = super::update_profile(
                 "Ada".into(), String::new(), String::new(), None, None, String::new(),
-                None, None, None, None, None, None, Some(bad.into()),
+                None, None, None, None, None, None, Some(bad.into()), None,
             );
             assert_eq!(refused, Err("That name colour can't be used".to_string()), "{bad}");
         }
         // A valid one passes this gate and stops only at the missing node.
         let ok = super::update_profile(
             "Ada".into(), String::new(), String::new(), None, None, String::new(),
-            None, None, None, None, None, None, Some("1:ff0000,00ff00".into()),
+            None, None, None, None, None, None, Some("1:ff0000,00ff00".into()), None,
         );
         assert_ne!(ok, Err("That name colour can't be used".to_string()));
+    }
+
+    /// #187: the same for a background, and a value we cannot read shows nothing.
+    #[test]
+    fn background_our_own_update_refuses_a_malformed_value() {
+        let send = |value: &str| {
+            super::update_profile(
+                "Ada".into(), String::new(), String::new(), None, None, String::new(),
+                None, None, None, None, None, None, None, Some(value.into()),
+            )
+        };
+        let hash = "ab".repeat(32);
+        for bad in ["1:".to_string(), hash.clone(), format!("1:{hash}:{hash}"), format!("2:{hash}")] {
+            assert_eq!(send(&bad), Err("That background can't be used".to_string()), "{bad}");
+            assert!(matches!(super::get_profile_background(bad), Ok(None)));
+        }
     }
 }
 
@@ -4954,6 +5133,28 @@ mod w1_proof_tests {
         insert("w1-proof-unpinned", crate::storage::messages::RowV4 { blob_pin: None, ext: Some(&map) });
         let stripped = message_proof_of(&store, "ch", "srv:ch", &a, "w1-proof-unpinned").unwrap();
         assert!(!stripped.valid && stripped.sig_version == 0, "a row that lost its pin proves nothing");
+    }
+}
+
+#[cfg(test)]
+mod tests_s6_landing {
+    /// S6: a file's landing reaches Dart through `to_ffi_event`, and so does its node stream:
+    /// a player reading it mid-fill goes on from the final file.
+    #[test]
+    fn s6_every_file_landing_moves_its_node_stream() {
+        let _g = crate::node::resolver::test_lock();
+        let dir = crate::test_tmp::tempdir().expect("tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", dir.path()) };
+        let files = crate::vault::pipeline::files_dir();
+        let s = crate::node::blob_stream::open("dev", "s6landing", "mp4", 10, &files.join(".blob_part_s6landing_t.mp4")).expect("stream");
+        let done = files.join("s6landing.mp4");
+        let _ = super::to_ffi_event(crate::node::NetworkEvent::FileCompleted {
+            file_id: "s6landing".into(),
+            disk_path: done.to_string_lossy().into_owned(),
+        });
+        assert_eq!(s.state(), crate::node::blob_stream::State::Complete);
+        assert_eq!(s.path(), done);
+        crate::node::blob_stream::revoke_file("s6landing");
     }
 }
 

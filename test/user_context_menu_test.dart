@@ -391,6 +391,7 @@ class _ThemProfile extends ProfileNotifier {
           bannerAnim: '',
           supportCreds: '',
           nameColor: '',
+          background: '',
         ),
       };
 }

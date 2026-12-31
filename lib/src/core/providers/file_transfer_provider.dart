@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -9,9 +10,11 @@ import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/hollow_data_dir.dart';
 import 'package:hollow/src/rust/api/crdt.dart' as crdt_api;
 import 'package:hollow/src/rust/api/network.dart' as network_api;
+import 'package:hollow/src/rust/api/storage_node.dart' as node_api;
 import 'package:path/path.dart' as p;
 
 import '../services/at_rest.dart';
+import '../services/picked_copies.dart';
 import '../services/unsent_copies.dart';
 import '../services/video_thumbnail_service.dart';
 import 'channel_provider.dart';
@@ -35,12 +38,58 @@ class FileAvailabilityState {
   /// The server's retention policy removed it.
   static const String expired = 'expired';
 
+  // Storage nodes (S6). The peer is the file's AUTHOR, whose node it is; the
+  // own_ states are about our own node, so Dart branches on the state string,
+  // never on an id compare.
+
+  /// Downloading from the author's storage node.
+  static const String node = 'node';
+  static const String ownNode = 'own_node';
+
+  /// The node holds nothing YET: the post is young, so its author's upload may
+  /// still be running. Rust probes again on a ladder; past 7 days it is gone.
+  static const String nodePending = 'node_pending';
+  static const String ownNodePending = 'own_node_pending';
+
+  /// The node holds nothing for this file.
+  static const String nodeGone = 'node_gone';
+  static const String ownNodeGone = 'own_node_gone';
+
+  /// The node did not answer; Rust tries again on its own.
+  static const String nodeWaiting = 'node_waiting';
+  static const String ownNodeWaiting = 'own_node_waiting';
+
+  /// The automatic retries stopped; only Try again asks again.
+  static const String nodeUnreachable = 'node_unreachable';
+  static const String ownNodeUnreachable = 'own_node_unreachable';
+
+  /// The author's node address leads into their home network as this device
+  /// looks it up, so it is never contacted from here; only Try again asks again.
+  static const String nodeHome = 'node_home';
+
+  /// The node answers with another key than the one we trust.
+  static const String nodeChanged = 'node_changed';
+  static const String ownNodeChanged = 'own_node_changed';
+
+  /// Our own post lies on a storage node, and none is set on this identity now
+  /// (after a restore from the recovery phrase, say).
+  static const String ownNodeUnset = 'own_node_unset';
+
+  /// Only the author's node holds it and we have not accepted their offer.
+  static const String nodeOffer = 'node_offer';
+
+  /// The node's bytes are not the file the message names: never downloaded.
+  static const String broken = 'broken';
+
+  /// Not enough free space for the download.
+  static const String noSpace = 'no_space';
+
   /// The bytes under way were lost and nothing asks for them again: the plain
   /// Download button, with nobody named.
   static const String cut = 'cut';
 
-  /// One of [requesting], [waiting], [gone], [expired], [cut]. A string because it
-  /// crosses the FFI as one; unknown values render as the old Download button.
+  /// One of the constants above. A string because it crosses the FFI as one;
+  /// unknown values render as the old Download button.
   final String state;
 
   /// The MASTER identity the state is about (empty when none): the holder
@@ -98,6 +147,28 @@ class FileTransferState {
   /// plain Download button. Cleared the moment real bytes move.
   final FileAvailabilityState? availability;
 
+  /// Our own send through our storage node, still being read and sealed: how
+  /// far that is, 0 to 1. Its post does not exist yet, so this row is keyed by
+  /// the message id; the stored file's own row never has it.
+  final double? preparing;
+
+  /// A large send nothing works on now: it waits for the connection or, left
+  /// by an earlier run, for its turn.
+  final bool waiting;
+
+  /// Our own large send through our storage node, keyed as [preparing] is.
+  final bool viaNode;
+
+  /// Our own file with a card whose send was not asked for yet: a later one of
+  /// an album waits for the ones before it.
+  final bool queued;
+
+  /// That large send ended without a post, for [error]: nobody has or will get it.
+  bool get notSent => viaNode && error != null;
+
+  /// This is a card of ours whose file has no post, so far or for good.
+  bool get hasNoPost => queued || preparing != null || notSent;
+
   const FileTransferState({
     required this.fileId,
     required this.fileName,
@@ -116,6 +187,10 @@ class FileTransferState {
     this.videoThumb,
     this.declined = false,
     this.availability,
+    this.preparing,
+    this.waiting = false,
+    this.viaNode = false,
+    this.queued = false,
   });
 
   double get progress => totalChunks > 0 ? chunksReceived / totalChunks : 0;
@@ -134,6 +209,8 @@ class FileTransferState {
     bool? declined,
     FileAvailabilityState? availability,
     bool clearAvailability = false,
+    double? preparing,
+    bool? waiting,
   }) {
     return FileTransferState(
       fileId: fileId,
@@ -155,6 +232,10 @@ class FileTransferState {
       availability: clearAvailability
           ? null
           : (availability ?? this.availability),
+      preparing: preparing ?? this.preparing,
+      waiting: waiting ?? this.waiting,
+      viaNode: viaNode,
+      queued: queued,
     );
   }
 }
@@ -163,6 +244,13 @@ class FileTransferState {
 class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
   @override
   Map<String, FileTransferState> build() => {};
+
+  /// The DM each recent send of ours went to, by message id, so a refusal
+  /// Rust reports later can name the friend. Oldest dropped past 256.
+  final Map<String, String> _sendPeers = {};
+
+  /// The DM peer [messageId] was sent to, if it was one of this session's.
+  String? sendPeerOf(String messageId) => _sendPeers[messageId];
 
   /// Video file extensions handled by the Phase 6.75 video preview path.
   static const _videoExtensions = {'mp4', 'webm', 'mov', 'mkv', 'avi', 'm4v'};
@@ -184,7 +272,8 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
           if (which(s)) s.messageId,
       ];
 
-  /// The send [messageId] ended without a post, for [error]. A refusal comes both
+  /// The ordinary send [messageId] ended without a post, for [error]; a large one
+  /// says so in its own state ([FileTransferState.notSent]). A refusal comes both
   /// as the call's answer and as an event; the first one counts.
   void _notSent(String messageId, String error) {
     final send = _sends.remove(messageId);
@@ -204,7 +293,8 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
   /// Returns true only once nothing will read [filePath] again, so the caller
   /// may delete it; false (not read yet, or the send failed) means keep it. A
   /// failed send is also kept as an [UnsentFile], under [name] when the file is
-  /// shown by another than its own.
+  /// shown by another than its own; one meant for our storage node ([viaNode])
+  /// is not.
   Future<bool> sendFile({
     String? peerId,
     String? serverId,
@@ -215,36 +305,56 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
     int memberCount = 0,
     bool isVoice = false,
     String? album,
+    bool viaNode = false,
     String? name,
     bool isImage = false,
   }) async {
     final parts = filePath.replaceAll('\\', '/').split('/');
     final fileName = parts.isNotEmpty ? parts.last : 'file';
+    if (peerId != null) {
+      _sendPeers[messageId] = peerId;
+      if (_sendPeers.length > 256) _sendPeers.remove(_sendPeers.keys.first);
+    }
 
-    // The backstop for any caller that skipped the composer's admit step: no
-    // lane carries a file over the limit. A file that cannot be stat'ed fails
-    // below, as before.
+    // The backstop for any caller that skipped the composer's admit step: only
+    // our own storage node carries a file over the limit, for a DM the staging
+    // routes sent there ([viaNode]); Rust judges that route again. A file that
+    // cannot be stat'ed fails below, as before.
     int? size;
     try {
       size = UnsentCopies.holds(filePath)
           ? await AtRest.plainLength(filePath)
           : await File(filePath).length();
     } catch (_) {}
-    _noteSend(UnsentFile(
-      messageId: messageId,
-      peerId: peerId,
-      serverId: serverId,
-      channelId: channelId,
-      path: filePath,
-      name: name ?? fileName,
-      sizeBytes: size ?? 0,
-      isImage: isImage,
-      isVoice: isVoice,
-      text: messageText,
-      albumId: album,
-      atMs: DateTime.now().millisecondsSinceEpoch,
-    ));
-    if (size != null && fileTooLargeToSend(size)) {
+    // After the last wait before this send has a state: until then deleting its
+    // card calls it off.
+    if (_calledOff.remove(messageId)) {
+      await PickedCopies.largeSendOver(messageId);
+      return true;
+    }
+    final large = viaNode &&
+        peerId != null &&
+        (size == null || fileTooLargeToSend(size));
+    // Never a record of a large one: its file may be gigabytes, and the list
+    // keeps a copy of what only Hollow has.
+    if (!large) {
+      _noteSend(UnsentFile(
+        messageId: messageId,
+        peerId: peerId,
+        serverId: serverId,
+        channelId: channelId,
+        path: filePath,
+        name: name ?? fileName,
+        sizeBytes: size ?? 0,
+        isImage: isImage,
+        isVoice: isVoice,
+        text: messageText,
+        albumId: album,
+        atMs: DateTime.now().millisecondsSinceEpoch,
+      ));
+    }
+    if (!large && size != null && fileTooLargeToSend(size)) {
+      _unqueue(messageId);
       _notSent(messageId, kFileTooLargeError);
       throw FriendlyException(fileTooLargeNotice(fileName));
     }
@@ -256,6 +366,8 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
       sizeBytes: 0,
       totalChunks: 0,
       isSending: true,
+      preparing: large ? 0 : null,
+      viaNode: large,
     );
     state = updated;
 
@@ -283,9 +395,13 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
     // Pre-extract a thumbnail for ALL video files so the FileHeader can carry the
     // SOURCE pixel dimensions and receivers size the bubble without their own
     // probe. The vault path reuses the same result to avoid a second extraction.
+    //
+    // Rust keeps a large send before anything opens its file, so a kill during the
+    // cut loses nothing; its pass asks for the preview ([onSendPrepared]).
     VideoThumbnailResult? videoThumb;
+    if (large && isVideo) _previews[messageId] = filePath;
     try {
-      if (isVideo) {
+      if (isVideo && !large) {
         videoThumb = await VideoThumbnailService.extractVideoThumbnail(
           videoPath: filePath,
         );
@@ -357,7 +473,8 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
       }
       return read;
     } catch (e) {
-      _notSent(messageId, e is AnyhowException ? e.message : e.toString());
+      final why = e is AnyhowException ? e.message : e.toString();
+      _notSent(messageId, why);
       final err = Map<String, FileTransferState>.from(state);
       err[messageId] = FileTransferState(
         fileId: messageId,
@@ -365,7 +482,8 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
         sizeBytes: 0,
         totalChunks: 0,
         isSending: true,
-        error: e.toString(),
+        error: why,
+        viaNode: large,
       );
       state = err;
       return false;
@@ -551,6 +669,170 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
     state = updated;
   }
 
+  /// Rust read more of the large file the send [messageId] prepares.
+  void onSendPrepared(String messageId, BigInt sent, BigInt total) {
+    final movie = _previews.remove(messageId);
+    if (movie != null) unawaited(_cutPreview(messageId, movie));
+    final current = state[messageId];
+    if (current?.preparing == null) return;
+    _kept.add(messageId);
+    if (total <= BigInt.zero) return;
+    state = {
+      ...state,
+      messageId:
+          current!.copyWith(
+              preparing: (sent / total).clamp(0.0, 1.0), waiting: false),
+    };
+  }
+
+  /// The movies whose large sends have no preview yet, by message id. Each is
+  /// cut only once its pass runs: Rust counts passes, so a movie whose frame
+  /// takes the app down is not opened at every start.
+  final Map<String, String> _previews = {};
+
+  /// Those cut in this run, whose rows may still say none came; true once the
+  /// cut is through and did not take the app down.
+  final Map<String, bool> _cut = {};
+
+  /// Whether the card [fileId] may cut a frame of its movie by itself. A large
+  /// send's movie is opened first in a pass Rust counts, or one bad frame would
+  /// take the app down each time its chat opens; one waiting for its turn may be
+  /// a large send Rust has no row of yet, and would be lost with it.
+  bool mayCutForCard(String fileId) {
+    final t = state[fileId];
+    return t == null || !(t.viaNode || t.queued) || _cut[fileId] == true;
+  }
+
+  Future<void> _cutPreview(String messageId, String path) async {
+    _cut[messageId] = false;
+    final still =
+        await VideoThumbnailService.extractVideoThumbnail(videoPath: path);
+    _cut[messageId] = true;
+    try {
+      await node_api.storageNodeLargeSendPreview(
+        messageId: messageId,
+        width: still?.sourceWidth,
+        height: still?.sourceHeight,
+        poster: still?.posterBytes,
+      );
+    } catch (e) {
+      debugPrint('[HOLLOW] Failed to hand over a large send preview: $e');
+    }
+  }
+
+  /// Files called off while they waited for their turn
+  /// ([FileTransferState.queued]).
+  final Set<String> _calledOff = {};
+
+  /// Notes that the file [messageId] has its card and waits for its turn.
+  void queueSend(String messageId, String fileName) => state = {
+        ...state,
+        messageId: FileTransferState(
+          fileId: messageId,
+          fileName: fileName,
+          sizeBytes: 0,
+          totalChunks: 0,
+          isSending: true,
+          queued: true,
+        ),
+      };
+
+  void _unqueue(String messageId) {
+    if (state[messageId]?.queued != true) return;
+    state = Map<String, FileTransferState>.from(state)..remove(messageId);
+  }
+
+  /// Keeps the file [messageId] from going out while it waits for its turn.
+  /// False for any other: Rust may hold it or its post, so it has to be ended
+  /// or deleted there.
+  bool callOff(String messageId) {
+    if (state[messageId]?.queued != true) return false;
+    _unqueue(messageId);
+    _calledOff.add(messageId);
+    return true;
+  }
+
+  /// The large sends Rust has said it holds a row for: one of them without a
+  /// row is over.
+  final Set<String> _kept = {};
+
+  Set<String> get keptSends => {
+        for (final id in _kept)
+          if (isPreparing(id)) id,
+      };
+
+  void noteKept(String messageId) => _kept.add(messageId);
+
+  /// The large send [messageId] is prepared, or its pass could not begin, and
+  /// goes on once the connection is back.
+  void onSendWaits(String messageId) {
+    final current = state[messageId];
+    if (current?.preparing == null) return;
+    state = {...state, messageId: current!.copyWith(waiting: true)};
+  }
+
+  /// Large sends an earlier run left: this run's person never pressed send, so
+  /// a failure of one has to name its file.
+  final Set<String> _restored = {};
+
+  bool isRestored(String messageId) => _restored.contains(messageId);
+
+  /// Shows the large send [row] as Rust holds it: on its way or not sent. A
+  /// send this run follows already keeps what it shows of its progress.
+  void restoreSend(node_api.LargeSendFfi row) {
+    final id = row.messageId;
+    final current = state[id];
+    final failed = row.failed;
+    final movie = row.path;
+    if (failed == null &&
+        row.previewDue &&
+        movie != null &&
+        !_cut.containsKey(id)) {
+      _previews[id] = movie;
+    }
+    // An earlier pass cut it and Rust has the answer.
+    if (!row.previewDue) _cut[id] = true;
+    if (failed == null) _kept.add(id);
+    if (failed == null ? isPreparing(id) : isNotSent(id)) return;
+    if (current == null) _restored.add(id);
+    _sendPeers[id] = row.peerId;
+    state = {
+      ...state,
+      id: FileTransferState(
+        fileId: id,
+        fileName: row.fileName,
+        sizeBytes: 0,
+        totalChunks: 0,
+        isSending: true,
+        preparing: failed == null ? 0 : null,
+        waiting: !row.running,
+        error: failed,
+        viaNode: true,
+      ),
+    };
+  }
+
+  /// The message ids of our large sends still being prepared.
+  List<String> get preparingSends => [
+        for (final t in state.values)
+          if (t.preparing != null) t.fileId,
+      ];
+
+  bool isPreparing(String messageId) => state[messageId]?.preparing != null;
+
+  /// Whether [messageId] is a large send of ours that ended without a post.
+  bool isNotSent(String messageId) => state[messageId]?.notSent ?? false;
+
+  /// The large send [messageId] is over for this card: its post is stored and
+  /// has a card of its own, or it is sent again or deleted.
+  void forgetSend(String messageId) {
+    if (state[messageId]?.viaNode != true) return;
+    _restored.remove(messageId);
+    _previews.remove(messageId);
+    _kept.remove(messageId);
+    state = Map<String, FileTransferState>.from(state)..remove(messageId);
+  }
+
   /// Mark a file declined by the auto-download gate (issue #41): the bubble
   /// keeps its manual Download button while the unwanted push transits and is
   /// discarded. Keeps header metadata if an entry already exists.
@@ -642,6 +924,12 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
   /// Whether the person stopped waiting for this file, since when only they ask for it.
   bool isStopped(String fileId) => _stopped.contains(fileId);
 
+  /// A storage node is filling this file right now (Rust says so once, when the
+  /// download starts).
+  static bool _fillsFromNode(FileTransferState? t) =>
+      t?.availability?.state == FileAvailabilityState.node ||
+      t?.availability?.state == FileAvailabilityState.ownNode;
+
   /// Clear the declined flag — called by every manual-download entry point so
   /// the real transfer's progress renders again. A stopped file is asked for again.
   void clearDeclined(String fileId) {
@@ -658,9 +946,13 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
     final current = state[fileId];
     // Declined by the gate: the arriving bytes are discarded, never surfaced (#41).
     if (current?.declined == true || current?.isComplete == true) return;
-    // The node may still take in what was on its way: it lands without a spinner,
-    // which nothing would end if it does not.
+    // The node may still take in what was on its way, and a storage node's download
+    // hears of the stop only at its next window: it lands without a spinner, which
+    // nothing would end if it does not.
     if (_stopped.contains(fileId)) return;
+    // Bytes are moving, so whatever the card was explaining is over. Only a
+    // node's download keeps its state: a video can be played while it runs.
+    final fromNode = _fillsFromNode(current);
     if (current == null) {
       // WebRTC race: progress arrived before FileHeader, so make a minimal entry.
       updated[fileId] = FileTransferState(
@@ -677,16 +969,24 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
         totalChunks: totalChunks,
         chunksReceived: chunksReceived,
         isDownloading: true, // Active progress → actively downloading.
-        clearAvailability: true,
+        clearAvailability: !fromNode,
       );
     } else {
-      // Bytes are moving: whatever the card was explaining is over.
       updated[fileId] = current.copyWith(
         chunksReceived: chunksReceived,
-        clearAvailability: true,
+        clearAvailability: !fromNode,
       );
     }
     state = updated;
+  }
+
+  /// The media budget took these files' bytes (S10): their finished state goes, so
+  /// each card reads its row again and offers the download.
+  void forgetEvicted(List<String> fileIds) {
+    final gone = fileIds.where(state.containsKey).toList();
+    if (gone.isEmpty) return;
+    state = Map<String, FileTransferState>.from(state)
+      ..removeWhere((id, t) => gone.contains(id) && !t.isDownloading);
   }
 
   void onFileCompleted(String fileId, String diskPath) {
@@ -729,12 +1029,30 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
       totalChunks: 0,
       isSending: current?.isSending ?? false,
       error: error,
+      viaNode: current?.viaNode ?? false,
     );
     state = updated;
   }
 
-  /// Handle vault download progress — update phase text on file transfer.
-  /// contentId is matched against transfers that have contentId set.
+  /// Drops what an earlier rebuild of [contentId] left here once its cached file
+  /// is gone (the media budget and "Clear vault cache" remove those without an
+  /// event): whoever asks for the file again would take the old path for the
+  /// answer.
+  void forgetGoneRebuild(String contentId) {
+    bool stale(FileTransferState t) {
+      final path = t.diskPath;
+      return t.contentId == contentId &&
+          t.isComplete &&
+          path != null &&
+          !File(path).existsSync();
+    }
+
+    if (!state.values.any(stale)) return;
+    state = Map<String, FileTransferState>.from(state)
+      ..removeWhere((_, t) => stale(t));
+  }
+
+  /// [contentId] is matched against transfers that have contentId set.
   void onVaultDownloadComplete(String contentId, String diskPath) {
     final updated = Map<String, FileTransferState>.from(state);
     bool found = false;

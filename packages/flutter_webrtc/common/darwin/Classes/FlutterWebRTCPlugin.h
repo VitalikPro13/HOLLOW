@@ -12,6 +12,7 @@
 @class FlutterRTCFrameCapturer;
 @class FlutterRTCMediaRecorder;
 @class AudioManager;
+@class VideoProcessingAdapter;
 
 void postEvent(FlutterEventSink _Nullable sink, id _Nullable event);
 // Hollow fork (#154): a remote audio track came or went on a peer connection;
@@ -46,6 +47,11 @@ typedef void (^CapturerStopHandler)(CompletionHandler _Nonnull handler);
 @property(nonatomic, strong) NSMutableDictionary<NSNumber*, FlutterRTCMediaRecorder*>* _Nonnull recorders;
 @property(nonatomic, strong)
     NSMutableDictionary<NSString*, CapturerStopHandler>* _Nullable videoCapturerStopHandlers;
+/// Hollow fork: every open camera by the track id Dart was given, never a screen share.
+/// `localTracks` cannot tell: mediaStreamGetTracks replaces its entries by ones that are not
+/// wired to a camera.
+@property(nonatomic, strong)
+    NSMutableDictionary<NSString*, VideoProcessingAdapter*>* _Nullable cameras;
 
 @property(nonatomic, strong)
     NSMutableDictionary<NSString*, RTCFrameCryptor*>* _Nullable frameCryptors;

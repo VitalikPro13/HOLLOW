@@ -23,6 +23,10 @@ pub(crate) enum AssetKind {
     /// a replication profile, hence a budget, and no bound here tells them apart.
     /// The still companion stays base64 in the pushed profile.
     Profile,
+    /// The still behind a profile card (#187), and its animation. Pulled by person and
+    /// not by hash ([`super::background_asks`]), so [`Self::from_db_kind`] names neither.
+    BackgroundStill,
+    BackgroundAnimation,
 }
 
 impl AssetKind {
@@ -36,6 +40,7 @@ impl AssetKind {
             AssetKind::Avatar => "avatar",
             AssetKind::Frame => "frame",
             AssetKind::Profile => "profile",
+            AssetKind::BackgroundStill | AssetKind::BackgroundAnimation => "background",
         }
     }
 
@@ -70,6 +75,8 @@ impl AssetKind {
             // == `image_convert::MAX_PROFILE_ANIM_BYTES`, pinned by a test: the wire
             // cap IS the authoring limit, so the two cannot drift apart.
             AssetKind::Profile => 2 * 1024 * 1024, // 2 MB
+            AssetKind::BackgroundStill => super::image_convert::MAX_BACKGROUND_STILL_BYTES,
+            AssetKind::BackgroundAnimation => super::image_convert::MAX_PROFILE_ANIM_BYTES,
         }
     }
 
@@ -84,6 +91,7 @@ impl AssetKind {
             AssetKind::Avatar => 4,
             AssetKind::Frame => 4,
             AssetKind::Profile => 4,
+            AssetKind::BackgroundStill | AssetKind::BackgroundAnimation => 1,
         }
     }
 }

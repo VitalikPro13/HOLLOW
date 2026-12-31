@@ -150,6 +150,7 @@ class _Profiles extends ProfileNotifier {
           bannerAnim: '',
           supportCreds: '',
           nameColor: '',
+          background: '',
         ),
       };
 }

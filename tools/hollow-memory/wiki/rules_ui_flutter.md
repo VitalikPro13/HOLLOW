@@ -74,7 +74,8 @@ guard catches the breakage, this page says why. Mobile-only UI rules are in
   controls between items is `HollowMenuCustom(child, alignToRows: true)`, so it starts and
   ends on the items' content edges; never pad it by hand (the share audio panel, both volume
   rows). The default stays off for widgets with their own inner layout (the reaction strip,
-  the game search panel). `project_issue61_context_menus`.
+  the game search panel). `isChecked` also says "checked" to a screen reader (`_MenuRow`); a
+  row without it says no state. `project_issue61_context_menus`.
 - `HollowToast` from non-widget code passes `overlayState:`
   (`hollowNavigatorKey.currentState?.overlay`); `Overlay.of(navKey.currentContext)`
   throws; run teardown BEFORE the toast. `feedback_toast_from_nonwidget_overlaystate`.
@@ -129,6 +130,7 @@ guard catches the breakage, this page says why. Mobile-only UI rules are in
 - The chat scrollbar (`ChatScrollRail`) is sized from MEASURED row heights, never from the
   count of visible rows, and a thumb drag scrolls by pixels (#158: a narrow voice-room chat's
   thumb resized and the list flicked under a still pointer). Wiki `ui_chat_pane_shared`.
+- People read "storage box" (then "box"), the code says storage node: names, keys and wire words keep `node`, no text a person sees does (`test/storage_box_words_test.dart`; Dec 25).
 - No long-press tooltips on touch: a control must be understandable from its icon/label; tooltips are hover-only (Vitalik 11-18; `HollowTooltip` is hover-only, the theme's Material `TooltipThemeData` is `triggerMode: manual`; `ui_polish_0141_test` "no long-press tooltips on touch"). A tooltip whose text moves while it is read (a live readout) takes `HollowTooltip(live: true)`: the default closes on a new message and stays closed until the pointer leaves and returns. A readout of several values passes `content:` (rows only, design language 4.3a, never prose); controls in a floating bar sit under `HollowTooltipAnchor` so their tooltips clear the bar's edge.
 - Work a control starts while it is held (a slider pausing mid-drag re-rendering the mic-test take)
   never swaps a row for a busy line or changes a height above or beside the control: the row under

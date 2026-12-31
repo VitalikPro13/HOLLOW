@@ -1,6 +1,7 @@
 #ifndef FLUTTER_WEBRTC_BASE_HXX
 #define FLUTTER_WEBRTC_BASE_HXX
 
+#include "flutter_camera_filter.h"
 #include "flutter_common.h"
 
 #include <string.h>
@@ -168,6 +169,14 @@ class FlutterWebRTCBase {
   virtual bool RemoveVideoProcessor(const std::string& track_id,
                                     RTCVideoProcessor* processor);
 
+  // Puts `filter` on the camera behind `track_id`, before any other processor. It
+  // stays there for as long as the camera runs.
+  void SetCameraFilter(const std::string& track_id,
+                       std::unique_ptr<FlutterCameraFilter> filter);
+
+  // The gate every one of OUR cameras has; null for anything else.
+  FlutterCameraFilter* CameraFilterForId(const std::string& track_id);
+
   std::string GenerateUUID();
 
   RTCPeerConnection* PeerConnectionForId(const std::string& id);
@@ -279,6 +288,8 @@ class FlutterWebRTCBase {
   std::map<std::string, scoped_refptr<RTCVideoCapturer>> video_capturers_;
   // Sources of the local video tracks in `local_tracks_`, keyed by track id.
   std::map<std::string, LocalVideoSource> video_sources_;
+  // Blur filters by the camera's track id, never by the track object.
+  std::map<std::string, std::unique_ptr<FlutterCameraFilter>> camera_filters_;
   std::map<int64_t, std::shared_ptr<FlutterVideoRenderer>> renders_;
   std::map<std::string, std::shared_ptr<FlutterRTCDataChannelObserver>>
       data_channel_observers_;

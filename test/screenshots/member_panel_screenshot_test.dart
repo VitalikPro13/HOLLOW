@@ -214,6 +214,7 @@ storage_api.UserProfile _profile(String peer, String name,
       bannerAnim: '',
       supportCreds: '',
       nameColor: '',
+      background: '',
     );
 
 class _Identity extends IdentityNotifier {

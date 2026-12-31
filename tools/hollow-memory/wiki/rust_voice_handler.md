@@ -449,6 +449,16 @@ All emit `NetworkEvent::CallSignal { peer_id, signal_type, payload }`:
 
 ---
 
+## Moving a member (`node/voice_move.rs`, #109)
+
+There is no seat a third party can write. `NodeCommand::VoiceMoveMember` sends `HavenMessage::VoiceMove { server_id, from, to }` in Olm to the one DEVICE that sits in `from` (`NoSession::Drop`, never offline, never over MLS), after `offer_refusal`, the same question the menu and the drag ask through the FFI `voice_move_rooms`. The target's `hear` asks `refusal` (the one judge, rules in `security_write_gates` §119), then the 18+ and NSFW switches, and emits `VoiceMoveAsked`; its app does an ordinary leave and join (`SeatNoticeNotifier.onMoveAsked` -> `VoiceChannelNotifier.moveSeat`). A refusal is logged and never answered.
+
+- `MoveBook` lives in the `SeatBook`: one pending move (15 s, or until we sit down), 5 a minute a server, 2 a mover, and the movers the person went back on (`VoiceRefuseMover`, 10 minutes). It survives a lost session; the rest of the seat book does not.
+- `NodeCommand::VoiceChannelJoin` first leaves every other seat of ours (`other_seats`), whatever the app believed.
+- The relay can guess a move: one directed frame, then a leave and a join. It learns neither the rooms nor the reason.
+
+---
+
 ## Security Model
 
 1. **Server membership validation:** Voice channel join (both MLS and plaintext paths) checks that the sender is a member of the server and the target channel is of Voice type.

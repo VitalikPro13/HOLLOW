@@ -1,17 +1,21 @@
 #!/bin/bash
 # Build the prebuilt relay tarballs self-hosters' installers download
-# (relay-uws/install.sh via relay-uws/deploy/lib/release_feed.sh). RUN ON A
-# LINUX MACHINE WITH DOCKER (the build VM).
+# (relay-uws/install.sh via relay-uws/deploy/lib/release_feed.sh), and the
+# storage box program people download themselves. RUN ON A LINUX MACHINE WITH
+# DOCKER (the build VM).
 #
 #   bash scripts/build_relay_binaries.sh [--arch x86_64|aarch64|all] [--build N] [--out DIR] [--jobs N]
 #   bash scripts/build_relay_binaries.sh --check-only    (only the tree checks below)
 #   bash scripts/build_relay_binaries.sh --stage-setup <repo> <dir> | --pack <dir> <out.tar.gz>
-#                                                        (the two packing steps alone, for tests)
+#                                        | --box-version <repo> | --stage-box <repo> <dir> <arch> <program> <notices> <commit>
+#                                                        (the packing steps alone, for tests)
 #   bash scripts/build_relay_binaries.sh --check-needed <native.sh> [--list NAME] <soname...> | --check-notices <dir>
 #                                        | --check-covers <notices> <cargo tree output>
 #                                        | --check-sodium <libsodium-dev version> | --check-sodium-archive <deb arch...>
 #                                        | --check-sodium-owner <libsodium.a> <deb arch>
 #                                        | --forwarder-notices <out> <rust/hollow_core>
+#                                        | --box-notices <out> <rust/hollow_blobd> | --check-box-notices <file>
+#                                        | --check-box-needed <soname...>
 #                                                        (the build's library, notices and libsodium checks alone, for tests)
 #
 # Builds hollow-relay (relay-uws, C++, libsodium linked in) and hollow-forwarder
@@ -25,6 +29,13 @@
 # DIR/relay.json (url, sha256, size per machine, issued 0) for
 # `scripts/sign_feeds.sh --relay`. <version> is HOLLOW_RELAY_VERSION in
 # relay-uws/src/version.h. No secrets; nothing is signed or uploaded here.
+#
+# It also builds hollow-blobd, the storage box program (rust/hollow_blobd), for
+# the same machines and packs it alone, for people who install it by hand
+# (relay-uws/SELF_HOSTING.md "A storage box"):
+#   DIR/hollow-blobd-<its own Cargo.toml version>-linux-<arch>.tar.gz
+# relay.json never names it, because the relay's installers do not install it;
+# the release's signed provenance does (scripts/release_provenance.py).
 #
 # What is built is exactly one commit: the tree and every submodule must be
 # clean and at their recorded commits, the build reads a `git archive` of HEAD
@@ -129,15 +140,16 @@ notices_ok() {
   done
 }
 
-# <notices> <cargo tree --prefix none output>: every crate the forwarder is
-# built from, but the forwarder's own, is named under a license.
+# <notices> <cargo tree --prefix none output>: every crate the program (the
+# forwarder or the storage box) is built from, but its own, is named under a
+# license.
 notices_cover() {
   local want have missing
-  want="$(sed -e 's/ (.*)$//' -e '/^hollow_core v/d' -e '/^$/d' "$2" | LC_ALL=C sort -u)"
+  want="$(sed -e 's/ (.*)$//' -e '/^hollow_core v/d' -e '/^hollow_blobd v/d' -e '/^$/d' "$2" | LC_ALL=C sort -u)"
   have="$(awk '/^Used by:$/ { f = 1; next } /^---TEXT---$/ { f = 0 } f && NF >= 2 { print $1 " v" $2 }' "$1" | LC_ALL=C sort -u)"
   [ -n "$want" ] || { echo "no crates in $2" >&2; return 1; }
   missing="$(LC_ALL=C comm -23 <(printf '%s\n' "$want") <(printf '%s\n' "$have"))"
-  [ -z "$missing" ] || { echo "the forwarder's notices name no license for: $(tr '\n' ' ' <<<"$missing")" >&2; return 1; }
+  [ -z "$missing" ] || { echo "the notices name no license for: $(tr '\n' ' ' <<<"$missing")" >&2; return 1; }
 }
 
 # <Cargo.lock> <crate>: its one locked version.
@@ -202,6 +214,24 @@ sodium_archive_owned() {
   return 1
 }
 
+# <Cargo.lock> <crate> <title> <file...>: the license files a crate ships for
+# the C code it bundles, from its one locked source.
+crate_license_files() {
+  local lock=$1 name=$2 title=$3 v dir f
+  shift 3
+  v=$(lock_version "$lock" "$name") || return 1
+  dir=$(ls -d "${CARGO_HOME:-/opt/cargo}"/registry/src/*/"$name-$v" 2>/dev/null) && [ "$(printf '%s\n' "$dir" | wc -l)" -eq 1 ] ||
+    { echo "ERROR: no one locked source of $name $v" >&2; return 1; }
+  printf '%s\n' "------------------------------------------------------------------------------" \
+    "$title, from the crate $name $v (https://crates.io/crates/$name/$v)" ""
+  for f in "$@"; do
+    [ -f "$dir/$f" ] || { echo "ERROR: $name $v has no $f" >&2; return 1; }
+    printf '%s\n' "--- $f" ""
+    cat "$dir/$f"
+    printf '\n'
+  done
+}
+
 # The forwarder's notices for both machines, from the locked tree: cargo-about
 # (pinned in the Dockerfile) with --frozen reads only the crates as packaged,
 # never the network, then the license files of the C libraries three crates
@@ -209,7 +239,7 @@ sodium_archive_owned() {
 # stops the build.
 # <out> <rust/hollow_core>
 forwarder_notices() {
-  local out=$1 core=$2 lock=$2/Cargo.lock t v dir f files name title spec
+  local out=$1 core=$2 lock=$2/Cargo.lock t files name title spec
   rm -f "$out" "$out.part"
   cargo fetch --locked --quiet --manifest-path "$core/Cargo.toml"
   (cd "$core" && cargo about generate --frozen --features forwarder -c about_forwarder.toml \
@@ -233,21 +263,89 @@ forwarder_notices() {
     for spec in "sqlcipher-src:SQLCipher:sqlcipher/LICENSE-sqlcipher sqlcipher/LICENSE-libtomcrypt" \
       "aws-lc-sys:AWS-LC:aws-lc/LICENSE" "ring:ring:LICENSE LICENSE-BoringSSL LICENSE-other-bits"; do
       IFS=: read -r name title files <<<"$spec"
-      v=$(lock_version "$lock" "$name") || return 1
-      dir=$(ls -d "${CARGO_HOME:-/opt/cargo}"/registry/src/*/"$name-$v" 2>/dev/null) && [ "$(printf '%s\n' "$dir" | wc -l)" -eq 1 ] ||
-        { echo "ERROR: no one locked source of $name $v" >&2; return 1; }
-      printf '%s\n' "------------------------------------------------------------------------------" \
-        "$title, from the crate $name $v (https://crates.io/crates/$name/$v)" ""
-      for f in $files; do
-        [ -f "$dir/$f" ] || { echo "ERROR: $name $v has no $f" >&2; return 1; }
-        printf '%s\n' "--- $f" ""
-        cat "$dir/$f"
-        printf '\n'
-      done
+      # shellcheck disable=SC2086 # one word per file
+      crate_license_files "$lock" "$name" "$title" $files || return 1
     done
   } >"$out.part" || return 1
   mv -f "$out.part" "$out"
   rm -f "$out.crates" "$out.tree"
+}
+
+# The storage box's notices, made the same way. SQLite, which rusqlite builds
+# in, is in the public domain, so ring's C code alone adds license files.
+# <out> <rust/hollow_blobd>
+box_notices() {
+  local out=$1 crate=$2 t
+  rm -f "$out" "$out.part"
+  cargo fetch --locked --quiet --manifest-path "$crate/Cargo.toml" || return 1
+  (cd "$crate" && cargo about generate --frozen -c about.toml \
+    --target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu -o "$out.crates" about.hbs) ||
+    { echo "ERROR: cargo about could not write the storage box's notices" >&2; return 1; }
+  : >"$out.tree"
+  for t in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do
+    cargo tree --frozen --quiet -e normal,build --target "$t" --prefix none --format '{p}' \
+      --manifest-path "$crate/Cargo.toml" >>"$out.tree" || return 1
+  done
+  notices_cover "$out.crates" "$out.tree" || return 1
+  {
+    cat "$out.crates"
+    printf '%s\n' "==============================================================================" \
+      "C code built in" "" \
+      "Two of the crates above build C code into the program. SQLite (libsqlite3-sys)" \
+      "is in the public domain. ring's BoringSSL-derived code comes with the license" \
+      "files below, as the crate ships them." ""
+    crate_license_files "$crate/Cargo.lock" ring ring LICENSE LICENSE-BoringSSL LICENSE-other-bits || return 1
+  } >"$out.part" || return 1
+  mv -f "$out.part" "$out"
+  rm -f "$out.crates" "$out.tree"
+  box_notices_ok "$out"
+}
+
+# <file>: the storage box's notices are whole.
+box_notices_ok() {
+  local part
+  [ -f "$1" ] || { echo "$1 is missing" >&2; return 1; }
+  for part in "https://crates.io/crates/" "Apache License" "libsqlite3-sys" "SQLite" "BoringSSL" "from the crate ring "; do
+    grep -qF -- "$part" "$1" || { echo "$1 does not name $part" >&2; return 1; }
+  done
+}
+
+# <repo>: the storage box program's own version. A published file never changes
+# under its name, so a box that changed needs a new one.
+box_version() {
+  local v
+  v="$(sed -n '/^\[package\]$/,/^\[/s/^version = "\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)"$/\1/p' "$1/rust/hollow_blobd/Cargo.toml")"
+  [ -n "$v" ] || { echo "no three-part version in $1/rust/hollow_blobd/Cargo.toml" >&2; return 1; }
+  printf '%s\n' "$v"
+}
+
+# <soname...>: only what every glibc system holds, because nothing installs
+# packages for a person who unpacks the storage box by hand.
+box_needs_ok() {
+  local lib seen=0
+  for lib in "$@"; do
+    case "$lib" in
+      libc.so.6) seen=1 ;;
+      libm.so.6 | libgcc_s.so.1 | ld-linux-x86-64.so.2 | ld-linux-aarch64.so.1) ;;
+      *) echo "hollow-blobd links to $lib, which a system may not have" >&2; return 1 ;;
+    esac
+  done
+  [ "$seen" = 1 ] || { echo "hollow-blobd names no libc.so.6, so its libraries could not be read" >&2; return 1; }
+}
+
+# <repo> <dir> <arch> <program> <notices> <commit>: what the storage box's
+# tarball holds, in one folder named after it.
+stage_box() {
+  local src=$1 name version
+  version="$(box_version "$src")" || return 1
+  name="hollow-blobd-$version-linux-$3"
+  rm -rf "$2" && mkdir -p "$2/$name" &&
+    install -m 0755 "$4" "$2/$name/hollow-blobd" &&
+    install -m 0644 "$src/LICENSE" "$2/$name/LICENSE" &&
+    install -m 0644 "$5" "$2/$name/THIRD_PARTY_NOTICES.txt" &&
+    install -m 0644 "$src/relay-uws/deploy/hollow-blobd.env.example" "$src/relay-uws/deploy/hollow-blobd.service" "$2/$name/" &&
+    printf 'version=%s\ncommit=%s\n' "$version" "$6" > "$2/$name/VERSION" &&
+    chmod 0644 "$2/$name/VERSION"
 }
 
 case "${1:-}" in
@@ -257,6 +355,12 @@ case "${1:-}" in
   --check-covers) notices_cover "${2:?notices}" "${3:?tree}"; exit $? ;;
   --forwarder-notices)
     forwarder_notices "$(cd "$(dirname "${2:?out}")" && pwd)/$(basename "$2")" "$(cd "${3:?rust/hollow_core}" && pwd)"; exit $? ;;
+  --box-notices)
+    box_notices "$(cd "$(dirname "${2:?out}")" && pwd)/$(basename "$2")" "$(cd "${3:?rust/hollow_blobd}" && pwd)"; exit $? ;;
+  --check-box-notices) box_notices_ok "${2:?notices}"; exit $? ;;
+  --check-box-needed) shift; box_needs_ok "$@"; exit $? ;;
+  --box-version) box_version "${2:?repo}"; exit $? ;;
+  --stage-box) stage_box "${2:?repo}" "${3:?dir}" "${4:?arch}" "${5:?program}" "${6:?notices}" "${7:?commit}"; exit $? ;;
   --check-notices) notices_ok "${2:?stage dir}"; exit $? ;;
   --stage-setup) stage_setup "${2:?repo}" "${3:?dir}"; exit $? ;;
   --check-needed) shift; needed_known "$@"; exit $? ;;
@@ -313,16 +417,12 @@ fi
 # Inside the container: /src is the exported commit (read-only), /out the
 # output folder, /work the build trees (gone with the container).
 # ---------------------------------------------------------------------------
-build_one() {
-  local a=$1 triple prefix="" relay_dir="/work/relay-$1" stage="/work/stage-$1"
-  local -a cmake_cross=()
-  case "$a" in
-    x86_64) triple=x86_64-unknown-linux-gnu ;;
+# <arch>: sets the caller's `triple` and `prefix`, and cargo's cross tools.
+rust_target() {
+  case "$1" in
+    x86_64) triple=x86_64-unknown-linux-gnu prefix="" ;;
     aarch64)
-      triple=aarch64-unknown-linux-gnu
-      prefix=aarch64-linux-gnu-
-      cmake_cross=(-DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=aarch64
-        -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc -DCMAKE_CXX_COMPILER=aarch64-linux-gnu-g++)
+      triple=aarch64-unknown-linux-gnu prefix=aarch64-linux-gnu-
       export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
       export CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
       export CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++
@@ -331,6 +431,30 @@ build_one() {
       export PKG_CONFIG_LIBDIR=/usr/lib/aarch64-linux-gnu/pkgconfig:/usr/share/pkgconfig
       ;;
   esac
+}
+
+# <binutils prefix> <program> <name for messages>: built on 22.04, so nothing
+# should need a newer glibc; this catches a base image change before a
+# self-hoster's box does.
+glibc_ok() {
+  local newest
+  newest="$("${1}objdump" -T "$2" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sed 's/GLIBC_//' | sort -uV | tail -1)"
+  if [ -z "$newest" ] || [ "$(printf '%s\n%s\n' "$newest" "$GLIBC_FLOOR" | sort -V | tail -1)" != "$GLIBC_FLOOR" ]; then
+    echo "ERROR: $3 needs glibc ${newest:-(unreadable)}, newer than $GLIBC_FLOOR" >&2
+    return 1
+  fi
+  echo "    $3: newest glibc symbol $newest"
+}
+
+# <binutils prefix> <program>: the libraries it links to, on one line.
+needed_of() { "${1}readelf" -d "$2" | sed -nE 's/.*Shared library: \[(.*)\]/\1/p' | tr '\n' ' '; }
+
+build_one() {
+  local a=$1 triple prefix relay_dir="/work/relay-$1" stage="/work/stage-$1"
+  local -a cmake_cross=()
+  rust_target "$a"
+  [ "$a" = aarch64 ] && cmake_cross=(-DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=aarch64
+    -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc -DCMAKE_CXX_COMPILER=aarch64-linux-gnu-g++)
 
   local deb_arch=amd64 sodium_version sodium_archive
   [ "$a" = aarch64 ] && deb_arch=arm64
@@ -366,19 +490,13 @@ build_one() {
   install -m 0644 /work/forwarder-notices.txt "$stage/$FWD_NOTICES"
   notices_ok "$stage" || { echo "ERROR: the setup copy ($a) lacks the notices of what the programs build in" >&2; exit 1; }
 
-  # Built on 22.04, so nothing should need a newer glibc; this catches a base
-  # image change before a self-hoster's box does.
-  local bin newest needs all_needs="" fwd_needs=""
+  local bin needs all_needs="" fwd_needs=""
   for bin in hollow-relay hollow-forwarder; do
-    newest="$("${prefix}objdump" -T "$stage/$bin" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sed 's/GLIBC_//' | sort -uV | tail -1)"
-    if [ "$(printf '%s\n%s\n' "$newest" "$GLIBC_FLOOR" | sort -V | tail -1)" != "$GLIBC_FLOOR" ]; then
-      echo "ERROR: $bin ($a) needs glibc $newest, newer than $GLIBC_FLOOR" >&2
-      exit 1
-    fi
-    needs="$("${prefix}readelf" -d "$stage/$bin" | sed -nE 's/.*Shared library: \[(.*)\]/\1/p' | tr '\n' ' ')"
+    glibc_ok "$prefix" "$stage/$bin" "$bin ($a)" || exit 1
+    needs="$(needed_of "$prefix" "$stage/$bin")"
     all_needs="$all_needs $needs"
     [ "$bin" = hollow-forwarder ] && fwd_needs=$needs
-    echo "    $bin: newest glibc symbol $newest; needs $needs"
+    echo "    $bin: needs $needs"
   done
   # shellcheck disable=SC2086 # one word per library
   needed_known /src/relay-uws/deploy/lib/native.sh $all_needs ||
@@ -392,11 +510,40 @@ build_one() {
   echo "    -> $tarball ($(stat -c %s "$tarball") bytes)"
 }
 
+# <arch>: the storage box program and its tarball.
+build_box() {
+  local a=$1 triple prefix bin stage="/work/box-$1" needs tarball said
+  rust_target "$a"
+  echo "==> [$a] hollow-blobd $BOX_VERSION"
+  HOLLOW_BLOBD_COMMIT="$RELAY_COMMIT" CARGO_TARGET_DIR=/work/box-target CARGO_PROFILE_RELEASE_DEBUG=0 CARGO_PROFILE_RELEASE_STRIP=symbols \
+    cargo build --release --locked --quiet --bin hollow-blobd \
+    --target "$triple" ${jobs:+-j "$jobs"} --manifest-path /src/rust/hollow_blobd/Cargo.toml
+  bin="/work/box-target/$triple/release/hollow-blobd"
+  "${prefix}strip" --strip-all "$bin"
+  glibc_ok "$prefix" "$bin" "hollow-blobd ($a)" || exit 1
+  needs="$(needed_of "$prefix" "$bin")"
+  # shellcheck disable=SC2086 # one word per library
+  box_needs_ok $needs || exit 1
+  echo "    hollow-blobd: needs $needs"
+  # The aarch64 program cannot start here, but it must still name the commit.
+  LC_ALL=C grep -qF -- "$RELAY_COMMIT" "$bin" || { echo "ERROR: hollow-blobd ($a) does not name its commit" >&2; exit 1; }
+  if [ "$a" = "$(uname -m)" ]; then
+    said="$("$bin" --version)" || { echo "ERROR: hollow-blobd ($a) does not start" >&2; exit 1; }
+    [ "$said" = "hollow-blobd $BOX_VERSION ($RELAY_COMMIT)" ] || { echo "ERROR: hollow-blobd ($a) says it is: $said" >&2; exit 1; }
+  fi
+  stage_box /src "$stage" "$a" "$bin" /work/box-notices.txt "$RELAY_COMMIT" || exit 1
+  tarball="/out/hollow-blobd-$BOX_VERSION-linux-$a.tar.gz"
+  pack_tarball "$stage" "$tarball"
+  echo "    -> $tarball ($(stat -c %s "$tarball") bytes)"
+}
+
 if [ "$inside" = 1 ]; then
   [[ ${RELAY_COMMIT:-} =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] || { echo "RELAY_COMMIT is not a commit" >&2; exit 1; }
   mkdir -p /work
   # A tarball from an earlier run must never end up in this run's feed.
-  rm -f /out/hollow-relay-*.tar.gz /out/hollow-relay-*.part /out/relay.json
+  rm -f /out/hollow-relay-*.tar.gz /out/hollow-relay-*.part /out/relay.json /out/hollow-blobd-*.tar.gz /out/hollow-blobd-*.part
+  trap 'chown -R "${OUT_UID:-0}:${OUT_GID:-0}" /out' EXIT
+  BOX_VERSION="$(box_version /src)" || exit 1
   # Before anything is built: the libsodium each relay links in is the newest
   # the archive offers.
   debs=""
@@ -410,7 +557,10 @@ if [ "$inside" = 1 ]; then
   CARGO_TARGET_DIR=/work/manifest-target cargo build --release --locked --quiet \
     --manifest-path /src/rust/hollow_manifest/Cargo.toml
   /work/manifest-target/release/hollow-manifest relay-feed --dir /out --version "$VERSION" --build "$build" --out /out/relay.json
-  chown -R "${OUT_UID:-0}:${OUT_GID:-0}" /out
+  # Last, so a storage box that does not build costs no relay release.
+  echo "==> the storage box's notices"
+  box_notices /work/box-notices.txt /src/rust/hollow_blobd || exit 1
+  for a in $arches; do build_box "$a"; done
   exit 0
 fi
 
@@ -450,8 +600,8 @@ out="$(cd "$out" && pwd)"
 src="$(mktemp -d "${TMPDIR:-/tmp}/hollow-relay-src.XXXXXX")"
 trap 'rm -rf "$src"' EXIT
 # Exactly the commit: tracked files of HEAD and of each submodule at its recorded commit.
-git -C "$ROOT_DIR" archive --format=tar HEAD -- relay-uws push-sidecar rust/hollow_core rust/hollow_voice rust/hollow_dpdf rust/hollow_manifest \
-  scripts/build_relay_binaries.sh scripts/relay_binaries.Dockerfile legal/manifest.json | tar -x -C "$src"
+git -C "$ROOT_DIR" archive --format=tar HEAD -- relay-uws push-sidecar rust/hollow_core rust/hollow_voice rust/hollow_dpdf rust/hollow_blur rust/hollow_blobd rust/hollow_manifest \
+  scripts/build_relay_binaries.sh scripts/relay_binaries.Dockerfile legal/manifest.json LICENSE | tar -x -C "$src"
 while read -r _ path _; do
   git -C "$ROOT_DIR/$path" archive --format=tar --prefix="$path/" HEAD | tar -x -C "$src"
 done < <(printf '%s\n' "$submods" | grep -E '^ ')
@@ -465,4 +615,5 @@ docker run --rm \
 echo ""
 echo "==== DONE: relay $TAG from $COMMIT ===="
 ls -l "$out"
-echo "Next: upload the tarballs, then scripts/sign_feeds.sh --relay $out/relay.json"
+echo "Next: upload the relay tarballs, then scripts/sign_feeds.sh --relay $out/relay.json"
+echo "The hollow-blobd tarballs go into the release folder before scripts/release_provenance.py runs: its signed statement is how people check them."

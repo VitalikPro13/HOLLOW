@@ -9,7 +9,7 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'package:freezed_annotation/freezed_annotation.dart' hide protected;
 part 'storage.freezed.dart';
 
-// These functions are ignored because they are not marked as `pub`: `backup_database`, `boot_gates_pending_at`, `build_snapshot_bytes`, `call_record_from_row`, `channel_page`, `channel_row_to_ffi`, `check_snapshot`, `clean_staged_database`, `clear_landing_leftovers`, `clear_link_throwaway_mark`, `commit_new_set`, `database_opens_with`, `databases_kept_in`, `db_key_of`, `decrypt_backup_bytes`, `derive_db_key_public`, `derive_db_key`, `dir_size_bytes`, `dm_row_to_ffi`, `drop_pending_link`, `export_backup_bytes`, `export_scratch_name`, `finish_clear_between_calls`, `finish_interrupted_clear`, `finish_landing`, `finish_wipe_before_a_new_identity`, `get_peer_id`, `get_store`, `identity_open_here`, `identity_set_gone`, `import_backup_bytes`, `import_snapshot_bytes`, `keep_aside_a_database_this_identity_cannot_open`, `land_snapshot`, `land_stashed_link`, `landing_in_progress`, `link_throwaway_digest`, `move_database_to`, `note_store_refusal`, `others_write_at_start`, `pending_link_blob_path`, `pending_link_code_path`, `pending_link_device_path`, `pending_link_tries_path`, `pending_wipe_marker_path`, `place_content`, `present`, `put_back_a_kept_database_this_identity_opens`, `put_database_back`, `raise`, `recover_interrupted_landing`, `referenced_asset_hashes`, `refuse_while_not_ready`, `release_pages_between_calls`, `remove_database`, `remove_landing_dir`, `remove_set_file`, `rename_when_free`, `roll_back_landing`, `scrubbed_copy_under`, `scrubbed_db_copy`, `set_aside_old_set`, `set_database_aside`, `shown`, `snapshot_landing`, `snapshot_leaf`, `snapshot_state_summary`, `spend_link_try`, `stage_new_set`, `stash_pending_link`, `stored_file_to_ffi`, `transfer_temp`, `unlink_cleared_files`, `utc_stamp`, `wait_press_answer`
+// These functions are ignored because they are not marked as `pub`: `backup_database`, `boot_gates_pending_at`, `build_snapshot_bytes`, `call_record_from_row`, `channel_page`, `channel_row_to_ffi`, `check_snapshot`, `clean_staged_database`, `clear_landing_leftovers`, `clear_link_throwaway_mark`, `commit_new_set`, `copying_paths`, `database_opens_with`, `databases_kept_in`, `db_key_of`, `decrypt_backup_bytes`, `derive_db_key_public`, `derive_db_key`, `dir_size_bytes`, `dm_row_to_ffi`, `drop_pending_link`, `export_backup_bytes`, `export_scratch_name`, `finish_clear_between_calls`, `finish_interrupted_clear`, `finish_landing`, `finish_wipe_before_a_new_identity`, `forget_file_asks`, `get_peer_id`, `get_store`, `held_vault_bytes`, `held_vault_pieces`, `identity_open_here`, `identity_set_gone`, `import_backup_bytes`, `import_snapshot_bytes`, `keep_aside_a_database_this_identity_cannot_open`, `land_snapshot`, `land_stashed_link`, `landing_in_progress`, `link_takes_vault`, `link_throwaway_digest`, `move_database_to`, `note_store_refusal`, `others_write_at_start`, `pending_link_blob_path`, `pending_link_code_path`, `pending_link_device_path`, `pending_link_tries_path`, `pending_wipe_marker_path`, `place_content`, `place_dir`, `present`, `put_back_a_kept_database_this_identity_opens`, `put_database_back`, `raise`, `recover_interrupted_landing`, `referenced_asset_hashes`, `refuse_while_not_ready`, `release_pages_between_calls`, `remove_database`, `remove_landing_dir`, `remove_set_file`, `rename_when_free`, `roll_back_landing`, `scrubbed_copy_under`, `scrubbed_db_copy`, `set_aside_old_set`, `set_database_aside`, `shown`, `snapshot_landing`, `snapshot_leaf`, `snapshot_state_summary`, `spend_link_try`, `stage_new_set`, `stash_pending_link`, `stored_file_to_ffi`, `unlink_cleared_files`, `utc_stamp`, `vault_rides`, `wait_press_answer`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `CheckedSnapshot`, `LandingFlag`, `LinkImportFailure`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `drop`
 
@@ -17,14 +17,6 @@ part 'storage.freezed.dart';
 /// may suggest: the rule received files already follow.
 String safeSaveName({required String raw}) =>
     RustLib.instance.api.crateApiStorageSafeSaveName(raw: raw);
-
-/// Evict vault cache files that exceed the 1 GB cap.
-/// `exempt_paths` lists files that should NOT be evicted (e.g. currently playing video).
-/// Returns bytes freed.
-Future<BigInt> evictVaultCache({required List<String> exemptPaths}) => RustLib
-    .instance
-    .api
-    .crateApiStorageEvictVaultCache(exemptPaths: exemptPaths);
 
 /// Open the encrypted message database, once at app start after the identity loads.
 Future<void> openMessageStore() =>
@@ -478,6 +470,13 @@ Future<int> resetStaleFiles() =>
 Future<StorageBreakdown> getStorageBreakdown() =>
     RustLib.instance.api.crateApiStorageGetStorageBreakdown();
 
+Future<MediaBudget> mediaBudget() =>
+    RustLib.instance.api.crateApiStorageMediaBudget();
+
+/// Set the media budget (`None` = no limit) and run a pass now. Per device, never synced.
+Future<void> setMediaBudget({BigInt? limitMb}) =>
+    RustLib.instance.api.crateApiStorageSetMediaBudget(limitMb: limitMb);
+
 /// Clear the history of one server's channels (`server_id`), or of every server
 /// (`None`), from THIS device (Settings > Storage, a server's settings), and keep it
 /// cleared: sync and backfill never store it again (the channel floors). DMs stay,
@@ -505,36 +504,18 @@ Future<BigInt> clearFileBytesForContext({
 Future<BigInt> clearAllFileBytes() =>
     RustLib.instance.api.crateApiStorageClearAllFileBytes();
 
-/// Enforce the downloaded-files LRU cap (`files/`), evicting oldest bytes until
-/// under `cap_mb`. Keeps signed headers; nulls the rows whose bytes were
-/// evicted (via `reset_stale_file_paths`). Returns bytes freed.
-Future<BigInt> evictFilesCache({
-  required BigInt capMb,
-  required List<String> exemptPaths,
-}) => RustLib.instance.api.crateApiStorageEvictFilesCache(
-  capMb: capMb,
-  exemptPaths: exemptPaths,
-);
-
-/// Clear the entire vault cache (`vault_cache/`) — pure cache, no signed headers
-/// live there. Returns bytes freed.
+/// Clear the vault cache's spare reconstructions. Old share downloads a row still names
+/// (DMs included), downloads in flight and temps stay: Clear downloads owns those.
+/// Returns bytes freed.
 Future<BigInt> clearVaultCache() =>
     RustLib.instance.api.crateApiStorageClearVaultCache();
 
-/// Enforce the cache caps (files/, vault_cache/ and the asset blob cache) after a
-/// download completes, so the user-set sliders are actually honoured. Returns bytes
-/// freed.
-Future<BigInt> enforceStorageCaps({
-  required BigInt filesCapMb,
-  required BigInt vaultCacheCapMb,
-  required BigInt assetCapMb,
-  required List<String> exemptPaths,
-}) => RustLib.instance.api.crateApiStorageEnforceStorageCaps(
-  filesCapMb: filesCapMb,
-  vaultCacheCapMb: vaultCacheCapMb,
-  assetCapMb: assetCapMb,
-  exemptPaths: exemptPaths,
-);
+/// Enforce the emotes and GIFs cap after a download completes. Server media has its
+/// own budget (`node::media_budget`), the only thing that evicts it. Returns bytes freed.
+Future<BigInt> enforceStorageCaps({required BigInt assetCapMb}) => RustLib
+    .instance
+    .api
+    .crateApiStorageEnforceStorageCaps(assetCapMb: assetCapMb);
 
 /// Get file IDs for missing images in a specific server.
 /// Used for late-joiner image sync in 6+ member servers.
@@ -841,6 +822,26 @@ class HistoryWindowChange {
           widened == other.widened;
 }
 
+/// The media budget (S10): the limit in MB (`None` = no limit) and whether it is this
+/// platform's default.
+class MediaBudget {
+  final BigInt? limitMb;
+  final bool isDefault;
+
+  const MediaBudget({this.limitMb, required this.isDefault});
+
+  @override
+  int get hashCode => limitMb.hashCode ^ isDefault.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is MediaBudget &&
+          runtimeType == other.runtimeType &&
+          limitMb == other.limitMb &&
+          isDefault == other.isDefault;
+}
+
 /// One image or video of a conversation, for the media viewer.
 class MediaListItem {
   final StoredFileInfo file;
@@ -1017,6 +1018,20 @@ class StorageBreakdown {
   final int serverMessageCount;
   final List<StorageContextUsage> contexts;
 
+  /// Storage-node downloads in progress (`files/.blob_part_*`), by the bytes they take on
+  /// disk now; not counted in `total_disk_bytes`. "Clear downloads" removes them too.
+  final BigInt partialBytes;
+  final int partialCount;
+
+  /// Server media the media budget counts (S10), by bytes on disk.
+  final BigInt serverMediaBytes;
+
+  /// DMs, Saved messages and our own posts: never removed by the budget.
+  final BigInt keptMediaBytes;
+
+  /// The media budget in MB; `None` = no limit.
+  final BigInt? mediaLimitMb;
+
   const StorageBreakdown({
     required this.totalDbBytes,
     required this.totalDiskBytes,
@@ -1026,6 +1041,11 @@ class StorageBreakdown {
     required this.assetBlobCount,
     required this.serverMessageCount,
     required this.contexts,
+    required this.partialBytes,
+    required this.partialCount,
+    required this.serverMediaBytes,
+    required this.keptMediaBytes,
+    this.mediaLimitMb,
   });
 
   @override
@@ -1037,7 +1057,12 @@ class StorageBreakdown {
       assetBlobBytes.hashCode ^
       assetBlobCount.hashCode ^
       serverMessageCount.hashCode ^
-      contexts.hashCode;
+      contexts.hashCode ^
+      partialBytes.hashCode ^
+      partialCount.hashCode ^
+      serverMediaBytes.hashCode ^
+      keptMediaBytes.hashCode ^
+      mediaLimitMb.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -1051,7 +1076,12 @@ class StorageBreakdown {
           assetBlobBytes == other.assetBlobBytes &&
           assetBlobCount == other.assetBlobCount &&
           serverMessageCount == other.serverMessageCount &&
-          contexts == other.contexts;
+          contexts == other.contexts &&
+          partialBytes == other.partialBytes &&
+          partialCount == other.partialCount &&
+          serverMediaBytes == other.serverMediaBytes &&
+          keptMediaBytes == other.keptMediaBytes &&
+          mediaLimitMb == other.mediaLimitMb;
 }
 
 /// Per-conversation/server disk usage of downloaded files.
@@ -1197,6 +1227,10 @@ class StoredFileInfo {
   final String? diskPath;
   final PlatformInt64? expiredAt;
 
+  /// When the media budget took the bytes (ms): the card reads "removed from this
+  /// device" and a tap fetches them again. `None` once they are back.
+  final PlatformInt64? evictedAt;
+
   /// Back-reference to the vault-stored video this file is a thumbnail for, which the
   /// UI uses to draw the play overlay and start the vault download on tap.
   final VideoThumbRef? videoThumb;
@@ -1204,11 +1238,6 @@ class StoredFileInfo {
   /// Tiny base64 WebP placeholder, rendered blurred under the Download button while
   /// the real bytes are gated or undownloaded.
   final String? thumbB64;
-
-  /// A DM file a newer Hollow also put on a storage node (its author's verified post
-  /// says so): pulled from its author like any file, and when no peer holds it the card
-  /// asks for an update.
-  final bool nodePinned;
 
   const StoredFileInfo({
     required this.fileId,
@@ -1230,9 +1259,9 @@ class StoredFileInfo {
     this.completedAt,
     this.diskPath,
     this.expiredAt,
+    this.evictedAt,
     this.videoThumb,
     this.thumbB64,
-    required this.nodePinned,
   });
 
   @override
@@ -1256,9 +1285,9 @@ class StoredFileInfo {
       completedAt.hashCode ^
       diskPath.hashCode ^
       expiredAt.hashCode ^
+      evictedAt.hashCode ^
       videoThumb.hashCode ^
-      thumbB64.hashCode ^
-      nodePinned.hashCode;
+      thumbB64.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -1284,9 +1313,9 @@ class StoredFileInfo {
           completedAt == other.completedAt &&
           diskPath == other.diskPath &&
           expiredAt == other.expiredAt &&
+          evictedAt == other.evictedAt &&
           videoThumb == other.videoThumb &&
-          thumbB64 == other.thumbB64 &&
-          nodePinned == other.nodePinned;
+          thumbB64 == other.thumbB64;
 }
 
 /// A message returned to Dart from the local database.
@@ -1498,6 +1527,10 @@ class UserProfile {
   /// leniently and fall back on anything else.
   final String nameColor;
 
+  /// The person's profile background, already through the receive gate: `""` = none,
+  /// else the value [`crate::api::network::get_profile_background`] turns into pictures.
+  final String background;
+
   const UserProfile({
     required this.peerId,
     required this.displayName,
@@ -1513,6 +1546,7 @@ class UserProfile {
     required this.bannerAnim,
     required this.supportCreds,
     required this.nameColor,
+    required this.background,
   });
 
   @override
@@ -1530,7 +1564,8 @@ class UserProfile {
       avatarAnim.hashCode ^
       bannerAnim.hashCode ^
       supportCreds.hashCode ^
-      nameColor.hashCode;
+      nameColor.hashCode ^
+      background.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -1550,7 +1585,8 @@ class UserProfile {
           avatarAnim == other.avatarAnim &&
           bannerAnim == other.bannerAnim &&
           supportCreds == other.supportCreds &&
-          nameColor == other.nameColor;
+          nameColor == other.nameColor &&
+          background == other.background;
 }
 
 @freezed

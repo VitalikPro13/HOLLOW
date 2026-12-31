@@ -823,58 +823,34 @@ bool isGenuineVoiceNote({
       sizeBytes <= kVoiceNoteMaxBytes;
 }
 
-/// Vault cache size cap in MB. Files downloaded from server channels are
-/// LRU-evicted when the cache exceeds this limit. Default: 1024 MB (1 GB).
-final vaultCacheCapProvider =
-    AsyncNotifierProvider<VaultCacheCapNotifier, int>(
-        VaultCacheCapNotifier.new);
-
-class VaultCacheCapNotifier extends AsyncNotifier<int> {
-  @override
-  Future<int> build() async {
-    final val = await storage_api.loadSetting(key: 'vault_cache_cap_mb');
-    if (val != null && val.isNotEmpty) {
-      final mb = int.tryParse(val);
-      if (mb != null && mb >= 256) return mb;
-    }
-    return 1024;
-  }
-
-  Future<void> setCap(int mb) async {
-    final clamped = mb.clamp(256, 10240);
-    await storage_api.saveSetting(
-      key: 'vault_cache_cap_mb',
-      value: clamped.toString(),
-    );
-    state = AsyncData(clamped);
-  }
+/// The per-device media budget (S10): server media this device keeps, in MB.
+/// `limitMb == null` means no limit. Rust owns the default and enforces it.
+class MediaBudgetState {
+  final int? limitMb;
+  final bool isDefault;
+  const MediaBudgetState({required this.limitMb, required this.isDefault});
 }
 
-/// Downloaded-files cache cap in MB. Oldest bytes in `~/hollow/files/` are
-/// LRU-evicted past the limit; signed headers are kept, so messages stay
-/// re-downloadable. Default: 5120 MB. Surfaced by the Storage Manager.
-final filesCacheCapProvider =
-    AsyncNotifierProvider<FilesCacheCapNotifier, int>(
-        FilesCacheCapNotifier.new);
+/// The limits Settings offers, in MB (Rust `media_budget::OPTIONS_MB`).
+const kMediaBudgetOptionsMb = [2048, 5120, 10240, 25600, 51200, 102400];
 
-class FilesCacheCapNotifier extends AsyncNotifier<int> {
+final mediaBudgetProvider =
+    AsyncNotifierProvider<MediaBudgetNotifier, MediaBudgetState>(
+        MediaBudgetNotifier.new);
+
+class MediaBudgetNotifier extends AsyncNotifier<MediaBudgetState> {
   @override
-  Future<int> build() async {
-    final val = await storage_api.loadSetting(key: 'files_cache_cap_mb');
-    if (val != null && val.isNotEmpty) {
-      final mb = int.tryParse(val);
-      if (mb != null && mb >= 512) return mb;
-    }
-    return 5120;
+  Future<MediaBudgetState> build() async {
+    final b = await storage_api.mediaBudget();
+    return MediaBudgetState(
+        limitMb: b.limitMb?.toInt(), isDefault: b.isDefault);
   }
 
-  Future<void> setCap(int mb) async {
-    final clamped = mb.clamp(512, 51200);
-    await storage_api.saveSetting(
-      key: 'files_cache_cap_mb',
-      value: clamped.toString(),
-    );
-    state = AsyncData(clamped);
+  /// `null` = no limit.
+  Future<void> setLimit(int? mb) async {
+    await storage_api.setMediaBudget(
+        limitMb: mb == null ? null : BigInt.from(mb));
+    state = AsyncData(MediaBudgetState(limitMb: mb, isDefault: false));
   }
 }
 

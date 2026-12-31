@@ -146,6 +146,7 @@ fn element_op_classifies_every_payload() {
         (P::ServerDeleted { deleted_at: 1 }, false),
         (withdrawn(), false),
         (P::ChannelNsfwChanged { channel_id: "c".into(), nsfw: true }, false),
+        (P::VoiceAfkChanged { channel_id: "c".into(), minutes: 5 }, false),
     ] {
         assert_eq!(element_op(&p), want, "{p:?}");
     }
@@ -584,7 +585,7 @@ fn a_backdated_public_opening_under_the_floor_is_still_named_and_closed() {
 }
 
 /// HOL-SEC-260: a 0.14.x replica reads no floor, so a compacted base must still date
-/// every access element itself (no access tombstone drops before 0.16). Judged with no
+/// every access element itself (no access tombstone drops yet). Judged with no
 /// floors, as 0.14.x judges, a replay of the access ops behind the base (a revoked grant,
 /// a deleted access label and its assignment, a removed restricted channel, an assignment
 /// an unassignment and a leave ended) is decided, and folding it brings nothing back.

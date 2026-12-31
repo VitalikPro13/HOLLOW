@@ -813,8 +813,8 @@ screen (pushed files stay cards). The probe draws the Flutter tree, never the sc
 shots never show the alert; only `xcrun simctl io <udid> screenshot` does. Any foreground
 notification, banner or on-screen check on an iOS sim is therefore blind: prove it on an Android
 emulator (`fleet.ps1` installs with `adb install -g`, which pre-grants POST_NOTIFICATIONS) or by
-hand. Answering it would need a tap on the Simulator window (input injection on the host, not
-allowed) or a third-party tool writing the sim's private permission store.
+hand. Since Dec 22 `scripts/ios_sim_tap/tap.sh <udid> "alert Allow"` answers it (see "Storage node
+journeys"): a UI test inside the simulator, nothing injected on the host.
 It bit again on Nov 21: `archive_unopened_mobile` Phase 3 ("a mention in #second shows the
 banner over #general") failed on an iPhone peer and read like a product bug. A-MENTION (Nov 26)
 logged the gate on both platforms: the iPhone took the mention (`mention=true`, not muted, not
@@ -2024,6 +2024,38 @@ newest `reports/reference/gate_baselines/<version>.json`, a failing metric rerun
   (`%TEMP%\hollow_fleet\run\<letter>`) are shared by every PC tree in lane 0: concurrent fleets keep
   to their own letters.
 
+## Storage node journeys (S9, 0.16, Dec 22)
+
+Peers: `windows:s` (the owner), `windows:t` and a phone (linked to s), `windows:u` (a friend). A node
+on hollowsrv (LAN address) serves the owner's devices only; a friend journey needs a public address.
+
+- **Nothing to switch on.** The relay states its client floor at login, so a build from the tree puts
+  files on a node as soon as one is connected. A relay older than 0.15.2 states none: every file
+  over 34 MB is then refused.
+- **Ops:** `app_quit` runs the desktop quit as `main.dart` wires it (the guard dialog, then exit), so
+  "Quit anyway" ends the process and `-Live -ReuseData -KeepOthers` starts it on the same data.
+  `setenv` sets a `HOLLOW_TEST_*` variable in the running app.
+- **Watching an upload:** the node allocates the whole file at once, so size on disk (`du -s -B1` of
+  `tmp/`), never file length, shows progress. Growth right from the old value after a restart is the
+  proof of a resume.
+- **A debug build prepares a large file at about 4 MB/s** (1 GB in 4.5 minutes, 3 GB in 13), and
+  nothing on the card moves meanwhile. Saving one out decrypts at the same speed: wait minutes, not
+  seconds, for "Saved to Photos".
+- **`-Build` launches the peers once on their FIXTURES**, which wipes a linked device and every file.
+  Copy `%TEMP%\hollow_fleet\run` aside first and move it back before `-Live -ReuseData`.
+- `tap semantics:Settings` toggles: close Settings first (`tap semantics:Close settings`, soft).
+- **A moved node:** stop it, copy its data folder (`node.key`, `index.sqlite*`, `blobs`), start it at the
+  new address, then Change in Settings. The same fingerprint and no setup token; friends get a new offer.
+- **A public node for an hour:** the rented build VM with `<ip-with-dashes>.sslip.io`, a certbot
+  standalone certificate, ports 80 and 8443, installed by SELF_HOSTING.md. Remove the service,
+  data, certificate, account and firewall rules right after, then release the lease.
+- **`scripts/ios_sim_tap/tap.sh <udid> "<steps>"`** drives what is outside Flutter on a simulator: the
+  notification prompt, the real photo picker (`begins Video, two minutes|tap Done`), the Files sheet
+  (`tap Save`). `tree` prints every element. `xcrun simctl privacy <udid> grant photos-add` first (it
+  kills the app), `xcrun simctl addmedia` puts a video in the library; Photos keeps a saved file's
+  bytes, so its SHA-256 under `Media/DCIM` proves the Save.
+- A simulator does not freeze a backgrounded app the way an iPhone does: an upload went on there, slower.
+
 ## NSFW channels (`nsfw_channels_*.json`, #137, Dec 23)
 
 - `nsfw_channels_desktop` (macOS a=u, b=v): a mark while b reads the channel, the line, the setting, split view with the
@@ -2036,6 +2068,33 @@ newest `reports/reference/gate_baselines/<version>.json`, a failing metric rerun
   be absent is `expect_count` with `value: 0`.
 - The phone's Settings list is lazy and Network sits below the fold: `reveal` finds nothing there. Drag to the top, then
   a slow `drag_at` (1500 ms, no fling).
+
+## Camera and blur on the emulator, no real camera (Dec 26, 0.16 batch)
+
+- Boot the emulator by hand with a FILM as its camera, before fleet.ps1 finds it running:
+  `emulator -avd hollow-a -port 5554 -gpu host -no-snapshot-save -no-snapshot-load -camera-front "videofile:<a.mp4>"
+  -camera-back emulated`. A person who moves a little (ffmpeg crop with a sine over a photo) makes the blur filter work;
+  the back pattern has nobody in it, so everything blurs. Never `webcamN`: that is the desk camera. The AVD's own
+  `hw.camera.front=none` is overridden by the flag.
+- **`call_video`** (`ms`, `grab`): the DM call's pictures over `ms`, per direction size and pictures a second, plus the blur
+  filter's reading (`msAverage`, `level`, `sent`, `held`), "Check your camera" included. `grab` writes the newest RECEIVED
+  picture to a PNG, unrotated. A desktop `shot` does show a remote video tile; a phone's shot does not, use
+  `adb exec-out screencap -p`. Rooms are not covered (DM calls only).
+- Who holds a camera NOW: `adb shell dumpsys media.camera`, the list under "Active Camera Clients". The "is open" lines
+  further down also come from the last closed one.
+- Only `-Build` installs over an app that is there: `-Onboard` and `-Live` run whatever another session left on the
+  emulator. After placing an APK by hand, `adb install -r -t -g` it and compare `sha1sum` of `pm path` with yours
+  (Dec 26, 2026: a whole run looked at the wrong build).
+- `adb shell input tap` never reaches the app (the live test binding drops device pointers): two quick presses =
+  `frame_shots` with `double_click` and `count: 2`.
+- `system_back` on a root page sends Android's app to the background, and the next step then waits 180 s.
+- `quit` ends the probe loop, not the app: the peer stays connected. For "its owner is offline" the peer kills its own
+  process (`spawn` a PowerShell that stops its parent), as `profile_background.json` does.
+- Fixture paths: `${REPO}` is the DRIVER's tree, so a Windows peer driven from the Mac needs a copy of the scenario with
+  the PC's path, and the fixtures copied there.
+- Voice without the desk microphone: `audio_device` input `CABLE Output`, output `MOTIV Mix Virtual Input`, and
+  `D:/dev/gate/voice/gate_audio_*.exe play "CABLE Input" <clip>` through `spawn`; `mem` before and after shows who is
+  heard (`inAudioEnergy` per leg).
 
 ## Store pictures (`scripts/store_shots/`, 2026-12-26)
 

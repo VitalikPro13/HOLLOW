@@ -19,6 +19,8 @@
 /// the `setParameters` call.
 library;
 
+import 'dart:math' as math;
+
 import 'package:flutter/foundation.dart';
 
 /// One rung of the outbound video ladder.
@@ -59,6 +61,18 @@ class VideoRung {
   );
 
   bool get isPaused => maxBitrateBps == 0;
+
+  @override
+  bool operator ==(Object other) =>
+      other is VideoRung &&
+      other.label == label &&
+      other.scaleDownBy == scaleDownBy &&
+      other.maxBitrateBps == maxBitrateBps &&
+      other.maxFramerate == maxFramerate;
+
+  @override
+  int get hashCode =>
+      Object.hash(label, scaleDownBy, maxBitrateBps, maxFramerate);
 }
 
 /// The camera ladder for calls and the voice mesh, anchored to the 640x480@30
@@ -120,24 +134,66 @@ const double _goodLoss = 0.02;
 /// a link this deep into its buffers is about to start dropping.
 const double _badRttMs = 400;
 
+/// Clean samples a step taken on trial has to hold before it counts as
+/// something the link can carry.
+const int _proofSamples = 5;
+
+/// Samples the uplink estimate gets to follow a step up: it trails what is
+/// sent, so right after the step it still describes the old rung.
+const int _estimateLag = 2;
+
+/// The longest wait between two trial steps, about three minutes.
+const int _maxTrialWait = 96;
+
 /// Decides which rung of [ladder] the sender should be on. Feed it one
 /// [VideoSendSample] per sampling interval, about two seconds.
 class VideoLadderGovernor {
-  VideoLadderGovernor({this.ladder = kCameraLadder});
+  VideoLadderGovernor({
+    List<VideoRung> ladder = kCameraLadder,
+    this.startBps,
+  }) : _ladder = ladder {
+    _index = _startIndex;
+    _provenBps = rung.maxBitrateBps;
+  }
 
-  final List<VideoRung> ladder;
+  /// Where a fresh sender starts, and the line above which it may climb
+  /// without proven headroom. Null starts at the top and never climbs so.
+  ///
+  /// The engine's uplink estimate stays near what is being sent, so a sender
+  /// waiting for headroom to a much bigger rung could wait for the whole call.
+  /// Above this line a clean run earns a step on trial: one bad sample takes
+  /// it back, and each failure doubles the wait for the next.
+  final int? startBps;
 
-  int _index = 0;
+  List<VideoRung> _ladder;
+  List<VideoRung> get ladder => _ladder;
+
+  late int _index;
   int _bad = 0;
   int _good = 0;
 
-  int get index => _index;
-  VideoRung get rung => ladder[_index];
+  /// Samples without loss in a row, headroom proven or not.
+  int _clean = 0;
 
-  /// True while the sender is anywhere below full quality. Drives the
-  /// "unstable connection" flair, so the user is told why the picture went
-  /// soft instead of being left to wonder.
-  bool get isDegraded => _index > 0;
+  /// Clean samples a trial step has to wait for.
+  int _trialWait = _raiseStreak;
+
+  /// The bitrate a trial step came from; null when none is open.
+  int? _trialFromBps;
+  int _trialAge = 0;
+  int _trialClean = 0;
+
+  /// The highest bitrate this link has carried on the current ladder.
+  late int _provenBps;
+
+  int get index => _index;
+  VideoRung get rung => _ladder[_index];
+
+  /// True while the sender is below what this link has already carried. Drives
+  /// the "unstable connection" flair, so the user is told why the picture went
+  /// soft instead of being left to wonder. A slow start, a failed trial step
+  /// and a ladder capped for a full room are not the link getting worse.
+  bool get isDegraded => rung.maxBitrateBps < _provenBps;
 
   /// True when video has been given up entirely to protect the audio.
   bool get isPaused => rung.isPaused;
@@ -146,54 +202,127 @@ class VideoLadderGovernor {
   /// apply [rung] to the sender.
   bool observe(VideoSendSample sample) {
     final verdict = _classify(sample);
+    if (_trialFromBps != null) _trialAge++;
 
     switch (verdict) {
       case _Verdict.severe:
-        _good = 0;
-        _bad = 0;
-        return _moveTo(_index + 2);
+        _forgetStreaks();
+        _trialFromBps = null;
+        return _fallTo(_index + 2);
       case _Verdict.bad:
         _good = 0;
+        _clean = 0;
+        final trialFrom = _trialFromBps;
+        if (trialFrom != null) {
+          _trialFromBps = null;
+          return _fallTo(_indexFor(trialFrom));
+        }
         _bad++;
         if (_bad >= _dropStreak) {
           _bad = 0;
-          return _moveTo(_index + 1);
+          return _fallTo(_index + 1);
         }
         return false;
       case _Verdict.good:
         _bad = 0;
         _good++;
+        _noteClean();
         if (_good >= _raiseStreak) {
           _good = 0;
-          return _moveTo(_index - 1);
+          final climbed = _moveTo(_index - 1);
+          if (climbed) {
+            _clean = 0;
+            _provenBps = math.max(_provenBps, rung.maxBitrateBps);
+          }
+          return climbed;
         }
         return false;
+      case _Verdict.unproven:
+        _good = 0;
+        _noteClean();
+        // A long clean run forgives a lone bad sample, or two of them minutes
+        // apart would cost a rung.
+        if (_clean >= _raiseStreak) _bad = 0;
+        return _tryStep();
       case _Verdict.neutral:
         // The grey band clears the climb streak, which has to be earned by a
         // clean run, but deliberately does NOT forgive a pending bad sample:
         // forgiving one made a link alternating bad and grey cancel itself
         // out and hold full quality forever.
         _good = 0;
+        _clean = 0;
         return false;
     }
   }
 
-  /// Where the ladder stood at [collapse], so the climb back is not re-earned
-  /// from scratch.
-  int? _collapsedFrom;
+  void _noteClean() {
+    _clean++;
+    if (_trialFromBps == null) return;
+    _trialClean++;
+    if (_trialClean < _proofSamples) return;
+    _trialFromBps = null;
+    _provenBps = math.max(_provenBps, rung.maxBitrateBps);
+  }
+
+  /// Whether the rung above may be taken on trial: only above [startBps].
+  bool get _mayTry {
+    final start = startBps;
+    return start != null &&
+        _index > 0 &&
+        _ladder[_index - 1].maxBitrateBps > start;
+  }
+
+  bool _tryStep() {
+    if (!_mayTry || _trialFromBps != null || _clean < _trialWait) return false;
+    _trialFromBps = rung.maxBitrateBps;
+    _trialAge = 0;
+    _trialClean = 0;
+    _good = 0;
+    _clean = 0;
+    return _moveTo(_index - 1);
+  }
+
+  /// Swaps the ladder under a running sender: somebody joined or left, or the
+  /// camera gave another size. True when [rung] changed and has to be applied.
+  ///
+  /// The place is kept by BITRATE, never by index: that is what the link was
+  /// measured at. A collapse stays one, and comes back to the same bitrate.
+  bool setLadder(List<VideoRung> next) {
+    if (listEquals(next, _ladder)) return false;
+    final was = rung;
+    _ladder = next;
+    _index = _indexFor(was.maxBitrateBps);
+    int kept(int bps) => next[_indexFor(bps)].maxBitrateBps;
+    _provenBps = kept(_provenBps);
+    final collapsedFrom = _collapsedFromBps;
+    if (collapsedFrom != null) _collapsedFromBps = kept(collapsedFrom);
+    final trialFrom = _trialFromBps;
+    if (trialFrom != null) {
+      _trialFromBps =
+          kept(trialFrom) < rung.maxBitrateBps ? kept(trialFrom) : null;
+    }
+    _good = 0;
+    _clean = 0;
+    if (rung.maxBitrateBps != was.maxBitrateBps) _bad = 0;
+    return rung != was;
+  }
+
+  /// The bitrate the ladder stood at on [collapse], so the climb back is not
+  /// re-earned from scratch.
+  int? _collapsedFromBps;
 
   /// True while video is withheld for the transport's sake rather than
   /// measured down to here.
-  bool get isCollapsed => _collapsedFrom != null;
+  bool get isCollapsed => _collapsedFromBps != null;
 
   /// Drops straight to the bottom rung, for the moment a link starts lapsing:
   /// spending the uplink on video while the transport is failing its consent
   /// checks is the one certain way to keep it failing.
   bool collapse() {
-    _bad = 0;
-    _good = 0;
-    _collapsedFrom ??= _index;
-    return _moveTo(ladder.length - 1);
+    _forgetStreaks();
+    _collapsedFromBps ??= _trialFromBps ?? rung.maxBitrateBps;
+    _trialFromBps = null;
+    return _moveTo(_ladder.length - 1);
   }
 
   /// Undoes a [collapse], returning to the rung the ladder had genuinely
@@ -203,21 +332,30 @@ class VideoLadderGovernor {
   /// measured down to "Low", and jumping back to full quality would re-create
   /// the congestion. Climbing further is left to the normal streak rules.
   bool releaseCollapse() {
-    final from = _collapsedFrom;
+    final from = _collapsedFromBps;
     if (from == null) return false;
-    _collapsedFrom = null;
-    _bad = 0;
-    _good = 0;
-    return _moveTo(from);
+    _collapsedFromBps = null;
+    _forgetStreaks();
+    return _moveTo(_indexFor(from));
   }
 
-  /// Resets to full quality. For a recovered lapse or a fresh sender: the new
-  /// path deserves to be measured, not to inherit the old one's verdict.
+  /// Resets to the start: full quality, or [startBps]. For a recovered lapse
+  /// or a fresh sender: the new path deserves to be measured, not to inherit
+  /// the old one's verdict.
   bool restore() {
+    _forgetStreaks();
+    _collapsedFromBps = null;
+    _trialFromBps = null;
+    _trialWait = _raiseStreak;
+    final moved = _moveTo(_startIndex);
+    _provenBps = rung.maxBitrateBps;
+    return moved;
+  }
+
+  void _forgetStreaks() {
     _bad = 0;
     _good = 0;
-    _collapsedFrom = null;
-    return _moveTo(0);
+    _clean = 0;
   }
 
   _Verdict _classify(VideoSendSample s) {
@@ -229,30 +367,53 @@ class VideoLadderGovernor {
     }
 
     final available = s.availableOutgoingBps;
-    if (available != null) {
+    final estimateTrails = _trialFromBps != null && _trialAge < _estimateLag;
+    if (available != null && !estimateTrails) {
       // Below 70% of what this rung asks for, the encoder is being squeezed
       // and the next sample's loss is already written.
       if (available < (rung.maxBitrateBps * 0.7).round()) return _Verdict.bad;
       // Climbing needs headroom for the rung ABOVE this one, with margin, or
       // we step up into exactly the ceiling we just fell through.
       if (_index > 0 && s.fractionLost <= _goodLoss) {
-        final target = ladder[_index - 1].maxBitrateBps;
-        return available >= (target * 1.4).round()
-            ? _Verdict.good
-            : _Verdict.neutral;
+        final target = _ladder[_index - 1].maxBitrateBps;
+        if (available >= (target * 1.4).round()) return _Verdict.good;
+        return _mayTry ? _Verdict.unproven : _Verdict.neutral;
       }
     }
 
-    if (s.fractionLost <= _goodLoss) return _Verdict.good;
+    if (s.fractionLost <= _goodLoss) {
+      return _mayTry ? _Verdict.unproven : _Verdict.good;
+    }
     return _Verdict.neutral;
   }
 
+  int get _startIndex => startBps == null ? 0 : _indexFor(startBps!);
+
+  /// The first rung asking for no more than [bps].
+  int _indexFor(int bps) {
+    final i = _ladder.indexWhere((r) => r.maxBitrateBps <= bps);
+    return i < 0 ? _ladder.length - 1 : i;
+  }
+
+  bool _fallTo(int target) {
+    _trialWait = math.min(_trialWait * 2, _maxTrialWait);
+    return _moveTo(target);
+  }
+
   bool _moveTo(int target) {
-    final clamped = target.clamp(0, ladder.length - 1);
+    final clamped = target.clamp(0, _ladder.length - 1);
     if (clamped == _index) return false;
     _index = clamped;
     return true;
   }
 }
 
-enum _Verdict { good, neutral, bad, severe }
+enum _Verdict {
+  good,
+
+  /// No loss, but nothing says the rung above would fit.
+  unproven,
+  neutral,
+  bad,
+  severe,
+}

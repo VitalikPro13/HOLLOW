@@ -10,7 +10,7 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
 use super::hlc::{lane_of, HlcTimestamp, LANES};
-use super::limits::nsfw_key_channel;
+use super::limits::{nsfw_key_channel, own_payload_key, AFK_VOICE_KEY};
 use super::members::MemberEvent;
 use super::operations::{CrdtOp, CrdtPayload, OpRef};
 use super::server_state::ServerState;
@@ -169,6 +169,7 @@ pub fn payload_kind(p: &CrdtPayload) -> PayloadKind {
         | P::ChannelMediaOnlyChanged { .. }
         | P::ChannelVoiceChatChanged { .. }
         | P::ChannelNsfwChanged { .. }
+        | P::VoiceAfkChanged { .. }
         | P::EmojiAdded { .. }
         | P::EmojiRemoved { .. }
         | P::StickerAdded { .. }
@@ -352,7 +353,7 @@ impl Judge<'_> {
                 }
             }
             K::Setting(k) => {
-                if AUTO_SETTINGS.contains(&k.as_str()) || nsfw_key_channel(k).is_some() {
+                if AUTO_SETTINGS.contains(&k.as_str()) || own_payload_key(k) {
                     auto()
                 } else {
                     RefoldClass::Review
@@ -389,6 +390,10 @@ impl Judge<'_> {
             K::Name => P::ServerRenamed { new_name: r.name.read().clone() },
             K::Setting(k) => match nsfw_key_channel(k) {
                 Some(c) => P::ChannelNsfwChanged { channel_id: c.to_string(), nsfw: r.is_channel_nsfw(c) },
+                None if k == AFK_VOICE_KEY => {
+                    let (channel_id, minutes) = r.afk_voice_set().unwrap_or_default();
+                    P::VoiceAfkChanged { channel_id, minutes }
+                }
                 None => P::ServerSettingChanged { key: k.clone(), value: r.settings.get(k).map(|x| x.read().clone()).unwrap_or_default() },
             },
             K::Nickname(m) => P::NicknameChanged { peer_id: m.clone(), nickname: r.nicknames.get(m).map(|x| x.read().clone()).unwrap_or_default() },

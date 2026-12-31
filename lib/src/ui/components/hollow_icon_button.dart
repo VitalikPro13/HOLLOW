@@ -36,6 +36,9 @@ class HollowIconButton extends StatelessWidget {
   /// error wash. Wins over [selected]'s grey.
   final Color? fill;
 
+  /// A hairline inside [size], for a [fill] that may lie on its own colour.
+  final BoxBorder? border;
+
   /// Over art (a banner, key art): a round dark scrim that brightens on
   /// hover, a white glyph, so it reads on any picture.
   final bool onMedia;
@@ -51,6 +54,7 @@ class HollowIconButton extends StatelessWidget {
     this.count,
     this.tooltip,
     this.fill,
+    this.border,
     this.onMedia = false,
   });
 
@@ -68,6 +72,7 @@ class HollowIconButton extends StatelessWidget {
         backgroundColor: onMedia
             ? Colors.black.withValues(alpha: 0.55) // design-ignore: scrim over art
             : fill ?? (selected ? hollow.hover : null),
+        border: border,
         child: _content(hollow),
       ),
     );
@@ -80,7 +85,11 @@ class HollowIconButton extends StatelessWidget {
     final glyph = Icon(icon,
         size: size >= 32 && !onMedia ? 20 : 16, color: tint);
     final count = this.count;
-    if (count == null) return SizedBox.square(dimension: size, child: glyph);
+    if (count == null) {
+      // The hairline is laid out around the child.
+      final inner = size - (border?.dimensions.horizontal ?? 0);
+      return SizedBox.square(dimension: inner, child: glyph);
+    }
     return SizedBox(
       height: size,
       child: Padding(

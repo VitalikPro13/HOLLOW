@@ -29,10 +29,15 @@ class AudioTranscodeService {
   @visibleForTesting
   static AudioProcessRunner? debugRunner;
 
+  /// Stands in for [Platform.isWindows] in tests.
+  @visibleForTesting
+  static bool? debugIsWindows;
+
   /// Returns a path `audioplayers` can open, transcoding to a cached WAV for
   /// an Ogg/Opus file on Windows and returning the input path otherwise.
-  /// Null only when transcoding fails; the original is still on disk, so the
-  /// caller can surface an error.
+  /// Null when transcoding fails or the file is over the send limit (it goes
+  /// through memory); the original is still on disk, so the caller can surface
+  /// an error.
   static Future<String?> ensurePlayable(String inputPath) async {
     final lower = inputPath.toLowerCase();
     final dot = lower.lastIndexOf('.');
@@ -40,7 +45,8 @@ class AudioTranscodeService {
 
     // Only the Windows audioplayers backend struggles with Opus; GStreamer
     // on Linux and AVFoundation on macOS play Ogg/Opus natively.
-    if (!Platform.isWindows || !_needsTranscode.contains(ext)) {
+    if (!(debugIsWindows ?? Platform.isWindows) ||
+        !_needsTranscode.contains(ext)) {
       return inputPath;
     }
 
@@ -64,6 +70,11 @@ class AudioTranscodeService {
     final cachedFile = File(cachePath);
     if (await cachedFile.exists() && await cachedFile.length() > 0) {
       return cachePath;
+    }
+
+    if (!AtRest.fitsRead(inputPath)) {
+      _log('[AudioTranscode] file is over the send limit, cannot play .$ext');
+      return null;
     }
 
     // Both ends are pipes: the source is ciphertext on disk and the WAV must

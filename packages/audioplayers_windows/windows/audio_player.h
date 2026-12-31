@@ -32,10 +32,12 @@
 // STL headers
 #include <wincodec.h>
 
+#include <atomic>
 #include <functional>
 #include <future>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <sstream>
 #include <string>
 
@@ -103,9 +105,13 @@ class AudioPlayer {
   media::MFPlatformRef m_mfPlatform;
   winrt::com_ptr<media::MediaEngineWrapper> m_mediaEngineWrapper;
 
-  bool _isInitialized = false;
+  std::atomic<bool> _isInitialized = false;
   ReleaseMode _releaseMode = ReleaseMode::release;
+  // Hollow fork: a source loads on a thread of its own while the platform thread
+  // may stop or dispose the player.
+  std::mutex _urlLock;
   std::string _url{};
+  std::atomic<bool> _disposed = false;
 
   void SendInitialized();
 
@@ -126,5 +132,6 @@ class AudioPlayer {
 
   flutter::MethodChannel<flutter::EncodableValue>* _methodChannel;
 
-  EventStreamHandler<>* _eventHandler;
+  // Hollow fork: atomic, Dispose clears it while a source may still be loading.
+  std::atomic<EventStreamHandler<>*> _eventHandler;
 };

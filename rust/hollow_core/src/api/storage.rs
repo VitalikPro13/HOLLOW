@@ -59,19 +59,6 @@ pub fn safe_save_name(raw: String) -> String {
     crate::node::file_name::safe_file_name(&raw)
 }
 
-/// Evict vault cache files that exceed the 1 GB cap.
-/// `exempt_paths` lists files that should NOT be evicted (e.g. currently playing video).
-/// Returns bytes freed.
-#[frb]
-pub fn evict_vault_cache(exempt_paths: Vec<String>) -> Result<u64, String> {
-    let exempt: std::collections::HashSet<std::path::PathBuf> =
-        exempt_paths.iter().map(std::path::PathBuf::from).collect();
-    crate::vault::pipeline::evict_cache_if_needed(
-        crate::vault::pipeline::VAULT_CACHE_CAP,
-        &exempt,
-    )
-}
-
 static CACHED_PEER_ID: OnceLock<String> = OnceLock::new();
 
 pub(crate) fn get_peer_id() -> Result<&'static str, String> {
@@ -470,6 +457,9 @@ pub struct UserProfile {
     /// lowercase `rrggbb` stops, already through the receive gate. Renderers parse it
     /// leniently and fall back on anything else.
     pub name_color: String,
+    /// The person's profile background, already through the receive gate: `""` = none,
+    /// else the value [`crate::api::network::get_profile_background`] turns into pictures.
+    pub background: String,
 }
 
 /// Get a profile for a specific peer (or ourselves). Returns None if no profile stored.
@@ -497,6 +487,7 @@ pub fn get_profile(peer_id: String) -> Result<Option<UserProfile>, String> {
             banner_anim: p.banner_anim,
             support_creds: p.support_creds,
             name_color: p.name_color,
+            background: p.background.unwrap_or_default(),
         })),
         None => Ok(None),
     }
@@ -528,6 +519,7 @@ pub fn get_all_profiles() -> Result<Vec<UserProfile>, String> {
             banner_anim: p.banner_anim,
             support_creds: p.support_creds,
             name_color: p.name_color,
+            background: p.background.unwrap_or_default(),
         })
         .collect())
 }
@@ -557,6 +549,7 @@ pub fn get_all_profiles_light() -> Result<Vec<UserProfile>, String> {
             banner_anim: p.banner_anim,
             support_creds: p.support_creds,
             name_color: p.name_color,
+            background: p.background.unwrap_or_default(),
         })
         .collect())
 }
@@ -584,6 +577,7 @@ pub fn get_profile_light(peer_id: String) -> Result<Option<UserProfile>, String>
             banner_anim: p.banner_anim,
             support_creds: p.support_creds,
             name_color: p.name_color,
+            background: p.background.unwrap_or_default(),
         })),
         None => Ok(None),
     }
@@ -724,7 +718,7 @@ pub fn save_setting(key: String, value: String) -> Result<(), String> {
     let store = get_store();
     let guard = store.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
     let ms = guard.as_ref().ok_or("Message store is not open")?;
-    ms.save_setting(&key, &value)
+    ms.save_app_setting(&key, &value)
 }
 
 /// Load a setting by key. Returns None if not set.
@@ -733,7 +727,7 @@ pub fn load_setting(key: String) -> Result<Option<String>, String> {
     let store = get_store();
     let guard = store.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
     let ms = guard.as_ref().ok_or("Message store is not open")?;
-    ms.load_setting(&key)
+    ms.load_app_setting(&key)
 }
 
 /// A single settings row for the batched prefix load.
@@ -1259,16 +1253,15 @@ pub struct StoredFileInfo {
     pub completed_at: Option<i64>,
     pub disk_path: Option<String>,
     pub expired_at: Option<i64>,
+    /// When the media budget took the bytes (ms): the card reads "removed from this
+    /// device" and a tap fetches them again. `None` once they are back.
+    pub evicted_at: Option<i64>,
     /// Back-reference to the vault-stored video this file is a thumbnail for, which the
     /// UI uses to draw the play overlay and start the vault download on tap.
     pub video_thumb: Option<crate::api::network::VideoThumbRef>,
     /// Tiny base64 WebP placeholder, rendered blurred under the Download button while
     /// the real bytes are gated or undownloaded.
     pub thumb_b64: Option<String>,
-    /// A DM file a newer Hollow also put on a storage node (its author's verified post
-    /// says so): pulled from its author like any file, and when no peer holds it the card
-    /// asks for an update.
-    pub node_pinned: bool,
 }
 
 fn stored_file_to_ffi(f: crate::storage::messages::StoredFile) -> StoredFileInfo {
@@ -1292,12 +1285,12 @@ fn stored_file_to_ffi(f: crate::storage::messages::StoredFile) -> StoredFileInfo
         completed_at: f.completed_at,
         disk_path: f.disk_path,
         expired_at: f.expired_at,
+        evicted_at: f.evicted_at,
         video_thumb: f.video_thumb.map(crate::api::network::VideoThumbRef::from),
         thumb_b64: f
             .thumb_b64
             .and_then(|t| crate::node::image_convert::peer_thumb_for_display(&t))
             .map(|(b64, _, _)| b64),
-        node_pinned: f.node_pinned,
     }
 }
 
@@ -1532,6 +1525,16 @@ pub struct StorageBreakdown {
     /// Server channel messages this device holds ("Clear server messages").
     pub server_message_count: u32,
     pub contexts: Vec<StorageContextUsage>,
+    /// Storage-node downloads in progress (`files/.blob_part_*`), by the bytes they take on
+    /// disk now; not counted in `total_disk_bytes`. "Clear downloads" removes them too.
+    pub partial_bytes: u64,
+    pub partial_count: u32,
+    /// Server media the media budget counts (S10), by bytes on disk.
+    pub server_media_bytes: u64,
+    /// DMs, Saved messages and our own posts: never removed by the budget.
+    pub kept_media_bytes: u64,
+    /// The media budget in MB; `None` = no limit.
+    pub media_limit_mb: Option<u64>,
 }
 
 /// What "Clear server messages" took away.
@@ -1550,7 +1553,10 @@ fn dir_size_bytes(dir: &std::path::Path) -> u64 {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            if name.starts_with(".stream_send_") || name.starts_with(".stream_shard_") {
+            if name.starts_with(".stream_send_")
+                || name.starts_with(".stream_shard_")
+                || crate::node::blob_fill::is_partial_name(&name)
+            {
                 continue;
             }
             if let Ok(meta) = entry.metadata() {
@@ -1566,6 +1572,12 @@ fn dir_size_bytes(dir: &std::path::Path) -> u64 {
 /// Get the storage usage breakdown for the Storage Manager UI.
 #[frb]
 pub fn get_storage_breakdown() -> Result<StorageBreakdown, String> {
+    // By rows, for the pieces lie in a folder per server; before the lock, for this
+    // opens the database itself.
+    let vault_shard_bytes = held_vault_bytes().unwrap_or_else(|e| {
+        hollow_log!("[HOLLOW-VAULT] Could not measure the pieces held: {e}");
+        0
+    });
     let store = get_store();
     let guard = store.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
     let ms = guard.as_ref().ok_or("Message store is not open")?;
@@ -1584,13 +1596,16 @@ pub fn get_storage_breakdown() -> Result<StorageBreakdown, String> {
     }
 
     let total_disk_bytes = dir_size_bytes(&crate::vault::pipeline::files_dir());
+    let (partial_bytes, partial_count) = crate::node::blob_fill::partial_usage();
     let vault_cache_bytes = dir_size_bytes(&crate::vault::pipeline::vault_cache_dir());
-    let vault_shard_bytes = {
-        let dir = crate::identity::data_dir()?.join("vault");
-        dir_size_bytes(&dir)
-    };
     let (asset_blob_bytes, asset_blob_count) = ms.asset_blob_usage()?;
     let server_message_count = ms.count_all_channel_messages()?;
+    let (server_media_bytes, kept_media_bytes) = match super::network::get_local_peer_id() {
+        Some(master) => crate::node::media_budget::usage(ms, &crate::identity::data_dir()?, &master)?,
+        None => (0, 0),
+    };
+    let media_limit_mb = crate::node::media_budget::limit_mb(
+        ms.load_setting(crate::node::media_budget::SETTING)?.as_deref());
 
     Ok(StorageBreakdown {
         total_db_bytes,
@@ -1601,7 +1616,50 @@ pub fn get_storage_breakdown() -> Result<StorageBreakdown, String> {
         asset_blob_count,
         server_message_count,
         contexts,
+        partial_bytes,
+        partial_count,
+        server_media_bytes,
+        kept_media_bytes,
+        media_limit_mb,
     })
+}
+
+/// The media budget (S10): the limit in MB (`None` = no limit) and whether it is this
+/// platform's default.
+pub struct MediaBudget {
+    pub limit_mb: Option<u64>,
+    pub is_default: bool,
+}
+
+#[frb]
+pub fn media_budget() -> Result<MediaBudget, String> {
+    let store = get_store();
+    let guard = store.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
+    let ms = guard.as_ref().ok_or("Message store is not open")?;
+    let saved = ms.load_setting(crate::node::media_budget::SETTING)?;
+    Ok(MediaBudget {
+        limit_mb: crate::node::media_budget::limit_mb(saved.as_deref()),
+        is_default: saved.is_none(),
+    })
+}
+
+/// Set the media budget (`None` = no limit) and run a pass now. Per device, never synced.
+#[frb]
+pub fn set_media_budget(limit_mb: Option<u64>) -> Result<(), String> {
+    let value = match limit_mb {
+        Some(0) => return Err("The limit must be above zero".to_string()),
+        Some(mb) => mb.to_string(),
+        None => "none".to_string(),
+    };
+    {
+        let store = get_store();
+        let guard = store.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
+        let ms = guard.as_ref().ok_or("Message store is not open")?;
+        ms.save_setting(crate::node::media_budget::SETTING, &value)?;
+    }
+    // A node that is not running reads the setting at its first pass.
+    let _ = super::network::send_node_command(crate::node::NodeCommand::MediaBudgetChanged);
+    Ok(())
 }
 
 /// Clear the history of one server's channels (`server_id`), or of every server
@@ -1835,6 +1893,8 @@ fn referenced_asset_hashes(ms: &crate::storage::MessageStore) -> std::collection
             keep.insert(hash);
         }
     }
+    // Our own background, for the same reason.
+    keep.extend(crate::node::profile_background::pinned(ms));
     // Art bought from the artist shop, worn or not: a `.hollowpack` import is the one
     // thing on the rail with no peer to re-pull it from and a receipt behind it, so
     // evicting it would destroy something somebody paid for. Every owned hash is
@@ -1867,16 +1927,42 @@ pub fn clear_unreferenced_asset_blobs() -> Result<u64, String> {
     ms.clear_asset_blobs_except(&keep)
 }
 
+/// The bytes of files this database's own sends still owe our storage node.
+fn copying_paths(ms: &crate::storage::MessageStore) -> std::collections::HashSet<std::path::PathBuf> {
+    let sending = ms.large_sends().unwrap_or_default().into_iter().filter(|s| s.failed.is_none());
+    ms.placements_needing_bytes_any()
+        .into_iter()
+        .filter_map(|fid| ms.get_file_metadata(&fid).ok().flatten())
+        .filter_map(|f| f.disk_path.map(std::path::PathBuf::from))
+        .chain(sending.filter_map(|s| crate::node::large_resume::source_path(&s)))
+        .collect()
+}
+
+/// A cleared file's pending ask ends first (peer and node legs), else a retry brings it back.
+/// No node running = no ask to end.
+fn forget_file_asks(file_ids: Option<Vec<String>>) {
+    let _ = crate::api::network::send_node_command(crate::node::NodeCommand::ForgetFileAsks { file_ids });
+}
+
 /// Delete the file bytes for a single conversation/server (keep the signed
 /// FileHeader rows so messages render as re-downloadable). Returns bytes freed.
 #[frb]
 pub fn clear_file_bytes_for_context(context_type: String, context_id: String) -> Result<u64, String> {
     let store = get_store();
+    let fids = {
+        let guard = store.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
+        let ms = guard.as_ref().ok_or("Message store is not open")?;
+        ms.file_ids_for_context(&context_type, &context_id).unwrap_or_default()
+    };
+    forget_file_asks(Some(fids.clone()));
     let guard = store.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
     let ms = guard.as_ref().ok_or("Message store is not open")?;
 
     let paths = ms.disk_paths_for_context(&context_type, &context_id)?;
     let mut freed = 0u64;
+    for fid in &fids {
+        crate::node::blob_fill::forget_download(fid);
+    }
     for p in &paths {
         let path = std::path::Path::new(p);
         if let Ok(meta) = std::fs::metadata(path) {
@@ -1894,10 +1980,13 @@ pub fn clear_file_bytes_for_context(context_type: String, context_id: String) ->
 /// bytes freed. Removes every file in `files/` then nulls the matching rows.
 #[frb]
 pub fn clear_all_file_bytes() -> Result<u64, String> {
+    forget_file_asks(None);
     let store = get_store();
     let guard = store.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
     let ms = guard.as_ref().ok_or("Message store is not open")?;
 
+    // Storage-node downloads in progress stop first, so none writes into a removed file.
+    crate::node::blob_fill::forget_all();
     let paths = ms.all_on_disk_paths()?;
     let mut freed = 0u64;
     for p in &paths {
@@ -1908,12 +1997,19 @@ pub fn clear_all_file_bytes() -> Result<u64, String> {
             }
         }
     }
-    // Also sweep any orphan files in files/ not tracked by a row.
+    // Also sweep any orphan files in files/ not tracked by a row, except a send or a
+    // download in flight and what our own node still needs from us (S7, F6).
+    let keep = copying_paths(ms);
     let files_dir = crate::vault::pipeline::files_dir();
     if let Ok(entries) = std::fs::read_dir(&files_dir) {
         for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if crate::node::at_rest_server::in_flight_name(&name) || keep.contains(&path) {
+                continue;
+            }
             if let Ok(meta) = entry.metadata() {
-                if meta.is_file() && crate::node::at_rest::remove(&entry.path()).is_ok() {
+                if meta.is_file() && crate::node::at_rest::remove(&path).is_ok() {
                     freed += meta.len();
                 }
             }
@@ -1923,99 +2019,29 @@ pub fn clear_all_file_bytes() -> Result<u64, String> {
     Ok(freed)
 }
 
-/// Enforce the downloaded-files LRU cap (`files/`), evicting oldest bytes until
-/// under `cap_mb`. Keeps signed headers; nulls the rows whose bytes were
-/// evicted (via `reset_stale_file_paths`). Returns bytes freed.
-#[frb]
-pub fn evict_files_cache(cap_mb: u64, exempt_paths: Vec<String>) -> Result<u64, String> {
-    let exempt: std::collections::HashSet<std::path::PathBuf> =
-        exempt_paths.iter().map(std::path::PathBuf::from).collect();
-    let (_deleted, freed) = crate::vault::pipeline::evict_dir_if_needed(
-        &crate::vault::pipeline::files_dir(),
-        cap_mb.saturating_mul(1024 * 1024),
-        &exempt,
-    )?;
-    // Null rows whose disk_path is now gone so cards render re-downloadable.
-    if freed > 0 {
-        let store = get_store();
-        if let Ok(guard) = store.lock() {
-            if let Some(ms) = guard.as_ref() {
-                let _ = ms.reset_stale_file_paths();
-            }
-        }
-    }
-    Ok(freed)
-}
-
-/// Clear the entire vault cache (`vault_cache/`) — pure cache, no signed headers
-/// live there. Returns bytes freed.
+/// Clear the vault cache's spare reconstructions. Old share downloads a row still names
+/// (DMs included), downloads in flight and temps stay: Clear downloads owns those.
+/// Returns bytes freed.
 #[frb]
 pub fn clear_vault_cache() -> Result<u64, String> {
-    let dir = crate::vault::pipeline::vault_cache_dir();
-    let mut freed = 0u64;
-    if let Ok(entries) = std::fs::read_dir(&dir) {
-        for entry in entries.flatten() {
-            if let Ok(meta) = entry.metadata() {
-                if meta.is_file() && crate::node::at_rest::remove(&entry.path()).is_ok() {
-                    freed += meta.len();
-                }
-            }
-        }
-    }
-    Ok(freed)
+    let root = crate::identity::data_dir()?;
+    let store = get_store();
+    let guard = store.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
+    let ms = guard.as_ref().ok_or("Message store is not open")?;
+    crate::node::media_budget::clear_reconstructions(ms, &root)
 }
 
-/// Enforce the cache caps (files/, vault_cache/ and the asset blob cache) after a
-/// download completes, so the user-set sliders are actually honoured. Returns bytes
-/// freed.
+/// Enforce the emotes and GIFs cap after a download completes. Server media has its
+/// own budget (`node::media_budget`), the only thing that evicts it. Returns bytes freed.
 #[frb]
-pub fn enforce_storage_caps(
-    files_cap_mb: u64,
-    vault_cache_cap_mb: u64,
-    asset_cap_mb: u64,
-    exempt_paths: Vec<String>,
-) -> Result<u64, String> {
-    let exempt: std::collections::HashSet<std::path::PathBuf> =
-        exempt_paths.iter().map(std::path::PathBuf::from).collect();
-
-    let mut freed = 0u64;
-
-    let (_d1, f1) = crate::vault::pipeline::evict_dir_if_needed(
-        &crate::vault::pipeline::files_dir(),
-        files_cap_mb.saturating_mul(1024 * 1024),
-        &exempt,
-    )?;
-    freed += f1;
-    if f1 > 0 {
-        let store = get_store();
-        if let Ok(guard) = store.lock() {
-            if let Some(ms) = guard.as_ref() {
-                let _ = ms.reset_stale_file_paths();
-            }
-        }
-    }
-
-    let f2 = crate::vault::pipeline::evict_cache_if_needed(
-        vault_cache_cap_mb.saturating_mul(1024 * 1024),
-        &exempt,
-    )?;
-    freed += f2;
-
+pub fn enforce_storage_caps(asset_cap_mb: u64) -> Result<u64, String> {
     // Asset blob cache (emotes/stickers/GIFs/banners): LRU by added_at,
     // never evicting hashes still referenced by a personal set or CRDT state.
-    {
-        let store = get_store();
-        if let Ok(guard) = store.lock() {
-            if let Some(ms) = guard.as_ref() {
-                let keep = referenced_asset_hashes(ms);
-                freed += ms
-                    .evict_asset_blobs(asset_cap_mb.saturating_mul(1024 * 1024), &keep)
-                    .unwrap_or(0);
-            }
-        }
-    }
-
-    Ok(freed)
+    let store = get_store();
+    let guard = store.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
+    let ms = guard.as_ref().ok_or("Message store is not open")?;
+    let keep = referenced_asset_hashes(ms);
+    ms.evict_asset_blobs(asset_cap_mb.saturating_mul(1024 * 1024), &keep)
 }
 
 /// Get file IDs for missing images in a specific server.
@@ -2035,6 +2061,53 @@ pub fn has_identity() -> Result<bool, String> {
     // A key a wipe could not take yet (another program held it) belongs to an
     // identity that is gone: the launch shows Welcome, never its unlock.
     Ok(dir.join("identity.key").exists() && !present(&dir.join(PENDING_WIPE_MARKER)))
+}
+
+/// How many bytes of the pieces kept for servers (`vault/`) one backup file and one
+/// device link carry; past it they stay out, for other members hold the rest of each
+/// file. Both are built and opened whole in memory, by a phone too, and a link gives up
+/// after a while (Dart `kLinkSendingFilesTimeout`). Dart names the same bounds before
+/// the person presses the button (`kBackupVaultLimitMb`, `kLinkVaultLimitMb`).
+const BACKUP_VAULT_LIMIT: u64 = 512 << 20;
+const LINK_VAULT_LIMIT: u64 = 256 << 20;
+
+fn held_vault_pieces(data_dir: &std::path::Path) -> Result<Vec<crate::vault::content_store::HeldPiece>, String> {
+    let db = data_dir.join("messages.db");
+    if !db.exists() {
+        return Ok(Vec::new());
+    }
+    crate::vault::content_store::ContentStore::open(
+        db.to_str().ok_or("a database path that is not text")?,
+        &derive_db_key()?,
+        &data_dir.join("vault"),
+    )?
+    .held_pieces()
+}
+
+/// The bytes of every piece this device keeps for its servers.
+fn held_vault_bytes() -> Result<u64, String> {
+    Ok(held_vault_pieces(&crate::identity::data_dir()?)?.iter().map(|p| p.bytes).sum())
+}
+
+/// Whether an export takes the pieces along. They are an extra: past `limit`, or when
+/// their rows cannot be read, it goes ahead without them rather than fail.
+fn vault_rides(limit: u64) -> bool {
+    match held_vault_bytes() {
+        Ok(held) if held <= limit => true,
+        Ok(held) => {
+            hollow_log!("[HOLLOW-LINK] The export leaves out {held} bytes of vault pieces: past its {limit}");
+            false
+        }
+        Err(e) => {
+            hollow_log!("[HOLLOW-LINK] The export leaves out the vault pieces: {e}");
+            false
+        }
+    }
+}
+
+/// [`vault_rides`] for a device link.
+pub(crate) fn link_takes_vault() -> bool {
+    vault_rides(LINK_VAULT_LIMIT)
 }
 
 /// Build the plaintext snapshot ZIP in memory: `identity.key` plus a WAL-checkpointed
@@ -2073,20 +2146,19 @@ pub(crate) fn build_snapshot_bytes(include_vault: bool, include_files: bool) -> 
         }
 
         if include_vault {
-            let vault_dir = data_dir.join("vault");
-            if vault_dir.exists() && vault_dir.is_dir() {
-                for entry in std::fs::read_dir(&vault_dir).map_err(|e| format!("Failed to read vault dir: {e}"))? {
-                    if let Ok(entry) = entry {
-                        let path = entry.path();
-                        let leaf = entry.file_name().to_string_lossy().into_owned();
-                        if path.is_file() && snapshot_leaf(&leaf) {
-                            let name = format!("vault/{leaf}");
-                            let data = std::fs::read(&path).map_err(|e| format!("Failed to read vault file: {e}"))?;
-                            zip.start_file(&name, options).map_err(|e| format!("Zip error: {e}"))?;
-                            zip.write_all(&data).map_err(|e| format!("Zip write error: {e}"))?;
-                        }
-                    }
-                }
+            // Loose, not under their servers: every app up to 0.15.2 refuses a whole
+            // backup over one deeper path. The landing puts each where its row says.
+            // They are ciphertext already, so nothing is gained by deflating them.
+            let stored = options.compression_method(zip::CompressionMethod::Stored);
+            let pieces = held_vault_pieces(&data_dir).unwrap_or_else(|e| {
+                hollow_log!("[HOLLOW-LINK] The export leaves out the vault pieces: {e}");
+                Vec::new()
+            });
+            for piece in pieces {
+                // The node may have let it go since; one lost piece never costs the export.
+                let Ok(data) = std::fs::read(&piece.path) else { continue };
+                zip.start_file(format!("vault/{}.shard", piece.key), stored).map_err(|e| format!("Zip error: {e}"))?;
+                zip.write_all(&data).map_err(|e| format!("Zip write error: {e}"))?;
             }
         }
 
@@ -2121,15 +2193,15 @@ const SNAPSHOT_MIN_UNPACKED: u64 = 64 << 20;
 const SNAPSHOT_UNPACK_RATIO: u64 = 32;
 const SNAPSHOT_ENTRY_COST: u64 = 4096;
 
-/// A file of `vault/` or `files/` a snapshot carries.
+/// A file name `vault/` or `files/` may hold in a snapshot.
 fn snapshot_leaf(leaf: &str) -> bool {
     !crate::node::file_transfer::is_transfer_temp(leaf) && crate::node::file_name::is_inert_file_name(leaf)
 }
 
-/// Where a snapshot entry lands under the data folder; `None` for a transfer temp an
-/// older export carried. Only what `build_snapshot_bytes` writes lands: any other entry
-/// (a path out of the folder, a key file, a marker, the profile registry) refuses the
-/// whole snapshot.
+/// Where a snapshot entry lands under the data folder; `None` for a transfer temp or a
+/// loose file of `vault/` (a folder's `.DS_Store`) an older export carried. Only what
+/// `build_snapshot_bytes` writes lands: any other entry (a path out of the folder, a key
+/// file, a marker, the profile registry) refuses the whole snapshot.
 fn snapshot_landing<R: std::io::Read>(entry: &zip::read::ZipFile<'_, R>) -> Result<Option<std::path::PathBuf>, String> {
     let foreign = || "This backup holds a file Hollow never puts in a backup, so nothing was restored.".to_string();
     let path = entry.enclosed_name().filter(|_| entry.is_file()).ok_or_else(foreign)?;
@@ -2143,6 +2215,7 @@ fn snapshot_landing<R: std::io::Read>(entry: &zip::read::ZipFile<'_, R>) -> Resu
     match parts.as_deref() {
         Some(["identity.key"] | ["messages.db"]) => Ok(Some(path.clone())),
         Some(["vault" | "files", leaf]) if crate::node::file_transfer::is_transfer_temp(leaf) => Ok(None),
+        Some(["vault", leaf]) if snapshot_leaf(leaf) && crate::vault::content_store::piece_key(leaf).is_none() => Ok(None),
         Some([dir @ ("vault" | "files"), leaf]) if snapshot_leaf(leaf) => Ok(Some([dir, leaf].iter().collect())),
         _ => Err(foreign()),
     }
@@ -2659,30 +2732,39 @@ fn recover_interrupted_landing(root: &std::path::Path) -> Result<(), String> {
 
 /// Moves the staged `vault/` and `files/` into the root; returns how many would not go.
 fn place_content(stage: &std::path::Path, root: &std::path::Path) -> usize {
-    let mut misplaced = 0;
-    for dir in ["vault", "files"] {
-        let Ok(entries) = std::fs::read_dir(stage.join(dir)) else { continue };
-        let target = root.join(dir);
-        if std::fs::create_dir_all(&target).is_err() {
-            misplaced += 1;
-            continue;
-        }
-        for entry in entries.flatten() {
-            if std::fs::rename(entry.path(), target.join(entry.file_name())).is_err() {
-                misplaced += 1;
-            }
-        }
+    ["vault", "files"].iter().map(|dir| place_dir(&stage.join(dir), &root.join(dir))).sum()
+}
+
+/// Files one by one: a server's folder that is here already keeps the pieces it holds.
+fn place_dir(from: &std::path::Path, to: &std::path::Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(from) else { return 0 };
+    if std::fs::create_dir_all(to).is_err() {
+        return 1;
     }
-    misplaced
+    entries
+        .flatten()
+        .map(|entry| {
+            let target = to.join(entry.file_name());
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                place_dir(&entry.path(), &target)
+            } else {
+                usize::from(std::fs::rename(entry.path(), target).is_err())
+            }
+        })
+        .sum()
 }
 
 /// The staged database, before anything moves, forgets every path outside this root
-/// (HOL-SEC-129: a backup may come from someone else) and loses the source device's
-/// Olm and MLS identities and stored phrase (a restored or linked device is a NEW
-/// device). A set whose database either step cannot finish never lands.
+/// (HOL-SEC-129: a backup may come from someone else), says which server each staged
+/// piece belongs to, and loses the source device's Olm and MLS identities and stored
+/// phrase (a restored or linked device is a NEW device). A set whose database any step
+/// cannot finish never lands.
 fn clean_staged_database(stage: &std::path::Path, root: &std::path::Path) -> Result<(), String> {
     let db = stage.join("messages.db");
+    let pieces = stage.join("vault");
     if !present(&db) {
+        // No row names them, so nothing would ever read one.
+        let _ = std::fs::remove_dir_all(&pieces);
         return Ok(());
     }
     let forgotten = (|| {
@@ -2691,9 +2773,16 @@ fn clean_staged_database(stage: &std::path::Path, root: &std::path::Path) -> Res
         );
         let master = crate::identity::native_identity::NativeKeypair::from_protobuf_encoding(&key)
             .map_err(|e| format!("identity.key: {e}"))?;
-        let store =
-            crate::storage::MessageStore::open(db.to_str().ok_or("a database path that is not text")?, &db_key_of(&master)?)?;
+        let (db, db_key) = (db.to_str().ok_or("a database path that is not text")?, db_key_of(&master)?);
+        let store = crate::storage::MessageStore::open(db, &db_key)?;
         let forgotten = store.forget_foreign_paths_staged(root, &stage.join("files"))?;
+        // Here, not once landed: a launch that finishes a landing may have no key yet.
+        if present(&pieces) {
+            let left = crate::vault::content_store::ContentStore::open(db, &db_key, &pieces)?.file_loose_pieces()?;
+            if left > 0 {
+                hollow_log!("[HOLLOW-LINK] {left} vault piece(s) of the snapshot left out: no row names them, or they would not move");
+            }
+        }
         // After the path gate, so its rebuild leaves no forgotten path in a free page.
         store.scrub_device_secrets()?;
         store.wal_checkpoint()?;
@@ -2840,10 +2929,10 @@ pub(crate) fn snapshot_state_summary() -> (u32, u32, u32, bool) {
 /// AES-256-GCM. The multi-device link transfer uses the link CODE as the passphrase,
 /// so the receiver imports through the identical pipeline.
 pub(crate) fn export_backup_bytes(passphrase: &str, include_vault: bool, include_files: bool) -> Result<Vec<u8>, String> {
-    use aes_gcm::{Aes256Gcm, KeyInit, aead::Aead};
+    use aes_gcm::{Aes256Gcm, KeyInit, aead::AeadInPlace};
     use aes_gcm::Nonce;
 
-    let zip_bytes = build_snapshot_bytes(include_vault, include_files)?;
+    let mut output = build_snapshot_bytes(include_vault, include_files)?;
 
     let mut salt = [0u8; 16];
     getrandom::fill(&mut salt).map_err(|e| format!("RNG error: {e}"))?;
@@ -2859,15 +2948,14 @@ pub(crate) fn export_backup_bytes(passphrase: &str, include_vault: bool, include
     let cipher = Aes256Gcm::new_from_slice(&key)
         .map_err(|e| format!("Cipher init error: {e}"))?;
     let nonce = Nonce::from_slice(&nonce_bytes);
-    let ciphertext = cipher.encrypt(nonce, zip_bytes.as_slice())
+    // Sealed where it lies: a copy per step would hold a large export three times over.
+    output.reserve_exact(6 + 16 + 12 + 16);
+    cipher.encrypt_in_place(nonce, b"", &mut output)
         .map_err(|_| "Encryption failed".to_string())?;
 
     // [magic:6][salt:16][nonce:12][ciphertext...]
-    let mut output = Vec::with_capacity(6 + 16 + 12 + ciphertext.len());
-    output.extend_from_slice(b"HOLLOW"); // magic header
-    output.extend_from_slice(&salt);
-    output.extend_from_slice(&nonce_bytes);
-    output.extend_from_slice(&ciphertext);
+    let header = [&b"HOLLOW"[..], &salt, &nonce_bytes].concat();
+    output.splice(0..0, header);
     Ok(output)
 }
 
@@ -2884,6 +2972,7 @@ pub fn export_backup(output_path: String, include_vault: bool, include_files: bo
             "Use a passphrase of at least {MIN_BACKUP_PASSPHRASE_CHARS} characters."
         ));
     }
+    let include_vault = include_vault && vault_rides(BACKUP_VAULT_LIMIT);
     let output = export_backup_bytes(&passphrase, include_vault, include_files)?;
     std::fs::write(&output_path, &output)
         .map_err(|e| format!("Failed to write backup: {e}"))?;
@@ -3516,7 +3605,7 @@ mod tests {
             video_thumb: None,
             thumb_b64: Some(thumb),
             sha256: None,
-            node_pinned: false,
+            evicted_at: None,
         };
         let img = image::RgbaImage::from_fn(96, 54, |x, y| image::Rgba([x as u8, y as u8, 9, 255]));
         let mut png = Vec::new();
@@ -3696,6 +3785,87 @@ mod tests {
         });
     }
 
+    /// #187: a blob inside the rail's own caps but past what a background may cost, or a
+    /// moving one named as the still, never reaches Dart.
+    #[test]
+    fn a_background_past_its_budget_is_not_handed_to_dart() {
+        let _lock = fresh_store();
+        let gif = |w: u32, h: u32| {
+            let mut buf = Vec::new();
+            let mut encoder = image::codecs::gif::GifEncoder::new(&mut buf);
+            for i in 0..2u8 {
+                let img = image::RgbaImage::from_pixel(w, h, image::Rgba([i * 200, 30, 90, 255]));
+                encoder.encode_frame(image::Frame::from_parts(img, 0, 0, image::Delay::from_numer_denom_ms(100, 1))).unwrap();
+            }
+            drop(encoder);
+            buf
+        };
+        let (still, moving) = crate::node::image_convert::process_profile_background(&gif(320, 200)).unwrap();
+        // A banner may be 1200 wide, an animated background 960.
+        let (wide, _) = crate::node::image_convert::process_user_banner_anim(&gif(1200, 480)).unwrap();
+        let hashes: Vec<String> = [still, moving.unwrap(), wide]
+            .iter()
+            .map(|b| {
+                let hash = crate::node::image_gate::digest(b);
+                with_store(|ms| ms.save_asset_blob(&hash, b, false, "profile").unwrap());
+                hash
+            })
+            .collect();
+        let read = |value: String| {
+            crate::api::network::get_profile_background(value).unwrap().map(|a| a.animation.is_some())
+        };
+        let [still, moving, wide] = &hashes[..] else { panic!() };
+        assert_eq!(read(format!("1:{still}:{moving}")), Some(true), "CONTROL: what we author shows");
+        assert_eq!(read(format!("1:{still}:{wide}")), Some(false), "an oversized animation leaves the still");
+        assert_eq!(read(format!("1:{moving}")), None, "a still that moves");
+        assert_eq!(read(format!("1:{}", "cd".repeat(32))), None, "a picture we do not hold");
+    }
+
+    /// #187: a background whose pictures are not here is never published: nobody could
+    /// ever show it.
+    #[test]
+    fn a_background_we_do_not_hold_cannot_be_published() {
+        let _lock = fresh_store();
+        let send = |value: String| {
+            crate::api::network::update_profile(
+                "Ada".into(), String::new(), String::new(), None, None, String::new(),
+                None, None, None, None, None, None, None, Some(value),
+            )
+        };
+        let refused = Err("That background can't be used".to_string());
+        let [still, animation] = ["b1", "b2"].map(|b| b.repeat(32));
+        let (one, both) = (format!("1:{still}"), format!("1:{still}:{animation}"));
+        assert_eq!(send(one.clone()), refused, "neither picture");
+        with_store(|ms| ms.save_asset_blob(&still, b"still", false, "background").unwrap());
+        assert_eq!(send(both.clone()), refused, "no animation");
+        // Past this gate only the missing node stops it.
+        assert_ne!(send(one), refused);
+        with_store(|ms| ms.save_asset_blob(&animation, b"moving", true, "background").unwrap());
+        assert_ne!(send(both), refused);
+        assert_ne!(send(String::new()), refused, "a Remove needs no picture");
+    }
+
+    /// Our own background has no other holder until a friend's device pulled it, so
+    /// "clear" keeps both its blobs; somebody else's goes.
+    #[test]
+    fn our_own_background_is_pinned_against_asset_eviction() {
+        let _lock = fresh_store();
+        let [still, anim, theirs] = ["a1", "a2", "a3"].map(|b| b.repeat(32));
+        with_store(|ms| {
+            for h in [&still, &anim, &theirs] {
+                ms.save_asset_blob(h, &vec![7u8; 1024], false, "profile").unwrap();
+            }
+            crate::node::profile_background::pin_own(ms, &format!("1:{still}:{anim}"));
+        });
+        assert_eq!(clear_unreferenced_asset_blobs().expect("clear"), 1024);
+        with_store(|ms| {
+            assert!(ms.has_emote_blob(&still).unwrap() && ms.has_emote_blob(&anim).unwrap());
+            assert!(!ms.has_emote_blob(&theirs).unwrap());
+            crate::node::profile_background::pin_own(ms, "");
+        });
+        assert_eq!(clear_unreferenced_asset_blobs().expect("clear"), 2048, "a removed background is let go");
+    }
+
     /// Art bought from the artist shop is PINNED against the asset evictor: everything
     /// else on the rail has a peer behind it, while a `.hollowpack` import has a receipt
     /// and nobody to re-pull it from.
@@ -3756,6 +3926,7 @@ mod tests {
         // SAFETY: serialized by the locks above.
         unsafe { std::env::set_var("HOLLOW_DATA_DIR", tmp.path()) };
         crate::identity::encryption::clear_session_key();
+        let background = format!("1:{}", "c7".repeat(32));
         let master = crate::identity::native_identity::NativeKeypair::from_secret_bytes(&[0x61; 32]);
         let key_bytes = master.to_protobuf_encoding().unwrap();
         std::fs::write(tmp.path().join("identity.key"), &key_bytes).unwrap();
@@ -3773,6 +3944,11 @@ mod tests {
             store.save_mls_state(&save).unwrap();
             store.save_setting("recovery_mnemonic", "abandon abandon about").unwrap();
             store.save_setting("kept", "yes").unwrap();
+            // #187: our background travels whole, its bytes and its pin with it.
+            store.save_profile("me", "Me", "", "", 5, None, None, "", None, None, None, None, None, None, None).unwrap();
+            store.set_background("me", &background, None, 5).unwrap();
+            store.save_asset_blob(&background[2..], b"art", false, "profile").unwrap();
+            crate::node::profile_background::pin_own(&store, &background);
             // T2: what this device knew it held whole is no copy's to claim.
             store.confirm_channel_start("srv", "ch", &["a".into(), "b".into()], None, 1).unwrap();
             store.wal_checkpoint().unwrap();
@@ -3799,6 +3975,9 @@ mod tests {
                 left.push("a known channel start");
             }
             assert_eq!(store.load_setting("kept").unwrap().as_deref(), Some("yes"), "everything else travels");
+            assert_eq!(store.load_profile("me").unwrap().unwrap().background.as_deref(), Some(background.as_str()));
+            assert!(store.has_emote_blob(&background[2..]).unwrap());
+            assert_eq!(crate::node::profile_background::pinned(&store), vec![background[2..].to_string()]);
             left
         };
         let raw_db = std::fs::read(&db).unwrap();
@@ -3919,11 +4098,13 @@ mod tests {
             ("identity.key", &key),
             ("files/ab12.png", b"HFE1"),
             ("files/.ws_recv_ab12.0.tmp", b"half a transfer"),
-            ("vault/cd34", b"shard"),
+            ("vault/.DS_Store", b"a folder's own file"),
+            ("vault/cd34", b"no piece"),
+            (&format!("vault/{}.shard", shard_key(&cid_of(1), 0)), b"a piece without a database"),
         ]);
         import_snapshot_bytes(&zip).unwrap();
         assert_eq!(std::fs::read(data.join("files").join("ab12.png")).unwrap(), b"HFE1");
-        assert_eq!(std::fs::read(data.join("vault").join("cd34")).unwrap(), b"shard");
+        assert!(!data.join("vault").exists(), "a file no row can name landed in the vault");
         assert!(!data.join("files").join(".ws_recv_ab12.0.tmp").exists(), "a transfer's temp file landed");
     }
 
@@ -4030,6 +4211,348 @@ mod tests {
         entries.extend(names.iter().map(|n| (n.as_str(), &b""[..])));
         assert!(import_snapshot_bytes(&zip_of(&entries)).is_err(), "twenty thousand empty files landed");
         assert!(!data.join("files").exists());
+    }
+
+    // e16-vaultsnap
+
+    use crate::vault::content_store::{ContentStore, StorageTier, shard_key};
+
+    const PIECES_PASS: &str = "a long enough passphrase";
+
+    /// [`snapshot_target`] holding an identity, its database and that database's key.
+    fn install(seed: u8) -> (crate::test_tmp::TestDir, std::path::PathBuf, Vec<u8>, String) {
+        let (tmp, data) = snapshot_target();
+        let key = crate::identity::native_identity::NativeKeypair::from_secret_bytes(&[seed; 32])
+            .to_protobuf_encoding()
+            .unwrap();
+        std::fs::write(data.join("identity.key"), &key).unwrap();
+        let pass = derive_db_key().unwrap();
+        let db = data.join("messages.db");
+        crate::storage::MessageStore::migrate_auto_vacuum_once(db.to_str().unwrap(), &pass).unwrap();
+        crate::storage::MessageStore::open(db.to_str().unwrap(), &pass).unwrap().save_setting("kept", "yes").unwrap();
+        (tmp, data, key, pass)
+    }
+
+    fn raw_db(root: &std::path::Path, pass: &str) -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open(root.join("messages.db")).unwrap();
+        conn.execute_batch(&format!("PRAGMA key = \"x'{pass}'\";")).unwrap();
+        conn
+    }
+
+    fn snapshot_names(zip: Vec<u8>) -> Vec<String> {
+        let archive = zip::ZipArchive::new(std::io::Cursor::new(zip)).unwrap();
+        let names: Vec<String> = archive.file_names().map(|n| n.unwrap().into_owned()).collect();
+        names
+    }
+
+    fn vault_at(root: &std::path::Path, pass: &str) -> ContentStore {
+        ContentStore::open(root.join("messages.db").to_str().unwrap(), pass, &root.join("vault")).unwrap()
+    }
+
+    /// Stores `bytes` as piece 0 of content `cid` for `server`, and returns its key.
+    fn hold(vault: &ContentStore, server: &str, cid: &str, bytes: &[u8]) -> String {
+        vault.store_shard(server, cid, 0, 2, 1, 999, StorageTier::Standard, bytes).unwrap()
+    }
+
+    /// Every file under `root/vault`, as `folder/name`.
+    fn vault_files(root: &std::path::Path) -> Vec<String> {
+        fn walk(dir: &std::path::Path, prefix: &str, out: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                let name = format!("{prefix}{}", entry.file_name().to_string_lossy());
+                match entry.path().is_dir() {
+                    true => walk(&entry.path(), &format!("{name}/"), out),
+                    false => out.push(name),
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(&root.join("vault"), "", &mut out);
+        out.sort();
+        out
+    }
+
+    fn cid_of(i: u32) -> String {
+        crate::vault::content_store::content_id(&i.to_be_bytes())
+    }
+
+    /// The pieces a device keeps for its servers come along in a backup and in a link,
+    /// each where the new device reads it to answer a member, under names an app up to
+    /// 0.15.2 takes (`vault/<name>`, nothing deeper).
+    #[test]
+    fn a_snapshot_with_the_vault_carries_the_shards_of_every_server() {
+        let _g = crate::node::resolver::test_lock();
+        let _s = store_test_lock();
+        let (tmp, source, _, pass) = install(0x68);
+        let vault = vault_at(&source, &pass);
+        let held: Vec<(&str, String, Vec<u8>)> = [("srv-one", 1u32), ("srv-one", 2), ("srv-two", 3)]
+            .into_iter()
+            .map(|(server, i)| {
+                let bytes = vec![i as u8; 1000 + i as usize];
+                (server, hold(&vault, server, &cid_of(i), &bytes), bytes)
+            })
+            .collect();
+        // A row whose file is gone carries nothing and stops nothing.
+        let gone = hold(&vault, "srv-two", &cid_of(4), b"gone");
+        std::fs::remove_file(source.join("vault").join("srv-two").join(format!("{gone}.shard"))).unwrap();
+        drop(vault);
+
+        let mut carried: Vec<String> =
+            snapshot_names(build_snapshot_bytes(true, false).unwrap()).into_iter().filter(|n| n.starts_with("vault")).collect();
+        carried.sort();
+        let mut wanted: Vec<String> = held.iter().map(|(_, key, _)| format!("vault/{key}.shard")).collect();
+        wanted.sort();
+        assert_eq!(carried, wanted, "the pieces a snapshot carries, one folder deep");
+        assert!(!snapshot_names(build_snapshot_bytes(false, false).unwrap()).iter().any(|n| n.starts_with("vault")), "nobody asked for the pieces");
+
+        let file = tmp.path().join("pieces.hollow").to_string_lossy().to_string();
+        export_backup(file.clone(), true, false, PIECES_PASS.into()).unwrap();
+        let link_key = "ab".repeat(32);
+        let link = export_backup_bytes(&link_key, true, false).unwrap();
+        let device = crate::identity::native_identity::NativeKeypair::from_secret_bytes(&[0x69; 32]);
+        for way in ["backup", "link"] {
+            let target = tmp.path().join(way);
+            std::fs::create_dir_all(&target).unwrap();
+            // SAFETY: serialized by the locks above.
+            unsafe { std::env::set_var("HOLLOW_DATA_DIR", &target) };
+            crate::identity::encryption::clear_session_key();
+            if way == "backup" {
+                import_backup(file.clone(), PIECES_PASS.into()).unwrap();
+            } else {
+                stash_pending_link(&link, &link_key, &device.to_protobuf_encoding().unwrap()).unwrap();
+                import_pending_link().unwrap();
+            }
+            let landed = vault_at(&target, &pass);
+            for (server, key, bytes) in &held {
+                assert_eq!(landed.read_shard_unchecked(server, key).as_ref(), Ok(bytes), "{way}: a piece of {server} the new device cannot serve");
+            }
+            assert!(landed.verify_server_shards("srv-one").unwrap().is_empty(), "{way}: the check at connect would drop a landed piece");
+            assert_eq!(landed.verify_server_shards("srv-two").unwrap(), vec![gone.clone()], "{way}: only the lost piece is lost");
+            assert_eq!(vault_files(&target).len(), held.len(), "{way}: {:?}", vault_files(&target));
+        }
+    }
+
+    /// Every backup made up to 0.15.2 holds the rows of its pieces and not one piece, and
+    /// may hold a loose file of the vault folder. It lands as it did.
+    #[test]
+    fn a_backup_from_before_the_pieces_travelled_still_lands() {
+        let _g = crate::node::resolver::test_lock();
+        let _s = store_test_lock();
+        let (tmp, source, key, pass) = install(0x6a);
+        let vault = vault_at(&source, &pass);
+        let row = hold(&vault, "srv", &cid_of(1), b"left behind");
+        drop(vault);
+        let mut snapshot = Vec::new();
+        {
+            use std::io::Read;
+            let mut archive = zip::ZipArchive::new(std::io::Cursor::new(build_snapshot_bytes(false, false).unwrap())).unwrap();
+            archive.by_name("messages.db").unwrap().read_to_end(&mut snapshot).unwrap();
+        }
+        let old = zip_of(&[("identity.key", &key), ("messages.db", &snapshot), ("vault/.DS_Store", b"a folder's own file")]);
+        let landings = check_snapshot(&old).unwrap().landings;
+        assert!(landings.iter().all(|(_, path, _)| !path.starts_with("vault")), "a file no piece is named by was unpacked: {landings:?}");
+
+        let target = tmp.path().join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        // SAFETY: serialized by the locks above.
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", &target) };
+        crate::identity::encryption::clear_session_key();
+        import_snapshot_bytes(&old).unwrap();
+        let store = crate::storage::MessageStore::open(target.join("messages.db").to_str().unwrap(), &pass).unwrap();
+        assert_eq!(store.load_setting("kept").unwrap().as_deref(), Some("yes"));
+        drop(store);
+        assert!(vault_files(&target).is_empty(), "{:?}", vault_files(&target));
+        assert_eq!(vault_at(&target, &pass).verify_server_shards("srv").unwrap(), vec![row], "the check at connect finds the row alone");
+    }
+
+    /// HOL-SEC-129. A snapshot's pieces may come from someone else: a name that is not
+    /// one inert file of `vault/`, or a piece that unpacks past the budget, refuses it
+    /// whole, before anything lands.
+    #[test]
+    fn a_snapshot_with_a_hostile_piece_lands_nothing() {
+        use std::io::Write;
+        let _g = crate::node::resolver::test_lock();
+        let _s = store_test_lock();
+        let (tmp, data) = snapshot_target();
+        let key = crate::identity::native_identity::NativeKeypair::from_secret_bytes(&[0x6b; 32])
+            .to_protobuf_encoding()
+            .unwrap();
+        let piece = shard_key(&cid_of(1), 0);
+        for hostile in [
+            format!("vault/srv/{piece}.shard"),
+            format!("vault/../../{piece}.shard"),
+            format!("vault/{piece}.shard:stream"),
+            format!("vault_cache/{piece}.shard"),
+            "vault/CON".to_string(),
+        ] {
+            let zip = zip_of(&[("identity.key", &key), (hostile.as_str(), b"planted")]);
+            assert!(import_snapshot_bytes(&zip).is_err(), "{hostile} was accepted");
+            assert_eq!(std::fs::read_dir(&data).unwrap().count(), 0, "{hostile}: a refused snapshot left something");
+            assert!(!tmp.path().join(format!("{piece}.shard")).exists());
+        }
+
+        let mut bomb = std::io::Cursor::new(Vec::new());
+        {
+            let mut z = zip::ZipWriter::new(&mut bomb);
+            z.start_file("identity.key", zip::write::SimpleFileOptions::default()).unwrap();
+            z.write_all(&key).unwrap();
+            z.start_file(format!("vault/{piece}.shard"), zip::write::SimpleFileOptions::default()).unwrap();
+            for _ in 0..80 {
+                z.write_all(&vec![0u8; 1 << 20]).unwrap();
+            }
+            z.finish().unwrap();
+        }
+        assert!(import_snapshot_bytes(&bomb.into_inner()).is_err(), "80 MiB unpacked from a small piece");
+        assert_eq!(std::fs::read_dir(&data).unwrap().count(), 0, "a refused snapshot left something");
+    }
+
+    /// A piece lands only where a row of its own database names it, at that row's size.
+    /// One nothing names, or that cannot move, is erased, however many there are, and the
+    /// rest of the snapshot lands all the same. A server id only ever names a folder of
+    /// the vault. What this device kept of the server stays.
+    #[test]
+    fn a_piece_lands_only_where_its_row_names_it() {
+        let _g = crate::node::resolver::test_lock();
+        let _s = store_test_lock();
+        let (tmp, source, key, pass) = install(0x6c);
+        let vault = vault_at(&source, &pass);
+        let good = hold(&vault, "srv", &cid_of(1), b"good");
+        let climbs = hold(&vault, "../../escape", &cid_of(2), b"climbs");
+        let nowhere = hold(&vault, "..", &cid_of(3), b"nowhere");
+        let resized = hold(&vault, "srv", &cid_of(4), b"resized");
+        // One that cannot move (a scanner holds it, here no folder can bear the name).
+        let stuck = hold(&vault, "srv", &cid_of(5), b"stuck");
+        drop(vault);
+        raw_db(&source, &pass)
+            .execute("UPDATE vault_shards SET server_id = ?1 WHERE shard_key = ?2", rusqlite::params!["x".repeat(300), stuck])
+            .unwrap();
+        crate::storage::MessageStore::open(source.join("messages.db").to_str().unwrap(), &pass).unwrap().wal_checkpoint().unwrap();
+        let db = std::fs::read(source.join("messages.db")).unwrap();
+        let named = |key: &str| format!("vault/{key}.shard");
+        let strays: Vec<String> = (100..1100).map(|i| named(&shard_key(&cid_of(i), 0))).collect();
+        let (good_name, climbs_name, nowhere_name, resized_name) = (named(&good), named(&climbs), named(&nowhere), named(&resized));
+        let stuck_name = named(&stuck);
+        let mut entries: Vec<(&str, &[u8])> = vec![
+            ("identity.key", &key[..]),
+            ("messages.db", &db[..]),
+            (good_name.as_str(), &b"good"[..]),
+            (climbs_name.as_str(), &b"climbs"[..]),
+            (nowhere_name.as_str(), &b"nowhere"[..]),
+            (stuck_name.as_str(), &b"stuck"[..]),
+            (resized_name.as_str(), &b"resized, and more than its row says"[..]),
+        ];
+        entries.extend(strays.iter().map(|n| (n.as_str(), &b""[..])));
+
+        let target = tmp.path().join("target");
+        let ours = target.join("vault").join("srv").join(format!("{}.shard", shard_key(&cid_of(9), 0)));
+        std::fs::create_dir_all(ours.parent().unwrap()).unwrap();
+        std::fs::write(&ours, b"ours").unwrap();
+        // SAFETY: serialized by the locks above.
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", &target) };
+        crate::identity::encryption::clear_session_key();
+        import_snapshot_bytes(&zip_of(&entries)).unwrap();
+
+        let mut wanted = vec![
+            format!("escape/{climbs}.shard"),
+            format!("srv/{good}.shard"),
+            format!("srv/{}", ours.file_name().unwrap().to_string_lossy()),
+        ];
+        wanted.sort();
+        assert_eq!(vault_files(&target), wanted);
+        assert_eq!(std::fs::read(&ours).unwrap(), b"ours", "a piece this device kept was lost");
+    }
+
+    /// The pieces are an extra: past its bound, or when their rows cannot be read, a
+    /// backup or a link goes ahead without them. Everything else it holds is there.
+    #[test]
+    fn an_export_past_the_vault_bound_goes_ahead_without_the_pieces() {
+        let _g = crate::node::resolver::test_lock();
+        let _s = store_test_lock();
+        let _n = crate::api::network::test_node_lock();
+        let (tmp, data, _, pass) = install(0x6d);
+        let key = hold(&vault_at(&data, &pass), "srv", &cid_of(1), b"grows");
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(data.join("vault").join("srv").join(format!("{key}.shard")))
+            .unwrap();
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel(8);
+        let loop_task = crate::api::network::get_runtime().spawn(std::future::pending::<()>());
+        crate::api::network::install_test_node(cmd_tx, loop_task);
+        // Whether the node is told to send the pieces along.
+        let mut link = |asked: bool| {
+            crate::api::network::accept_link_push("their-device".into(), asked, true).unwrap();
+            match cmd_rx.try_recv() {
+                Ok(crate::node::NodeCommand::AcceptLinkPush { include_vault, include_files, .. }) => {
+                    assert!(include_files, "the bound of the pieces took the files too");
+                    include_vault
+                }
+                _ => panic!("the link did not go ahead"),
+            }
+        };
+        let backup = |name: &str| {
+            let out = tmp.path().join(name).to_string_lossy().to_string();
+            export_backup(out.clone(), true, false, PIECES_PASS.into()).unwrap();
+            snapshot_names(decrypt_backup_bytes(&std::fs::read(out).unwrap(), PIECES_PASS).unwrap())
+        };
+        let without = vec!["identity.key".to_string(), "messages.db".to_string()];
+
+        file.set_len(LINK_VAULT_LIMIT).unwrap();
+        assert!(link(true), "a link at its bound takes the pieces");
+        assert!(!link(false), "nobody asked for the pieces");
+        file.set_len(LINK_VAULT_LIMIT + 1).unwrap();
+        assert!(!link(true), "a link past its bound takes the pieces");
+
+        file.set_len(BACKUP_VAULT_LIMIT).unwrap();
+        assert!(vault_rides(BACKUP_VAULT_LIMIT), "a backup at its bound takes the pieces");
+        file.set_len(BACKUP_VAULT_LIMIT + 1).unwrap();
+        assert_eq!(backup("past.hollow"), without);
+
+        file.set_len(5).unwrap();
+        raw_db(&data, &pass).execute("UPDATE vault_shards SET server_id = x'ff'", []).unwrap();
+        assert!(!link(true), "a link takes pieces whose rows cannot be read");
+        assert_eq!(backup("unread.hollow"), without);
+        let _ = crate::api::network::get_node().lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+
+    /// The Storage page and the export dialogs read what this device keeps for its
+    /// servers, which lies in a folder per server.
+    #[test]
+    fn the_storage_breakdown_counts_the_pieces_of_every_server() {
+        let _g = crate::node::resolver::test_lock();
+        let _s = store_test_lock();
+        let (_tmp, data, _, pass) = install(0x6e);
+        let vault = vault_at(&data, &pass);
+        hold(&vault, "srv-one", &cid_of(1), &[1; 1000]);
+        hold(&vault, "srv-two", &cid_of(2), &[2; 234]);
+        drop(vault);
+        set_test_store(crate::storage::MessageStore::open(data.join("messages.db").to_str().unwrap(), &pass).unwrap());
+        assert_eq!(get_storage_breakdown().unwrap().vault_shard_bytes, 1234);
+    }
+
+    /// A crash after the swap and before the content moved: the next launch finishes the
+    /// landing and every piece is where the device serves it from.
+    #[test]
+    fn a_landing_killed_before_its_pieces_moved_is_finished_at_the_next_launch() {
+        let _g = crate::node::resolver::test_lock();
+        let _s = store_test_lock();
+        let (tmp, source, _, pass) = install(0x6f);
+        let vault = vault_at(&source, &pass);
+        let one = hold(&vault, "srv-one", &cid_of(1), b"one");
+        let two = hold(&vault, "srv-two", &cid_of(2), b"two");
+        drop(vault);
+        let zip = build_snapshot_bytes(true, false).unwrap();
+        let target = tmp.path().join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        // SAFETY: serialized by the locks above.
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", &target) };
+        crate::identity::encryption::clear_session_key();
+        *CRASH_CLEANUP_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some("content");
+        let crashed = std::panic::catch_unwind(|| import_snapshot_bytes(&zip));
+        *CRASH_CLEANUP_AT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        assert!(crashed.is_err() && vault_files(&target).is_empty(), "SETUP the crash came before the pieces moved");
+
+        has_pending_link().unwrap();
+        assert_eq!(vault_files(&target), vec![format!("srv-one/{one}.shard"), format!("srv-two/{two}.shard")]);
+        assert!(!target.join(LANDING_STAGE).exists());
     }
 
     /// HOL-SEC-002: a link's stash installs the device key the presenter vouched for,

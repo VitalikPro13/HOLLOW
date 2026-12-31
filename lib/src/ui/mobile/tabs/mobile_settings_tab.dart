@@ -36,12 +36,15 @@ void openMobileProfileSettings(BuildContext context) =>
     openMobileSettingsPage(context, SettingsCategory.profile);
 
 /// Pushes the shared page for [category], the same widget the desktop rail
-/// shows, at touch density: the phone's `openSettings`, usable from outside
-/// the Settings tab.
-void openMobileSettingsPage(BuildContext context, SettingsCategory category) {
+/// shows, at touch density, with [target] in view: the phone's `openSettings`,
+/// usable from outside the Settings tab.
+void openMobileSettingsPage(BuildContext context, SettingsCategory category,
+    {SettingsTarget? target}) {
+  final container = ProviderScope.containerOf(context, listen: false);
+  container.read(settingsTargetProvider.notifier).state = target;
   if (category == SettingsCategory.storage) {
     // Read during the push, so the page lands with its figures.
-    warmStorageBreakdown(ProviderScope.containerOf(context, listen: false));
+    warmStorageBreakdown(container);
   }
   Navigator.of(context).push(
     hollowMobileRoute(

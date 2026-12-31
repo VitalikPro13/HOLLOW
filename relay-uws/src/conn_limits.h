@@ -14,6 +14,8 @@
 #include <utility>
 #include <vector>
 
+#include "client_version.h"
+
 namespace conn_limits {
 
 // What a socket's address family allows: open sockets, and new ones a minute with a burst
@@ -36,8 +38,9 @@ struct Limits {
     // Open sockets of every kind (conn_book.h), shed by share past it.
     size_t connected = 65'536;
     bool breaker_enforce = true;
-    // OLD_CLIENTS=admit lets apps before 0.14 in (old_clients.h); refused by default.
-    bool old_clients_admit = false;
+    // The oldest app version the relay admits and tells apps (CLIENT_FLOOR, old_clients.h), a
+    // client_version rank; 0 admits every app (OLD_CLIENTS=admit).
+    uint32_t client_floor = client_version::DEFAULT_FLOOR;
 
     // The family of an ip_limit_key: v6 keys carry a ':' (v4-mapped ones were unmapped).
     const Family& family(const std::string& ip_key) const {
@@ -141,14 +144,34 @@ inline Parsed parse(const std::function<const char*(const char*)>& env, uint64_t
             p.notes.push_back("BREAKER_MODE " + m + " is neither enforce nor shadow, using enforce");
         }
     }
+    bool admit = false;
     const char* old = env("OLD_CLIENTS");
     if (old && *old) {
         const std::string m(old);
         if (m == "admit") {
-            l.old_clients_admit = true;
+            admit = true;
         } else if (m != "refuse") {
             p.notes.push_back("OLD_CLIENTS " + m + " is neither refuse nor admit, using refuse");
         }
+    }
+    const char* floor = env("CLIENT_FLOOR");
+    if (floor && *floor) {
+        const std::string f(floor);
+        const auto rank = client_version::parse(f);
+        if (!rank) {
+            p.notes.push_back("CLIENT_FLOOR " + f + " is no version like " +
+                              client_version::render(client_version::DEFAULT_FLOOR) + ", using " +
+                              client_version::render(l.client_floor));
+        } else if (*rank < client_version::UNNAMED) {
+            p.notes.push_back("CLIENT_FLOOR " + f + " is below " + client_version::render(client_version::UNNAMED) +
+                              ", using " + client_version::render(client_version::UNNAMED));
+            l.client_floor = client_version::UNNAMED;
+        } else {
+            l.client_floor = *rank;
+        }
+        if (admit) p.notes.push_back("OLD_CLIENTS admit is ignored while CLIENT_FLOOR is set");
+    } else if (admit) {
+        l.client_floor = 0;
     }
     return p;
 }
@@ -159,8 +182,9 @@ inline std::string describe(const Limits& l) {
            " new a minute), per IPv6 /64 " + std::to_string(l.v6.cap) + " (" + std::to_string(l.v6.rate_per_min) +
            " new a minute), logging in at once " + std::to_string(l.login_per_block) + " per block and " +
            std::to_string(l.login_total) + " in all, connected in all " + std::to_string(l.connected) +
-           ", breaker " + (l.breaker_enforce ? "enforced" : "in shadow mode") + ", apps before 0.14 " +
-           (l.old_clients_admit ? "admitted" : "refused");
+           ", breaker " + (l.breaker_enforce ? "enforced" : "in shadow mode") + ", " +
+           (l.client_floor == 0 ? std::string("apps of every version admitted")
+                                : "apps before " + client_version::render(l.client_floor) + " refused");
 }
 
 }  // namespace conn_limits

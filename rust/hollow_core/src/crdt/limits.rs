@@ -6,7 +6,7 @@
 pub(crate) const MAX_CHANNELS: usize = 500;
 
 /// Channel ids the state holds stamps for, live and removed: a fresh id past it is
-/// refused, a remembered one still comes back. Lifetime until 0.16 compacts removed ones.
+/// refused, a remembered one still comes back. Lifetime until a later release compacts removed ones.
 pub(crate) const MAX_CHANNEL_SLOTS: usize = 1000;
 
 /// Characters of a channel name or category, and of a label name (the app writes 32).
@@ -58,6 +58,35 @@ pub(crate) fn nsfw_key(channel_id: &str) -> String {
 /// The channel whose NSFW mark `key` holds.
 pub(crate) fn nsfw_key_channel(key: &str) -> Option<&str> {
     key.strip_prefix(NSFW_PREFIX)
+}
+
+/// The register of the server's AFK voice room, written by `VoiceAfkChanged` alone: a
+/// setting for the reason the NSFW marks are. It sorts before them, since an older build
+/// keeps the settings it cannot read in key order, within [`MAX_UNKNOWN_SETTING_BYTES`].
+pub(crate) const AFK_VOICE_KEY: &str = "afk_voice";
+
+/// The minutes away an AFK room may ask for.
+pub(crate) const AFK_MINUTES: [u32; 4] = [5, 15, 30, 60];
+
+/// The register's text for a room, or for none (empty).
+pub(crate) fn afk_voice_value(channel_id: &str, minutes: u32) -> String {
+    if channel_id.is_empty() { String::new() } else { format!("{minutes}:{channel_id}") }
+}
+
+/// What [`afk_voice_value`] wrote: `Some(None)` for no room, `None` for garbage.
+pub(crate) fn afk_voice_parse(value: &str) -> Option<Option<(&str, u32)>> {
+    if value.is_empty() {
+        return Some(None);
+    }
+    let (minutes, channel) = value.split_once(':')?;
+    let minutes = AFK_MINUTES.into_iter().find(|m| m.to_string() == minutes)?;
+    super::valid_channel_id(channel).then_some(Some((channel, minutes)))
+}
+
+/// A register only its own payload writes: never `ServerSettingChanged`, and never charged
+/// to the unknown settings' budget.
+pub(crate) fn own_payload_key(key: &str) -> bool {
+    key == AFK_VOICE_KEY || nsfw_key_channel(key).is_some()
 }
 
 /// The still server icon's key, whose value is the one large setting.
@@ -141,7 +170,7 @@ pub(crate) const MAX_NICKNAME_CHARS: usize = 64;
 /// Live pins across the whole server (HOL-SEC-260); each channel keeps its own 50 too.
 pub(crate) const MAX_PINS_PER_SERVER: usize = 1000;
 
-/// Grant registers across the server, revoked ones included: lifetime until 0.16
+/// Grant registers across the server, revoked ones included: lifetime until a later release
 /// compacts revoked ones (HOL-SEC-260).
 pub(crate) const MAX_GRANTS: usize = 2048;
 
@@ -219,7 +248,7 @@ pub(crate) const BACKDATE_MS: u64 = 72 * 3600 * 1000;
 /// Whether the fold judges the span cap, the backdating clause and the pace. Off while a
 /// 0.14.x answerer can admit past them: its MLS add of that leaf would be held for good on
 /// 0.15 members and split the group (`sec264_a_014_admission_over_the_pace_forks_no_group`),
-/// so until the 0.16 relay floor only the answerer judges them.
+/// so until `FOLD_PACE` is on only the answerer judges them.
 pub(crate) const FOLD_PACE: bool = false;
 
 /// The pace and the backdating clause judge only fresh admissions dated at or after this,

@@ -258,7 +258,15 @@ release pipeline is the `release` skill.
   manifest key under its own domain (`feed-sign --feed provenance`: exact `hollow-<tag>`
   artifact names, every subject hashing to the files beside it, no key named twice), checks
   every `url_*` of that entry is a subject, and uploads it before the manifest.
-  `-SkipProvenance` is refused for a release. `test/build_pins_guard_test.dart`,
+  `-SkipProvenance` is refused for a release. The storage box's two tarballs
+  (`hollow-blobd-<own version>-linux-<arch>.tar.gz`, built last by
+  `scripts/build_relay_binaries.sh`) are subjects too when they lie in that folder. Their
+  version is `rust/hollow_blobd/Cargo.toml`'s: raise it whenever `rust/hollow_blobd` or a file
+  it includes from hollow_core changes, never rebuild under a published name, and change the
+  version and the release in SELF_HOSTING.md's download command with it (a test ties the
+  first). `release_provenance.py` refuses files whose commit is not in HEAD's history or whose
+  source, service file, settings example or LICENSE changed since. A release without a new box
+  keeps the old two files in the folder, so its statement still names them. `test/build_pins_guard_test.dart`,
   `scripts/release_pins_guard_selftest.ps1`.
 - `build_release.ps1` refuses to build with any `NATIVEAPI_*` variable set (tray_manager 0.7
   would bundle a WinUI runtime). Linux build deps are the X11 and Xi headers (libx11-dev,
@@ -514,7 +522,7 @@ release pipeline is the `release` skill.
   process. Guards: `EngineExitTest`, `test/android_engine_exit_guard_test.dart`,
   `test/earlier_engine_test.dart`, `test/engine_gone_hang_up_test.dart`, Rust `boot_gate_tests`,
   `node_stop_tests`, `engine_gone::tests`.
-- Pure Kotlin rules live in plain files with no Android imports (`AudioEndpointMapping.kt`,
+- Pure Kotlin rules live in plain files with no Android imports (`AudioEndpointMapping.kt`, `StorageKeepAliveRules.kt`,
   `OsCallRules.kt`, `EngineExit.kt`) and are pinned by JVM tests in `android/app/src/test/kotlin/`:
   `cd android && ./gradlew :app:testDebugUnitTest --tests 'com.anonlisten.hollow.*'` (needs a
   JDK 17+ as `JAVA_HOME`, e.g. Homebrew openjdk@21 on the mini; results under

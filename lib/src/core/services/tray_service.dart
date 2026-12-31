@@ -318,10 +318,10 @@ class TrayService {
     if (_container.read(identityProvider).peerId != null) {
       final vc = _container.read(voiceChannelProvider);
       final call = _container.read(callProvider);
-      if (vc.isInVoiceChannel) {
+      if (vc.inVoiceSession) {
         inVoice = true;
-        muted = vc.isMuted;
-        deafened = vc.isDeafened;
+        muted = vc.showsMuted;
+        deafened = vc.showsDeafened;
         leaveLabel = !inActiveConferenceCallOf(_container.read)
             ? 'Leave Voice Channel'
             : _container.read(conferenceProvider).isHost
@@ -375,7 +375,7 @@ class TrayService {
     void Function(CallNotifier) onCall,
   ) {
     try {
-      if (_container.read(voiceChannelProvider).isInVoiceChannel) {
+      if (_container.read(voiceChannelProvider).inVoiceSession) {
         onVc(_container.read(voiceChannelProvider.notifier));
       } else if (_container.read(callProvider).status == CallStatus.active) {
         onCall(_container.read(callProvider.notifier));
@@ -391,7 +391,7 @@ class TrayService {
       if (inActiveConferenceCallOf(_container.read)) {
         await endOrLeaveConferenceMeetingOf(_container.read,
             showWindow: _showWindow ?? restoreWindow);
-      } else if (_container.read(voiceChannelProvider).isInVoiceChannel) {
+      } else if (_container.read(voiceChannelProvider).inVoiceSession) {
         await _container.read(voiceChannelProvider.notifier).leaveChannel();
       } else if (_container.read(callProvider).status == CallStatus.active) {
         await _container.read(callProvider.notifier).endCall();

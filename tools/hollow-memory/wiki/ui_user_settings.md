@@ -76,15 +76,15 @@ One row for every page, desktop and phone:
 
 ## Pages (`settings/pages/*_page.dart`, via `settingsPageFor(category)`)
 
-- **Profile** (`pages/profile_page.dart`): Avatar / Banner / Frame rows (48 slot, banner
-  2.5:1), Display name (hint "Enter a display name"), Status, About me, and a 220 live
+- **Profile** (`pages/profile_page.dart`): Avatar / Banner / Background / Frame rows (48 slot, banner
+  2.5:1, background 16:10, #187), Display name (hint "Enter a display name"), Status, About me, and a 220 live
   preview card (`ProfilePreviewCard`, above the rows on touch); Presence (Appear invisible);
   Connections (Twitch; in the F-Droid build only what an ordinary one left, to disconnect); Your art (`OwnedArtPanel`: Wear / Worn, More > Remove from Your art
   with a confirm, Rust `remove_owned_art` local only); Support marks
   (`SupportMarksSection`: two toggles, marks, codes waiting; the verified Twitch account is
   NOT listed there, Connections' Disconnect is its one control). The last two are absent on
   store builds. All edits live in `profileDraftProvider` (text controllers, staged
-  images with pick generations, frame), which survives leaving the page.
+  images with pick generations, frame, background value), which survives leaving the page.
 - **Security**: App lock (desktop password or phone PIN/biometric), Recovery (phrase, backup
   file export with its options inside the export dialog; while a phrase recovery's restore is
   pending, a row that reopens the restore chooser, 0.14), Privacy, People (verified,
@@ -126,11 +126,31 @@ One row for every page, desktop and phone:
   writes on one chain so fast toggles land in order, keeps names a newer build saved, and `setShown`
   throws on a failed save (`saveSidebarItem` toasts it). It governs the Classic rail and the dock alike; a phone has neither.
 - **Accessibility**, **Notifications**, **Audio & video** (call quality
-  spells out the bitrate), **Shortcuts** (desktop only), **Network** (relay row with Change,
+  spells out the bitrate; `CameraQualityRows` below), **Shortcuts** (desktop only), **Network** (relay row with Change,
   Relay health expand, offline delivery, GIFs and previews, Advanced keys/proxies),
   **Files & storage** (usage, downloads, image quality, data folder + profiles, Advanced
   caches), **About** (header, Updates incl. What's new and Earlier versions, contact with
   hollow.anonlisten.com, legal).
+- **Camera resolution** and **Camera frame rate** (`CameraQualityRows` in `audio_section.dart`): chips
+  under the Camera picker on a computer, first in "Calls" on a phone, which shows BOTH with every
+  choice (Vitalik, Dec 24: what matters most is that people can change it). The line under the title
+  says what the picked one means; the room caps and the nearest-size rule sit behind the "i". A
+  computer whose last look found no camera hides both; a list that FAILED keeps them. A change
+  applies at once, except that Linux opens a camera once per call: there both "i" texts say a bigger
+  mode waits for the next call, and during a call the line under the title says it too.
+  `debugAudioVideoOnPhone` draws the phone's page in a test.
+  `test/widget/camera_quality_settings_test.dart`, pictures `camera_quality_screenshot_test`.
+- **Blur background** and **Check your camera** (`camera_blur_rows.dart`, #31), under the two camera
+  choices on a computer and a phone. The switch shows native's word while a camera runs (a spinner by the
+  name until it answers) and is hidden where native does not know the call, unless blur is on. The check
+  opens the camera as a call would (`cameraPreviewProvider`) and closes with the page, a call or room, the
+  app lock and a phone's app switch. The same switch: a call's More menu (`cameraBlurMenuItem`) and the
+  button on a phone's own picture (`MobileOwnPicture`), all in `call/camera_blur_control.dart`, with the
+  toast texts. Pressing Camera when blur cannot work asks (`toggleCallCamera`): "Keep camera off" is the
+  highlighted answer, "Use without blur" counts for that call or room only, and every other way out keeps the
+  camera off. The visible line carries what the blur can miss; the "i" never repeats it. The check keeps its
+  room free before the picture comes (405 px high at most, 320 on touch), so the page never moves. After a press the
+  phone's own picture says "Blur on" or "Blur off" for two seconds, once native answered. `test/widget/camera_blur_ui_test.dart`, pictures `camera_blur_screenshot_test`.
 - **NSFW** (`NsfwSection` in `network_section.dart`): "Show NSFW channels" (#137), this device's own switch, asked once (`confirmShowNsfwChannels`), on every device whose 18+ gate is open; beside it on a computer "Allow NSFW on my phones" (the identity's choice, `confirmAllowOnPhones` first), on a sideloaded Android phone "Allow NSFW on this phone" (`confirmAllowOnThisPhone`). An iPhone and a store Android have no section until a computer allowed it (`NsfwSection.shows`), and the search follows (`NsfwRow`). After this computer's own 18+ join `offerAgeGateForPhones` offers the phones' setting once. Wiki `ui_mobile` "NSFW servers and channels on phones". The word is NSFW everywhere, "18 or older" only where a person is asked their age (choice G).
 - **Get help** (0.14, `settings/pages/get_help_page.dart`, lifeBuoy icon): stands apart with About at the END of the rail (`SettingsCategory.help`, no group). Emergency numbers and hotlines from a bundled list, never fetched; wiki `ui_help` "Get help".
 

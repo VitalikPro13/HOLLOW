@@ -61,7 +61,7 @@ void main() {
   });
 
   test('helpers that publish are awaited by their callers', () {
-    expect(helpers, contains('_addLocalAudioTracks'),
+    expect(helpers, containsAll(['_sendMic', '_sendMicTo']),
         reason: 'the helper scan no longer finds the mic publish');
     final unawaited = <String>[];
     sources.forEach((path, lines) {

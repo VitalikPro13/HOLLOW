@@ -150,6 +150,9 @@ pub enum WsCommand {
     /// `after`, which an `AfterMlsSave` frame waited on and which did not land; any
     /// later save covers the frame. Never reaches the relay.
     MlsSaveAgain { after: u64 },
+    /// Queued right behind an answer of ours and writes nothing: dropping it tells the node
+    /// the answer is off the queue (`frame_budget`).
+    AnswerWritten(Arc<super::frame_budget::AnswerShare>),
     /// Subscribe to specific channel topics in a room (reduces fan-out).
     Subscribe { room_code: String, topics: Vec<String> },
     /// Broadcast to peers subscribed to a specific topic in a room.
@@ -296,8 +299,9 @@ pub enum WsEvent {
     /// The answer to a [`WsCommand::Flush`]: every frame the relay wrote before it came
     /// ahead of this event.
     Flushed,
-    /// Encrypted message from another peer, routed through a room.
-    Message { room: String, from: String, data: Vec<u8> },
+    /// Encrypted message from another peer, routed through a room; `topic` = the topic of
+    /// a topic frame, as the relay names it.
+    Message { room: String, from: String, topic: Option<String>, data: Vec<u8> },
     /// Direct message from a specific peer (shard transfers, etc.)
     DirectMessage { room: String, from: String, data: Vec<u8> },
     /// Binary data from a specific peer (file/shard streaming chunks).
@@ -358,6 +362,9 @@ pub enum WsEvent {
     LockChain { server: String, links: Vec<super::join_lock::LockLink>, put: Option<bool> },
     /// Whether this relay answers `RosterCheck`: said on every login and resume.
     RelayRosterCheck { answers: bool },
+    /// The relay's client floor (`relay_session::version_rank`), told on every login and resume
+    /// after any `SessionLost` and before its `Connected` or `Resumed`; `None` = unknown.
+    RelayFloor { floor: Option<u64> },
     /// The relay's answer to a `RosterCheck`: its held statements, unverified, or none.
     RosterChecked { room: String, master: String, device: String, n: String, roster: Option<serde_json::Value> },
 }
@@ -404,6 +411,7 @@ impl WsEvent {
             Self::KillSignal { .. } => "KillSignal",
             Self::LockChain { .. } => "LockChain",
             Self::RelayRosterCheck { .. } => "RelayRosterCheck",
+            Self::RelayFloor { .. } => "RelayFloor",
             Self::RosterChecked { .. } => "RosterChecked",
         }
     }
@@ -1231,6 +1239,17 @@ impl Client {
             consider(self.rooms.audit.next_due());
         }
         at
+    }
+
+    /// A socket's session events, the relay's floor told after any `SessionLost` (which the node
+    /// reads as the floor's end) and before the `Connected` or `Resumed` it acts on.
+    fn notify_up(&self, notes: Vec<Note>, floor: Option<u64>) {
+        for note in notes {
+            if matches!(note, Note::Connected | Note::Resumed { .. }) {
+                let _ = self.event_tx.send(WsEvent::RelayFloor { floor });
+            }
+            self.notify(vec![note]);
+        }
     }
 
     fn notify(&self, notes: Vec<Note>) {
@@ -2223,6 +2242,7 @@ impl Client {
         };
         let held = self.sid.is_some();
         let checks = result.as_ref().is_ok_and(|opened| opened.reply.answers_roster_check());
+        let floor = result.as_ref().ok().and_then(|opened| opened.reply.client_floor());
         let quiet_directs = result.as_ref().is_ok_and(|opened| opened.reply.takes_quiet_directs());
         let judged = result.and_then(|opened| {
             relay_session::judge(&opened.ask, held, opened.reply)
@@ -2300,13 +2320,16 @@ impl Client {
         // that no longer answers.
         let _ = self.event_tx.send(WsEvent::RelayRosterCheck { answers: checks });
         self.quiet_directs = quiet_directs;
-        self.establish_on(stream, door, established, path).await;
+        self.establish_on(stream, door, established, path, floor).await;
     }
 
     /// The relay's operator refuses our login or our network: say so once, then wait for
     /// the quiet retry or the person. Nothing is deleted; a session it held is gone.
     fn on_login_denied(&mut self, kind: RelayDenial, held: bool) {
         hollow_log!("[HOLLOW-WS] The relay does not accept this {}: not retrying for now", kind.noun());
+        if let RelayDenial::Outdated { floor } = kind {
+            hollow_log!("[HOLLOW-WS] The relay admits builds from rank {floor:?} on; this is {}", crate::api::updater::APP_VERSION);
+        }
         if self.login_denied.is_none() {
             let _ = self.event_tx.send(WsEvent::RelayDenied { kind });
         }
@@ -2332,7 +2355,7 @@ impl Client {
 
     #[cfg(test)]
     async fn establish(&mut self, stream: WsStream, door: RelaySession, established: Established) {
-        self.establish_on(stream, door, established, None).await;
+        self.establish_on(stream, door, established, None, None).await;
     }
 
     async fn establish_on(
@@ -2341,6 +2364,7 @@ impl Client {
         door: RelaySession,
         established: Established,
         path: Option<(SocketAddr, SocketAddr)>,
+        floor: Option<u64>,
     ) {
         let now = Instant::now();
         let (write, read) = stream.split();
@@ -2349,7 +2373,7 @@ impl Client {
                 if lost {
                     self.lose_session();
                 }
-                self.notify(relay_session::on_established(&Established::Fresh { sid: sid.clone(), lost, credit, enforced }));
+                self.notify_up(relay_session::on_established(&Established::Fresh { sid: sid.clone(), lost, credit, enforced }), floor);
                 // A relay with a breaker says where it started this session; mirror from
                 // there, and wait only if it enforces.
                 self.pace = credit.map(|c| relay_pace::Pacer::fresh(c, enforced, now));
@@ -2379,7 +2403,7 @@ impl Client {
                     self.reconnect_at = Some(now);
                     return;
                 };
-                self.notify(relay_session::on_established(&Established::Resumed { h, gap, reprove, enforced }));
+                self.notify_up(relay_session::on_established(&Established::Resumed { h, gap, reprove, enforced }), floor);
                 if reprove {
                     self.session_door = Some(door.clone());
                 }
@@ -2795,6 +2819,7 @@ fn command_frame(cmd: &WsCommand) -> Option<Frame> {
         | WsCommand::AfterSave { .. }
         | WsCommand::AfterMlsSave { .. }
         | WsCommand::MlsSaveAgain { .. }
+        | WsCommand::AnswerWritten(_)
         | WsCommand::RetryDenied { .. }
         | WsCommand::RefuseRoom { .. } => None,
     }
@@ -2836,6 +2861,9 @@ pub(crate) enum ConnectError {
 pub enum RelayDenial {
     Account,
     Network,
+    /// The relay admits only builds from `floor` on (`relay_session::version_rank`), and
+    /// this build is older.
+    Outdated { floor: Option<u64> },
 }
 
 impl RelayDenial {
@@ -2843,6 +2871,7 @@ impl RelayDenial {
         match code {
             "account_denied" => Some(Self::Account),
             "network_denied" => Some(Self::Network),
+            "client_outdated" => Some(Self::Outdated { floor: None }),
             _ => None,
         }
     }
@@ -2852,6 +2881,7 @@ impl RelayDenial {
         match self {
             Self::Account => "account_denied",
             Self::Network => "network_denied",
+            Self::Outdated { .. } => "client_outdated",
         }
     }
 
@@ -2859,6 +2889,7 @@ impl RelayDenial {
         match self {
             Self::Account => "account",
             Self::Network => "network",
+            Self::Outdated { .. } => "app version",
         }
     }
 }
@@ -3283,7 +3314,10 @@ async fn sign_in(
         (reply @ AuthReply::AuthFailed { .. }, _) if relay_session::cooldown(&reply).is_some() => {
             Err(ConnectError::Cooldown(relay_session::cooldown(&reply).unwrap_or_default()))
         }
-        (AuthReply::AuthFailed { error, .. }, _) => Err(match (RelayDenial::from_code(&error), LicenseRefusal::from_code(&error)) {
+        (AuthReply::AuthFailed { error, client_floor, .. }, _) => Err(match (RelayDenial::from_code(&error), LicenseRefusal::from_code(&error)) {
+            (Some(RelayDenial::Outdated { .. }), _) => ConnectError::Denied(RelayDenial::Outdated {
+                floor: client_floor.as_ref().and_then(|v| v.as_str()).and_then(relay_session::version_rank),
+            }),
             (Some(denial), _) => ConnectError::Denied(denial),
             (None, Some(refusal)) => ConnectError::License(refusal),
             (None, None) => ConnectError::Refused(log_word(&error)),
@@ -3368,7 +3402,7 @@ fn dispatch_binary(event_tx: &mpsc::UnboundedSender<WsEvent>, data: &[u8]) {
     }
     let event = match data[0] {
         0x02 => parse_binary_relay_frame(&data[1..]).map(|(room, from, data)| WsEvent::BinaryDirect { room, from, data }),
-        0x05 => parse_binary_relay_frame(&data[1..]).map(|(room, from, data)| WsEvent::Message { room, from, data }),
+        0x05 => parse_binary_relay_frame(&data[1..]).map(|(room, from, data)| WsEvent::Message { room, from, topic: None, data }),
         0x06 => parse_binary_relay_frame(&data[1..]).map(|(room, from, data)| WsEvent::DirectMessage { room, from, data }),
         // Topic broadcast: [0x08][room\0][topic\0][sender\0][payload]
         0x08 => {
@@ -3377,10 +3411,11 @@ fn dispatch_binary(event_tx: &mpsc::UnboundedSender<WsEvent>, data: &[u8]) {
                 let room = String::from_utf8_lossy(&rest[..room_end]).to_string();
                 let after_room = &rest[room_end + 1..];
                 let topic_end = after_room.iter().position(|&b| b == 0)?;
+                let topic = String::from_utf8_lossy(&after_room[..topic_end]).to_string();
                 let after_topic = &after_room[topic_end + 1..];
                 let sender_end = after_topic.iter().position(|&b| b == 0)?;
                 let from = String::from_utf8_lossy(&after_topic[..sender_end]).to_string();
-                Some(WsEvent::Message { room, from, data: after_topic[sender_end + 1..].to_vec() })
+                Some(WsEvent::Message { room, from, topic: Some(topic), data: after_topic[sender_end + 1..].to_vec() })
             })
         }
         _ => None,
@@ -3780,6 +3815,19 @@ pub(crate) mod fuzz_hooks {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_topic_frame_names_its_topic_and_a_room_frame_none() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        dispatch_binary(&tx, b"\x08room\0chan\0peer\0body");
+        dispatch_binary(&tx, b"\x05room\0peer\0body");
+        let mut next = || match rx.try_recv() {
+            Ok(WsEvent::Message { room, from, topic, data }) => (room, from, topic, data),
+            _ => panic!("no message"),
+        };
+        assert_eq!(next(), ("room".into(), "peer".into(), Some("chan".into()), b"body".to_vec()));
+        assert_eq!(next(), ("room".into(), "peer".into(), None, b"body".to_vec()));
+    }
 
     fn feed(tx: &mpsc::UnboundedSender<WsEvent>, rooms: &mut Rooms, background: bool, frame: &str) {
         let mut joins = HashMap::new();

@@ -38,7 +38,6 @@ import 'package:hollow/src/core/providers/event_provider.dart';
 import 'package:hollow/src/core/providers/link_preview_settings_provider.dart';
 import 'package:hollow/src/core/providers/identity_provider.dart';
 import 'package:hollow/src/core/models/file_attachment.dart';
-import 'package:hollow/src/core/providers/download_manager_provider.dart';
 import 'package:hollow/src/core/providers/file_transfer_provider.dart';
 import 'package:hollow/src/core/providers/unsent_files_provider.dart';
 import 'package:hollow/src/core/providers/member_panel_provider.dart';
@@ -56,6 +55,10 @@ import 'package:hollow/src/core/providers/local_nickname_provider.dart';
 import 'package:hollow/src/core/providers/profile_provider.dart';
 import 'package:hollow/src/rust/api/storage.dart' as storage_api;
 import 'package:hollow/src/core/providers/saved_messages_provider.dart';
+import 'package:hollow/src/core/providers/storage_node_provider.dart';
+import 'package:hollow/src/ui/storage_node/node_link_status.dart';
+import 'package:hollow/src/ui/storage_node/node_offer_card.dart';
+import 'package:hollow/src/ui/storage_node/storage_node_copy.dart';
 import 'package:hollow/src/core/providers/typing_provider.dart';
 import 'package:hollow/src/theme/hollow_spacing.dart';
 import 'package:hollow/src/theme/hollow_theme.dart';
@@ -89,8 +92,8 @@ import 'package:hollow/src/ui/call/call_stage_sources.dart';
 import 'package:hollow/src/ui/call/dm_call_row.dart';
 import 'package:hollow/src/ui/chat/chat_pane_shared.dart';
 import 'package:hollow/src/ui/chat/dm_profile_panel.dart';
+import 'package:hollow/src/ui/chat/attachment_actions.dart';
 import 'package:hollow/src/ui/chat/expression_picker.dart';
-import 'package:hollow/src/core/services/attachment_export.dart';
 import 'package:hollow/src/core/color_utils.dart';
 import 'package:hollow/src/core/providers/name_color_provider.dart';
 import 'package:hollow/src/core/services/picked_copies.dart';
@@ -583,7 +586,12 @@ class _ChatPaneState extends ConsumerState<ChatPane>
   Future<void> _stageFiles(List<StagedAttachment> incoming) async {
     if (!mounted || incoming.isEmpty) return;
     final accepted = await admitStagedAttachments(context,
-        current: _staged, incoming: incoming);
+        current: _staged,
+        incoming: incoming,
+        dmPeerId: widget.peerId,
+        friendName: displayNameFor(ref.read(profileProvider), widget.peerId),
+        offerNode: offerNodeFrom(ref, widget.peerId),
+        openNodeSetting: openNodeSettingFrom(ref, widget.peerId, phone: false));
     final staged = mounted ? appendStaged(_staged, accepted) : _staged;
     unawaited(forgetPickedCopies(incoming, kept: staged));
     if (!mounted || accepted.isEmpty) return;
@@ -673,6 +681,9 @@ class _ChatPaneState extends ConsumerState<ChatPane>
         _jumpToBottom();
       },
       send: (item, messageId, text, albumId) async {
+        if (item.viaNode && item.picked) {
+          await PickedCopies.noteLargeSend(messageId, item.path);
+        }
         final read = await ref.read(fileTransferProvider.notifier).sendFile(
               peerId: widget.peerId,
               filePath: item.path,
@@ -682,6 +693,7 @@ class _ChatPaneState extends ConsumerState<ChatPane>
               // dedicated flag (auto-download gate exemption, issue #41).
               isVoice: item.name == 'Voice message.ogg',
               album: albumId,
+              viaNode: item.viaNode,
               name: item.name,
               isImage: item.isImage,
             );
@@ -700,57 +712,8 @@ class _ChatPaneState extends ConsumerState<ChatPane>
     }
   }
 
-  Future<void> _saveFile(FileAttachment attachment) async {
-    if (_isPicking) return;
-    _isPicking = true;
-    try {
-      final isImage = attachment.isImage;
-      final savePath = await pickSavePathFor(
-        ProviderScope.containerOf(context, listen: false),
-        saveAsDefaultName(attachment),
-        allowedExtensions:
-            isImage ? ['png', 'jpg', 'jpeg', 'webp', 'gif'] : [attachment.fileExt],
-      );
-      if (savePath == null || attachment.diskPath == null) return;
-
-      await _writeSavedFile(savePath, attachment);
-
-      ref.read(downloadManagerStateProvider.notifier).recordSavedFile(
-            savedPath: savePath,
-            isImage: isImage,
-            isVideo: attachment.videoThumb != null,
-          );
-
-      if (mounted) {
-        HollowToast.show(context, exportedCopyMessage(savePath),
-            type: HollowToastType.success);
-      }
-    } catch (e) {
-      if (mounted) {
-        HollowToast.show(context, friendlyError(e, fallback: "Couldn't save the file. Try again."), type: HollowToastType.error);
-      }
-    } finally {
-      _isPicking = false;
-    }
-  }
-
-  /// Writes the attachment to [savePath], converting a stored WebP image when
-  /// the chosen extension asks for another format.
-  Future<void> _writeSavedFile(String savePath, FileAttachment attachment) async {
-    final targetExt = savePath.contains('.')
-        ? savePath.split('.').last.toLowerCase()
-        : attachment.fileExt;
-
-    if (attachment.isImage && targetExt != 'webp' && attachment.fileExt == 'webp') {
-      final converted = await network_api.convertImageFormat(
-        sourcePath: attachment.diskPath!,
-        targetFormat: targetExt,
-      );
-      await File(savePath).writeAsBytes(converted);
-    } else {
-      await exportAttachmentTo(attachment.diskPath!, savePath);
-    }
-  }
+  Future<void> _saveFile(FileAttachment attachment) =>
+      saveAttachment(context, ref, attachment);
 
   Future<void> _requestFileFromPeer(FileAttachment attachment, String senderId) async {
     if (senderId.isEmpty) {
@@ -768,6 +731,7 @@ class _ChatPaneState extends ConsumerState<ChatPane>
         fileId: attachment.fileId,
         peerId: senderId,
         chunks: [],
+        explicit: true,
       );
     } catch (e) {
       if (mounted) {
@@ -828,6 +792,8 @@ class _ChatPaneState extends ConsumerState<ChatPane>
       // Pinned above the message list rather than a toast, because the
       // warning has to survive scrollback and restarts.
       if (!isSavedMessages) SecurityAlertBanner(peerId: widget.peerId),
+
+      if (!isSavedMessages) NodeForeignOfferNotice(peerId: widget.peerId),
 
       if (!isSavedMessages)
         IdentityDestroyedBanner(peerId: widget.peerId),
@@ -980,9 +946,10 @@ class _ChatPaneState extends ConsumerState<ChatPane>
           : ref.read(windowFocusedProvider));
 
   /// Reads what stands at the bottom; a late post further up stays unread.
-  void _markSeenAtBottom(List<ChatMessage> rows) => ref
-      .read(unreadProvider.notifier)
-      .markDmSeen(widget.peerId, rows.last.messageId, late: false);
+  void _markSeenAtBottom(List<ChatMessage> rows) =>
+      ref.read(unreadProvider.notifier).markDmSeen(
+          widget.peerId, rows.last.messageId,
+          late: false, inFront: true);
 
   /// The header's line while this conversation's older history arrives.
   Widget? _olderLine() {
@@ -1016,6 +983,9 @@ class _ChatPaneState extends ConsumerState<ChatPane>
     final realName = publicNameForPeer(profile, widget.peerId);
     final hasNick = localNick != null && localNick.isNotEmpty;
     final status = profile?.status ?? '';
+    final nodeProblem = !isSavedMessages &&
+        ref.watch(nodeLinkProblemProvider(
+            ref.watch(deviceLinkProvider).identityOf(widget.peerId)));
     return ChatHeaderBar(
       leading: isSavedMessages
           ? const SavedMessagesAvatar(size: 28)
@@ -1086,23 +1056,35 @@ class _ChatPaneState extends ConsumerState<ChatPane>
             onPressed: () => _toggleStagePanel(_StagePanel.chat),
           ),
         ],
-        HollowIconButton(
-          icon: LucideIcons.circleUser,
-          label: profileShown ? 'Hide profile' : 'Show profile',
-          selected: profileShown,
-          onPressed: () {
-            if (!profileFits) {
-              showProfileDialog(context, peerId: widget.peerId);
-            } else if (stageShown) {
-              _toggleStagePanel(_StagePanel.profile);
-            } else {
-              ref.read(dmProfilePanelProvider.notifier).state = !profileShown;
-            }
-          },
+        _withNodeDot(
+          !profileShown && nodeProblem,
+          HollowIconButton(
+            icon: LucideIcons.circleUser,
+            label: profileShown
+                ? 'Hide profile'
+                : nodeProblem
+                    ? 'Show profile, $kNodeLinkProblemLabel'
+                    : 'Show profile',
+            selected: profileShown,
+            onPressed: () {
+              if (!profileFits) {
+                showProfileDialog(context, peerId: widget.peerId);
+              } else if (stageShown) {
+                _toggleStagePanel(_StagePanel.profile);
+              } else {
+                ref.read(dmProfilePanelProvider.notifier).state = !profileShown;
+              }
+            },
+          ),
         ),
       ],
     );
   }
+
+  /// The profile button wears the node link's warning dot while the panel
+  /// that would show the problem is closed.
+  Widget _withNodeDot(bool show, Widget button) =>
+      show ? NodeLinkWarningDot(peerId: widget.peerId, child: button) : button;
 
   /// Panels swap instantly: a width animation re-lays the stage.
   void _toggleStagePanel(_StagePanel panel) =>
@@ -1371,7 +1353,7 @@ class _ChatPaneState extends ConsumerState<ChatPane>
       start: () {
         final savedId = ref.watch(savedMessagesPeerIdProvider);
         return dmConversationStart(
-          calls: ref.watch(dmCallRecordsProvider(_callPeer)),
+          calls: ref.watch(dmTimelineMarksProvider(_callPeer)),
           isSavedMessages: savedId != null &&
               ref.watch(deviceLinkProvider).identityOf(widget.peerId) ==
                   savedId,
@@ -1401,7 +1383,7 @@ class _ChatPaneState extends ConsumerState<ChatPane>
     // Computed once per build against the list actually on screen, so the
     // reversed index handed to the rail and the chronological one handed to the
     // rows cannot disagree (issue #54).
-    final calls = ref.watch(dmCallRecordsProvider(_callPeer));
+    final calls = ref.watch(dmTimelineMarksProvider(_callPeer));
     final visit = ref.watch(unreadMarkerProvider)[dmMarkerKey(widget.peerId)];
     final unreadIndex = unreadDividerIndex(
       count: messages.length,
@@ -1460,7 +1442,7 @@ class _ChatPaneState extends ConsumerState<ChatPane>
           final msg = _messageById(messageId);
           if (msg != null) await _toggleReaction(msg, emoji);
         },
-        onSaveAs: _saveFile,
+        onSaveAs: (a) => saveFromViewer(context, ref, a),
       );
 
   ChatMessage? _messageById(String messageId) {
@@ -1488,7 +1470,7 @@ class _ChatPaneState extends ConsumerState<ChatPane>
     Map<String, storage_api.UserProfile> profiles,
     String localPeerId,
     int? unreadIndex,
-    List<DmCallRecord> callRecords,
+    List<DmTimelineMark> callRecords,
   ) {
     // Map the reversed builder index back to chronological order; all row logic
     // below stays in chronological terms.
@@ -1760,10 +1742,10 @@ class _ChatPaneState extends ConsumerState<ChatPane>
     }
   }
 
-  /// Whether [msg] is a file of ours that was not sent: with no post anywhere,
-  /// it can only be sent again or deleted.
+  /// Whether [msg] is a file of ours that has no post, not sent or on its way:
+  /// nobody else knows its id, so it can only be sent again or deleted.
   bool _notSent(ChatMessage msg) =>
-      ref.read(unsentFilesProvider).containsKey(msg.messageId);
+      ref.read(notSentIdsProvider).contains(msg.messageId);
 
   VoidCallback? _replyFor(ChatMessage msg) {
     if (msg.messageId == null || _notSent(msg)) return null;

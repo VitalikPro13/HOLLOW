@@ -93,7 +93,7 @@ This same pattern applies to renegotiation glare in `_handleRenegOffer()`: if bo
 
 `VoiceChannelService.handleSignal()` dispatches on `signalType`:
 
-- `'sdp_offer'` -> `_handleSdpOffer()`: Creates PC, adds local audio tracks, enables SFrame sender, sets remote description, creates answer with Opus munging, sends answer. If camera is on, immediately adds video tracks and sends renegotiation offer.
+- `'sdp_offer'` -> `_handleSdpOffer()`: Creates PC, adds the microphone sealed (`_sendMicTo`), sets remote description, creates answer with Opus munging, sends answer. If camera is on, immediately adds video tracks and sends renegotiation offer.
 - `'sdp_answer'` -> `_handleSdpAnswer()`: Sets remote description on existing PC, flushes pending ICE candidates. If camera is on, adds video tracks and sends renegotiation.
 - `'ice'` -> `_handleIce()`: If remote description not set, queues candidate (capped at 100 per peer for security). Otherwise adds directly.
 - `'reneg_offer'` -> `_handleRenegOffer()`: Handles renegotiation with glare prevention. After setting remote description and creating answer, calls `_checkRemoteVideoTrack()` as safety net for renderers.
@@ -103,9 +103,9 @@ This same pattern applies to renegotiation glare in `_handleRenegOffer()`: if bo
 
 NEVER use `replaceTrack` on Windows. The service exclusively uses `pc.addTrack(track, stream)` to add media and `pc.removeTrack(sender)` to remove it. This creates fresh transceivers each time, which reliably fires `onTrack` on the remote peer. The `replaceTrack` pattern silently fails on libwebrtc Windows -- the receiver renderer stays bound to a stale muted track.
 
-`_addLocalAudioTracks(pc)`: Iterates `_localAudioStream.getAudioTracks()` and calls `pc.addTrack()` for each.
+`_addLocalAudioTracks(peerId, pc)`: puts the microphone on the leg through `_sendMicTo`.
 
-`_addLocalVideoTracks(pc)`: Same pattern for `_localVideoStream.getVideoTracks()`.
+`_sendCameraTo(peerId, pc, stream)`: the ONE door for our camera onto a leg: `addTrack`, the cryptor at once, then VP8 only. Always under `_withCamera`.
 
 ### Camera (Video) Management
 
@@ -114,14 +114,14 @@ NEVER use `replaceTrack` on Windows. The service exclusively uses `pc.addTrack(t
 `startCamera()` -> `_startCameraInner()`:
 1. Returns early if camera already on
 2. **LINUX:** if `_localVideoStream` is still open from an earlier enable this session (stopCamera kept it open — see below), just resumes the existing track via `track.enabled = true` instead of reopening `/dev/video*`. Otherwise captures fresh.
-3. Captures camera at 640x480@30fps via `getUserMedia` (only if no open stream). Uses `sourceId` in optional array for device selection
-4. For each existing PC in stable state: `pc.addTrack(videoTrack, _localVideoStream!)`, enables SFrame sender encryption for video, sends renegotiation offer
+3. Captures the camera in the chosen mode through `_openCamera` (only if no open stream; "Camera modes and their ladders"). Uses `sourceId` in optional array for device selection
+4. For each existing PC in stable state: `_sendCameraTo` (add, seal, VP8), then a renegotiation offer. A room without a key yet keeps its legs in `_cameraAwaitsKey`; `setSframeKey` brings the camera to them
 5. PCs not in stable state get added to `_pendingCameraReneg` set (renegotiated later when stable)
 6. Returns the local video stream for provider to create renderer
 
 `stopCamera()` -> `_stopCameraInner()`:
 1. For each PC: gets senders, removes video senders via `pc.removeTrack(sender)`, sends renegotiation if stable
-2. **LINUX:** does NOT stop/dispose `_localVideoStream` — only pauses it via `track.enabled = false`, keeping the V4L2 device OPEN for the whole channel session. libwebrtc's V4L2 `StopCapture()` does not join its CaptureThread, so closing + reopening `/dev/video*` races the RaceChecker and aborts the process (`video_capture_v4l2.cc:417`). The device is released exactly once in `closeAll()`, where nothing reopens after. Windows/macOS stop+dispose the stream normally (no V4L2, no race).
+2. **LINUX:** does NOT stop/dispose `_localVideoStream` — only pauses it via `track.enabled = false`, keeping the V4L2 device OPEN for the whole channel session. libwebrtc's V4L2 `StopCapture()` does not join its CaptureThread, so closing + reopening `/dev/video*` races the RaceChecker and aborts the process (`video_capture_v4l2.cc:417`). (Dec 25: the machine code of the libwebrtc.so we ship now DOES join that thread; nobody has retested a reopen, so the rule stays.) The device is released exactly once in `closeAll()`, where nothing reopens after. Windows/macOS stop+dispose the stream normally (no V4L2, no race).
 
 ### Renegotiation
 
@@ -131,18 +131,18 @@ NEVER use `replaceTrack` on Windows. The service exclusively uses `pc.addTrack(t
 
 `_checkRemoteVideoTrack(peerId, pc)`: Takes the newest video section the peer currently sends on (`videoReceiverInUse`, `video_receiver_in_use.dart`: current direction sendrecv or recvonly) when the peer has no renderer yet. Every video section lists a receive track, also one only we send on or one the peer stopped; desktop native knows a remote track only from `onTrack` until `onRemoveTrack`, so adding such an idle track to a stream failed with `MediaStreamAddTrack() track is null` (a harmless log line in every fleet run with a camera) and was no camera anyway. If found, creates a synthetic `MediaStream`, initializes an `RTCVideoRenderer`, stores both, enables SFrame receiver decryption for video, and notifies via `onRemoteVideoChanged` callback. Does NOT clean up renderers when video is gone -- renderers survive across camera off/on cycles so the same stream can resume receiving frames.
 
-`_checkPendingCameraReneg(peerId)`: Called when a PC reaches stable state after answer. If the peer was in `_pendingCameraReneg`, adds video tracks (if not already present) and sends renegotiation offer.
+`_checkPendingCameraReneg(peerId)`: Called when a PC reaches stable state after answer. If the peer was in `_pendingCameraReneg`, `_bringCamera(peerId, pc)` puts the camera there (behind the camera lock, sealed) and offers it. A leg that just came up gets it the same way.
 
 ### SFrame Encryption
 
 Four methods manage per-peer, per-kind SFrame encryption:
 
-- `_enableSframeSender(peerId, pc)`: Gets senders, finds audio sender, calls `frameCryptor.enableForSender(peerId, sender)`. Returns early if frameCryptor is null or key not yet set.
+- `_sendMicTo(peerId, pc, track, stream)`: the ONE door for our microphone (HOL-SEC-332): `addTrack`, then `_sealMicTo`, before the key too. See "The microphone is sealed or silent" below.
 - `_enableSframeReceiver(peerId, pc)`: Same for receivers (decryption).
-- `_enableSframeSenderVideo(peerId, pc, {fresh})`: MOVES the `peer:video` cryptor onto the leg's current video sender (`rebindSender`; `fresh` after an `addTrack`, whose sender can carry the removed one's id); a move toward a peer whose SDP lacks `s=hollow-cam-sframe1` (0.14.x) rebuilds the leg on the camera's own timer (`_cameraCryptorMoved`, `_armCameraRebuild`, HOL-SEC-276). False when a key exists and the cryptor cannot be made: the camera is taken off that leg unoffered (`_dropUnsealedCamera`) and `onCameraUnsealed` turns it off.
+- `_enableSframeSenderVideo(peerId, pc, {fresh})`: MOVES the `peer:video` cryptor onto the leg's current video sender (`rebindSender`; `fresh` after an `addTrack`, whose sender can carry the removed one's id); a move toward a peer whose SDP lacks `s=hollow-cam-sframe1` (0.14.x) rebuilds the leg on the camera's own timer (`_cameraCryptorMoved`, `_armCameraRebuild`, HOL-SEC-276). False when no cryptor sits on it. With a key that means it could not be made: the camera is taken off that leg unoffered (`_dropUnsealedCamera`) and `onCameraUnsealed` turns it off.
 - `_enableSframeReceiverVideo(peerId, pc, {receiver})`: moves the decryptor onto the track event's receiver, else the newest video section settled as receiving (`_videoReceiverInUse`); same move rule.
 
-`VoiceChannelService.setSframeKey(epoch, key)`: Called when MLS epoch key arrives. Uses `epoch % 16` as key ring index (keyRingSize=16). Enables encryption/decryption on all existing PCs for both audio and video. Since 0.8.6 this genuinely engages (rotateKey sets `isEnabled`; see FrameCryptorService below) — server-VC voice is actually SFrame-encrypted, and a keyless session (MLS-less server) stays symmetric passthrough on all sides.
+`VoiceChannelService.setSframeKey(epoch, key)`: Called when MLS epoch key arrives. Uses `epoch % 16` as key ring index (keyRingSize=16). Enables encryption/decryption on all existing PCs for both audio and video. Since 0.8.6 this genuinely engages (rotateKey sets `isEnabled`; see FrameCryptorService below) — server-VC voice is actually SFrame-encrypted, and a keyless session (MLS-less server) sends no camera and plays no voice (HOL-SEC-331, HOL-SEC-313).
 
 `VoiceChannelService.rebindReceiversFor(peerId)` (0.8.6, heal step 1): drops + re-enables the peer's receiver cryptors (audio + video when a renderer exists) and re-asserts the key index — fixes cryptors wedged on a dead transceiver or stale index without touching the PC.
 
@@ -169,8 +169,8 @@ Four methods manage per-peer, per-kind SFrame encryption:
 
 Settings picker changes apply mid-session via `setAudioInputDevice(deviceId)` / `setCameraDevice(deviceId)` / `setAudioOutputDevice(deviceId)` (called from voice_channel_provider's device-provider listeners; see providers_voice_files.md).
 
-- **Mic**: captures the NEW device first (failure keeps the old mic working), preserves mute via `track.enabled = !_isMuted`, re-sends the voice chain settings, then for EVERY mesh PC: removeTrack(old audio sender) + addTrack, `frameCryptor.disableSender(peerId)` + `_enableSframeSender` (fresh sender needs a fresh cryptor — enableForSender is idempotent per key), reneg if stable else `_pendingCameraReneg`. Old stream disposed LAST. Restarts the local VAD recorder (`record` package holds its own handle on the old device). Dedup guard `_capturedAudioInputDeviceId` (set at every getUserMedia site) absorbs duplicate listener fires.
-- **Camera**: same swap under `_cameraLock`, per-PC video-sender replacement + `_preferVp8ForVideoTrackOnPc` + `_enableSframeSenderVideo` (the rebind moves the cryptor; no `disableSender` first, it would hide the move) + reneg. Returns the NEW stream so the provider rebinds `_localCameraRenderer.srcObject`. **NO-OP on Linux** (V4L2 open-once rule — applies next camera start).
+- **Mic**: captures the NEW device first (failure keeps the old mic working), preserves mute via `track.enabled = !_isMuted`, re-sends the voice chain settings, then for EVERY mesh PC: removeTrack(old audio sender) + addTrack, `_sendMicTo` (the cryptor moves onto the fresh sender), reneg if stable else `_pendingMicReneg`. An old sender that does not come off keeps its cryptor and the leg is skipped. Old stream disposed LAST. Restarts the local VAD recorder (`record` package holds its own handle on the old device). Dedup guard `_capturedAudioInputDeviceId` (set at every getUserMedia site) absorbs duplicate listener fires.
+- **Camera**: same swap under `_cameraLock`, per-PC video-sender replacement through `_sendCameraTo` (the rebind moves the cryptor; no `disableSender` first, it would hide the move) + reneg. Returns the NEW stream so the provider rebinds `_localCameraRenderer.srcObject`. **NO-OP on Linux** (V4L2 open-once rule — applies next camera start).
 - **Output**: `Helper.selectAudioOutput` (process-global on desktop, applies immediately); null (system default) applies next session.
 - **Receive side of a remote peer's switch**: the swap lands here as a NEW audio transceiver → onTrack fires → `_rebindSframeReceiver(peerId, pc, event.receiver)` drops the old receiver cryptor (`disableReceiver`) and enables on the event's receiver + `setKeyIndexForPeer`. Without the rebind the fresh track plays raw SFrame ciphertext (gibberish). `_enableSframeReceiver`'s fallback walk picks the NEWEST audio receiver (dead transceivers from prior switches come first).
 
@@ -248,16 +248,17 @@ Audio quality: `opusBitrate` (default 32000), `opusStereo` (default false). Set 
 
 ### SDP Offer/Answer Flow
 
-`VoiceService.createOffer(peerId, callId, {withVideo})`:
+Every call is set up audio only. The camera of a video call comes on once it is connected (`toggleVideo`), when there is a key to seal it with; the old path that put it into the first offer is gone.
+
+`VoiceService.createOffer(peerId, callId)`:
 1. Stores active peer/call IDs
 2. Calls `_initPeerConnection()` to create PC with callbacks
 3. Calls `_startLocalAudio()` to capture mic and add audio tracks to PC
-4. If `withVideo`, captures camera via `_startCamera()` and initializes local renderer
-5. Creates offer, munges Opus params, sets local description
-6. Returns SDP string
+4. Creates offer, munges Opus params, sets local description
+5. Returns SDP string
 
-`VoiceService.handleOffer(peerId, callId, sdp, {withVideo})`:
-1. Same setup as createOffer (init PC, start audio, optionally start camera)
+`VoiceService.handleOffer(peerId, callId, sdp)`:
+1. Same setup as createOffer (init PC, start audio)
 2. Sets remote description from incoming SDP
 3. Flushes pending ICE candidates
 4. Creates answer, munges Opus params, sets local description
@@ -277,6 +278,14 @@ Audio quality: `opusBitrate` (default 32000), `opusStereo` (default false). Set 
 **Camera codec constraint: `_constrainCameraCodecs(trackId)` (CRITICAL, all platforms):** `setCodecPreferences` on the camera sender's transceiver keeping ONLY VP8 + rtx/red/ulpfec. H.265/AV1 payload types kill the iOS answerer outright; even H264/VP9 entries make iOS's FIRST call of a session fail applying its own answer while VideoToolbox is cold ("Failed to set local video description recv parameters" → first call black, later calls fine). VP8/libvpx is software everywhere and is what negotiation picked in every working session. Applied in `toggleVideo` enable, `_addLocalVideoTracks` (initial video call, awaited before createOffer), and `voice_channel_service._preferVp8ForVideoTrackOnPc` (same constraint for VC cameras). Screen share (separate PC) deliberately NOT constrained. **A re-offer narrows EVERY video section to VP8** (`_offerVideoAsVp8Only`, 0.14): a section the far side's camera created never passed `_constrainCameraCodecs` here, so a re-offer would put our whole codec list, H.265 and AV1 included, on it and an iOS answerer fails to apply it.
 
 **A 1:1 call's camera carries SFrame (0.14), like every other media path.** `_bindSframeVideoSender()` puts the camera cryptor on the CURRENT video sender (each enable or device switch adds a new sender) or drops it when the camera is off; `_bindSframeVideoReceiver(receiver, fresh:)` puts the decryptor on the given receiver, else the NEWEST video receiver (dead transceivers come first). Both run on every camera add, device switch, onTrack, key apply, heal and transport rebuild; `rebindSframeReceivers()` re-binds after a key change. Missing one of these plays raw SFrame bytes as a black or garbage frame.
+
+**A 1:1 camera is sealed or off (HOL-SEC-331).** Its rules, each with a test in `camera_mode_call_test`:
+
+- `_sendCamera` is the ONE door onto a sender, always under `_withCamera`: `addTrack`, cryptor, then the VP8 preference. No key or no cryptor = off the sender again, and the toggle reads off.
+- A description of ours goes through `_describe`, which waits while a camera is between `addTrack` and its cryptor (at most `nativeStepBound`, then the renegotiation fails). A peer's offer landing there used to be answered with the unsealed sender in it. The room has the same pair (`_sendCameraTo`, `_describe`).
+- An ICE restart leaves the camera's cryptor alone, like the microphone's ("An ICE restart keeps our senders' cryptors" below). Only the decryptors are made again.
+- The heal for a lost section adds the camera again behind the same lock, apart from the mic's.
+- A sender native will not let go of gets a disabled track, so what it still sends is black.
 
 **Diagnostics:** `_probeVideoStats(label)` / `_scheduleVideoStatsProbes(label)` — `[HOLLOW-VIDEO-STATS]` inbound/outbound video RTP stats (frames encoded/sent/received/decoded, codec, size) probed at 2/6/12s after video enable (`'send'`) and after a remote video track binds (`'recv'`). `_handleRemoteVideoTrack` also re-asserts `renderer.srcObject = stream` at +400ms/+1200ms (guarded by renderer/stream still current) and logs `renderer.value` (width/height) — distinguishes "no frames arriving" (value stays 0x0) from binding/UI failures.
 
@@ -315,9 +324,9 @@ Non-relay remote candidates are still added under the "Always relay" policy: a s
 
 `toggleVideo()`: SERIALIZED via a chained-future `_videoToggleLock` (each toggle awaits the prior one's full completion) so rapid on/off can't overlap. Delegates to `_toggleVideoInner()`. On **non-Linux** (Windows/macOS) uses the addTrack/removeTrack pattern (NEVER replaceTrack):
 - **Disable**: Gets senders, finds video sender, retires it (`_sectionBook`) and `pc.removeTrack(sender)`; the caller's re-offer stops that section if only we sent on it (#176 round 3: a sender that once sent is never reused, so every toggle used to leave one more video section on both ends). Stops tracks, disposes `_localVideoStream`. Disposes `_localRenderer`. Sets `_isVideoEnabled = false`.
-- **Enable**: Cleans up any leaked stream from a previous failed enable. Captures camera (640x480@30fps, `sourceId` for device selection). `pc.addTrack(videoTrack, _localVideoStream!)` (fresh transceiver). Initializes local renderer. Sets `_isVideoEnabled = true`.
+- **Enable** (`_turnCameraOn`): Cleans up any leaked stream from a previous failed enable. Captures the camera in the chosen mode (`_openChosenCamera`). `_sendCamera` = `addTrack` (fresh transceiver) + VP8 only + `_sealCamera`: with a key and no cryptor the camera comes off again and the toggle returns false. Starts the ladder. Initializes local renderer. Sets `_isVideoEnabled = true`.
 
-On **Linux**, `_toggleVideoInner` returns early into `_toggleVideoLinux()`, which NEVER closes/reopens the V4L2 device (that races libwebrtc's CaptureThread and aborts — `video_capture_v4l2.cc:417`). Instead the camera is opened ONCE on the first enable (`getUserMedia` + `addTrack`) and subsequent toggles flip `track.enabled` (pause/resume frames); the local preview renderer is disposed on pause and recreated on resume so the UI doesn't show a frozen frame. The device is released only in `endCall` (`_teardownMedia`), where nothing reopens after. Tradeoff: the camera LED may stay lit on Linux while video is "off" (frames suppressed, nothing transmitted; the remote gets `video_state:enabled=false` to hide the tile).
+On **Linux** (`CameraLane.deviceStaysOpen`), `_turnCameraOff` only pauses and `_resumeCamera` turns it back on: they NEVER close/reopen the V4L2 device (that races libwebrtc's CaptureThread and aborts — `video_capture_v4l2.cc:417`). Instead the camera is opened ONCE on the first enable (`getUserMedia` + `addTrack`) and subsequent toggles flip `track.enabled` (pause/resume frames); the local preview renderer is disposed on pause and recreated on resume so the UI doesn't show a frozen frame. The device is released only in `endCall` (`_teardownMedia`), where nothing reopens after. Tradeoff: the camera LED may stay lit on Linux while video is "off" (frames suppressed, nothing transmitted; the remote gets `video_state:enabled=false` to hide the tile).
 
 Caller (CallNotifier) triggers SDP renegotiation after toggleVideo returns (a no-op SDP for the Linux pause/resume case — harmless).
 
@@ -325,14 +334,31 @@ Caller (CallNotifier) triggers SDP renegotiation after toggleVideo returns (a no
 
 ### Live Device Switching (2026-07-10)
 
-`setAudioInputDevice` / `setCameraDevice` (both return bool "swap happened — caller MUST renegotiate", called from CallNotifier's device-provider listeners) / `setAudioOutputDevice`. Same shape as the VoiceChannelService versions (see above): new-capture-first, removeTrack+addTrack, mute preserved, voice chain settings re-sent, SFrame sender rebind via `disableSender` + `enableForSender`, old stream disposed last; camera variant serialized on `_videoToggleLock`, re-runs `_constrainCameraCodecs` + `_initLocalRenderer`, NO-OP on Linux. Dedup guards `_capturedAudioInputDeviceId`/`_capturedCameraDeviceId`. Receive side: `pc.onTrack`'s audio branch calls `_rebindSframeAudioReceiver(event.receiver)` (disableReceiver + enableForReceiver; no-op before key exchange) — without it a remote mic switch plays as ciphertext gibberish.
+`setAudioInputDevice` / `setCameraDevice` (both return bool "swap happened — caller MUST renegotiate", called from CallNotifier's device-provider listeners) / `setAudioOutputDevice`. Same shape as the VoiceChannelService versions (see above): new-capture-first, removeTrack+addTrack, mute preserved, voice chain settings re-sent, the new sender sealed in `_sendMic`, old stream disposed last; camera variant serialized on `_videoToggleLock`, sends through `_sendCamera` + `_initLocalRenderer`, turns the camera off (`onCameraChange`) when the new one cannot be sent or sealed, NO-OP on Linux. Dedup guards `_capturedAudioInputDeviceId`/`_capturedCameraDeviceId`. Receive side: `pc.onTrack`'s audio branch calls `_rebindSframeAudioReceiver(event.receiver)` (disableReceiver + enableForReceiver; no-op before key exchange) — without it a remote mic switch plays as ciphertext gibberish.
+
+### The microphone is sealed or silent (HOL-SEC-332, R-ME-28)
+
+The same rules in both services, each with a test in `mic_seal_call_test` or `mic_seal_room_test`:
+
+- **One door:** `_sendMic(pc, ...)` in a call, `_sendMicTo(peerId, pc, ...)` in a room: `addTrack`, cryptor, and `_describe` holds our own descriptions back meanwhile (`_whileSealing`, shared with the camera; both may be under way at once).
+- **Before the key too.** `rebindSender(beforeKey: true)` makes an ENABLED cryptor with no key in its slot, and libwebrtc's `encryptFrame` drops every frame of such a one (read in m150, and in the binaries we ship for Linux, iOS and Android). So a leg that comes up before the room's key is silent, `rotateKey` alone opens the voice, and there is no renegotiation. A receiver of ours plays nothing unsealed anyway (HOL-SEC-313); a 0.15.2 one does while it has no key, so in a room with no key it no longer hears us. A cryptor made this way must not say "there is a key" (`isEnabled`), and its MissingKey must not start a heal: both are guarded in `FrameCryptorService`.
+- **A call has no window before the key:** the provider applies it before the offer or answer leaves.
+- **A failure takes the microphone off that connection** (`removeTrack`, never `replaceTrack`). The track is SHARED by a room's legs: disabling it silences everybody, so a room leg that will not let go of the sender is closed instead. A call disables it (`_micStuckOn`).
+- **`_applyMic` decides a call's `track.enabled`**: mute, push-to-talk and the hold on a sender that will not let go of an unsealed microphone meet there. It runs again when a switched microphone becomes the call's: a mute that landed during the swap was set on the old track only, and the new one went out live (HOL-SEC-333). A room's `setMuted` covers the current stream, the one a switch is replacing (`_leavingMics`, on every leg the switch has not come to) and the ones a leg would not let go of (`_keptMics`).
+- **Tries (`mic_seal.dart`):** a fresh sender after 1 s and after 4 s more, then one fresh connection (`onMediaRebuildWanted` / `_forcedRebuild`), then `onMicUnsealed` or, while another member still hears us, "Connection lost" on that member's tile (`_showHealth` keeps it there against a healthy transport). The count outlives the rebuild; `closePeer` and `_teardownMedia` only pause the timer. What starts over: in a call an unmute; in a room an unmute only while nobody hears us (push-to-talk comes through there on every press); in both a new microphone or a fresh connection. While it runs, the lost-section heal keeps out (`off`), or every answer of the peer would be one more try. So `off` must always end: every try carries a deadline (`tryWait`, 20 s), and any throw or refusal that leaves no microphone of ours on the connection calls `failed()` (`_sendMicAgain`, `_afterFailedSwap`). A path that only logs there leaves the person silent for good, with nothing on the screen.
+- **An old microphone that will not come off** during a switch keeps sending: a call releases the new capture, a room keeps the old stream alive for that leg alone (`_keptMics`), and it stops with the leg or at the next switch that gets it off.
+- **A room's marks:** `tries.marked` says the tile shows "Connection lost" because of us. A seal clears exactly that, and a member given up on while nobody heard us gets the mark once somebody does, since an unmute then starts no round for them.
+- **A slow seal delays a room's answer, it never drops it** (`_describe(bound: micSwapBound)`): the peer sits in have-local-offer until an answer comes and offers nothing meanwhile. Past the bound the leg is rebuilt. An offer of ours that lost a glare is offered again (`_pendingMicReneg` at the rollback). A 1:1 call has no such rule yet: both ends roll back, and the microphone's new section can stay unnegotiated.
+- **A sender cryptor that will not move to a new room key** (`rotateKey` answers which) seals for nobody. The microphone comes off that leg and the same tries bring it back.
+- **An ICE restart keeps our senders' cryptors, so nothing touches them** (`healSframeAfterTransportRebuild` makes only the decryptors again). Read in the m150 tree we build from (webrtc-sdk 150.7871.10): the transformer lives on `RtpSenderBase` (`pc/rtp_sender.cc` `SetFrameTransformer`), a re-offer takes the sender's StreamParams from the current description (`pc/media_session.cc` `AddStreamParams`), `BaseChannel::UpdateLocalStreams_w` keeps an existing stream, and `SetSsrcTask` returns early on the same SSRC, attaching the transformer again on a new one. Making the cryptor again was worse than useless: the native constructors attach the new transformer switched OFF, so frames pass as they are until `setEnabled(true)` arrives from Dart.
+- **`track.enabled = false` is no way to silence a microphone for a moment.** For audio the plugins queue it on a worker and answer at once, so the next native step can overtake it, and with every audio track off libwebrtc closes the capture device (about 0.5 s per change, 998 ms measured on a Pixel). A video track is switched before the call answers, on all platforms.
 
 ### SFrame Encryption for DM Calls
 
 `VoiceService.setSframeKey(peerId, key)`:
-1. Creates `FrameCryptorService` if needed, calls `init(sharedKey: true)`
+1. Takes the connection's `FrameCryptorService` (`_cryptor()`, made with the microphone's sender at setup)
 2. Sets shared key at index 0 (DM calls use a single random key exchanged in CallInvite)
-3. Enables on sender (outgoing audio) via `_frameCryptor.enableForSender()`
+3. The microphone's cryptor is already there and starts letting frames through; a sender that has none is sealed behind the mic lock
 4. Enables on receiver (incoming audio) via `_frameCryptor.enableForReceiver()`
 
 ### Remote Video Track Handling
@@ -344,10 +370,6 @@ Caller (CallNotifier) triggers SDP renegotiation after toggleVideo returns (a no
 4. Commits new state FIRST, then best-effort disposes old (only disposes synthetic old streams)
 5. After 100ms delay, notifies UI via `onRemoteVideoTrack` callback
 6. Error handling: does NOT trash existing state on error -- previous renderer may still be usable
-
-### Camera Initial Setup
-
-`_startCamera(pc)`: Used only for initial call setup when user places/accepts a video call. Mid-call camera goes through `toggleVideo()`. Captures at 640x480@30fps, uses `sourceId` for device selection or `facingMode` for mobile. Calls `pc.addTrack()`. Returns true on success, false if no camera available (audio-only call continues).
 
 ### Call End Cleanup
 
@@ -380,7 +402,9 @@ mesh, and (partly) screen share.
 | File | Role |
 |---|---|
 | `services/link_resilience.dart` | The hold-open ladder. Pure, no timers. |
-| `services/video_quality_ladder.dart` | Outbound camera rungs, floor = `VideoRung.paused`. |
+| `services/video_quality_ladder.dart` | Outbound camera rungs, floor = `VideoRung.paused`, and the governor that moves between them. |
+| `services/camera_quality.dart` | The chosen camera mode: its capture constraints and its ladder (`cameraLadder`). |
+| `services/camera_lane.dart` | `CameraLane`: what one call or room knows of its running camera. See "Camera modes and their ladders". |
 | `services/media_quality_probe.dart` | `getStats()` to loss/RTT/bandwidth verdicts. |
 | `services/link_watchdog.dart` | Composes the three, owns the 1s timer. |
 | `providers/link_health_provider.dart` | `callLinkHealthProvider`, `vcLinkHealthProvider`. |
@@ -452,6 +476,165 @@ the fleet probe never runs it) (bounded at 3 s, a meeting host steps
 out). The guard in `call_lost_by_peer_test` sweeps `lib/` for any other
 `exit(`, `SystemNavigator.pop(` or `windowManager.destroy(`.
 `test/call_lost_by_peer_test.dart`, `test/link_resilience_test.dart`.
+
+### Background blur (#31, after 0.15.3)
+
+`camera_open.dart` = the door (`openCameraCapture`, `closeCameraCapture`), `camera_blur.dart` = the wish,
+the switch and the watch (`CameraBlur`, one per owner), `camera_preview.dart` = the check in Settings, an
+owner of its own. The model, the mixing and the holding back are native (`rust/hollow_blur`, HOLLOW_FORK).
+
+- `Helper.cameraBlurSet` / `cameraBlurStats` are keyed by the track id of the capture. Error =
+  `blur_unavailable`. Off works on a dead filter; on with a dead one makes the camera hold everything.
+  While a picture HANGS inside the filter either switch is refused after at most 1 s, on all platforms;
+  Dart waits 3 s itself. The watch stops only at a real `{on: false}`.
+- The watch reads once a second while blur is on. `held` rising at TWO readings in a row with nothing sent
+  for 1 s = the filter refuses: off. (One picture held just before an app switch is a quiet camera.) Nothing sent AND nothing held = ask the filter again (a hang refuses); if it answers,
+  the camera itself is quiet and gets 5 s (its start, a webcam pulled out). Not counted: a flip
+  (`flipping`), a phone off the screen or behind a system prompt (lifecycle not resumed), a camera that
+  is off (`running` false), an open one still being asked for (no watch yet).
+- A failure switches the camera's track off at once (black), then `onDead(id)`; the owner takes the camera's
+  lock, asks `failureOf(id)` (null = that camera is gone, another runs), tells the person and ends it as
+  `CameraChange.lost` / `onCameraLost` do. It repeats until done.
+- The door answers `(camera, noBlur)`; the owner picks the words (`CameraBlurProblem`): `notStarted` when
+  the person turned it on, `kept` when a picked camera would not blur and the old one runs on, `stopped` when
+  a running one could not be opened again, `quiet` for a camera without pictures.
+- `waive()` = "Use without blur": until `ended()` (call over, room left; a media rebuild keeps it), never
+  saved; `choose(true)` ends it. `loaded()` = a saved choice read late: on yes, off never.
+- Camera presses carry their wish: `setVideo(on)` (call) and `setCamera(on)` (room) are read AT THE PRESS.
+  "The other way" read behind the camera lock turned an ended camera back on (a double press on "off" did it
+  without blur as well). The call provider compares with the state AFTER the wait, tells the far side only a
+  real change, and `_cameraPressed == false` keeps a rebuild or a video call's start from turning it on.
+- A PHONE that is locked or shows something else sends no camera (R-ME-30). `phoneAwayProvider` is the one
+  place that knows: true from `hidden`, false only at `resumed`, never moved by `inactive`; a computer's is
+  always false. Call, room and the check in Settings listen to it. Both notifiers have the same shape:
+  `_pauseCamera` tells the far side FIRST (the closing waits behind the camera lock, their picture would stand
+  still), then `setAway(true)` on the service closes the camera behind that lock, and the door's `current`
+  frees one that lands meanwhile. `_cameraWaitsIn` (a call id, a room's service) remembers that it was on or
+  being started; a start asked for while away only sets it. On return `setAway(false)` comes first, so a
+  pause still waiting for the lock leaves the camera running, then `_setVideo` / `_setCamera(byItself: true)`:
+  no sound, no change of audio route. In a call it waits for a rebuild's `onConnected` (`_mediaRebuilding`).
+- A pause is no press: `_cameraPressed` (both notifiers) stays, and `false` there means nothing comes back.
+  The app's own switches go through `_setVideo` / `_setCamera`, only the person's through `setVideo` / `setCamera`.
+- Problems while the camera waits are not told, its next start tells them: `CameraBlurProblem.notStarted`, or
+  `cameraStayedOffProvider` (the shell's "No camera found..." toast), one of the two, once. `cameraComing`
+  keeps the button's own toast away while a camera is on its way. `test/camera_mode_provider_test.dart`,
+  groups "the phone is locked or shows something else".
+- Speed: `CameraLane.noteBlur` steps 30, 20, 15 pictures a second for the rest of the call when the filter
+  takes over a third of the time at level 2, or falls to level 3 (everything blurred). Native comes back
+  from level 3 by itself after 30 calm seconds. The person is told (one toast per press, "All blurred"
+  on the own tile) unless a camera is being opened slower right then.
+- Linux: `openCameraCapture` waits 2 s after the last close, for the check in Settings before a call.
+- Not measured on a phone yet: the numbers in `CameraBlurPace`.
+
+### Camera modes and their ladders (after 0.15.3)
+
+`camera_quality.dart` is pure. `CameraMode` = `CameraResolution` (480p, 720p, 1080p) and
+`CameraFrameRate` (30, 60); fixed choices, because libwebrtc's wrapper cannot list a camera's modes
+on Windows and Linux. `cameraCaptureConstraints(mode)` is the `video` part of getUserMedia, all
+`ideal`: every platform opens the camera's nearest mode.
+
+`cameraLadder(mode, viewers:, capturedLines:, capturedAspect:, light:)`:
+
+| Top rung | 30 fps | 60 fps |
+|---|---|---|
+| 1080p | 2.5 Mbps | 3.75 Mbps |
+| 720p | 1.5 Mbps | 2.25 Mbps |
+| 480p | 700 kbps (`kCameraLadder` itself) | 1.05 Mbps |
+
+- **A leg through TURN** gets at most `kRelayedCameraTop` (720p at 30, 1.5 Mbps), since our own relay
+  carries every byte twice. `LinkWatchdog` cuts the ladder itself (`relayedCameraLadder`) from the route
+  its stats name, the same reading as the call route badge, and again whenever that route moves. While
+  no route is known the leg is on its start rung anyway.
+- 60 fps is one rung on top of the 30 fps ladder: the first step down gives up frames, not size.
+  Below that the sizes fall through 720p into `kCameraLadder`'s bitrates at the same picture heights
+  (480, 320, 240, 120 lines), then paused.
+- `capturedLines` is the SHORT side of a real frame (`cameraLines`), so a phone held upright counts
+  as 720. It decides the scales and caps the top: a camera that gave 480 lines runs today's ladder
+  whatever was asked. Never read it from the track's `getSettings()` on Windows and Linux: the plugin
+  echoes the size that was ASKED for (`flutter_media_stream.cc`, `GetUserVideo`).
+- `viewers` is how many people our camera is sent to; each is an encode and an upload of its own.
+  Two or three = at most 720p, four and more = 700 kbps, 30 fps and no more PIXELS than the 640x480
+  calls always sent: 739x416 from a 16:9 camera (854x480 would be a third more to encode, per viewer).
+  `capturedAspect` tells a 4:3 camera, which gets its 640x480. `light` gives fewer viewers the same,
+  for a computer that cannot keep up. 60 fps also needs the whole upload to stay within `kCameraRoomUploadBps` (4.5 Mbps), so
+  720p60 goes to two people, not three.
+
+`VideoLadderGovernor(ladder:, startBps:)`. Without `startBps` it is the governor calls run today.
+With it (`kCameraStartBps`, 700 kbps):
+
+- A fresh or rebuilt sender starts at that rung and climbs, so a weak uplink never meets 2.5 Mbps
+  first.
+- Above that rung a step up needs no proven headroom, only 6 clean samples (12 s): the engine's
+  estimate stays near what is sent, so waiting for 1.4x of a much bigger rung could last the whole
+  call. The step is on TRIAL until it held 5 clean samples: one bad sample takes it back. Every fall
+  doubles the wait for the next trial (to 96 samples, about 3 minutes). The first 2 samples after the
+  step ignore the estimate, which still describes the old rung. At and below 700 kbps the old
+  headroom rule stands.
+- `isDegraded` = below what this link has already carried on this ladder, so a slow start, a failed
+  trial and a room cap never light "Limited bandwidth".
+- `setLadder` swaps the ladder under a running sender and keeps the place by BITRATE. A collapse
+  stays one and comes back to the same bitrate, or to the smallest top the ladder had meanwhile. It
+  answers true when the rung has to be applied, which includes the same bitrate at another scale.
+
+**The running camera (`CameraLane`, one per call or room).** Both services open every camera through
+`_openCamera` in `modeToOpen()`, and fall back to 640x480@30 when it refuses the mode at a start. The
+saved choice is asked before each capture (`cameraModeFor` = `loadCameraMode`, which reads again after
+a failed read, so a read made before the store opened never sticks).
+
+- **What it gives.** The link watch hands over a `CameraReading` per stats sample (`onCameraReading`),
+  only while the sender is really held to a rung. Size: `media-source` width and height, which our
+  Windows and Linux binaries do NOT carry (their capture source has no stats of its own), so there it
+  is the sent size times the rung's `scaleDownBy`, taken when two readings in a row agree; Apple and
+  Android also say it at once in the track's settings (`cameraLinesOf`). The last size seen is kept per
+  device and mode for the run, so the next start does not begin on a guess.
+- **`framesPerSecond` is not the camera's rate** while any leg is on a slower rung: all legs share one
+  source and the slowest leg's cap paces it. So 60 is judged only while every leg carrying the camera
+  is held to 60, and "too slow" only while every one is held to 30 or more.
+- **60 that is not there.** Three readings in a row at 40 fps or less: this capture gets the 30 fps
+  ladder (judged again after a flip or a restart). Three in a row with under 3/4 of the captured frames
+  encoded, or at any rate under 60 with `qualityLimitationReason` = `cpu`: 30 for the rest of the call.
+  `bandwidth` never counts for either, that is the governor's business. No choice is hidden.
+- **A processor that cannot keep up** (`_takeLoad`): reason `cpu` AND under 3/4 of the frames the rungs
+  ask for, three rounds in a row, takes the picture ONE size down for the rest of the call. Judge the
+  captured rate, not the encoded share: senders run with MAINTAIN_RESOLUTION, so libwebrtc eases an
+  overloaded encoder by slowing the source and the share stays near 1. A round is one reading of every
+  leg, since all of them share the processor. After a step it rests 8 rounds unless the rate falls
+  further: libwebrtc gives frames back a step at a time, about ten seconds apart. The size it steps
+  down from is the biggest one SENT, so a computer too slow on the start rung goes straight on to a
+  smaller CAPTURE (1080p, 720p, then 640x480@30, what 0.15.2 did), again a size at a time. Linux cannot
+  open it again mid-call: it only sends smaller, and the next call captures smaller. It never goes
+  through `VideoLadderGovernor.observe`, so "Limited bandwidth" stays dark. A phone slowed by heat or
+  battery saver late in a call reads the same and is treated the same.
+- **Too slow for its size** (a V4L2 camera that sends 1080p uncompressed at 5 fps): under 12 fps in
+  every reading from the first frame on, six readings long, opens it one size lower and remembers that
+  for the device until the app quits. Readings slowed by `cpu` or `bandwidth` say nothing about the
+  camera and start it over. A dim room is told apart in three ways: 12 is under the 15 a
+  webcam falls to in low light, one faster reading ends the judging for that capture (a light switched
+  off later never counts), and a smaller size that does not bring 1.5 times the frames proves it was the
+  light: the limit is taken back and that device is never judged again in this run.
+- **Viewers** = `_cameraLegs`, the legs whose sender carries the camera now (not one still waiting to be
+  offered it). `_followLadder` hands the ladder to every leg's watch when somebody joins or leaves.
+- **Start.** `LinkWatchdog.cameraStarted(ladder)` puts a new sender on the start rung whatever place the
+  last one had. Native drops `setParameters` made before the section is negotiated and still answers
+  yes, so the services hold the rung again after every answer (`_holdCameraRung`).
+- **A changed setting, live** (`setCameraMode`, behind the camera lock). Smaller = another ladder, no
+  new capture, on Linux too. Bigger than the capture was opened in = `_reopenCamera`: the track comes off
+  every sender and the self-view FIRST (native keeps a capture alive while anything holds its track, and
+  one camera cannot run in two modes), then the old capture stops, the new one opens, or the old mode
+  again when it refuses, and the usual swap follows: new sender, sealed with `fresh`, VP8 only, one
+  offer. Neither mode opens, or it cannot be sealed: the camera is off and the toggle says so
+  (`onCameraLost`, 1:1 `onCameraChange(lost)`). On Linux a bigger mode waits for the next call.
+  The self-view keeps its renderer and gets the new stream (`onLocalCamera`; null in between).
+- **1:1 offers** (`CallNotifier._renegDue`): a sender that changed while an offer is unanswered, the
+  camera's own toggle included, is offered after the answer, at most 2 s later. Before, that offer was skipped while the
+  first was being made, or crossed it. A camera swapped while its OWN first offer is out needs no second
+  one: `addTrack` takes the section that offer names, which never sent yet.
+- A flipped camera is reopened by `facingMode`, never by the device id it was first opened by.
+
+Tests: `test/camera_quality_test.dart`, `test/camera_governor_test.dart`, `test/camera_lane_test.dart`,
+`test/camera_reading_test.dart` (stats and watch), `test/camera_mode_room_test.dart`,
+`test/camera_mode_call_test.dart`, `test/camera_mode_provider_test.dart`; the governor's defaults are
+pinned by `test/video_quality_ladder_test.dart`.
 
 ### Why recovery rebuilds instead of restarting ICE
 
@@ -980,7 +1163,7 @@ Wraps flutter_webrtc's `FrameCryptor` + `KeyProvider` APIs for SFrame encryption
 
 `rotateKey(newIndex, newKey)`: Sets new shared key and updates key index on ALL active sender and receiver cryptors. Also updates `currentKeyIndex` field. Used by `setSframeKey()` on MLS epoch change. A key native refuses throws and leaves `currentKeyIndex` where it was; one cryptor that will not move is logged and holds back neither the others nor the retirement of the old key.
 
-**`isEnabled` = "key material present" (0.8.6, issue #27):** `setKey`/`setSharedKey`/`rotateKey` all set `_enabled = true`. Every VC enable path gates on `isEnabled` — historically ONLY `enableForSender` set the flag, so server-VC SFrame never engaged at all until the unguarded screen-share enable flipped it on the SHARER's side only; the next MLS epoch change then made the sharer encrypt while the watcher had no decryptor (ciphertext → Opus decoder = the issue #27 garbage audio). Enables must stay SYMMETRIC across peers — never add an unguarded enable that flips shared state one-sided. See memory `project_sframe_heal_ladder`.
+**`isEnabled` = "key material present" (0.8.6, issue #27):** `setKey`/`setSharedKey`/`rotateKey` all set `_enabled = true`. Making a cryptor never sets it. Every VC enable path gates on `isEnabled` except the microphone's, whose cryptor is made before the key and is silent until then (HOL-SEC-332), and a camera sender is not even made before it is true (HOL-SEC-331) — historically ONLY `enableForSender` set the flag, so server-VC SFrame never engaged at all until the unguarded screen-share enable flipped it on the SHARER's side only; the next MLS epoch change then made the sharer encrypt while the watcher had no decryptor (ciphertext → Opus decoder = the issue #27 garbage audio). Enables must stay SYMMETRIC across peers — never add an unguarded enable that flips shared state one-sided. See memory `project_sframe_heal_ladder`.
 
 `setKeyIndexForPeer(peerId, index)`: Sets the key index on all sender and receiver cryptors matching the given peerId prefix. Called after creating new cryptors to ensure they use the correct epoch key index.
 
@@ -1000,7 +1183,7 @@ Wraps flutter_webrtc's `FrameCryptor` + `KeyProvider` APIs for SFrame encryption
 
 `disableForPeer(peerId)`: Iterates kinds `['audio', 'video', 'screen_audio', 'screen_video']`, removes and disables/disposes both sender and receiver cryptors for each kind. Called by `VoiceChannelService.closePeer()`.
 
-`disableSender(peerId, {kind})` / `disableReceiver(peerId, {kind})` (2026-07-10): targeted single-cryptor drops for mid-call sender swaps (live device switching). **The trap they exist for:** `enableForSender`/`enableForReceiver` are idempotent per `'$peerId:$kind'` key — after a removeTrack+addTrack swap (or the matching new transceiver on the receiving end) the cryptor stays bound to the DEAD sender/receiver and the new track goes out unencrypted-bindable / arrives undecryptable (plays as gibberish). Rule: **any renegotiation that replaces a sender must re-bind SFrame on BOTH ends** — sender cryptor at the swap site, receiver cryptor in onTrack.
+`disableSender(peerId, {kind})` / `disableReceiver(peerId, {kind})` (2026-07-10): targeted single-cryptor drops for mid-call sender swaps (live device switching). **The trap they exist for:** `enableForSender`/`enableForReceiver` are idempotent per `'$peerId:$kind'` key — after a removeTrack+addTrack swap (or the matching new transceiver on the receiving end) the cryptor stays bound to the DEAD sender/receiver and the new track goes out unencrypted-bindable / arrives undecryptable (plays as gibberish). For our microphone and camera use their doors (`_sendMic`, `_sendCamera` and the room twins), which move the cryptor. Rule: **any renegotiation that replaces a sender must re-bind SFrame on BOTH ends** — sender cryptor at the swap site, receiver cryptor in onTrack.
 
 ### Cryptor Maps
 

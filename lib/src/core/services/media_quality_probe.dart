@@ -1,6 +1,7 @@
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 
 import 'call_delay.dart';
+import 'camera_lane.dart';
 import 'ice_route_probe.dart';
 import 'video_quality_ladder.dart';
 
@@ -17,10 +18,21 @@ import 'video_quality_ladder.dart';
 /// opinion" and never zero: a probe that invented a zero would report a
 /// perfect link as catastrophic loss, or a dying one as fine.
 class MediaQualityProbe {
+  MediaQualityProbe({DateTime Function()? now}) : _now = now ?? DateTime.now;
+
+  final DateTime Function() _now;
+
   /// Cumulative counters from the previous sample, for the inbound rate.
   int? _prevPacketsLost;
   int? _prevPacketsReceived;
   final NetworkDelaySampler _delay = NetworkDelaySampler();
+
+  /// The camera's frame counters in the previous sample, and whose they were.
+  ({String sender, int encoded, int captured})? _prevFrames;
+
+  /// Bytes sent so far and when, for the outgoing rate (S7's call load).
+  int? _prevBytesSent;
+  DateTime? _prevSentAt;
 
   /// Forgets the previous sample, for a rebuilt peer connection: its counters
   /// restart at zero, and subtracting the old ones yields a negative rate that
@@ -28,6 +40,9 @@ class MediaQualityProbe {
   void reset() {
     _prevPacketsLost = null;
     _prevPacketsReceived = null;
+    _prevFrames = null;
+    _prevBytesSent = null;
+    _prevSentAt = null;
     _delay.reset();
   }
 
@@ -48,6 +63,9 @@ class MediaQualityProbe {
     int? packetsLost;
     int? packetsReceived;
     var sendingVideo = false;
+    StatsReport? cameraOut;
+    final sources = <String, Map<dynamic, dynamic>>{};
+    int? bytesSent;
 
     for (final report in stats) {
       final v = report.values;
@@ -70,7 +88,17 @@ class MediaQualityProbe {
           packetsReceived = _asInt(v['packetsReceived']) ?? packetsReceived;
 
         case 'outbound-rtp':
-          if (_kindOf(v) == 'video') sendingVideo = true;
+          final sent = _asInt(v['bytesSent']);
+          if (sent != null) bytesSent = (bytesSent ?? 0) + sent;
+          if (_kindOf(v) != 'video') continue;
+          sendingVideo = true;
+          // A retired section stays listed until the next offer, no source.
+          if (cameraOut == null || v['mediaSourceId'] != null) {
+            cameraOut = report;
+          }
+
+        case 'media-source':
+          if (_kindOf(v) == 'video') sources[report.id] = v;
 
         case 'candidate-pair':
           if (v['state'] != 'succeeded') continue;
@@ -91,8 +119,54 @@ class MediaQualityProbe {
       availableOutgoingBps: availableOut,
       isSendingVideo: sendingVideo,
       route: iceRouteFromStats(stats),
+      outBps: _outgoingRate(bytesSent, _now()),
       delay: _delay.read(stats),
+      camera: cameraOut == null ? null : _cameraIn(cameraOut, sources),
     );
+  }
+
+  CameraReading _cameraIn(
+      StatsReport out, Map<String, Map<dynamic, dynamic>> sources) {
+    final v = out.values;
+    final source = sources[v['mediaSourceId']] ??
+        (sources.length == 1 ? sources.values.single : const {});
+    final encoded = _asInt(v['framesEncoded']);
+    final captured = _asInt(source['frames']);
+    double? share;
+    final prev = _prevFrames;
+    _prevFrames = encoded == null || captured == null
+        ? null
+        : (sender: out.id, encoded: encoded, captured: captured);
+    if (prev != null && encoded != null && captured != null &&
+        prev.sender == out.id) {
+      final dEncoded = encoded - prev.encoded;
+      final dCaptured = captured - prev.captured;
+      if (dEncoded >= 0 && dCaptured > 0) share = dEncoded / dCaptured;
+    }
+    final limitedBy = v['qualityLimitationReason'];
+    return CameraReading(
+      width: _asInt(source['width']),
+      height: _asInt(source['height']),
+      capturedFps: _asDouble(source['framesPerSecond']),
+      sentWidth: _asInt(v['frameWidth']),
+      sentHeight: _asInt(v['frameHeight']),
+      encodedShare: share,
+      limitedBy: limitedBy is String ? limitedBy : null,
+    );
+  }
+
+  /// Outgoing bits per second since the previous sample, from the summed
+  /// `bytesSent` counters.
+  int? _outgoingRate(int? sent, DateTime at) {
+    final prev = _prevBytesSent;
+    final prevAt = _prevSentAt;
+    _prevBytesSent = sent;
+    _prevSentAt = sent == null ? null : at;
+    if (sent == null || prev == null || prevAt == null) return null;
+    final ms = at.difference(prevAt).inMilliseconds;
+    // A counter that went backwards is a rebuilt connection.
+    if (ms <= 0 || sent < prev) return null;
+    return ((sent - prev) * 8 * 1000 / ms).round();
   }
 
   /// Inbound loss as a rate over the interval, from two cumulative counters.
@@ -158,8 +232,14 @@ class MediaQualitySample {
   /// costs no extra native round trip.
   final IceRoute? route;
 
+  /// Outgoing media bits per second over the last interval (every
+  /// outbound-rtp stream); null until two samples exist.
+  final int? outBps;
   /// The network half of the call delay meter, from the same reading.
   final NetworkDelay? delay;
+
+  /// Our own camera on this leg; null while none is sent.
+  final CameraReading? camera;
 
   const MediaQualitySample({
     this.audioLossOut,
@@ -169,7 +249,9 @@ class MediaQualitySample {
     this.availableOutgoingBps,
     this.isSendingVideo = false,
     this.route,
+    this.outBps,
     this.delay,
+    this.camera,
   });
 
   /// The worst loss figure in either direction. What the flair keys on: the

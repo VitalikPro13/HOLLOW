@@ -483,7 +483,7 @@ fn the_by_id_reask_skips_old_apps_and_pages_its_ids() {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let mut asks = ChannelAsks::default();
     let ids: Vec<String> = (0..40).map(|i| format!("m1{i:056}")).collect();
-    let ask = |device: &str| DeferredAsk { nonce: 1, device: device.into(), sid: SID.into(), cid: CID.into(), from_row: None, cont: None, changes: false, paced: false };
+    let ask = |device: &str| DeferredAsk { nonce: 1, device: device.into(), sid: SID.into(), cid: CID.into(), from_row: None, cont: None, changes: false, paced: false, lost: None };
     let now = std::time::Instant::now();
     asks.note_legacy("old-app");
     crate::node::sync_handler::reask_by_id(&mut asks, &tx, &mut crate::node::sync_handler::Via::Carry, &ask("old-app"), &ids, now);
@@ -562,7 +562,7 @@ fn no_by_id_ask_leaves_for_a_channel_we_may_not_read() {
     for (readable, want) in [(false, 1), (true, 2)] {
         let mut asks = ChannelAsks::default();
         let nonce = asks.record(SID, CID, "holder", Slot::Catch, Shape::Asc { after: None, from_row: None, walk: false }, None, std::time::Instant::now()).unwrap();
-        let d = DeferredAsk { nonce, device: "holder".into(), sid: SID.into(), cid: CID.into(), from_row: None, cont: None, changes: false, paced: false };
+        let d = DeferredAsk { nonce, device: "holder".into(), sid: SID.into(), cid: CID.into(), from_row: None, cont: None, changes: false, paced: false, lost: None };
         let request = crate::node::history_peek::newer_request(SID, CID, &(1, "m".to_string()), nonce);
         let built = crate::node::sync_handler::BuiltAsk { request, digest: None, held: None, reask: vec![format!("m1{:056}", 1)] };
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();

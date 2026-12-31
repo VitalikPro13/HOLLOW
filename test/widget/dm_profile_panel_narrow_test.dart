@@ -23,6 +23,8 @@ import 'package:hollow/src/ui/components/hollow_icon_button.dart';
 import 'package:hollow/src/ui/components/panel_resize_handle.dart';
 import 'package:hollow/src/ui/components/verified_mark.dart';
 import 'package:hollow/src/ui/dialogs/profile_dialog.dart';
+import 'package:hollow/src/ui/storage_node/node_link_status.dart';
+import 'package:hollow/src/ui/storage_node/storage_node_copy.dart';
 
 import '../helpers/test_app.dart';
 
@@ -85,7 +87,7 @@ class _Nicks extends LocalNicknameNotifier {
 late ProviderContainer _container;
 
 Future<void> _pump(WidgetTester tester, double width,
-    {double textScale = 1, bool stage = false}) async {
+    {double textScale = 1, bool stage = false, bool nodeProblem = false}) async {
   tester.view.physicalSize = Size(width, 700);
   tester.view.devicePixelRatio = 1;
   addTearDown(tester.view.reset);
@@ -95,6 +97,7 @@ Future<void> _pump(WidgetTester tester, double width,
       verifiedPeersProvider.overrideWith(_Verified.new),
       layoutModeProvider.overrideWith(_Dock.new),
       localNicknameProvider.overrideWith(_Nicks.new),
+      if (nodeProblem) nodeLinkProblemProvider.overrideWith((_, _) => true),
       if (stage) callProvider.overrideWith(_InCall.new),
       if (stage) dmStageOpenedProvider.overrideWith((_) => 'c1'),
     ]),
@@ -246,6 +249,30 @@ void main() {
     expect(find.byType(ProfileDialog), findsOneWidget);
     await tester.pump(const Duration(seconds: 1));
   });
+
+  for (final stage in [false, true]) {
+    testWidgets(
+        'the button warns of a storage node problem wherever the panel is not '
+        'on screen${stage ? ', beside a call too' : ''}', (tester) async {
+      const warns = 'Show profile, $kNodeLinkProblemLabel';
+      final dot = find.byKey(const ValueKey('node-link-warning-dot'));
+      await _pump(tester, 1000, stage: stage, nodeProblem: true);
+      // Beside a call the chat holds the panel's place first.
+      if (stage) {
+        expect(dot, findsOneWidget);
+        _button(tester, warns).onPressed!();
+        await tester.pump();
+      }
+      expect(find.byType(DmProfilePanel), findsOneWidget);
+      expect(_button(tester, 'Hide profile').selected, isTrue);
+      expect(dot, findsNothing);
+      await _resize(tester, 514);
+      expect(find.byType(DmProfilePanel), findsNothing);
+      expect(_button(tester, warns).selected, isFalse);
+      expect(dot, findsOneWidget);
+      await tester.pump(const Duration(seconds: 1));
+    });
+  }
 
   testWidgets('the narrow header holds at 2x text', (tester) async {
     await _pump(tester, 360, textScale: 2);

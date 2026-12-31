@@ -22,7 +22,7 @@ class DmPager {
     required this.positions,
     required this.alive,
   }) : _chats = notifier() {
-    _chats.paneOpened(peerId, _isAway);
+    _chats.paneOpened(peerId, _isAway, shows: _shows);
   }
 
   final String peerId;
@@ -46,6 +46,23 @@ class DmPager {
   bool _isAway() {
     final pos = positions.itemPositions.value;
     return pos.isNotEmpty && !pos.any((p) => p.index <= 0);
+  }
+
+  /// How much of the screen a post must have above the row it lands on to be seen
+  /// there: less shows a sliver of it.
+  static const _seenShare = 0.1;
+
+  /// Whether the place of a post of [at], right above the first newer row, is on
+  /// screen. Null when no row shown is newer, or before the first layout.
+  bool? _shows(DateTime at) {
+    final pos = positions.itemPositions.value;
+    final below = shown.indexWhere((m) => m.timestamp.isAfter(at));
+    if (pos.isEmpty || below < 0) return null;
+    // A reversed list measures from the bottom: the trailing edge is a row's top.
+    return pos.any((p) =>
+        p.index == shown.length - 1 - below &&
+        p.itemTrailingEdge > 0 &&
+        p.itemTrailingEdge <= 1 - _seenShare);
   }
 
   bool _busy = false;

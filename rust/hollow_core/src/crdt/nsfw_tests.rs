@@ -7,17 +7,17 @@ use crate::crdt::limits::{self, nsfw_key, MAX_UNKNOWN_SETTING_BYTES};
 use crate::crdt::operations::{parse_ops_tolerant, CrdtPayload as P, JoinAsk};
 use crate::crdt::testkeys::keys;
 
-const OWNER: u8 = 1;
-const ADMIN: u8 = 2;
-const MOD: u8 = 3;
-const MEMBER: u8 = 4;
+pub(super) const OWNER: u8 = 1;
+pub(super) const ADMIN: u8 = 2;
+pub(super) const MOD: u8 = 3;
+pub(super) const MEMBER: u8 = 4;
 const STRANGER: u8 = 8;
 
-fn id(tag: u8) -> String {
+pub(super) fn id(tag: u8) -> String {
     keys(tag).1
 }
 
-fn op_at(tag: u8, sid: &str, ms: u64, payload: P) -> CrdtOp {
+pub(super) fn op_at(tag: u8, sid: &str, ms: u64, payload: P) -> CrdtOp {
     let (kp, id, pk) = keys(tag);
     let hlc = HlcTimestamp { physical_ms: ms, counter: 0, actor: id.clone() };
     let mut op = CrdtOp { server_id: sid.into(), hlc, author: id, payload, auth: None, dev: None };
@@ -25,7 +25,7 @@ fn op_at(tag: u8, sid: &str, ms: u64, payload: P) -> CrdtOp {
     op
 }
 
-fn replica(sid: &str, tag: u8) -> ServerState {
+pub(super) fn replica(sid: &str, tag: u8) -> ServerState {
     let (kp, id, pk) = keys(tag);
     let mut s = ServerState::skeleton(sid.into());
     s.set_hlc(Hlc::new(id));
@@ -43,7 +43,7 @@ fn mark(c: &str, nsfw: bool) -> P {
 
 /// A founded server with an admin, a moderator, a member and channel `c1`: the owner's
 /// replica, its ops (founding first), the founding clock.
-fn staffed() -> (ServerState, Vec<CrdtOp>, u64) {
+pub(super) fn staffed() -> (ServerState, Vec<CrdtOp>, u64) {
     limits::clear_for_test();
     let (kp, oid, pk) = keys(OWNER);
     let (mut owner, founding) = ServerState::found("S".into(), oid, kp, pk);
@@ -66,7 +66,7 @@ fn register(s: &ServerState, c: &str) -> Option<String> {
 
 /// An owner checkpoint of `s`, its state passed through `edit` first: what a build that
 /// lacks something would have written.
-fn checkpoint_as(s: &mut ServerState, edit: impl FnOnce(&mut serde_json::Value)) -> CrdtOp {
+pub(super) fn checkpoint_as(s: &mut ServerState, edit: impl FnOnce(&mut serde_json::Value)) -> CrdtOp {
     let covers = s.checkpoint_covers();
     let mut v: serde_json::Value = serde_json::from_str(&s.checkpoint_json(&id(OWNER), &[], crate::crdt::hlc::wall_clock_ms()).unwrap()).unwrap();
     edit(&mut v);
@@ -98,7 +98,7 @@ fn nsfwch_only_a_channel_manager_marks_an_existing_channel() {
     assert!(owner.clone().author_checked(mark("c1", true)).is_some(), "control: our own authoring asks the same rule");
 }
 
-fn permute(items: &[CrdtOp]) -> Vec<Vec<CrdtOp>> {
+pub(super) fn permute(items: &[CrdtOp]) -> Vec<Vec<CrdtOp>> {
     if items.len() < 2 {
         return vec![items.to_vec()];
     }
@@ -179,7 +179,7 @@ fn nsfwch_a_deleted_channel_takes_its_mark_along() {
 
 /// What a 0.15.2 build does with a state it reads: a `ChannelInfo` field it does not know
 /// is dropped, an unknown setting stays (`MAX_UNKNOWN_SETTING_BYTES`).
-fn as_0152(v: &mut serde_json::Value) {
+pub(super) fn as_0152(v: &mut serde_json::Value) {
     let known = [
         "channel_id", "name", "category", "channel_type", "visibility", "posting", "is_public", "slow_mode", "media_only",
         "visibility_labels", "posting_labels", "voice_chat",
@@ -244,7 +244,7 @@ fn nsfwch_what_a_real_0152_build_wrote_keeps_the_mark() {
 }
 
 /// `cp` folded with `late` before it and after it, on a member that held `ops`.
-fn both_ways(start: &dyn Fn() -> ServerState, cp: &CrdtOp, late: &[CrdtOp], check: impl Fn(&ServerState)) {
+pub(super) fn both_ways(start: &dyn Fn() -> ServerState, cp: &CrdtOp, late: &[CrdtOp], check: impl Fn(&ServerState)) {
     for first in [true, false] {
         let mut s = start();
         if first {

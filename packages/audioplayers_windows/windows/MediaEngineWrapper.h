@@ -44,6 +44,10 @@ class MediaEngineWrapper
   void Pause();
   void Shutdown();
 
+  // Hollow fork: no callback runs or starts once this returns. Never call it with
+  // m_lock held: a callback under way may be waiting for that lock.
+  void DetachCallbacks();
+
   // Control various aspects of playback
   void StartPlayingFrom(double timestampInSeconds);
   void Resume();

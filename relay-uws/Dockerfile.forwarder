@@ -12,6 +12,9 @@ WORKDIR /build
 COPY rust/hollow_core rust/hollow_core
 COPY rust/hollow_voice rust/hollow_voice
 COPY rust/hollow_dpdf rust/hollow_dpdf
+COPY rust/hollow_blur rust/hollow_blur
+# Only hollow_core's tests use it, but cargo reads every path crate's manifest.
+COPY rust/hollow_blobd rust/hollow_blobd
 
 # No debug info: it would double the link step's memory for nothing.
 ENV CARGO_PROFILE_RELEASE_DEBUG=false

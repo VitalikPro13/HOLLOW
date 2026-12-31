@@ -13,6 +13,7 @@ import 'package:hollow/src/core/providers/avatar_provider.dart';
 import 'package:hollow/src/core/providers/identity_provider.dart';
 import 'package:hollow/src/core/providers/owned_art_provider.dart';
 import 'package:hollow/src/core/providers/profile_anim_provider.dart';
+import 'package:hollow/src/core/providers/profile_background_provider.dart';
 import 'package:hollow/src/core/providers/profile_draft_provider.dart';
 import 'package:hollow/src/core/providers/profile_provider.dart';
 import 'package:hollow/src/core/providers/twitch_provider.dart';
@@ -25,6 +26,7 @@ import 'package:hollow/src/ui/components/hollow_button.dart';
 import 'package:hollow/src/ui/components/hollow_empty_state.dart';
 import 'package:hollow/src/ui/components/hollow_spinner.dart';
 import 'package:hollow/src/ui/components/hollow_text_field.dart';
+import 'package:hollow/src/ui/components/profile_backdrop.dart';
 import 'package:hollow/src/ui/dialogs/avatar_frame_picker.dart';
 import 'package:hollow/src/ui/dialogs/image_crop_dialog.dart';
 import 'package:hollow/src/ui/mobile/mobile_image_crop_route.dart';
@@ -123,7 +125,7 @@ class ProfileSettingsPage extends ConsumerWidget {
   }
 }
 
-/// The three image rows and the text fields.
+/// The image rows and the text fields.
 class _ProfileEditor extends ConsumerWidget {
   final String peerId;
 
@@ -138,6 +140,7 @@ class _ProfileEditor extends ConsumerWidget {
       children: [
         _AvatarRow(peerId: peerId),
         _BannerRow(peerId: peerId),
+        _BackgroundRow(peerId: peerId),
         _FrameRow(peerId: peerId),
         NameColorEditor(peerId: peerId),
         const SettingsFieldLabel(label: 'Display name'),
@@ -186,30 +189,47 @@ class _ProfileEditor extends ConsumerWidget {
 /// cropper and silently arrive as a still.
 Future<void> _pickImage(BuildContext context, WidgetRef ref,
     {required bool avatar}) async {
+  final draft = ref.read(profileDraftProvider.notifier);
+  await _pick(
+    context,
+    // 2.5:1 for the banner, matching the profile card and Rust's storage.
+    aspectRatio: avatar ? 1.0 : 2.5,
+    title: avatar ? 'Crop avatar' : 'Crop banner',
+    onAnimated: (raw) => draft.stageAnimated(raw, avatar: avatar),
+    onCropped: (png) => draft.stageCropped(png, avatar: avatar),
+  );
+}
+
+/// The pick behind every image row; see [_pickImage].
+Future<void> _pick(
+  BuildContext context, {
+  required double aspectRatio,
+  required String title,
+  required ValueChanged<Uint8List> onAnimated,
+  required ValueChanged<Uint8List> onCropped,
+}) async {
   final result = await PickedCopies.pickFiles(type: FileType.image);
   if (result == null || result.files.isEmpty) return;
   final raw = await result.files.first.xFile
       .readAsBytes()
       .whenComplete(() => unawaited(PickedCopies.forgetPick(result)));
   if (!context.mounted) return;
-  final draft = ref.read(profileDraftProvider.notifier);
   if (isAnimatedImageBytes(raw)) {
-    draft.stageAnimated(Uint8List.fromList(raw), avatar: avatar);
+    onAnimated(Uint8List.fromList(raw));
     return;
   }
-  // 2.5:1 for the banner, matching the profile card and Rust's storage. A
-  // phone crops on a full-screen route, the desktop in a dialog.
+  // A phone crops on a full-screen route, the desktop in a dialog.
   final crop = Platform.isAndroid || Platform.isIOS
       ? showMobileImageCrop
       : showImageCropDialog;
   final cropped = await crop(
     context: context,
     imageBytes: raw,
-    aspectRatio: avatar ? 1.0 : 2.5,
-    title: avatar ? 'Crop avatar' : 'Crop banner',
+    aspectRatio: aspectRatio,
+    title: title,
   );
   if (cropped == null || !context.mounted) return;
-  draft.stageCropped(cropped, avatar: avatar);
+  onCropped(cropped);
 }
 
 class _AvatarRow extends ConsumerWidget {
@@ -305,6 +325,69 @@ class _BannerRow extends ConsumerWidget {
                 .read(profileDraftProvider.notifier)
                 .clearImage(avatar: false)
             : null,
+      ),
+    );
+  }
+}
+
+/// The picture behind the profile card and showcase (#187).
+class _BackgroundRow extends ConsumerWidget {
+  final String peerId;
+
+  const _BackgroundRow({required this.peerId});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final hollow = HollowTheme.of(context);
+    final draft = ref.watch(profileDraftProvider);
+    final String value = draft.effectiveBackground ??
+        ref.watch(savedBackgroundProvider(peerId));
+    final key = (peerId: peerId, value: value, serverId: null);
+    const height = _kThumb / 1.6;
+    // The hairline, or an empty slot vanishes on the canvas.
+    final empty = DecoratedBox(
+      decoration: BoxDecoration(
+        color: hollow.elevated,
+        border: Border.all(color: hollow.border),
+        borderRadius: BorderRadius.circular(hollow.radiusXs),
+      ),
+      child: const SizedBox(width: _kThumb, height: height),
+    );
+    final notifier = ref.read(profileDraftProvider.notifier);
+
+    return SettingsRow(
+      title: 'Background',
+      wideTrailing: true,
+      subtitle: 'Behind your card and showcase. A GIF or animated WebP moves. '
+          'Phones show the middle.',
+      leading: _Busy(
+        busy: draft.backgroundBusy,
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(hollow.radiusXs),
+          child: Stack(
+            children: [
+              empty,
+              if (value.isNotEmpty)
+                ProfileBackgroundPicture(
+                  ref.watch(profileBackgroundProvider(key)),
+                  width: _kThumb,
+                  height: height,
+                ),
+            ],
+          ),
+        ),
+      ),
+      trailing: _ChangeRemove(
+        what: 'background',
+        busy: draft.backgroundBusy,
+        onChange: () => _pick(
+          context,
+          aspectRatio: 1.6,
+          title: 'Crop background',
+          onAnimated: notifier.stageBackground,
+          onCropped: notifier.stageBackground,
+        ),
+        onRemove: value.isEmpty ? null : notifier.clearBackground,
       ),
     );
   }

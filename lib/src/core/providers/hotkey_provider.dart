@@ -100,7 +100,7 @@ class HotkeyController {
 
     systemWide.value = _poller?.isSystemWide ?? false;
 
-    _ref.listen(voiceChannelProvider.select((s) => s.isInVoiceChannel),
+    _ref.listen(voiceChannelProvider.select((s) => s.inVoiceSession),
         (_, _) => _reevaluate());
     _ref.listen(callProvider.select((s) => s.status == CallStatus.active),
         (_, _) => _reevaluate());
@@ -136,7 +136,7 @@ class HotkeyController {
   }
 
   bool get _inCall =>
-      _ref.read(voiceChannelProvider).isInVoiceChannel ||
+      _ref.read(voiceChannelProvider).inVoiceSession ||
       _ref.read(callProvider).status == CallStatus.active;
 
   bool get _pttMode =>
@@ -262,14 +262,14 @@ class HotkeyController {
         }
       case HotkeyAction.toggleMute:
         if (!pressed) return;
-        if (_ref.read(voiceChannelProvider).isInVoiceChannel) {
+        if (_ref.read(voiceChannelProvider).inVoiceSession) {
           _ref.read(voiceChannelProvider.notifier).toggleMute();
         } else if (_ref.read(callProvider).status == CallStatus.active) {
           _ref.read(callProvider.notifier).toggleMute();
         }
       case HotkeyAction.toggleDeafen:
         if (!pressed) return;
-        if (_ref.read(voiceChannelProvider).isInVoiceChannel) {
+        if (_ref.read(voiceChannelProvider).inVoiceSession) {
           _ref.read(voiceChannelProvider.notifier).toggleDeafen();
         } else if (_ref.read(callProvider).status == CallStatus.active) {
           _ref.read(callProvider.notifier).toggleDeafen();

@@ -8,7 +8,10 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
 
 use crate::crdt::operations::{CrdtPayload, JoinSecret};
 use crate::crdt::server_state::ServerState;
@@ -62,6 +65,32 @@ pub(crate) const REMOVAL_GAP: Duration = Duration::from_secs(8);
 const RESIGN_GAP: Duration = Duration::from_secs(600);
 /// Device removals noted in one loop turn before the keeper reads them.
 const NOTED_MAX: usize = 4096;
+/// A door set before this moves once more where a member lost a device: the builds before
+/// kept no due move over a stop, and nothing stored tells which servers that hit. The
+/// first day after the release of 0.16, the first build that keeps them (2027-01-02 UTC). Not
+/// before the release: too early leaves servers out, too late costs one needless move.
+#[cfg_attr(test, allow(dead_code))]
+const ONCE_FROM_MS: u64 = 1_798_848_000_000;
+/// The staff apps of one server spread that move over this, so one of them makes it.
+#[cfg(not(test))]
+const ONCE_SPREAD: Duration = Duration::from_secs(1800);
+#[cfg(test)]
+const ONCE_SPREAD: Duration = Duration::from_secs(1);
+/// `app_settings` prefix of the servers whose one move is made, by server.
+pub(crate) const ONCE_PREFIX: &str = "lock_once:";
+
+/// TEST-ONLY: [`ONCE_FROM_MS`] for this process; 0 = no door is old enough.
+#[cfg(test)]
+pub(crate) static ONCE_FROM_FOR_TEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
+fn once_from_ms() -> u64 {
+    ONCE_FROM_FOR_TEST.load(std::sync::atomic::Ordering::Relaxed)
+}
+#[cfg(not(test))]
+fn once_from_ms() -> u64 {
+    ONCE_FROM_MS
+}
 
 /// The keys a member moves the lock with: the master signs owner bases and stands
 /// for the identity, the device proves which device made a link and opens its grants.
@@ -161,10 +190,47 @@ struct RemovalDue {
     masters: BTreeSet<String>,
     /// No move for them before this (`REMOVAL_GAP` per identity).
     not_before: Instant,
+    /// Our offer in flight is this entry's.
+    asked: bool,
+    /// Moves made for this entry that left it open.
+    landed: u32,
 }
 
 /// Removed devices one server's entry names; more fall into its overflow.
 const DUE_DEVICES_MAX: usize = 256;
+
+/// `app_settings` key of the due removals per server, so a stop during the wait for a
+/// leaf or for `REMOVAL_GAP` forgets none. This device's own, never in a copy.
+pub(crate) const DUE_SETTING: &str = "lock_due";
+
+/// A [`RemovalDue`] as stored. Its wait is not: a restart moves a ready lock at once.
+#[derive(Default, Serialize, Deserialize)]
+struct StoredDue {
+    #[serde(default)]
+    devices: BTreeMap<String, Option<u64>>,
+    #[serde(default)]
+    masters: BTreeSet<String>,
+    /// Devices past `DUE_DEVICES_MAX` were due: read back, they wait for a leaf anew.
+    #[serde(default)]
+    overflow: bool,
+}
+
+impl From<&RemovalDue> for StoredDue {
+    fn from(due: &RemovalDue) -> Self {
+        Self { devices: due.devices.clone(), masters: due.masters.clone(), overflow: due.overflow.is_some() }
+    }
+}
+
+impl From<StoredDue> for RemovalDue {
+    fn from(stored: StoredDue) -> Self {
+        Self {
+            devices: stored.devices,
+            overflow: stored.overflow.then_some(None),
+            masters: stored.masters,
+            ..Self::new(Instant::now())
+        }
+    }
+}
 
 /// Whether a lock moved past `door_n` after the removed leaf was out.
 fn door_settled(door_n: &Option<u64>, newest: u64) -> bool {
@@ -173,7 +239,35 @@ fn door_settled(door_n: &Option<u64>, newest: u64) -> bool {
 
 impl RemovalDue {
     fn new(now: Instant) -> Self {
-        Self { devices: BTreeMap::new(), overflow: None, masters: BTreeSet::new(), not_before: now }
+        Self { devices: BTreeMap::new(), overflow: None, masters: BTreeSet::new(), not_before: now, asked: false, landed: 0 }
+    }
+
+    /// A move made for this entry landed. Whatever keeps it open, from the second on it
+    /// gets one per `REMOVAL_GAP`: an entry nothing settles never takes the lock's every
+    /// turn from the owner's compaction and the moves a kick, ban or reset needs.
+    fn move_landed(&mut self) {
+        self.landed = self.landed.saturating_add(1);
+        if self.landed >= 2 {
+            self.not_before = self.not_before.max(Instant::now() + REMOVAL_GAP);
+        }
+    }
+
+    /// The devices noted here that a due identity counts again, while no due identity
+    /// that removed them still leaves them out: a recovery brought them back, or a mutual
+    /// removal went their way. They hold their door by right.
+    fn counted_again(&self, authorities: &mut Authorities) -> BTreeSet<String> {
+        let mut back = BTreeSet::new();
+        for master in &self.masters {
+            let counted = authorities.counted(master).unwrap_or_default();
+            back.extend(counted.iter().filter(|d| self.devices.contains_key(*d)).cloned());
+        }
+        back.retain(|d| !super::resolver::revokers_of(d).iter().any(|m| self.masters.contains(m) && authorities.uncounted(m, d)));
+        back
+    }
+
+    /// How many still wait for a leaf to leave.
+    fn waiting(&self) -> usize {
+        self.devices.values().chain(self.overflow.as_ref()).filter(|n| n.is_none()).count()
     }
 
     /// A removed device joins the due, waiting for its leaf to leave again if noted before.
@@ -215,6 +309,20 @@ pub(crate) struct LockKeeper {
     /// No offer to the relay for a server before this.
     quiet_until: HashMap<String, Instant>,
     removal_due: HashMap<String, RemovalDue>,
+    /// `removal_due` as last read or written under [`DUE_SETTING`]: empty = no row,
+    /// `None` = not read yet.
+    due_saved: Option<String>,
+    /// `removal_due` moved on from `due_saved`.
+    due_changed: bool,
+    /// (identity, device) a recovery dropped, noted here and still stored as unnoted.
+    dropped_noted: Vec<(String, String)>,
+    /// Servers whose door is older than [`ONCE_FROM_MS`], each with when its one move is
+    /// due and the newest door when that wait began.
+    once: BTreeMap<String, Option<(Instant, u64)>>,
+    /// Those whose wait is over, as last looked at.
+    once_ready: BTreeSet<String>,
+    /// Who had lost a device when this run started ([`lost_identities`]), once read.
+    once_lost: Arc<OnceLock<HashMap<String, i64>>>,
     /// (server, identity) -> when a lock move for that identity's device removals landed.
     removal_moved: HashMap<(String, String), Instant>,
     /// Servers where our move ahead of removing a device of ours waits on the relay.
@@ -401,24 +509,211 @@ impl LockKeeper {
     /// Devices a roster fold removed or a recovery dropped: every server of each identity
     /// that lost one moves its lock, so no such device keeps the door or a change key.
     fn note_removals(&mut self, server_states: &ServerStates, devices: &[Noted]) {
-        let now = Instant::now();
         for (named, device) in devices {
             let mut masters = super::resolver::revokers_of(device);
             masters.extend(named.iter().filter(|m| !masters.contains(m)).cloned().collect::<Vec<_>>());
+            if let Some(master) = named {
+                self.dropped_noted.push((master.clone(), device.clone()));
+            }
             for master in masters {
                 for (server_id, state) in server_states {
-                    if state.is_deleted() || !state.is_member(&master) {
-                        continue;
-                    }
-                    let gap_ends = self.removal_moved.get(&(server_id.clone(), master.clone())).map(|t| *t + REMOVAL_GAP);
-                    let due = self.removal_due.entry(server_id.clone()).or_insert_with(|| RemovalDue::new(now));
-                    due.note(device);
-                    due.masters.insert(master.clone());
-                    if let Some(t) = gap_ends {
-                        due.not_before = due.not_before.max(t);
+                    if !state.is_deleted() && state.is_member(&master) {
+                        self.note_due(server_id, &master, device);
                     }
                 }
             }
+        }
+    }
+
+    fn note_due(&mut self, server_id: &str, master: &str, device: &str) {
+        let gap_ends = self.removal_moved.get(&(server_id.to_string(), master.to_string())).map(|t| *t + REMOVAL_GAP);
+        let due = self.removal_due.entry(server_id.to_string()).or_insert_with(|| RemovalDue::new(Instant::now()));
+        due.note(device);
+        due.masters.insert(master.to_string());
+        if let Some(t) = gap_ends {
+            due.not_before = due.not_before.max(t);
+        }
+        self.due_changed = true;
+    }
+
+    /// The removals the roster paths noted since the last look, written down at once:
+    /// another member's commit may take the leaf out before our next tick.
+    pub(crate) fn note_now(&mut self, server_states: &ServerStates) {
+        let noted = take_noted();
+        if !noted.is_empty() {
+            self.note_removals(server_states, &noted);
+            self.save_due(server_states);
+        }
+    }
+
+    /// At a start: the removals the last run still owed a move for, and those it stopped
+    /// too soon to note. A recovery's are stored with its roster; a removal's evidence is
+    /// the device's leaf still listed, in that server only: another may have settled the
+    /// same device long ago.
+    pub(crate) fn resume_due(&mut self, server_states: &ServerStates, local: &str, leaves: &dyn Fn(&str) -> Vec<String>) {
+        self.read_due();
+        let dropped: Vec<Noted> = self
+            .authorities
+            .store
+            .as_ref()
+            .and_then(|(db, pass)| Some(crate::storage::MessageStore::lease(db, pass).ok()?.roster_dropped(None)))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(master, device)| (Some(master), device))
+            .collect();
+        self.note_removals(server_states, &dropped);
+        for (server_id, state) in server_states.iter().filter(|(_, s)| !s.is_deleted()) {
+            for leaf in leaves(server_id) {
+                for master in super::resolver::revokers_of(&leaf).iter().filter(|m| state.is_member(m)) {
+                    self.note_due(server_id, master, &leaf);
+                }
+            }
+        }
+        self.open_once(server_states, local);
+    }
+
+    /// Whether the stored row is known: read at the start, or here when that failed, so
+    /// no write replaces a row nobody read. What was noted since stays as it is.
+    fn read_due(&mut self) -> bool {
+        if self.due_saved.is_some() {
+            return true;
+        }
+        let Some((db, pass)) = &self.authorities.store else { return false };
+        let row = match crate::storage::MessageStore::lease(db, pass).and_then(|store| store.load_setting(DUE_SETTING)) {
+            Ok(row) => row.unwrap_or_default(),
+            Err(e) => {
+                hollow_log!("[HOLLOW-CRDT] Could not read the join lock moves that are due: {e}");
+                return false;
+            }
+        };
+        let entries: BTreeMap<String, serde_json::Value> = serde_json::from_str(&row).unwrap_or_default();
+        for (server_id, entry) in entries {
+            let Ok(stored) = serde_json::from_value::<StoredDue>(entry) else {
+                hollow_log!("[HOLLOW-CRDT] Dropped a due join lock move of {server_id} that does not read");
+                continue;
+            };
+            let read = RemovalDue::from(stored);
+            let Some(due) = self.removal_due.get_mut(&server_id) else {
+                self.removal_due.insert(server_id, read);
+                continue;
+            };
+            for (device, door_n) in read.devices {
+                due.devices.entry(device).or_insert(door_n);
+            }
+            due.masters.extend(read.masters);
+            due.overflow = due.overflow.or(read.overflow);
+        }
+        self.due_saved = Some(row);
+        true
+    }
+
+    /// Write what is due when it changed, without the servers we no longer hold, then
+    /// forget the stored drops it now covers. A write that fails is tried again.
+    fn save_due(&mut self, server_states: &ServerStates) {
+        let held = self.removal_due.len();
+        self.removal_due.retain(|server_id, _| server_states.get(server_id).is_some_and(|s| !s.is_deleted()));
+        self.due_changed |= self.removal_due.len() != held;
+        if !(self.due_changed || !self.dropped_noted.is_empty()) || !self.read_due() {
+            return;
+        }
+        let Some((db, pass)) = &self.authorities.store else { return };
+        let due: BTreeMap<&String, StoredDue> = self.removal_due.iter().map(|(server_id, due)| (server_id, due.into())).collect();
+        let row = if due.is_empty() { String::new() } else { serde_json::to_string(&due).unwrap_or_default() };
+        let written = crate::storage::MessageStore::lease(db, pass).and_then(|store| {
+            if self.due_saved.as_ref() != Some(&row) {
+                if row.is_empty() { store.delete_setting(DUE_SETTING)? } else { store.save_setting(DUE_SETTING, &row)? }
+            }
+            store.clear_roster_dropped(&self.dropped_noted)
+        });
+        match written {
+            Ok(()) => {
+                self.due_saved = Some(row);
+                self.due_changed = false;
+                self.dropped_noted.clear();
+            }
+            Err(e) => hollow_log!("[HOLLOW-CRDT] Could not keep the join lock moves that are due: {e}"),
+        }
+    }
+
+    /// At a start: the servers whose door is older than [`ONCE_FROM_MS`] and whose one
+    /// move is not made. Who lost a device is read off the event loop.
+    fn open_once(&mut self, server_states: &ServerStates, local: &str) {
+        let from = once_from_ms();
+        let old = |s: &ServerState| !s.is_deleted() && s.holds_moderation(local) && s.join_lock.door_ms().is_some_and(|at| at < from);
+        let mut open: BTreeSet<&String> = server_states.iter().filter(|(_, s)| old(s)).map(|(id, _)| id).collect();
+        if open.is_empty() {
+            return;
+        }
+        let Some((db, pass)) = self.authorities.store.clone() else { return };
+        let marks = crate::storage::MessageStore::lease(&db, &pass).and_then(|store| store.load_settings_with_prefix(ONCE_PREFIX));
+        let Ok(marks) = marks else { return };
+        open.retain(|id| !marks.iter().any(|(key, _)| key.strip_prefix(ONCE_PREFIX) == Some(id.as_str())));
+        if open.is_empty() {
+            return;
+        }
+        self.once = open.into_iter().map(|id| (id.clone(), None)).collect();
+        let lost = self.once_lost.clone();
+        let read = move || {
+            if let Ok(store) = crate::storage::MessageStore::lease(&db, &pass) {
+                let _ = lost.set(lost_identities(&store));
+            }
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(rt) => drop(rt.spawn_blocking(read)),
+            Err(_) => read(),
+        }
+    }
+
+    /// Which servers' one move is due now. `steady` = this app is on screen, caught up in
+    /// the server and [`groups_settled`]. A door newer than the wait's start is someone
+    /// else's move, whatever its author's clock says.
+    pub(crate) fn look_once(&mut self, server_states: &ServerStates, local: &str, steady: &dyn Fn(&str) -> bool) {
+        if self.once.is_empty() {
+            return;
+        }
+        let lost = self.once_lost.clone();
+        let Some(lost) = lost.get() else { return };
+        let (now, from) = (Instant::now(), once_from_ms());
+        let (mut ready, mut moved) = (BTreeSet::new(), Vec::new());
+        self.once.retain(|server_id, wait| {
+            let Some(state) = server_states.get(server_id).filter(|s| !s.is_deleted()) else { return false };
+            let Some(door_ms) = state.join_lock.door_ms().filter(|at| *at < from) else { return false };
+            if !state.holds_moderation(local) {
+                return true;
+            }
+            // Kept: whoever lost a device may be a member we have not heard of yet.
+            if !lost.iter().any(|(master, at)| may_hold_door(state, master, door_ms, *at)) {
+                return true;
+            }
+            // Asked last, it walks every leaf.
+            if !steady(server_id) {
+                return true;
+            }
+            let newest = state.join_lock.newest_door_id().map_or(0, |(n, _)| n);
+            let spread = Duration::from_millis(super::roster_check::random_u64() % (ONCE_SPREAD.as_millis() as u64 + 1));
+            let (at, door) = *wait.get_or_insert((now + spread, newest));
+            if newest > door {
+                moved.push(server_id.clone());
+            } else if now >= at {
+                ready.insert(server_id.clone());
+            }
+            true
+        });
+        self.once_ready = ready;
+        for server_id in moved {
+            self.once_done(&server_id);
+        }
+    }
+
+    /// The one move of `server_id` is made. The mark is what ends it where our clock runs
+    /// behind: the door we set would still read as older than [`ONCE_FROM_MS`].
+    fn once_done(&mut self, server_id: &str) {
+        self.once.remove(server_id);
+        self.once_ready.remove(server_id);
+        let Some((db, pass)) = &self.authorities.store else { return };
+        let kept = crate::storage::MessageStore::lease(db, pass).and_then(|store| store.save_setting(&format!("{ONCE_PREFIX}{server_id}"), "1"));
+        if let Err(e) = kept {
+            hollow_log!("[HOLLOW-CRDT] Could not mark the one join lock move of {server_id}: {e}");
         }
     }
 
@@ -488,6 +783,7 @@ impl LockKeeper {
             return None;
         };
         let pre_removal = self.pre_removal.remove(server_id);
+        let due_move = self.removal_due.get_mut(server_id).is_some_and(|due| std::mem::take(&mut due.asked));
         // Our view of the relay was stale. A newest lock a removed device made gives way
         // on the next tick, not after the grace; any other holder's grant is on its way.
         let removed_tip = !accepted
@@ -509,6 +805,12 @@ impl LockKeeper {
                 self.misses.remove(server_id);
                 self.due_since.remove(server_id);
                 self.stuck_since.remove(server_id);
+                if due_move && let Some(due) = self.removal_due.get_mut(server_id) {
+                    due.move_landed();
+                }
+                if self.once_ready.contains(server_id) {
+                    self.once_done(server_id);
+                }
                 Some(lock_op(server_id, &new, state, &mut self.authorities))
             }
             Offer::Compact(base) if accepted && tip.as_ref() == Some(&base) => {
@@ -550,9 +852,9 @@ impl LockKeeper {
         ws_cmd_tx: &WsCmdTx,
         leaves: &dyn Fn(&str) -> Vec<String>,
     ) -> Vec<(String, CrdtPayload)> {
-        let noted = take_noted();
-        if !noted.is_empty() {
-            self.note_removals(server_states, &noted);
+        self.note_now(server_states);
+        if self.due_saved.is_none() {
+            self.read_due();
         }
         self.removal_moved.retain(|_, t| t.elapsed() < REMOVAL_GAP);
         let local = keys.master.peer_id();
@@ -572,6 +874,8 @@ impl LockKeeper {
                 ops.push((server_id.clone(), op));
             }
         }
+        // Before this tick's MLS commit can take a noted device's leaf out.
+        self.save_due(server_states);
         ops
     }
 
@@ -597,26 +901,38 @@ impl LockKeeper {
     /// listed the device's leaf, holding no change key for any device a due identity
     /// removed, settles it; none moves while every removed leaf is still listed.
     fn removal_due_now(&mut self, server_id: &str, state: &ServerState, leaves: &dyn Fn(&str) -> Vec<String>) -> bool {
+        let authorities = &mut self.authorities;
         let Some(due) = self.removal_due.get_mut(server_id) else { return false };
+        let back = due.counted_again(authorities);
+        due.devices.retain(|d, _| !back.contains(d));
+        self.due_changed |= !back.is_empty();
+        if due.devices.is_empty() && due.overflow.is_none() {
+            self.removal_due.remove(server_id);
+            return false;
+        }
         let newest = state.join_lock.newest_door_id().map_or(0, |(n, _)| n);
         let masters = due.masters.clone();
+        let waiting = due.waiting();
         let (moved, ready) = due.judge(newest, &leaves(server_id), |leaf| {
             super::resolver::revokers_of(leaf).iter().any(|m| masters.contains(m))
         });
+        self.due_changed |= due.waiting() != waiting;
+        // By the rule that grants: the resolver marks both sides of a mutual removal, and
+        // the authority keeps granting to the one it counts.
         let clean = state.join_lock.chain().last().is_none_or(|tip| {
-            due.masters.iter().all(|m| {
+            masters.iter().all(|m| {
                 state.join_lock.grants_for(&tip.change, m).is_empty()
-                    && super::resolver::revoked_by(m)
-                        .iter()
-                        .all(|d| state.join_lock.grants_for(&tip.change, &join_lock::grant_key(m, d)).is_empty())
+                    && super::resolver::revoked_by(m).iter().all(|d| {
+                        state.join_lock.grants_for(&tip.change, &join_lock::grant_key(m, d)).is_empty() || !authorities.uncounted(m, d)
+                    })
             })
         });
         if moved && clean {
             let now = Instant::now();
-            if let Some(due) = self.removal_due.remove(server_id) {
-                for master in due.masters {
-                    self.removal_moved.entry((server_id.to_string(), master)).or_insert(now);
-                }
+            self.removal_due.remove(server_id);
+            self.due_changed = true;
+            for master in masters {
+                self.removal_moved.entry((server_id.to_string(), master)).or_insert(now);
             }
             return false;
         }
@@ -706,7 +1022,15 @@ impl LockKeeper {
             return Some(CrdtPayload::JoinLock { link: lock.find(&tip)?.clone(), door: None, grants });
         }
 
-        if (lock.rotation_due() || removal_due) && state.holds_moderation(local) {
+        // A full chain takes no next lock: the owner shortens it before any move.
+        if is_owner && tip_change.is_some() && view.len() >= join_lock::MAX_CHAIN {
+            let base = join_lock::owner_signed(server_id, &tip, keys.master, nonce.as_deref(), keys.device);
+            self.put(ws_cmd_tx, server_id, &owner, vec![base.clone()], Offer::Compact(base));
+            return None;
+        }
+
+        let others_due = lock.rotation_due() || self.once_ready.contains(server_id);
+        if (others_due || removal_due) && state.holds_moderation(local) {
             let since = *self.due_since.entry(server_id.to_string()).or_insert_with(Since::now);
             if since.elapsed() < self.stagger(server_id, state, local, ws_room_peers) {
                 return None;
@@ -719,6 +1043,9 @@ impl LockKeeper {
                 let next = join_lock::mint_successor(server_id, &tip, change, local, keys.device)?;
                 hollow_log!("[HOLLOW-CRDT] Moving the join lock of {server_id} to {}", next.link.n);
                 self.put(ws_cmd_tx, server_id, &owner, vec![next.link.clone()], Offer::Lock(next));
+                if let Some(due) = self.removal_due.get_mut(server_id) {
+                    due.asked = !others_due;
+                }
                 return None;
             }
         } else {
@@ -884,15 +1211,56 @@ fn fork_point(server_id: &str, state: &ServerState, view: &[LockLink], keys: Loc
     })
 }
 
-/// Every leaf of a server's MLS groups (its own and each channel subgroup) as we hold
-/// them: where a removed device's leaf still reads what the server's group sends.
-pub(crate) fn server_leaves(mls: Option<&crate::crypto::MlsManager>, server_id: &str) -> Vec<String> {
-    let Some(mls) = mls else { return Vec::new() };
-    mls.group_ids()
-        .into_iter()
-        .filter(|g| crate::crypto::split_group_key(g).0 == server_id)
-        .flat_map(|g| mls.group_members(&g))
-        .collect()
+/// Per identity that lost a device, up to when a door may still be with it, in ms:
+/// `i64::MAX` for a removal, which carries no time, else when its recovery was signed.
+fn lost_identities(store: &crate::storage::MessageStore) -> HashMap<String, i64> {
+    let mut lost: HashMap<String, i64> = store.revoked_marks().unwrap_or_default().into_iter().map(|(_, master)| (master, i64::MAX)).collect();
+    for master in store.rostered_masters().unwrap_or_default() {
+        if !lost.contains_key(&master)
+            && let Some(at) = store.load_roster(&master).ok().flatten().and_then(|r| r.base_at())
+        {
+            lost.insert(master, at);
+        }
+    }
+    lost
+}
+
+/// Whether a device `master` lost until `lost_ms` may hold a door set at `door_ms`: the
+/// identity is a member, and a recovery from before it joined dropped no device that
+/// ever was in the server.
+fn may_hold_door(state: &ServerState, master: &str, door_ms: u64, lost_ms: i64) -> bool {
+    if !state.members.contains_key(master) {
+        return false;
+    }
+    let joined = state.member_record.get(master).and_then(|spans| spans.last()).map_or(0, |s| s.from_ms);
+    lost_ms == i64::MAX || u64::try_from(lost_ms).is_ok_and(|at| door_ms < at && joined < at)
+}
+
+/// Whether the MLS group `key` is one of `state`'s server that `local` belongs in. The copy
+/// of a channel's group we lost sight of never changes again: a leaf it lists would hold
+/// back a lock move for ever, and no door of ours travels in it.
+fn group_of_ours(state: &ServerState, local: &str, key: &str) -> bool {
+    let (server_id, channel) = crate::crypto::split_group_key(key);
+    server_id == state.server_id && channel.is_none_or(|c| state.channel_uses_subgroup(&c) && state.can_see_channel(local, &c))
+}
+
+fn live_groups(mls: &crate::crypto::MlsManager, state: &ServerState, local: &str) -> Vec<String> {
+    mls.group_ids().into_iter().filter(|g| mls.is_active(g) && group_of_ours(state, local, g)).collect()
+}
+
+/// Whether we hold a server's MLS group and none of its groups seats a device we refuse:
+/// while one does, a door we set could still be read by it.
+pub(crate) fn groups_settled(mls: Option<&crate::crypto::MlsManager>, state: Option<&ServerState>, local: &str) -> bool {
+    let (Some(mls), Some(state)) = (mls, state) else { return false };
+    mls.is_active(&state.server_id)
+        && live_groups(mls, state, local).iter().all(|g| !mls.other_bound_leaves(g).iter().any(super::mls_authority::refused))
+}
+
+/// Every leaf of a server's MLS groups we belong in (its own and each channel subgroup) as
+/// we hold them: where a removed device's leaf still reads what the server's group sends.
+pub(crate) fn server_leaves(mls: Option<&crate::crypto::MlsManager>, state: Option<&ServerState>, local: &str) -> Vec<String> {
+    let (Some(mls), Some(state)) = (mls, state) else { return Vec::new() };
+    live_groups(mls, state, local).iter().flat_map(|g| mls.group_members(g)).collect()
 }
 
 /// Each door a join lock op carried into a server's MLS group, with the group's leaves
@@ -1077,6 +1445,538 @@ mod tests {
         assert_eq!(due.judge(5, &[], removed), (true, false));
         due.note("later");
         assert_eq!(due.judge(5, &[], removed), (false, true), "another one past the cap waits for a newer door");
+    }
+
+    /// A server the owner `kp(85)` holds lock 1 of, its change key granted to the owner's
+    /// device `kp(86)`, with the member `kp(87)`.
+    fn locked_server() -> (ServerState, NewLock) {
+        let (owner, owner_dev, member) = (kp(85), kp(86), id(87));
+        let pk = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, owner.public_key_protobuf());
+        let (mut state, _) = ServerState::found("S".into(), owner.peer_id(), owner.clone(), pk);
+        state.members.insert(member.clone(), crate::crdt::server_state::MemberInfo { peer_id: member, display_name: "m".into() });
+        resolver::update(&owner_dev.peer_id(), &owner.peer_id());
+        let first = join_lock::mint_owner_base(&state.server_id, 1, &owner, state.founding_nonce().as_deref(), &owner_dev).unwrap();
+        take_lock(&mut state, &first);
+        (state, first)
+    }
+
+    fn fold(state: &mut ServerState, payload: CrdtPayload) {
+        let op = state.create_op(payload);
+        let _ = state.apply_op(&op);
+    }
+
+    /// The owner's op for a lock the relay took folds in.
+    fn take_lock(state: &mut ServerState, new: &NewLock) {
+        let payload = lock_op(&state.server_id, new, state, &mut Authorities::default());
+        fold(state, payload);
+        assert_eq!(state.join_lock.newest_door_id().map(|(n, _)| n), Some(new.link.n), "setup: the lock folds in");
+    }
+
+    /// The owner's app on one server, over a store of its own, and a relay that takes
+    /// every offer.
+    struct Rig {
+        db: String,
+        pass: String,
+        keeper: LockKeeper,
+        states: ServerStates,
+        server: String,
+        first: NewLock,
+        chain: Vec<LockLink>,
+        tx: tokio::sync::mpsc::UnboundedSender<WsCommand>,
+        rx: tokio::sync::mpsc::UnboundedReceiver<WsCommand>,
+        _tmp: crate::test_tmp::TestDir,
+    }
+
+    impl Rig {
+        fn new() -> Self {
+            let tmp = crate::test_tmp::tempdir().unwrap();
+            let (db, pass) = (tmp.path().join("keeper.db").to_str().unwrap().to_string(), "ab".repeat(32));
+            drop(crate::storage::MessageStore::open(&db, &pass).unwrap());
+            let (state, first) = locked_server();
+            let server = state.server_id.clone();
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let chain = vec![first.link.clone()];
+            let states = ServerStates::from([(server.clone(), state)]);
+            Rig { db, pass, keeper: LockKeeper::default(), states, server, first, chain, tx, rx, _tmp: tmp }
+        }
+
+        fn store(&self) -> crate::storage::MessageStore {
+            crate::storage::MessageStore::open(&self.db, &self.pass).unwrap()
+        }
+
+        fn row(&self) -> Option<String> {
+            self.store().load_setting(DUE_SETTING).unwrap()
+        }
+
+        fn state(&mut self) -> &mut ServerState {
+            self.states.get_mut(&self.server).unwrap()
+        }
+
+        /// The app starts, its groups listing `leaves`, and reads the relay's chain.
+        fn start(&mut self, leaves: &[String]) {
+            self.keeper = LockKeeper::default();
+            self.keeper.read_rosters(&self.db, &self.pass);
+            self.keeper.resume_due(&self.states, &id(85), &|_| leaves.to_vec());
+            self.keeper.views.insert(self.server.clone(), (self.chain.clone(), Instant::now()));
+        }
+
+        fn note(&mut self, master: &str, device: &str) {
+            self.keeper.note_removals(&self.states, &[(Some(master.to_string()), device.to_string())]);
+        }
+
+        fn due_now(&mut self, leaves: &[String]) -> bool {
+            let state = &self.states[&self.server];
+            self.keeper.removal_due_now(&self.server, state, &|_| leaves.to_vec())
+        }
+
+        /// One tick with `leaves` listed; the links it offered the relay.
+        fn tick(&mut self, leaves: &[String]) -> Vec<LockLink> {
+            let (master, device) = (kp(85), kp(86));
+            let keys = LockKeys { master: &master, device: &device };
+            while self.rx.try_recv().is_ok() {}
+            let ops = self.keeper.tick(&self.states, keys, &WsRoomPeers::new(), &self.tx, &|_| leaves.to_vec());
+            for (_, payload) in ops {
+                fold(self.state(), payload);
+            }
+            std::iter::from_fn(|| self.rx.try_recv().ok())
+                .filter_map(|c| match c {
+                    WsCommand::LockPut { links, .. } => Some(links),
+                    _ => None,
+                })
+                .flatten()
+                .collect()
+        }
+
+        /// The relay takes `links`, and what the keeper writes for them folds in.
+        fn relay_takes(&mut self, links: Vec<LockLink>) {
+            if links[0].is_base() {
+                self.chain = links;
+            } else {
+                self.chain.extend(links);
+            }
+            let payload = self.keeper.on_chain(&self.server, self.chain.clone(), Some(true), &self.states[&self.server]);
+            fold(self.state(), payload.expect("setup: the relay took what was offered"));
+        }
+
+        fn end(self) {
+            resolver::forget_for_test(&id(86));
+        }
+    }
+
+    #[test]
+    fn a_due_lock_move_survives_a_restart() {
+        let _l = resolver::test_lock();
+        let mut rig = Rig::new();
+        let (member, gone) = (id(87), id(88));
+
+        // The app hears of the removal and stops while the leaf is still in the group.
+        rig.start(&[]);
+        rig.note(&member, &gone);
+        rig.tick(std::slice::from_ref(&gone));
+
+        // Started again with the leaf out, it offers the next lock at its first tick.
+        rig.start(&[]);
+        let offered: Vec<u64> = rig.tick(&[]).iter().map(|l| l.n).collect();
+
+        // It stops before the relay answers and another one moves the lock meanwhile: the
+        // door its leaf left at is kept too, so nothing is due and the row goes.
+        let next = join_lock::mint_successor(&rig.server, &rig.first.link, &rig.first.change, &id(85), &kp(86)).unwrap();
+        take_lock(rig.state(), &next);
+        rig.chain.push(next.link.clone());
+        rig.start(&[]);
+        let held = rig.keeper.removal_due.contains_key(&rig.server);
+        let again = rig.due_now(&[]);
+        let row_before = rig.row();
+        rig.tick(&[]);
+        let row_after = rig.row();
+        rig.end();
+
+        assert_eq!(offered, vec![2], "the restarted app moves the lock");
+        assert!(held && row_before.is_some(), "the due is kept until it settles");
+        assert!(!again, "a door newer than the leaf settles it across the restart");
+        assert_eq!(row_after, None, "a settled due leaves no row");
+    }
+
+    #[test]
+    fn a_start_notes_a_removed_device_only_where_its_leaf_is_still_listed() {
+        let _l = resolver::test_lock();
+        let (seated, _) = locked_server();
+        let (settled, _) = locked_server();
+        let (a, b) = (seated.server_id.clone(), settled.server_id.clone());
+        let states = ServerStates::from([(a.clone(), seated), (b.clone(), settled)]);
+        // `kp(89)`'s identity is no member, and nobody removed `kp(91)`.
+        let (gone, foreign, kept) = (id(88), id(90), id(91));
+        resolver::mark_revoked_by(&id(87), std::slice::from_ref(&gone));
+        resolver::mark_revoked_by(&id(89), std::slice::from_ref(&foreign));
+        let leaves = |s: &str| if s == a { vec![id(88), id(90), id(91)] } else { Vec::new() };
+        let mut keeper = LockKeeper::default();
+        keeper.resume_due(&states, &id(85), &leaves);
+        let waits = keeper.removal_due_now(&a, &states[&a], &leaves);
+        let due = keeper.removal_due_now(&a, &states[&a], &|_| Vec::new());
+        resolver::unmark_revoked_by(&id(87), std::slice::from_ref(&gone));
+        resolver::unmark_revoked_by(&id(89), std::slice::from_ref(&foreign));
+        for d in [&id(86), &gone, &foreign, &kept] {
+            resolver::forget_for_test(d);
+        }
+        assert_eq!(keeper.removal_due[&a].devices.keys().collect::<Vec<_>>(), vec![&gone]);
+        assert!(!keeper.removal_due.contains_key(&b), "a server whose groups are rid of it owes nothing");
+        assert!(!waits && due, "the move waits for the leaf to go");
+    }
+
+    /// A recovery leaves no mark on the devices it drops: they are stored with its roster
+    /// until the move they owe is.
+    #[test]
+    fn a_start_notes_the_devices_a_recovery_dropped() {
+        let _l = resolver::test_lock();
+        let mut rig = Rig::new();
+        rig.store().add_roster_dropped(&id(87), &[id(88)]).unwrap();
+        rig.start(&[]);
+        let noted = rig.keeper.removal_due.contains_key(&rig.server);
+        rig.tick(&[id(88)]);
+        let (row, left) = (rig.row(), rig.store().roster_dropped(None));
+        rig.end();
+        assert!(noted && row.is_some_and(|r| r.contains(&id(88))), "the due move is kept");
+        assert!(left.is_empty(), "and only then the stored drop goes: {left:?}");
+    }
+
+    #[test]
+    fn a_row_that_did_not_read_at_the_start_is_never_written_over() {
+        let _l = resolver::test_lock();
+        let mut rig = Rig::new();
+        rig.start(&[]);
+        rig.note(&id(87), &id(88));
+        rig.tick(&[id(88)]);
+
+        let (db, missing) = (rig.db.clone(), rig._tmp.path().to_str().unwrap().to_string());
+        // A directory opens as no database.
+        rig.db = missing;
+        rig.start(&[]);
+        let read = rig.keeper.due_saved.is_some();
+        rig.db = db;
+        rig.keeper.read_rosters(&rig.db, &rig.pass);
+        rig.note(&id(87), &id(90));
+        // A removal is written as it is heard, before any tick reads the row.
+        rig.keeper.save_due(&rig.states);
+        rig.tick(&[id(88), id(90)]);
+        let row = rig.row().unwrap_or_default();
+
+        // One entry that does not read costs no other.
+        let mut entries: BTreeMap<String, serde_json::Value> = serde_json::from_str(&row).unwrap_or_default();
+        entries.insert("ff".repeat(20), serde_json::json!({ "devices": 7 }));
+        rig.store().save_setting(DUE_SETTING, &serde_json::to_string(&entries).unwrap()).unwrap();
+        rig.start(&[]);
+        let kept = rig.keeper.removal_due.get(&rig.server).map(|due| due.devices.len());
+        rig.end();
+        assert!(!read, "setup: the start could not read the store");
+        assert!(row.contains(&id(88)) && row.contains(&id(90)), "both removals are due: {row}");
+        assert_eq!(kept, Some(2));
+    }
+
+    #[test]
+    fn a_server_we_left_keeps_no_due_move() {
+        let _l = resolver::test_lock();
+        let mut rig = Rig::new();
+        rig.start(&[]);
+        rig.note(&id(87), &id(88));
+        rig.tick(&[id(88)]);
+        let before = rig.row();
+        let state = rig.states.remove(&rig.server);
+        rig.tick(&[]);
+        let after = rig.row();
+        drop(state);
+        rig.end();
+        assert!(before.is_some(), "setup");
+        assert_eq!(after, None);
+    }
+
+    /// A moderator `kp(90)` of the rig's server whose two devices removed each other:
+    /// (the device the authority still counts, the other), marked as the fold marks both.
+    fn mutual_removal(rig: &mut Rig) -> (String, String) {
+        use crate::identity::roster;
+        let master = kp(90);
+        let (a, b) = (kp(91), kp(92));
+        let (first, second) = if a.peer_id() < b.peer_id() { (&a, &b) } else { (&b, &a) };
+        let m = master.peer_id();
+        let mut r = roster::Roster::legacy_for_test(&master, &[first, second]);
+        r.add_removal(roster::sign_removal(second, &m, roster::LEGACY_BASE, &first.peer_id(), &[]));
+        r.add_removal(roster::sign_removal(first, &m, roster::LEGACY_BASE, &second.peer_id(), &[]));
+        rig.store().save_device_list(&m, &serde_json::to_string(&r).unwrap(), 0, &[], 0).unwrap();
+        resolver::mark_revoked_by(&m, &[first.peer_id(), second.peer_id()]);
+        let state = rig.state();
+        state.members.insert(m.clone(), crate::crdt::server_state::MemberInfo { peer_id: m.clone(), display_name: "mod".into() });
+        let at = crate::crdt::hlc::HlcTimestamp { physical_ms: 1, counter: 1, actor: id(85) };
+        state.roles.insert(m.clone(), crate::crdt::admin_lww::AdminLwwReg::new(crate::crdt::operations::MemberRole::Moderator, at, 3));
+        (first.peer_id(), second.peer_id())
+    }
+
+    fn end_mutual_removal(devices: &[String]) {
+        resolver::unmark_revoked_by(&id(90), devices);
+        for d in devices {
+            resolver::forget_for_test(d);
+        }
+    }
+
+    /// After a mutual removal the authority still counts one device and every lock grants
+    /// it the change key, though the resolver marks both: one move settles the removal.
+    #[test]
+    fn a_mutual_removal_moves_the_lock_once() {
+        let _l = resolver::test_lock();
+        let mut rig = Rig::new();
+        let (kept, gone) = mutual_removal(&mut rig);
+        rig.start(&[]);
+        rig.note(&id(90), &kept);
+        rig.note(&id(90), &gone);
+        let mut moves = Vec::new();
+        for _ in 0..8 {
+            let offered = rig.tick(&[]);
+            if offered.is_empty() {
+                continue;
+            }
+            moves.extend(offered.iter().filter(|l| !l.is_base()).map(|l| l.n));
+            rig.relay_takes(offered);
+        }
+        let tip = rig.chain.last().unwrap().clone();
+        let state = &rig.states[&rig.server];
+        let granted = |d: &str| !state.join_lock.grants_for(&tip.change, &join_lock::grant_key(&id(90), d)).is_empty();
+        let (to_kept, to_gone) = (granted(&kept), granted(&gone));
+        let (open, row) = (rig.keeper.removal_due.contains_key(&rig.server), rig.row());
+        end_mutual_removal(&[kept, gone]);
+        rig.end();
+        assert!(to_kept && !to_gone, "setup: the newest lock grants the counted device alone");
+        assert_eq!(moves, vec![2], "one move for the removal");
+        assert!(!open && row.is_none(), "and nothing stays due");
+    }
+
+    /// Whatever keeps an entry open, here a grant someone filed for the removed device in
+    /// every new lock: past two moves it waits out the gap, and the owner's compaction and
+    /// a move that is due for another reason still go.
+    #[test]
+    fn a_due_nothing_settles_never_takes_every_turn_of_the_lock() {
+        let _l = resolver::test_lock();
+        let mut rig = Rig::new();
+        let (kept, gone) = mutual_removal(&mut rig);
+        rig.start(&[]);
+        rig.note(&id(90), &gone);
+        let (mut moves, mut compactions) = (Vec::new(), 0);
+        let mut run = |rig: &mut Rig, ticks: usize| {
+            for _ in 0..ticks {
+                let offered = rig.tick(&[]);
+                if offered.is_empty() {
+                    continue;
+                }
+                let link = offered.last().unwrap().clone();
+                rig.relay_takes(offered);
+                if link.is_base() {
+                    compactions += 1;
+                    continue;
+                }
+                moves.push(link.n);
+                let key = join_lock::grant_key(&id(90), &gone);
+                let (_, grant) = join_lock::seal_grant(&rig.server, &link.change, &id(90), &gone, &[7; 32]).unwrap();
+                fold(rig.state(), CrdtPayload::JoinLock { link, door: None, grants: BTreeMap::from([(key, grant)]) });
+            }
+        };
+        run(&mut rig, 12);
+        let open = rig.keeper.removal_due.contains_key(&rig.server);
+        // An invite reset makes the lock due, as a kick does, while the entry waits.
+        for key in ["11", "22"] {
+            fold(rig.state(), CrdtPayload::JoinKeySet { secret: JoinSecret(key.repeat(32)) });
+        }
+        let reset_due = rig.states[&rig.server].join_lock.rotation_due();
+        run(&mut rig, 4);
+        end_mutual_removal(&[kept, gone.clone()]);
+        rig.end();
+        assert!(open, "setup: the entry never settles");
+        assert!(reset_due, "setup: the reset makes the lock due");
+        assert_eq!(moves, vec![2, 3, 4], "two moves for the entry, then the reset's own");
+        assert!(compactions >= 2, "the owner shortened the chain in between ({compactions})");
+    }
+
+    #[test]
+    fn the_owner_shortens_a_full_chain_before_it_moves_the_lock() {
+        let _l = resolver::test_lock();
+        let mut rig = Rig::new();
+        let mut last = copy(&rig.first);
+        while rig.chain.len() < join_lock::MAX_CHAIN {
+            last = join_lock::mint_successor(&rig.server, &last.link, &last.change, &id(85), &kp(86)).unwrap();
+            rig.chain.push(last.link.clone());
+        }
+        take_lock(rig.state(), &last);
+        rig.start(&[]);
+        rig.note(&id(87), &id(88));
+        let shorter = rig.tick(&[]);
+        rig.relay_takes(shorter.clone());
+        let next = rig.tick(&[]);
+        rig.end();
+        assert!(shorter.len() == 1 && shorter[0].is_base() && shorter[0].n == last.link.n, "the newest lock re-signed alone");
+        assert_eq!(next.iter().map(|l| (l.n, l.is_base())).collect::<Vec<_>>(), vec![(last.link.n + 1, false)], "then the move");
+    }
+
+    /// Sets how old a door must be for its one move, for one test.
+    struct OnceFrom;
+
+    impl OnceFrom {
+        fn set(ms: u64) -> Self {
+            ONCE_FROM_FOR_TEST.store(ms, std::sync::atomic::Ordering::Relaxed);
+            OnceFrom
+        }
+    }
+
+    impl Drop for OnceFrom {
+        fn drop(&mut self) {
+            ONCE_FROM_FOR_TEST.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    impl Rig {
+        /// Look with the wait over: whether the server's one move is due.
+        fn once_due(&mut self, steady: bool) -> bool {
+            self.keeper.look_once(&self.states, &id(85), &|_| steady);
+            if let Some(Some((at, _))) = self.keeper.once.get_mut(&self.server) {
+                *at = Instant::now();
+                self.keeper.look_once(&self.states, &id(85), &|_| steady);
+            }
+            self.keeper.once_ready.contains(&self.server)
+        }
+
+        fn once_marked(&self) -> bool {
+            self.store().load_setting(&format!("{ONCE_PREFIX}{}", self.server)).unwrap().is_some()
+        }
+    }
+
+    /// Every door here reads as older than the constant for good, as one set by a clock
+    /// far behind does: the mark alone ends it, over a restart too.
+    #[test]
+    fn a_server_that_lost_a_device_before_moves_its_lock_once() {
+        let _l = resolver::test_lock();
+        let _from = OnceFrom::set(u64::MAX);
+        let mut rig = Rig::new();
+        rig.store().record_revoked_devices(&id(87), &[id(88)]).unwrap();
+        rig.start(&[]);
+        let unsteady = rig.once_due(false) || !rig.tick(&[]).is_empty();
+        let steady = rig.once_due(true);
+        let offered = rig.tick(&[]);
+        let numbers: Vec<u64> = offered.iter().map(|l| l.n).collect();
+        rig.relay_takes(offered);
+        let marked = rig.once_marked();
+        let mut later = rig.once_due(true);
+        rig.start(&[]);
+        later |= rig.once_due(true);
+        let old_still = rig.states[&rig.server].join_lock.door_ms().is_some_and(|at| at < once_from_ms());
+        rig.end();
+        assert!(!unsteady, "nothing before this app is caught up and on screen");
+        assert!(steady);
+        assert_eq!(numbers, vec![2]);
+        assert!(marked && old_still && !later, "the mark ends it though the new door reads as old too");
+    }
+
+    /// A leaf in the frozen copy of a channel's group we lost sight of blocks nothing.
+    #[test]
+    fn only_the_groups_we_belong_in_say_who_still_reads() {
+        let _l = resolver::test_lock();
+        let (mut state, _) = locked_server();
+        let (server, channel) = (state.server_id.clone(), state.channels.keys().next().unwrap().clone());
+        let group = crate::crypto::subgroup_id(&server, &channel);
+        let ours = |state: &ServerState, who: u8, key: &str| group_of_ours(state, &id(who), key);
+        let open = ours(&state, 85, &group);
+        state.channels.get_mut(&channel).unwrap().visibility = crate::crdt::server_state::ChannelVisibility::AdminPlus;
+        let (seen, unseen, main, other) =
+            (ours(&state, 85, &group), ours(&state, 87, &group), ours(&state, 87, &server), ours(&state, 85, "another"));
+        resolver::forget_for_test(&id(86));
+        assert!(!open, "an open channel has no group of its own any more");
+        assert!(seen && main);
+        assert!(!unseen && !other);
+    }
+
+    #[test]
+    fn a_healthy_server_never_moves_its_lock_once_more() {
+        let _l = resolver::test_lock();
+        // Nobody in it lost a device: the one who did is no member.
+        let mut rig = Rig::new();
+        rig.store().record_revoked_devices(&id(89), &[id(88)]).unwrap();
+        let _from = OnceFrom::set(u64::MAX);
+        rig.start(&[]);
+        let opened = rig.keeper.once.contains_key(&rig.server);
+        let unhurt = rig.once_due(true);
+        rig.end();
+
+        // A door set since moved past whatever was lost before.
+        let mut rig = Rig::new();
+        rig.store().record_revoked_devices(&id(87), &[id(88)]).unwrap();
+        let _from = OnceFrom::set(rig.states[&rig.server].join_lock.door_ms().unwrap());
+        rig.start(&[]);
+        let recent = rig.once_due(true);
+        rig.end();
+        assert!(opened, "setup: its door is old enough to be looked at");
+        assert!(!unhurt && !recent);
+    }
+
+    /// Two staff apps wait for the same server: the first move is both's, even one whose
+    /// author's clock runs behind.
+    #[test]
+    fn two_staff_apps_make_the_one_move_together() {
+        let _l = resolver::test_lock();
+        let _from = OnceFrom::set(u64::MAX);
+        let mut rig = Rig::new();
+        rig.store().record_revoked_devices(&id(87), &[id(88)]).unwrap();
+        rig.start(&[]);
+        rig.keeper.look_once(&rig.states, &id(85), &|_| true);
+        let waiting = matches!(rig.keeper.once.get(&rig.server), Some(Some(_)));
+        // The other app's move folds in.
+        let next = join_lock::mint_successor(&rig.server, &rig.first.link, &rig.first.change, &id(85), &kp(86)).unwrap();
+        take_lock(rig.state(), &next);
+        rig.chain.push(next.link.clone());
+        rig.keeper.views.insert(rig.server.clone(), (rig.chain.clone(), Instant::now()));
+        let due = rig.once_due(true);
+        let moved = rig.tick(&[]).iter().any(|l| l.n > next.link.n);
+        let marked = rig.once_marked();
+        rig.end();
+        assert!(waiting, "setup: it waits its random while");
+        assert!(!due && !moved, "the other app's move was the one");
+        assert!(marked, "and a restart asks for no other");
+    }
+
+    #[test]
+    fn only_a_recovery_since_the_door_and_the_admission_leaves_it_with_a_dropped_device() {
+        let _l = resolver::test_lock();
+        let (mut state, _) = locked_server();
+        let member = id(87);
+        let span = crate::crdt::server_state::MemberSpan { from_ms: 50, until_ms: u64::MAX, ..Default::default() };
+        state.member_record.insert(member.clone(), vec![span]);
+        let holds = |door_ms: u64, lost_ms: i64| may_hold_door(&state, &member, door_ms, lost_ms);
+        assert!(holds(100, 200), "it dropped a device after the door was set");
+        assert!(!holds(100, 90), "a door set since is not with that device");
+        assert!(!holds(10, 40), "the identity joined after its recovery");
+        assert!(holds(100, i64::MAX), "a removal carries no time");
+        assert!(!may_hold_door(&state, &id(89), 100, i64::MAX), "no member");
+        resolver::forget_for_test(&id(86));
+
+        // A removal wins over a recovery, and an identity that lost nothing is not named.
+        let recovered = {
+            use crate::identity::roster;
+            let mut r = roster::Roster::legacy_for_test(&kp(95), &[&kp(96)]);
+            let rec = roster::sign_recovery(&kp(95), &kp(97), 200, &[id(96)], false);
+            r.add_phrase_statement(&roster::r_pub_of(&kp(97)), Some(rec), None).unwrap();
+            r
+        };
+        let (_tmp, db, pass) = store_with(&recovered);
+        let store = crate::storage::MessageStore::open(&db, &pass).unwrap();
+        store.record_revoked_devices(&id(87), &[id(88)]).unwrap();
+        assert_eq!(lost_identities(&store), HashMap::from([(id(95), 200), (id(87), i64::MAX)]));
+    }
+
+    #[test]
+    fn a_due_past_the_device_cap_waits_for_a_leaf_again_after_a_restart() {
+        let mut due = RemovalDue::new(Instant::now());
+        for i in 0..=DUE_DEVICES_MAX {
+            due.note(&format!("d{i}"));
+        }
+        due.judge(3, &[], |_| false);
+        let row = serde_json::to_string(&StoredDue::from(&due)).unwrap();
+        let mut back = RemovalDue::from(serde_json::from_str::<StoredDue>(&row).unwrap());
+        assert_eq!(back.devices, due.devices, "each named device keeps the door its leaf left at");
+        assert_eq!(back.overflow, Some(None));
+        assert_eq!(back.judge(4, &["late".into()], |leaf| leaf == "late"), (false, false), "a removed leaf still listed holds it open");
     }
 
     #[test]

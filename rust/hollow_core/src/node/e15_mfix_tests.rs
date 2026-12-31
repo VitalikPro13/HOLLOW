@@ -348,7 +348,7 @@ async fn mfix_diag_loop_cost_of_a_change_ask_at_the_scan_cap() {
     let asker_blocking = blocking.elapsed();
     let job = Instant::now();
     let deferred = crate::node::channel_asks::DeferredAsk {
-        nonce: 1, device: "holder".into(), sid: SID.into(), cid: CID.into(), from_row: None, cont: None, changes: true, paced: false,
+        nonce: 1, device: "holder".into(), sid: SID.into(), cid: CID.into(), from_row: None, cont: None, changes: true, paced: false, lost: None
     };
     let built_ask = crate::node::sync_handler::build_deferred_with(&s, &deferred, || {});
     let job_part = job.elapsed();
@@ -356,7 +356,7 @@ async fn mfix_diag_loop_cost_of_a_change_ask_at_the_scan_cap() {
     let HavenMessage::ChannelSyncRequest { since_timestamp, sender_timestamps, gap, partial_ok, until, changes, ask: nonce, .. } = ask else { unreachable!() };
     let shape = PageShape { changes: changes.map(|c| *c), ask: nonce, ..PageShape::default() };
     let started = Instant::now();
-    let fut = crate::node::sync_handler::build_channel_sync_batch_off_loop(&path, &pass, SID.into(), CID.into(), since_timestamp, sender_timestamps, gap, partial_ok, until, shape, false);
+    let fut = crate::node::sync_handler::build_channel_sync_batch_off_loop(&path, &pass, SID.into(), CID.into(), since_timestamp, sender_timestamps, gap, partial_ok, until, shape, false, false);
     let handed = started.elapsed();
     let built = fut.await;
     let responder_total = started.elapsed();
@@ -532,7 +532,7 @@ fn a_clear_landing_while_the_ask_builds_builds_it_again() {
     let pass = "ab".repeat(32);
     let t = now();
     let s = kept_member_at(&path, &pass, t);
-    let d = DeferredAsk { nonce: 7, device: "holder".into(), sid: SID.into(), cid: CID.into(), from_row: None, cont: None, changes: true, paced: false };
+    let d = DeferredAsk { nonce: 7, device: "holder".into(), sid: SID.into(), cid: CID.into(), from_row: None, cont: None, changes: true, paced: false, lost: None };
     let before = crate::node::sync_handler::build_deferred_with(&s, &d, || {}).expect("precondition: the ask builds");
     assert!(before.digest.is_some(), "precondition: a kept member compares its changes");
     let mut cleared = false;
@@ -574,7 +574,7 @@ fn a_deferred_first_ask_carries_its_gap_digest() {
     for i in 0..3u64 {
         post(&s, t - (10 - i as i64) * MIN, &format!("{:032x}", 0xe210_u64 + i));
     }
-    let d = DeferredAsk { nonce: 9, device: "holder".into(), sid: SID.into(), cid: CID.into(), from_row: None, cont: None, changes: false, paced: false };
+    let d = DeferredAsk { nonce: 9, device: "holder".into(), sid: SID.into(), cid: CID.into(), from_row: None, cont: None, changes: false, paced: false, lost: None };
     let built = crate::node::sync_handler::build_deferred_with(&s, &d, || {}).expect("the ask builds");
     let HavenMessage::ChannelSyncRequest { gap, sender_timestamps, ask, .. } = built.request else { panic!("a channel ask") };
     let HavenMessage::ChannelSyncRequest { gap: inline_gap, sender_timestamps: inline_marks, .. } = channel_sync_request(&s, SID, CID, true) else { panic!() };
@@ -631,6 +631,7 @@ fn a_deferred_continuation_that_builds_nothing_gives_up_its_record() {
     let d = DeferredAsk {
         nonce, device: "holder".into(), sid: SID.into(), cid: CID.into(), from_row: None,
         cont: Some(ContParts { gap_cursor: None, change_cursor: Some(cursor) }), changes: true, paced: false,
+        lost: None,
     };
     let built = crate::node::sync_handler::build_deferred_with(&s, &d, || {});
     assert!(built.is_none(), "precondition: nothing is left to continue");

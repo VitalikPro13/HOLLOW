@@ -251,6 +251,8 @@ pub(crate) struct CrdtResync {
     pub(crate) floor: super::floor::FloorDesk,
     /// The owner's notices of a settling that dropped a member, and their asks (HOL-SEC-286).
     pub(crate) settled: super::settled_out::Desk,
+    /// When the servers a restore left a device out of are looked at next (`restore_flow`).
+    pub(crate) gaps_next_ms: i64,
     /// Roster asks for authors an ingest could not count, sent on the next sync tick.
     roster_asks: Vec<(String, HavenMessage)>,
 }
@@ -368,6 +370,7 @@ impl CrdtResync {
             witness: Default::default(),
             floor: Default::default(),
             settled: Default::default(),
+            gaps_next_ms: 0,
             roster_asks: Vec::new(),
         }
     }

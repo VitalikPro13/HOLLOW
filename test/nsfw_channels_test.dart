@@ -797,6 +797,8 @@ void main() {
     // server, or looks up a channel already on screen.
     const allowed = {
       'core/age_gate.dart',
+      'core/providers/afk_room_provider.dart',
+      'core/providers/seat_notice_provider.dart',
       'core/providers/archive_provider.dart',
       'core/providers/channel_provider.dart',
       'core/providers/event_provider.dart',
@@ -811,6 +813,7 @@ void main() {
       'ui/mobile/server/mobile_server_channels.dart',
       'ui/mobile/server/mobile_server_navigation.dart',
       'ui/mobile/tabs/mobile_chats_tab.dart',
+      'ui/server_settings/afk_room_setting.dart',
       'ui/server_settings/pages/channels_page.dart',
       'ui/server_settings/pages/labels_page.dart',
       'ui/server_settings/pages/lost_devices_page.dart',
@@ -823,6 +826,8 @@ void main() {
       'ui/settings/server_template.dart',
       'ui/settings/storage_section.dart',
       'ui/shell/bottom_bar.dart',
+      // Names only the rooms the node answered with, hidden ones left out.
+      'ui/shell/voice_move.dart',
       'ui/shell/channel_context_menus.dart',
       'ui/shell/hollow_shell.dart',
       'ui/shell/server_context_menus.dart',

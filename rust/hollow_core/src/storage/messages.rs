@@ -123,6 +123,17 @@ pub(crate) struct StoredProfile {
     /// (`name_color::RELAY_MAX`); it differs from `name_color` for a later version this
     /// build shows as `""`. Full loads only.
     pub name_color_signed: Option<String>,
+    /// The person's profile background (`node::profile_background`, #187), `""` for none and
+    /// `None` until their word on it reached this device (`signed_field::to_announce`).
+    /// Written ONLY through `profile_background::gated` for a peer and by our own update
+    /// for us.
+    pub background: Option<String>,
+    /// The owner's signature and the exact value it covers, for a `ProfileRelay`; like
+    /// [`Self::name_color_sig`] it may belong to an older profile. Full loads only.
+    pub background_sig: Option<String>,
+    pub background_signed: Option<String>,
+    /// `updated_at` of the edit that chose `background`; a full load only.
+    pub background_at: Option<i64>,
     /// The SUBJECT's own signature over every field of this profile, persisted so we
     /// can forward it in a `ProfileRelay`. A relayed profile with no owner signature is
     /// refused, so one stored without it (a card, say) simply never gets relayed.
@@ -138,10 +149,22 @@ pub(crate) struct StoredProfile {
     pub profile_assets_hash: Option<String>,
 }
 
-/// A peer's name colour as its owner signed it (`node::name_color::Gated`).
+impl StoredProfile {
+    /// What we sign as our background when this row is our own, and the stamp of the edit
+    /// that chose it, never later than the row, as it is signed: two devices that compare a
+    /// date the other never hears would answer each other forever. A full load only.
+    pub(crate) fn background_to_announce(&self) -> Option<(&str, i64)> {
+        let value = crate::node::signed_field::to_announce(
+            self.background.as_deref(), self.background_sig.as_deref(), self.background_signed.as_deref(),
+        )?;
+        Some((value, self.background_at.unwrap_or_default().min(self.updated_at)))
+    }
+}
+
+/// A peer's profile field as its owner signed it on its own (`node::signed_field`).
 #[derive(Clone, Copy)]
-pub(crate) struct SignedNameColor<'a> {
-    /// The owner's colour signature.
+pub(crate) struct SignedField<'a> {
+    /// The owner's signature over the field.
     pub sig: &'a str,
     /// The exact signed value, `None` when too long to relay.
     pub value: Option<&'a str>,
@@ -286,29 +309,8 @@ pub(crate) struct StoredFile {
     /// Plaintext SHA-256 a committed file id hashes from (`node::file_commit`), kept
     /// so a card can be re-served with its commitment.
     pub sha256: Option<String>,
-    /// A DM file over the send limit its author's verified post pins to a storage node
-    /// (`node_placeholder`): an ordinary pullable card, captioned for an update when no
-    /// peer holds it.
-    pub node_pinned: bool,
-}
-
-/// One [`MessageStore::pin_node_card`] write.
-pub(crate) struct NodeCardWrite<'a> {
-    pub fid: &'a str,
-    pub mid: &'a str,
-    pub author: &'a str,
-    pub local_master: &'a str,
-    pub pin: &'a str,
-    pub limit: u64,
-    pub held: Option<HeldRefWrite<'a>>,
-}
-
-/// A blob ref to hold: `json` from device `from`, landing only in an empty slot or over the
-/// ref `over` supplied (a supplier judged replaceable by the caller, re-checked in the write).
-pub(crate) struct HeldRefWrite<'a> {
-    pub json: &'a str,
-    pub from: &'a str,
-    pub over: Option<&'a str>,
+    /// When the media budget took the bytes (ms); `None` once they are back (S10).
+    pub evicted_at: Option<i64>,
 }
 
 /// One own GIF: a rail blob of kind `gif` this device keeps for sending.
@@ -341,8 +343,11 @@ pub(crate) struct PersonalStickerRow {
 
 /// What a push fetch took from the relay but left for the app (HOL-SEC-244).
 mod fetch_kept;
+mod media_budget;
+pub(crate) use media_budget::{file_completions, BudgetRow};
 pub(crate) use fetch_kept::{KeptFrame, KeptPool};
-mod posts_read;
+pub(crate) mod posts_read;
+mod log_sync;
 mod change_keys;
 mod dm_change_keys;
 pub(crate) use dm_change_keys::{DM_GAP_PAGE_ROWS, DM_UNREACTS_PER_PARTY};
@@ -350,6 +355,10 @@ mod dm_holes;
 pub(crate) use dm_holes::DmHole;
 mod dm_pane_page;
 mod keep_window;
+mod large_sends;
+pub(crate) use large_sends::{LargeSendRow, SourceStamp};
+mod placements;
+pub(crate) use placements::{NewPlacement, PlacementRow, PlacementSet};
 pub(crate) use keep_window::{peer_now, window_bound, KEEP_GRACE_MS};
 mod mid_sweep;
 #[cfg(test)]
@@ -361,6 +370,8 @@ pub(crate) use change_keys::{differing as differing_change_days, CHANGE_PAGE_ROW
 /// Encrypted SQLite message store.
 pub(crate) struct MessageStore {
     conn: Connection,
+    /// Commits here leave the sync of the log to `sync_log`.
+    log_apart: std::cell::Cell<bool>,
     #[cfg(test)]
     _counted: open_connections::Counted,
 }
@@ -564,27 +575,6 @@ fn seed_cp_seen(conn: &Connection) {
     }
 }
 
-/// A held blob ref carries its file's key: it goes when its DM post is hidden or deleted
-/// and when the file expires, whichever process writes that.
-const HELD_REF_TRIGGERS: [(&str, &str); 3] = [
-    ("held ref hide trigger",
-     "CREATE TRIGGER IF NOT EXISTS held_ref_dies_on_hide AFTER UPDATE OF hidden_at ON messages
-      WHEN new.hidden_at IS NOT NULL BEGIN
-        UPDATE files SET held_blob_ref = NULL, held_blob_from = NULL
-         WHERE message_id = new.message_id AND context_type = 'dm' AND held_blob_ref IS NOT NULL;
-      END"),
-    ("held ref delete trigger",
-     "CREATE TRIGGER IF NOT EXISTS held_ref_dies_with_row AFTER DELETE ON messages BEGIN
-        UPDATE files SET held_blob_ref = NULL, held_blob_from = NULL
-         WHERE message_id = old.message_id AND context_type = 'dm' AND held_blob_ref IS NOT NULL;
-      END"),
-    ("held ref expiry trigger",
-     "CREATE TRIGGER IF NOT EXISTS held_ref_dies_on_expiry AFTER UPDATE OF expired_at ON files
-      WHEN new.expired_at IS NOT NULL AND new.held_blob_ref IS NOT NULL BEGIN
-        UPDATE files SET held_blob_ref = NULL, held_blob_from = NULL WHERE file_id = new.file_id;
-      END"),
-];
-
 /// One stored row per message id; rows from before ids carry none and are not keyed.
 const CHANNEL_MID_INDEX: &str = "CREATE UNIQUE INDEX IF NOT EXISTS idx_channel_msgs_msg_id
      ON channel_messages (message_id) WHERE message_id IS NOT NULL;";
@@ -615,6 +605,18 @@ const ID_LESS_COLLAPSED_KEY: &str = "sec241_id_less_collapsed";
 /// (`channel_sender_spans`).
 const CHANNEL_SENDER_INDEX: &str = "CREATE INDEX IF NOT EXISTS idx_channel_msgs_sender_ts
      ON channel_messages (server_id, channel_id, sender_id, timestamp)";
+
+/// The cards of one vault content are looked up for every shard ask and migration, on the
+/// event loop. Partial: most cards are linked to none.
+const FILES_CONTENT_INDEX: &str = "CREATE INDEX IF NOT EXISTS idx_files_content
+     ON files (content_id) WHERE content_id IS NOT NULL";
+/// The poster cards by the content of their video. A stored value that is no JSON stays out:
+/// it would fail the index, and with it the open of the whole database.
+const FILES_VIDEO_INDEX: &str = "CREATE INDEX IF NOT EXISTS idx_files_video_content
+     ON files (json_extract(video_thumb_json, '$.cid')) WHERE json_valid(video_thumb_json)";
+/// Which cards a content id names, in the forms those indexes answer.
+const LINKED_TO_CONTENT: &str = "content_id = ?1";
+const POSTER_OF_CONTENT: &str = "json_valid(video_thumb_json) AND json_extract(video_thumb_json, '$.cid') = ?1";
 
 /// Keep `channel_messages_fts` (external content, keyed by row id) in step.
 const CHANNEL_FTS_TRIGGERS: &str = "
@@ -1114,8 +1116,168 @@ fn note_share_path(conn: &Connection, path: &str, partial: bool) -> Result<(), S
     .map_err(|e| format!("note a share download: {e}"))
 }
 
+/// The files our own node still needs from this device (S7, F6): for a node-only post their
+/// bytes are the only copy anywhere, and a large send still being prepared from one of our
+/// own files reads it again after a restart. Both separators count as one, since Windows
+/// takes either in a path.
+macro_rules! copying_ids {
+    () => {
+        "SELECT file_id FROM blob_placements WHERE device IS NOT NULL
+    AND kind = 'place' AND state IN ('queued', 'uploading', 'waiting')
+    UNION SELECT src.file_id FROM files src JOIN large_sends l ON l.root = 'data' AND l.failed IS NULL
+    AND substr(replace(src.disk_path, '\\', '/'), -length(l.path)) = replace(l.path, '\\', '/')"
+    };
+}
+
+/// Clear downloads keeps what [`copying_ids`] names.
+const NOT_COPYING: &str = concat!("AND file_id NOT IN (", copying_ids!(), ")");
+
+/// A hidden message's files keep no blob ref and no placement job; what our node already
+/// holds (or may be taking) is kept as a tombstone the uploader deletes it by (S7, F7).
+fn drop_blobs_of_message(conn: &Connection, message_id: &str) -> Result<(), String> {
+    placements::tombstone_hidden(conn, message_id, crate::node::types::now_ms())?;
+    conn.execute("UPDATE files SET blob_json = NULL WHERE message_id = ?1", params![message_id])
+        .map(|_| ())
+        .map_err(|e| format!("Failed to drop blob refs: {e}"))
+}
+
+/// [`drop_blobs_of_message`] once the hide itself landed: a failure is logged, never returned,
+/// so the caller still announces the deletion (a ref left behind binds nothing, as
+/// `bound_blob` needs the row not hidden).
+fn drop_blobs_after_hide(conn: &Connection, message_id: &str) {
+    // A storage-node download of a hidden post stops and its partial goes now (S6), not at
+    // the next boot sweep. Asked before the refs go, and whatever the drop returns.
+    let fids: Vec<String> = conn
+        .prepare("SELECT file_id FROM files WHERE message_id = ?1")
+        .and_then(|mut st| st.query_map(params![message_id], |r| r.get(0))?.collect())
+        .unwrap_or_default();
+    if let Err(e) = drop_blobs_of_message(conn, message_id) {
+        crate::hollow_log!("[HOLLOW-STORAGE] {e} for a hidden message; its ref binds nothing");
+    }
+    for fid in &fids {
+        crate::node::blob_fill::forget_partials(fid);
+        crate::node::blob_place::cancel(fid);
+    }
+}
+
+/// What [`MessageStore::set_file_blob`] binds.
+pub(crate) struct BlobBind<'a> {
+    pub fid: &'a str,
+    pub json: &'a str,
+    pub size: u64,
+    pub mid: &'a str,
+    /// The card's owner as stored (the master the committed id names).
+    pub author: &'a str,
+    pub pin: &'a str,
+    pub local_master: &'a str,
+    /// The supplier is a counted device of `author` (the no-row branch needs it).
+    pub from_author: bool,
+    /// The friend handing us back the ref of a post of ours (R-SN-27): it binds only to our
+    /// own row in the conversation with exactly them, and as LENT.
+    pub lender: Option<Lender<'a>>,
+}
+
+/// See [`BlobBind::lender`].
+#[derive(Clone, Copy)]
+pub(crate) struct Lender<'a> {
+    pub master: &'a str,
+    /// The unproven lent ref this one may take the place of, as stored; nothing else gives way.
+    pub over: Option<&'a str>,
+}
+
+/// `files.blob_lent`: the held ref is a friend's word no fetch has proven, so a ref from one of
+/// our own devices replaces it and nobody is served it.
+const BLOB_LENT: i64 = 1;
+/// `files.blob_lent`: a lent ref failed, so no friend's word is taken for this file again.
+const BLOB_LENT_FAILED: i64 = 2;
+
+/// A held blob ref and what it must bind to.
+pub(crate) struct BlobCandidate {
+    /// Carries the file's key.
+    pub json: zeroize::Zeroizing<String>,
+    pub size: u64,
+    pub mid: String,
+    pub author: String,
+}
+
+/// Where a received blob ref may bind (`?2` fid, `?3` size, `?4` mid, `?5` author, `?6` pin,
+/// `?7` local master, `?8` supplied by the author): the DM card the ref names, not dead or
+/// expired, and the author's own v4 row (not hidden) pinning it, or no row yet and the author
+/// supplying it.
+const SET_FILE_BLOB_RULE: &str = "file_id = ?2 AND context_type = 'dm'
+    AND blob_dead IS NULL AND expired_at IS NULL
+    AND size_bytes = ?3 AND message_id = ?4 AND sender_id = ?5
+    AND (EXISTS (SELECT 1 FROM messages m
+                  WHERE m.message_id = ?4 AND m.blob_pin = ?6 AND m.hidden_at IS NULL
+                    AND ((m.is_mine = 1 AND ?5 = ?7) OR (m.is_mine = 0 AND m.peer_id = ?5)))
+         OR (?8 = 1 AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.message_id = ?4)))";
+
+/// A DM post whose storage-node ref this device lacks ([`MessageStore::dm_posts_without_ref`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MissingRef {
+    pub mid: String,
+    pub convo: String,
+    pub mine: bool,
+    pub fid: String,
+    /// The card's owner as stored.
+    pub author: String,
+    /// A friend's word is held unproven.
+    pub lent: bool,
+    /// A friend's word failed: only our own devices help.
+    pub lent_failed: bool,
+}
+
+/// [`MessageStore::dm_posts_without_ref`]'s query: `?1` size over, `?2` limit.
+pub(crate) fn dm_posts_without_ref_sql() -> String {
+    format!(
+        "SELECT m.message_id, m.peer_id, m.is_mine, f.file_id, f.sender_id, f.blob_lent
+           FROM files f JOIN messages m ON m.message_id = f.message_id AND m.file_id = f.file_id
+          WHERE f.context_type = 'dm' AND f.size_bytes > ?1 AND f.completed_at IS NULL
+            AND (f.blob_json IS NULL OR f.blob_lent = {BLOB_LENT})
+            AND f.blob_dead IS NULL AND f.expired_at IS NULL
+            AND m.blob_pin IS NOT NULL AND m.hidden_at IS NULL
+          ORDER BY m.timestamp DESC, m.message_id DESC LIMIT ?2"
+    )
+}
+
+/// `fid`'s row holds its bytes, at `disk_path`.
+fn mark_complete_row(conn: &Connection, fid: &str, disk_path: &str) -> Result<(), String> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64;
+    // Bytes that landed again are no longer the budget's; their length on disk is
+    // what the budget counts (S10).
+    let disk_bytes = std::fs::metadata(disk_path).ok().map(|m| m.len() as i64);
+    conn.execute(
+        "UPDATE files SET completed_at = ?1, disk_path = ?2, evicted_at = NULL, disk_bytes = ?4
+         WHERE file_id = ?3",
+        params![now, disk_path, fid, disk_bytes],
+    )
+    .map(|_| ())
+    .map_err(|e| format!("Failed to mark file complete: {e}"))
+}
+
+/// `fid`'s ref and placement job go and no ref binds again.
+fn kill_blob(conn: &Connection, fid: &str) -> Result<(), String> {
+    conn.execute("UPDATE files SET blob_json = NULL, blob_dead = 1 WHERE file_id = ?1", params![fid])
+        .map_err(|e| e.to_string())?;
+    conn.execute("DELETE FROM blob_placements WHERE file_id = ?1 AND kind = 'place'", params![fid])
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Empty `fid`'s held 0.15 ref and its node-pinned mark (callers turn `secure_delete` on).
+fn erase_held_blob_ref(conn: &Connection, fid: &str) -> Result<(), String> {
+    conn.execute(
+        "UPDATE files SET held_blob_ref = NULL, held_blob_from = NULL, node_pinned = NULL WHERE file_id = ?1",
+        params![fid],
+    ).map(|_| ()).map_err(|e| e.to_string())
+}
+
 /// Run `body` in one `BEGIN IMMEDIATE` transaction: committed whole, or rolled back
-/// whole on any error.
+/// whole on any error. Inside a transaction already open it is a part of that one, whole
+/// or not at all by itself.
 fn in_write_tx<T>(conn: &Connection, body: impl FnOnce(&Connection) -> Result<T, String>) -> Result<T, String> {
     in_write_tx_timed(conn, body).0
 }
@@ -1123,13 +1285,18 @@ fn in_write_tx<T>(conn: &Connection, body: impl FnOnce(&Connection) -> Result<T,
 /// [`in_write_tx`], with how long it held the write lock: from the lock taken (a wait for
 /// it is not this transaction's hold) through the commit, whose WAL writes hold it too.
 fn in_write_tx_timed<T>(conn: &Connection, body: impl FnOnce(&Connection) -> Result<T, String>) -> (Result<T, String>, std::time::Duration) {
-    if let Err(e) = conn.execute_batch("BEGIN IMMEDIATE") {
+    let (begin, commit, rollback) = if conn.is_autocommit() {
+        ("BEGIN IMMEDIATE", "COMMIT", "ROLLBACK")
+    } else {
+        ("SAVEPOINT write_part", "RELEASE write_part", "ROLLBACK TO write_part; RELEASE write_part")
+    };
+    if let Err(e) = conn.execute_batch(begin) {
         return (Err(format!("begin: {e}")), std::time::Duration::ZERO);
     }
     let started = std::time::Instant::now();
-    let done = body(conn).and_then(|out| conn.execute_batch("COMMIT").map(|_| out).map_err(|e| format!("commit: {e}")));
+    let done = body(conn).and_then(|out| conn.execute_batch(commit).map(|_| out).map_err(|e| format!("commit: {e}")));
     if done.is_err() {
-        let _ = conn.execute_batch("ROLLBACK");
+        let _ = conn.execute_batch(rollback);
     }
     (done, started.elapsed())
 }
@@ -1596,7 +1763,7 @@ fn dm_message_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredMessag
 }
 
 /// Column list every files query selects, in [`stored_file_from_row`] order.
-const FILE_COLS: &str = "file_id, file_name, file_ext, mime_type, size_bytes, chunk_count, chunks_received, is_image, width, height, message_id, context_type, context_id, sender_id, is_mine, created_at, completed_at, disk_path, hidden_at, video_thumb_json, expired_at, thumb_b64, sha256, node_pinned";
+const FILE_COLS: &str = "file_id, file_name, file_ext, mime_type, size_bytes, chunk_count, chunks_received, is_image, width, height, message_id, context_type, context_id, sender_id, is_mine, created_at, completed_at, disk_path, hidden_at, video_thumb_json, expired_at, thumb_b64, sha256, evicted_at";
 
 /// Map one row selected via [`FILE_COLS`] to a StoredFile.
 fn stored_file_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredFile> {
@@ -1624,7 +1791,7 @@ fn stored_file_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredFile>
         video_thumb: MessageStore::parse_video_thumb_json(row.get::<_, Option<String>>(19)?),
         thumb_b64: row.get(21)?,
         sha256: row.get(22)?,
-        node_pinned: row.get::<_, Option<i64>>(23)? == Some(1),
+        evicted_at: row.get(23)?,
     })
 }
 
@@ -1666,6 +1833,10 @@ fn profile_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredProfile> 
         name_color: row.get::<_, String>(19).unwrap_or_default(),
         name_color_sig: row.get(20).unwrap_or(None),
         name_color_signed: row.get(21).unwrap_or(None),
+        background: row.get(22).unwrap_or(None),
+        background_sig: row.get(23).unwrap_or(None),
+        background_signed: row.get(24).unwrap_or(None),
+        background_at: row.get(25).unwrap_or(None),
     })
 }
 
@@ -1699,6 +1870,11 @@ fn profile_light_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredPro
         name_color: row.get::<_, String>(11).unwrap_or_default(),
         name_color_sig: None,
         name_color_signed: None,
+        // Two hashes: a card needs to know a picture exists before it opens.
+        background: row.get(12).unwrap_or(None),
+        background_sig: None,
+        background_signed: None,
+        background_at: None,
     })
 }
 
@@ -1881,6 +2057,8 @@ impl MessageStore {
         let counted = open_connections::Counted::new(path);
         let conn =
             Connection::open(path).map_err(|e| format!("Failed to open database: {e}"))?;
+        #[cfg(test)]
+        super::store_pool::meter::count_commits(&conn);
 
         // Hex key format, so no quoting or injection question arises.
         conn.execute_batch(&format!("PRAGMA key = \"x'{}'\";", passphrase))
@@ -1902,9 +2080,14 @@ impl MessageStore {
         #[cfg(not(target_os = "ios"))]
         let journal_pragma = "PRAGMA journal_mode = WAL;";
 
+        // FULL: in WAL a NORMAL commit reaches the disk only at a later checkpoint, so a
+        // power cut took back minutes of them. A connection that leaves the sync to
+        // `log_sync` says so after this. Checkpoints go past the drive's cache on macOS
+        // (nothing elsewhere), since they retire the log that held synced commits.
         conn.execute_batch(&format!(
             "{journal_pragma}
-             PRAGMA synchronous = NORMAL;
+             PRAGMA synchronous = FULL;
+             PRAGMA checkpoint_fullfsync = ON;
              PRAGMA cache_size = -{};
              PRAGMA temp_store = MEMORY;
              PRAGMA busy_timeout = 4000;",
@@ -1936,13 +2119,21 @@ impl MessageStore {
                 )
                 .is_ok();
             if !ready.contains(path) || !has_core_table {
-                Self::init_schema(&conn)?;
+                if has_core_table {
+                    // Never in one transaction: an upgrade may rewrite much, and every
+                    // other connection and process would wait for the whole of it.
+                    Self::init_schema(&conn)?;
+                } else {
+                    // A new file is a few hundred statements, each its own disk sync.
+                    in_write_tx(&conn, Self::init_schema)?;
+                }
                 ready.insert(path.to_string());
             }
         }
 
         Ok(MessageStore {
             conn,
+            log_apart: std::cell::Cell::new(false),
             #[cfg(test)]
             _counted: counted,
         })
@@ -1950,7 +2141,7 @@ impl MessageStore {
 
     /// All schema DDL and idempotent data migrations. Runs once per process per DB
     /// path, gated in `open()`.
-    fn init_schema(conn: &Connection) -> Result<(), String> {
+    pub(crate) fn init_schema(conn: &Connection) -> Result<(), String> {
         ddl(conn, "messages table",
             "CREATE TABLE IF NOT EXISTS messages (
                 id        INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -2307,6 +2498,10 @@ impl MessageStore {
              "CREATE INDEX IF NOT EXISTS idx_files_message ON files (message_id)"),
             ("files context index",
              "CREATE INDEX IF NOT EXISTS idx_files_context ON files (context_type, context_id)"),
+            // `dm_posts_without_ref`: a row leaves it as its bytes land, so it stays small.
+            ("files DM unfetched index",
+             "CREATE INDEX IF NOT EXISTS idx_files_dm_unfetched ON files (context_type, size_bytes)
+              WHERE context_type = 'dm' AND completed_at IS NULL"),
         ];
         for (what, sql) in PHASE35_SCHEMA {
             if what.is_empty() {
@@ -2384,16 +2579,32 @@ impl MessageStore {
         // The device proof of a removal, served back with it (e15-t9t4).
         migrate(conn, "ALTER TABLE reaction_removals ADD COLUMN dev TEXT;");
         migrate(conn, "ALTER TABLE files ADD COLUMN meta_dev TEXT;");
-        // 1 = an over-limit DM card its author's verified post pins to a storage node (W2's
-        // own column: 0.16's `node_only` refuses peer bytes, and this build never sets it).
-        migrate(conn, "ALTER TABLE files ADD COLUMN node_pinned INTEGER;");
-        // A node-pinned card's blob ref as it arrived, for a later build to judge; never read
-        // here (`node_placeholder`), and it dies with its post.
-        migrate(conn, "ALTER TABLE files ADD COLUMN held_blob_ref TEXT;");
-        migrate(conn, "ALTER TABLE files ADD COLUMN held_blob_from TEXT;");
-        for (what, sql) in HELD_REF_TRIGGERS {
-            ddl(conn, what, sql)?;
-        }
+        // Storage-node blob ref (track S5). Read only by `blob_candidate`, written only by
+        // `set_file_blob` / `set_own_file_blob`; never in FILE_COLS, so no card load carries a key.
+        migrate(conn, "ALTER TABLE files ADD COLUMN blob_json TEXT;");
+        migrate(conn, "ALTER TABLE files ADD COLUMN blob_dead INTEGER;");
+        // 1 = an over-limit DM card that landed only because a ref named it (`node_only`). NULL on
+        // every older row: a card that never saw a ref keeps its peer pulls.
+        migrate(conn, "ALTER TABLE files ADD COLUMN node_only INTEGER;");
+        // `BLOB_LENT` / `BLOB_LENT_FAILED`; NULL = the ref is its author's or our own word.
+        migrate(conn, "ALTER TABLE files ADD COLUMN blob_lent INTEGER;");
+        ddl(conn, "blob_placements table",
+            "CREATE TABLE IF NOT EXISTS blob_placements (
+                file_id   TEXT PRIMARY KEY,
+                node_id   TEXT NOT NULL,
+                idx       BLOB NOT NULL,
+                state     TEXT NOT NULL,
+                tries     INTEGER NOT NULL DEFAULT 0,
+                next_at   INTEGER,
+                placed_at INTEGER
+            )")?;
+        // 0.15 (W2) kept a newer build's blob ref opaque on a node-pinned card, cleared by these
+        // triggers; 0.16 judges each held ref once at node start (`blob_ref::ingest_held_refs`).
+        migrate(conn, "DROP TRIGGER IF EXISTS held_ref_dies_on_hide;");
+        migrate(conn, "DROP TRIGGER IF EXISTS held_ref_dies_with_row;");
+        migrate(conn, "DROP TRIGGER IF EXISTS held_ref_dies_on_expiry;");
+        placements::migrate_columns(conn)?;
+        large_sends::create_table(conn)?;
 
         // updated_at tracks the last edit or delete, so sync queries catch changes to old
         // messages they would otherwise miss.
@@ -2561,6 +2772,13 @@ impl MessageStore {
         // stored colour signature counts in a tie only while the row holds that profile.
         migrate(conn, "ALTER TABLE user_profiles ADD COLUMN name_color_signed TEXT;");
         migrate(conn, "ALTER TABLE user_profiles ADD COLUMN name_color_for TEXT;");
+        // -- Profile background (#187): the signed `background` field, kept like the colour but
+        // NULL until heard of: "never heard" announced as `''` is a signed clear.
+        migrate(conn, "ALTER TABLE user_profiles ADD COLUMN background TEXT;");
+        migrate(conn, "ALTER TABLE user_profiles ADD COLUMN background_sig TEXT;");
+        migrate(conn, "ALTER TABLE user_profiles ADD COLUMN background_signed TEXT;");
+        migrate(conn, "ALTER TABLE user_profiles ADD COLUMN background_for TEXT;");
+        migrate(conn, "ALTER TABLE user_profiles ADD COLUMN background_at INTEGER;");
         // The people this device shows on its stream overlay. LOCAL to this device and
         // profile: no sync reads it. `slot` is the stable number OBS links use.
         ddl(conn, "overlay_people table",
@@ -2578,6 +2796,8 @@ impl MessageStore {
 
         // -- Migration: content_id column on files (vault ↔ file_id link) --
         migrate(conn, "ALTER TABLE files ADD COLUMN content_id TEXT;");
+        ddl(conn, "files content index", FILES_CONTENT_INDEX)?;
+        ddl(conn, "files video index", FILES_VIDEO_INDEX)?;
 
         // Asset rail: emote_blobs generalizes to every content-addressed kind. The kind
         // is LOCAL bookkeeping for caps and eviction and never rides the wire.
@@ -3002,6 +3222,10 @@ impl MessageStore {
         if let Err(e) = dm_change_keys::upgrade_if_empty(conn) {
             crate::hollow_log!("[HOLLOW] DM change keys wait for the startup window: {e}");
         }
+        media_budget::create(conn)?;
+
+        // Storage node offers and own node settings (storage nodes phase 1, S3).
+        node_store::create_tables(conn)?;
         mid_sweep::create(conn)?;
         dm_holes::create(conn)?;
 
@@ -3174,6 +3398,8 @@ impl MessageStore {
         let _counted = open_connections::Counted::new(path);
         let conn = Connection::open(path)
             .map_err(|e| format!("Failed to open database for migration: {e}"))?;
+        #[cfg(test)]
+        super::store_pool::meter::count_commits(&conn);
         conn.execute_batch(&format!("PRAGMA key = \"x'{}'\";", passphrase))
             .map_err(|e| format!("Failed to set encryption key: {e}"))?;
         let _ = conn.execute_batch("PRAGMA busy_timeout = 4000;");
@@ -3380,6 +3606,11 @@ impl MessageStore {
         let _ = rows.next().unwrap();
         std::mem::forget(rows);
         std::mem::forget(stmt);
+    }
+
+    /// The rows this connection changed since it was opened.
+    pub(crate) fn changes(&self) -> u64 {
+        self.conn.total_changes()
     }
 
     /// Gives back this connection's unused page cache.
@@ -6313,16 +6544,34 @@ impl MessageStore {
         Ok(count as u32)
     }
 
-    /// Delete DM messages older than `before_timestamp` for a specific peer.
-    /// Returns the number of deleted rows.
+    /// Delete DM messages older than `before_timestamp` for a specific peer, large sends
+    /// still being prepared among them. Returns the number of deleted rows.
     pub fn prune_dm_messages_before(&self, peer_id: &str, before_timestamp: i64) -> Result<u32, String> {
-        let deleted = self.conn
-            .execute(
-                "DELETE FROM messages WHERE peer_id = ?1 AND timestamp < ?2",
+        self.large_sends_end_with(peer_id, Some(before_timestamp))?;
+        in_write_tx(&self.conn, |conn| {
+            // A ref dies with the row that pinned it, for good: with the row gone, the no-row
+            // branch of `set_file_blob` would otherwise take a replayed author header's key back.
+            // A deletion's tombstone stays: the prune never ends a delete already owed (R-SN-32).
+            conn.execute(
+                "DELETE FROM blob_placements WHERE kind = 'place' AND file_id IN (SELECT f.file_id FROM files f JOIN messages m
+                    ON m.message_id = f.message_id WHERE f.context_type = 'dm' AND m.peer_id = ?1 AND m.timestamp < ?2)",
                 params![peer_id, before_timestamp],
             )
-            .map_err(|e| format!("Failed to prune DM messages: {e}"))?;
-        Ok(deleted as u32)
+            .map_err(|e| format!("Failed to drop pruned placements: {e}"))?;
+            conn.execute(
+                "UPDATE files SET blob_json = NULL, blob_dead = 1 WHERE context_type = 'dm' AND message_id IN
+                    (SELECT message_id FROM messages WHERE peer_id = ?1 AND timestamp < ?2)",
+                params![peer_id, before_timestamp],
+            )
+            .map_err(|e| format!("Failed to drop pruned blob refs: {e}"))?;
+            let deleted = conn
+                .execute(
+                    "DELETE FROM messages WHERE peer_id = ?1 AND timestamp < ?2",
+                    params![peer_id, before_timestamp],
+                )
+                .map_err(|e| format!("Failed to prune DM messages: {e}"))?;
+            Ok(deleted as u32)
+        })
     }
 
     /// Delete channel messages in a time range for a server, so retention is
@@ -6516,6 +6765,24 @@ impl MessageStore {
             .into_iter()
             .map(|(sender, last)| (sender, (last - SYNC_LOOKBACK_MS).max(0)))
             .collect())
+    }
+
+    /// The newest row of each sender [`Self::get_per_sender_timestamps`] names.
+    pub(crate) fn newest_per_sender(&self, server_id: &str, channel_id: &str) -> Result<HashMap<String, i64>, String> {
+        self.channel_ask_spans(server_id, channel_id)
+    }
+
+    /// When the newest row of `sender` dated at or before `at` is from, if we hold one.
+    pub(crate) fn newest_channel_row_by(&self, server_id: &str, channel_id: &str, sender: &str, at: i64) -> Option<i64> {
+        self.conn
+            .query_row(
+                "SELECT MAX(timestamp) FROM channel_messages
+                 WHERE server_id = ?1 AND channel_id = ?2 AND sender_id = ?3 AND timestamp <= ?4",
+                params![server_id, channel_id, sender, at],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .ok()
+            .flatten()
     }
 
     /// Every sender of one channel with its oldest and newest row. Two index seeks per
@@ -6916,7 +7183,8 @@ impl MessageStore {
 
     /// Remove everything that belongs to one device or to nobody's disk from a copy of
     /// the database leaving this device (a backup, a link snapshot): the Olm account,
-    /// sessions and read marks, the replay guard's nonces, the MLS identity and groups, a
+    /// sessions and read marks, the replay guard's nonces, the MLS identity and groups,
+    /// large sends still being prepared (another device would send them again), a
     /// 0.11 stored recovery phrase, and the image
     /// verdicts (only this install's own decodes may vouch for bytes, AR-28), and the
     /// floors of history this device cleared (a new device syncs it whole), and the
@@ -6962,7 +7230,10 @@ impl MessageStore {
                  DELETE FROM mls_identity;
                  DELETE FROM mls_storage;
                  DELETE FROM channel_posts_read;
+                 DELETE FROM large_sends;
                  DELETE FROM app_settings WHERE key = 'recovery_mnemonic';
+                 DELETE FROM app_settings WHERE key IN ('media_budget_mb', 'media_budget_migrated');
+                 UPDATE files SET viewed_at = NULL, evicted_at = NULL WHERE viewed_at IS NOT NULL OR evicted_at IS NOT NULL;
                  DELETE FROM app_settings WHERE key >= 'retire_held:' AND key < 'retire_held;';
                  DELETE FROM app_settings WHERE key >= 'settle_owed:' AND key < 'settle_owed;';
                  DELETE FROM app_settings WHERE key >= 'lost_restore:' AND key < 'lost_restore;';
@@ -6984,6 +7255,8 @@ impl MessageStore {
                  DELETE FROM channel_window_marks;
                  DELETE FROM app_settings WHERE key = 'history_window_days';
                  DELETE FROM app_settings WHERE key = 'unsent_files';
+                 DELETE FROM app_settings WHERE key = 'lock_due';
+                 DELETE FROM app_settings WHERE key >= 'lock_once:' AND key < 'lock_once;';
                  DELETE FROM app_settings WHERE key IN ('voice_chain', 'noise_suppress_ai', 'noise_suppress_engine', 'voice_enhance', 'voice_enhance_dynamic', 'voice_enhance_strength', 'mic_gain_v2');
                  DELETE FROM app_settings WHERE key IN ('push_unifiedpush_worked', 'push_unifiedpush_relay', 'push_unifiedpush_declined');",
             )
@@ -6996,7 +7269,7 @@ impl MessageStore {
     /// What a phrase restore drops before it mints a new device beside this database
     /// (HOL-SEC-217): everything [`Self::scrub_device_secrets`] drops that is the old
     /// DEVICE's (Olm account and sessions, nonces, MLS identity and groups, its owed
-    /// settlings, restores and marks), never the history, floors or clears, which belong
+    /// settlings, restores and marks, its unfinished large sends), never the history, floors or clears, which belong
     /// to this database on this machine.
     pub fn forget_device_secrets(&self) -> Result<(), String> {
         self.conn
@@ -7010,6 +7283,7 @@ impl MessageStore {
                  DELETE FROM mls_identity;
                  DELETE FROM mls_storage;
                  DELETE FROM channel_posts_read;
+                 DELETE FROM large_sends;
                  DELETE FROM app_settings WHERE key = 'recovery_mnemonic';
                  DELETE FROM app_settings WHERE key >= 'retire_held:' AND key < 'retire_held;';
                  DELETE FROM app_settings WHERE key >= 'settle_owed:' AND key < 'settle_owed;';
@@ -7748,7 +8022,11 @@ impl MessageStore {
                     avatar_frame = COALESCE(?14, user_profiles.avatar_frame),
                     avatar_anim = COALESCE(?15, user_profiles.avatar_anim),
                     banner_anim = COALESCE(?16, user_profiles.banner_anim),
-                    support_creds = COALESCE(?17, user_profiles.support_creds)
+                    support_creds = COALESCE(?17, user_profiles.support_creds),
+                    -- Our own edit (no signature given): a choice dated by a clock that ran
+                    -- ahead gives up that date, or a later choice elsewhere would lose to it.
+                    background_at = CASE WHEN ?11 IS NULL THEN MIN(user_profiles.background_at, excluded.updated_at)
+                                         ELSE user_profiles.background_at END
                  WHERE excluded.updated_at > user_profiles.updated_at
                     OR (excluded.updated_at = user_profiles.updated_at
                         AND (?11 IS NULL OR user_profiles.profile_sig IS NULL OR ?11 >= user_profiles.profile_sig))
@@ -7847,7 +8125,8 @@ impl MessageStore {
                     updated_at = excluded.updated_at,
                     avatar = CASE WHEN ?5 = '' THEN NULL ELSE COALESCE(excluded.avatar, user_profiles.avatar) END,
                     profile_sig = NULL, profile_pk = NULL, profile_avatar_hash = NULL,
-                    profile_banner_hash = NULL, profile_assets_hash = NULL, name_color_sig = NULL
+                    profile_banner_hash = NULL, profile_assets_hash = NULL, name_color_sig = NULL,
+                    background_sig = NULL
                  WHERE excluded.updated_at > user_profiles.updated_at
                     OR (?7 AND excluded.updated_at = user_profiles.updated_at AND user_profiles.profile_sig IS NULL)
                     OR user_profiles.updated_at > ?6",
@@ -7910,38 +8189,117 @@ impl MessageStore {
             .map_err(|e| format!("Failed to save stream overlay field: {e}"))
     }
 
-    /// Write `peer_id`'s name colour onto its row, only while the row still holds the
-    /// profile stamped `updated_at` and, for a peer's colour, signed `signed.profile_sig`:
-    /// the colour is signed for exactly that profile, so it never lands on a newer, an
-    /// older or a sibling profile. `shown` must already be through `name_color::gated`
-    /// (a peer's, with `signed`) or `name_color::valid_own` (ours, `signed` None).
-    ///
-    /// Of two signed colours for one profile the higher signature stays, so every
-    /// replica keeps the same one whatever order they arrive in. A stored signature
-    /// made for another profile (`name_color_for`) counts as none, so no profile write
-    /// has to clear it.
+    /// Write `peer_id`'s name colour onto its row; see [`Self::set_signed_field`].
+    /// `shown` must already be through `name_color::gated` (a peer's, with `signed`) or
+    /// `name_color::valid_own` (ours, `signed` None).
     pub fn set_name_color(
         &self,
         peer_id: &str,
         shown: &str,
-        signed: Option<SignedNameColor<'_>>,
+        signed: Option<SignedField<'_>>,
+        updated_at: i64,
+    ) -> Result<bool, String> {
+        self.set_signed_field("name_color", peer_id, shown, signed, None, updated_at)
+    }
+
+    /// Write `peer_id`'s profile background onto its row; see [`Self::set_signed_field`].
+    /// `shown` must already be through `profile_background::gated` (a peer's, `signed` with
+    /// the stamp of the edit that chose it) or `profile_background::valid_own` (chosen here
+    /// by the edit `updated_at`, `signed` None).
+    pub fn set_background(
+        &self,
+        peer_id: &str,
+        shown: &str,
+        signed: Option<(SignedField<'_>, i64)>,
+        updated_at: i64,
+    ) -> Result<bool, String> {
+        let chosen_at = signed.map_or(updated_at, |(_, at)| at);
+        self.set_signed_field("background", peer_id, shown, signed.map(|(s, _)| s), Some(chosen_at), updated_at)
+    }
+
+    /// Our OWN background, heard from another device of ours that holds this very edit of
+    /// our profile, onto a row that never heard of one or holds an older choice. Our row
+    /// keeps no signature of an edit made here, so [`Self::set_background`] could not match
+    /// it to that profile.
+    pub fn adopt_background(
+        &self,
+        own_master: &str,
+        shown: &str,
+        (signed, chosen_at): (SignedField<'_>, i64),
+        updated_at: i64,
+    ) -> Result<bool, String> {
+        self.conn
+            .execute(
+                "UPDATE user_profiles
+                    SET background = ?2, background_sig = ?4, background_signed = ?5, background_for = ?6,
+                        background_at = ?7
+                 WHERE peer_id = ?1 AND updated_at = ?3 AND (background IS NULL OR background_at < ?7)",
+                params![own_master, shown, updated_at, signed.sig, signed.value, signed.profile_sig, chosen_at],
+            )
+            .map(|n| n > 0)
+            .map_err(|e| format!("Failed to adopt our background: {e}"))
+    }
+
+    /// The row as a build from before backgrounds left it.
+    #[cfg(test)]
+    pub(crate) fn forget_background_for_test(&self, peer_id: &str) {
+        self.conn
+            .execute(
+                "UPDATE user_profiles SET background = NULL, background_sig = NULL, background_signed = NULL,
+                    background_for = NULL, background_at = NULL WHERE peer_id = ?1",
+                params![peer_id],
+            )
+            .unwrap();
+    }
+
+    /// Write a field signed on its own (`node::signed_field`) onto `peer_id`'s row, only
+    /// while the row still holds the profile stamped `updated_at` and, for a peer's
+    /// field, signed `signed.profile_sig`: it is signed for exactly that profile, so it
+    /// never lands on a newer, an older or a sibling profile.
+    ///
+    /// Of two signed values for one profile the higher signature stays, so every replica
+    /// keeps the same one whatever order they arrive in. A stored signature made for
+    /// another profile (`{column}_for`) counts as none, so no profile write has to clear it.
+    ///
+    /// A field that says when its value was chosen (`chosen_at`, kept in `{column}_at`)
+    /// goes by that first: an older choice never replaces a later one, whichever profile
+    /// carries it, and a later one needs no higher signature. A kept stamp past the row's
+    /// own is left from a planted profile since replaced, and counts for nothing.
+    fn set_signed_field(
+        &self,
+        column: &'static str,
+        peer_id: &str,
+        shown: &str,
+        signed: Option<SignedField<'_>>,
+        chosen_at: Option<i64>,
         updated_at: i64,
     ) -> Result<bool, String> {
         let (sig, raw, profile_sig) = match signed {
             Some(s) => (Some(s.sig), s.value, Some(s.profile_sig)),
             None => (None, None, None),
         };
+        let (keep_at, not_older, later) = match chosen_at {
+            Some(_) => (
+                format!(", {column}_at = ?7"),
+                format!("{column}_at IS NULL OR {column}_at > updated_at OR ?7 >= {column}_at"),
+                format!("?7 > {column}_at"),
+            ),
+            None => (String::new(), "?7 IS NULL".to_string(), "0".to_string()),
+        };
         self.conn
             .execute(
-                "UPDATE user_profiles
-                    SET name_color = ?2, name_color_sig = ?4, name_color_signed = ?5, name_color_for = ?6
-                 WHERE peer_id = ?1 AND updated_at = ?3
-                   AND (?6 IS NULL OR profile_sig IS ?6)
-                   AND (?4 IS NULL OR name_color_sig IS NULL OR name_color_for IS NOT ?6 OR ?4 >= name_color_sig)",
-                params![peer_id, shown, updated_at, sig, raw, profile_sig],
+                &format!(
+                    "UPDATE user_profiles
+                        SET {column} = ?2, {column}_sig = ?4, {column}_signed = ?5, {column}_for = ?6{keep_at}
+                     WHERE peer_id = ?1 AND updated_at = ?3
+                       AND (?6 IS NULL OR profile_sig IS ?6)
+                       AND (?4 IS NULL OR {not_older})
+                       AND (?4 IS NULL OR {column}_sig IS NULL OR {column}_for IS NOT ?6 OR {later} OR ?4 >= {column}_sig)"
+                ),
+                params![peer_id, shown, updated_at, sig, raw, profile_sig, chosen_at],
             )
             .map(|n| n > 0)
-            .map_err(|e| format!("Failed to save name colour: {e}"))
+            .map_err(|e| format!("Failed to save {column}: {e}"))
     }
 
     fn overlay_person_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<OverlayPersonRow> {
@@ -8040,7 +8398,7 @@ impl MessageStore {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT peer_id, display_name, status, about_me, updated_at, avatar, banner, twitch_username, showcase_board, showcase_assets, profile_sig, profile_pk, profile_avatar_hash, avatar_frame, avatar_anim, banner_anim, support_creds, profile_banner_hash, profile_assets_hash, name_color, name_color_sig, name_color_signed
+                "SELECT peer_id, display_name, status, about_me, updated_at, avatar, banner, twitch_username, showcase_board, showcase_assets, profile_sig, profile_pk, profile_avatar_hash, avatar_frame, avatar_anim, banner_anim, support_creds, profile_banner_hash, profile_assets_hash, name_color, name_color_sig, name_color_signed, background, background_sig, background_signed, background_at
                  FROM user_profiles WHERE peer_id = ?1",
             )
             .map_err(|e| format!("Failed to prepare profile query: {e}"))?;
@@ -8059,7 +8417,7 @@ impl MessageStore {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT peer_id, display_name, status, about_me, updated_at, avatar, banner, twitch_username, showcase_board, showcase_assets, profile_sig, profile_pk, profile_avatar_hash, avatar_frame, avatar_anim, banner_anim, support_creds, profile_banner_hash, profile_assets_hash, name_color, name_color_sig, name_color_signed
+                "SELECT peer_id, display_name, status, about_me, updated_at, avatar, banner, twitch_username, showcase_board, showcase_assets, profile_sig, profile_pk, profile_avatar_hash, avatar_frame, avatar_anim, banner_anim, support_creds, profile_banner_hash, profile_assets_hash, name_color, name_color_sig, name_color_signed, background, background_sig, background_signed, background_at
                  FROM user_profiles",
             )
             .map_err(|e| format!("Failed to prepare all profiles query: {e}"))?;
@@ -8074,7 +8432,7 @@ impl MessageStore {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT peer_id, display_name, status, about_me, updated_at, twitch_username, showcase_board, avatar_frame, avatar_anim, banner_anim, support_creds, name_color
+                "SELECT peer_id, display_name, status, about_me, updated_at, twitch_username, showcase_board, avatar_frame, avatar_anim, banner_anim, support_creds, name_color, background
                  FROM user_profiles",
             )
             .map_err(|e| format!("Failed to prepare light profiles query: {e}"))?;
@@ -8101,7 +8459,7 @@ impl MessageStore {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT peer_id, display_name, status, about_me, updated_at, twitch_username, showcase_board, avatar_frame, avatar_anim, banner_anim, support_creds, name_color
+                "SELECT peer_id, display_name, status, about_me, updated_at, twitch_username, showcase_board, avatar_frame, avatar_anim, banner_anim, support_creds, name_color, background
                  FROM user_profiles WHERE peer_id = ?1",
             )
             .map_err(|e| format!("Failed to prepare light profile query: {e}"))?;
@@ -8530,6 +8888,8 @@ impl MessageStore {
             )
             .map_err(|e| format!("Failed to insert deletion record: {e}"))?;
 
+        // Not a transaction of its own: sync ingest may already hold one. A ref outliving its
+        // hide for a moment binds nothing (bound_blob needs the row not hidden).
         let rows = self
             .conn
             .execute(
@@ -8537,6 +8897,7 @@ impl MessageStore {
                 params![deleted_at, message_id],
             )
             .map_err(|e| format!("Failed to hide {table} row: {e}"))?;
+        drop_blobs_after_hide(&self.conn, message_id);
 
         Ok(rows > 0)
     }
@@ -8560,6 +8921,7 @@ impl MessageStore {
                 params![hidden_at, message_id],
             )
             .map_err(|e| format!("Failed to set {table} hidden_at: {e}"))?;
+        drop_blobs_after_hide(&self.conn, message_id);
         Ok(())
     }
 
@@ -9196,12 +9558,13 @@ impl MessageStore {
             .map_err(|e| format!("Failed to retire card thumb: {e}"))
     }
 
-    /// Remove a friend entry entirely.
+    /// Remove a friend entry entirely, and end every large send to them.
     pub fn remove_friend(&self, peer_id: &str) -> Result<(), String> {
         self.conn
             .execute("DELETE FROM friends WHERE peer_id = ?1", params![peer_id])
             .map_err(|e| format!("Failed to remove friend: {e}"))?;
-        fetch_kept::purge(&self.conn, KeptPool::Dm, Some(peer_id))
+        let ended = self.large_sends_end_with(peer_id, None);
+        fetch_kept::purge(&self.conn, KeptPool::Dm, Some(peer_id)).and(ended)
     }
 
     /// Re-key a friend row from a DEVICE id to its MASTER id once the mapping is known.
@@ -9457,7 +9820,7 @@ impl MessageStore {
 
     // ── Blocked peers (local block list, MASTER-keyed) ───────────
 
-    /// Block `master_peer_id` now. The stamp outranks any lifting we hold, even one a
+    /// Block `master_peer_id` now, ending every large send to them. The stamp outranks any lifting we hold, even one a
     /// sibling with a clock ahead of ours stamped, or our devices would share the
     /// lifting as the newer word and undo this block.
     pub fn block_peer(&self, master_peer_id: &str) -> Result<(), String> {
@@ -9473,7 +9836,7 @@ impl MessageStore {
                 params![master_peer_id, now],
             )
             .map_err(|e| format!("Failed to block peer: {e}"))?;
-        Ok(())
+        self.large_sends_end_with(master_peer_id, None)
     }
 
     /// Block `master_peer_id` as of `at`, as one of our own devices did; an existing
@@ -9486,7 +9849,7 @@ impl MessageStore {
                 params![master_peer_id, at],
             )
             .map_err(|e| format!("Failed to block peer: {e}"))?;
-        Ok(())
+        self.large_sends_end_with(master_peer_id, None)
     }
 
     /// Lift a block, remembering when: our other devices must not bring an older block
@@ -10826,8 +11189,31 @@ impl MessageStore {
         Ok(Some(mid))
     }
 
-    /// Run `body`'s setting reads and writes as one write no other connection cuts in
-    /// between, kept whole or not at all.
+    /// A setting as the app saves it. A DM's read marker goes by time: one naming an older row
+    /// than the marker held changes nothing, for the app marks chats read that it has not
+    /// loaded and cannot tell which of the two is newer.
+    pub fn save_app_setting(&self, key: &str, value: &str) -> Result<(), String> {
+        if let Some(marker) = key.strip_prefix("seen:").filter(|k| k.starts_with("dm:")) {
+            let at = |mid: &str| self.read_marker_timestamp(marker, mid);
+            let held = self.load_setting(key)?.and_then(|mid| at(&mid));
+            if at(value).zip(held).is_some_and(|(new, held)| new < held) {
+                return Ok(());
+            }
+        }
+        self.save_setting(key, value)
+    }
+
+    /// A setting as the app reads it. `seen_ts:` answers how far the conversation is read
+    /// ([`Self::read_marker_floor`]), not only what a sibling reported.
+    pub fn load_app_setting(&self, key: &str) -> Result<Option<String>, String> {
+        match key.strip_prefix("seen_ts:") {
+            Some(marker) => Ok(self.read_marker_floor(marker).map(|ts| ts.to_string())),
+            None => self.load_setting(key),
+        }
+    }
+
+    /// Run `body`'s reads and writes as one write no other connection cuts in between, kept
+    /// whole or not at all, and one commit, so one disk sync.
     pub(crate) fn in_one_write<T>(&self, body: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
         in_write_tx(&self.conn, |_| body())
     }
@@ -11154,7 +11540,7 @@ impl MessageStore {
             .is_ok()
     }
 
-    /// Another process saw a recovery of `master` drop `devices`.
+    /// A recovery of `master` dropped `devices`, and no due join lock move names them yet.
     pub fn add_roster_dropped(&self, master: &str, devices: &[String]) -> Result<(), String> {
         for d in devices {
             self.conn
@@ -11164,15 +11550,26 @@ impl MessageStore {
         Ok(())
     }
 
-    /// Take the devices noted for `master` by [`Self::add_roster_dropped`].
-    pub fn take_roster_dropped(&self, master: &str) -> Vec<String> {
-        let taken: Vec<String> = self
-            .conn
-            .prepare("SELECT device_peer_id FROM roster_dropped WHERE master_peer_id = ?1 ORDER BY device_peer_id")
-            .and_then(|mut stmt| stmt.query_map(params![master], |row| row.get(0)).map(|rows| rows.flatten().collect()))
-            .unwrap_or_default();
-        let _ = self.conn.execute("DELETE FROM roster_dropped WHERE master_peer_id = ?1", params![master]);
-        taken
+    /// The (identity, device) pairs noted by [`Self::add_roster_dropped`], of `master`
+    /// only or of every identity.
+    pub fn roster_dropped(&self, master: Option<&str>) -> Vec<(String, String)> {
+        self.conn
+            .prepare(
+                "SELECT master_peer_id, device_peer_id FROM roster_dropped
+                 WHERE ?1 IS NULL OR master_peer_id = ?1 ORDER BY master_peer_id, device_peer_id",
+            )
+            .and_then(|mut stmt| stmt.query_map(params![master], |row| Ok((row.get(0)?, row.get(1)?))).map(|rows| rows.flatten().collect()))
+            .unwrap_or_default()
+    }
+
+    /// The due moves of these drops are stored.
+    pub fn clear_roster_dropped(&self, dropped: &[(String, String)]) -> Result<(), String> {
+        for (master, device) in dropped {
+            self.conn
+                .execute("DELETE FROM roster_dropped WHERE master_peer_id = ?1 AND device_peer_id = ?2", params![master, device])
+                .map_err(|e| format!("Failed to clear roster_dropped: {e}"))?;
+        }
+        Ok(())
     }
 
     /// Take the dirty marks, of `master` only or of every identity.
@@ -11306,53 +11703,275 @@ impl MessageStore {
         json.and_then(|s| serde_json::from_str(&s).ok())
     }
 
-    pub(crate) fn dm_row_pins_file(&self, mid: &str, fid: &str, author: &str, local_master: &str, pin: &str) -> bool {
+    /// The blob refs 0.15 (W2) kept opaque, each as (file id, ref JSON, supplying device),
+    /// for `blob_ref::ingest_held_refs` to judge once. Empty on a database 0.15 never opened.
+    pub(crate) fn held_blob_refs(&self) -> Vec<(String, zeroize::Zeroizing<String>, String)> {
+        let Ok(mut st) = self.conn.prepare(
+            "SELECT file_id, held_blob_ref, COALESCE(held_blob_from, '') FROM files WHERE held_blob_ref IS NOT NULL",
+        ) else {
+            return Vec::new();
+        };
+        st.query_map([], |r| Ok((r.get::<_, String>(0)?, zeroize::Zeroizing::new(r.get::<_, String>(1)?), r.get::<_, String>(2)?)))
+            .map(|rows| rows.filter_map(Result::ok).collect())
+            .unwrap_or_default()
+    }
+
+    /// Erase `fid`'s held 0.15 ref (it carries the file's key) and its node-pinned mark, with
+    /// the freed pages zeroed. A no-op on a database 0.15 never opened.
+    pub(crate) fn clear_held_blob_ref(&self, fid: &str) -> Result<(), String> {
+        self.with_secure_delete(|conn| erase_held_blob_ref(conn, fid))
+            .map_err(|e| format!("Failed to clear a held blob ref: {e}"))
+    }
+
+    /// Bind a ref 0.15 held ([`Self::set_file_blob`]'s rule), mark its card node-only when it is
+    /// over `node_only_over`, and erase the held copy, in ONE transaction: a crash leaves all
+    /// three or none. A card already holding exactly this ref (still pinned as the rule says)
+    /// counts as bound, so a re-run heals its mark rather than dropping it. `Ok(false)` = it
+    /// binds nothing (the held copy is erased all the same).
+    pub(crate) fn bind_held_blob_ref(&self, b: &BlobBind<'_>, node_only_over: u64) -> Result<bool, String> {
+        self.with_secure_delete(|conn| {
+            in_write_tx(conn, |conn| {
+                let bound = conn.execute(
+                    &format!("UPDATE files SET blob_json = ?1 WHERE {SET_FILE_BLOB_RULE} AND (blob_json IS NULL OR blob_json = ?1)"),
+                    params![b.json, b.fid, b.size as i64, b.mid, b.author, b.pin, b.local_master, b.from_author as i64],
+                ).map_err(|e| e.to_string())? > 0;
+                if bound {
+                    conn.execute(
+                        "UPDATE files SET node_only = 1 WHERE file_id = ?1 AND context_type = 'dm' AND size_bytes > ?2",
+                        params![b.fid, node_only_over as i64],
+                    ).map_err(|e| e.to_string())?;
+                }
+                erase_held_blob_ref(conn, b.fid)?;
+                Ok(bound)
+            })
+        })
+        .map_err(|e| format!("Failed to bind a held blob ref: {e}"))
+    }
+
+    /// Run `body` with `secure_delete` on (freed pages zeroed), then put the setting back.
+    fn with_secure_delete<T>(&self, body: impl FnOnce(&Connection) -> Result<T, String>) -> Result<T, String> {
+        let secure: i64 = self.conn.query_row("PRAGMA secure_delete", [], |r| r.get(0)).unwrap_or(0);
+        let _ = self.conn.execute_batch("PRAGMA secure_delete = ON;");
+        let done = body(&self.conn);
+        let _ = self.conn.execute_batch(&format!("PRAGMA secure_delete = {secure};"));
+        done
+    }
+
+    /// Keep a received blob ref, in ONE statement (the app and the push fetch share the DB):
+    /// only for the DM card of `fid` whose committed mid, author and size it names, never over
+    /// a held or dead ref or an expired file, and only when the author's own v4 row for that mid
+    /// (not hidden) pins exactly this ref, or, before any row exists, when the author supplies it.
+    /// A ref with a `lender` binds only to our own row in the conversation with them, over
+    /// nothing or over exactly the unproven lent ref it names; anyone else's takes the place of
+    /// any lent one no fetch has proven.
+    pub(crate) fn set_file_blob(&self, b: &BlobBind<'_>) -> Result<bool, String> {
+        let slot = match b.lender {
+            None => format!("blob_lent = NULL WHERE {SET_FILE_BLOB_RULE} AND (blob_json IS NULL OR blob_lent = {BLOB_LENT}) AND ?9 IS NULL AND ?10 IS NULL"),
+            Some(_) => format!(
+                "blob_lent = {BLOB_LENT} WHERE {SET_FILE_BLOB_RULE}
+                    AND ((blob_json IS NULL AND blob_lent IS NULL) OR (blob_lent = {BLOB_LENT} AND blob_json = ?10))
+                    AND EXISTS (SELECT 1 FROM messages m WHERE m.message_id = ?4 AND m.is_mine = 1 AND m.peer_id = ?9)"
+            ),
+        };
+        let n = self.conn.execute(
+            &format!("UPDATE files SET blob_json = ?1, {slot}"),
+            params![
+                b.json, b.fid, b.size as i64, b.mid, b.author, b.pin, b.local_master, b.from_author as i64,
+                b.lender.map(|l| l.master), b.lender.and_then(|l| l.over)
+            ],
+        ).map_err(|e| format!("Failed to set blob ref: {e}"))?;
+        Ok(n > 0)
+    }
+
+    /// Whether `fid`'s held ref is a friend's word no fetch has proven.
+    pub(crate) fn file_blob_lent(&self, fid: &str) -> bool {
+        self.conn
+            .query_row("SELECT blob_lent FROM files WHERE file_id = ?1", params![fid], |r| r.get::<_, Option<i64>>(0))
+            .ok()
+            .flatten()
+            == Some(BLOB_LENT)
+    }
+
+    /// `fid`'s bytes came through a blob ref and hash to the file id: the file is complete and,
+    /// when the lent ref held is the one `used`, that ref is proven. One transaction: a crash
+    /// between the two would leave a good ref lent for ever, as a complete file is not fetched again.
+    pub(crate) fn complete_from_blob(&self, fid: &str, disk_path: &str, used: impl FnOnce(&str) -> bool) -> Result<(), String> {
+        let rearmed = self.placement_rearm_local(fid);
+        in_write_tx(&self.conn, |conn| {
+            mark_complete_row(conn, fid, disk_path)?;
+            let lent: Option<zeroize::Zeroizing<String>> = conn
+                .query_row(
+                    &format!("SELECT blob_json FROM files WHERE file_id = ?1 AND blob_lent = {BLOB_LENT} AND blob_json IS NOT NULL"),
+                    params![fid],
+                    |r| r.get(0).map(zeroize::Zeroizing::new),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if lent.is_some_and(|json| used(&json)) {
+                conn.execute("UPDATE files SET blob_lent = NULL WHERE file_id = ?1", params![fid]).map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        })
+        .map_err(|e| format!("Failed to complete a file from its blob: {e}"))?;
+        if rearmed {
+            crate::node::blob_place::wake_all();
+        }
+        media_budget::note_completion();
+        Ok(())
+    }
+
+    /// Whether our own DM post `mid` (not hidden) pins a storage-node blob.
+    pub(crate) fn own_post_pins_blob(&self, mid: &str) -> bool {
+        self.conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM messages WHERE message_id = ?1 AND is_mine = 1 AND blob_pin IS NOT NULL AND hidden_at IS NULL)",
+                params![mid],
+                |r| r.get(0),
+            )
+            .unwrap_or(false)
+    }
+
+    /// Our DM file posts and their partners' held here over `over` bytes whose author pinned a
+    /// storage-node blob while this device holds neither the bytes nor a ref it can trust, newest
+    /// first. Asked at every connect, once per device: `idx_files_dm_unfetched` keeps it off the
+    /// cards (each up to tens of KB of thumbnail).
+    pub(crate) fn dm_posts_without_ref(&self, over: u64, limit: usize) -> Result<Vec<MissingRef>, String> {
+        let err = |e: rusqlite::Error| format!("dm_posts_without_ref: {e}");
+        let mut st = self.conn.prepare_cached(&dm_posts_without_ref_sql()).map_err(err)?;
+        st.query_map(params![over as i64, limit as i64], |r| {
+            let lent: Option<i64> = r.get(5)?;
+            Ok(MissingRef {
+                mid: r.get(0)?, convo: r.get(1)?, mine: r.get(2)?, fid: r.get(3)?, author: r.get(4)?,
+                lent: lent == Some(BLOB_LENT), lent_failed: lent == Some(BLOB_LENT_FAILED),
+            })
+        })
+            .map_err(err)?
+            .collect::<Result<_, _>>()
+            .map_err(err)
+    }
+
+    /// The DM row of `mid`, not deleted.
+    pub(crate) fn dm_row_of(&self, mid: &str) -> Option<StoredMessage> {
+        self.query_dm_messages(
+            &format!("SELECT {DM_MSG_COLS} FROM messages WHERE message_id = ?1 AND hidden_at IS NULL"),
+            &[&mid],
+            "dm_row_of",
+        )
+        .ok()?
+        .pop()
+    }
+
+    /// The held ref of `fid` with what it must bind to, unless it is dead or the file expired.
+    pub(crate) fn blob_candidate(&self, fid: &str) -> Option<BlobCandidate> {
+        self.conn.query_row(
+            "SELECT blob_json, size_bytes, message_id, sender_id FROM files
+              WHERE file_id = ?1 AND context_type = 'dm' AND blob_json IS NOT NULL
+                AND blob_dead IS NULL AND expired_at IS NULL AND message_id IS NOT NULL",
+            params![fid],
+            |r| Ok(BlobCandidate { json: zeroize::Zeroizing::new(r.get(0)?), size: r.get::<_, i64>(1)? as u64, mid: r.get(2)?, author: r.get(3)? }),
+        ).ok()
+    }
+
+    /// Whether `author`'s own DM row `mid` (not hidden) pins `pin`.
+    pub(crate) fn dm_row_pins(&self, mid: &str, author: &str, local_master: &str, pin: &str) -> bool {
         self.conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM messages m
-                WHERE m.message_id = ?1 AND m.file_id = ?2 AND m.blob_pin = ?3 AND m.hidden_at IS NULL
-                  AND ((m.is_mine = 1 AND ?4 = ?5) OR (m.is_mine = 0 AND m.peer_id = ?4)))",
-            params![mid, fid, pin, author, local_master],
+                WHERE m.message_id = ?1 AND m.blob_pin = ?2 AND m.hidden_at IS NULL
+                  AND ((m.is_mine = 1 AND ?3 = ?4) OR (m.is_mine = 0 AND m.peer_id = ?3)))",
+            params![mid, pin, author, local_master],
             |r| r.get::<_, bool>(0),
         ).unwrap_or(false)
     }
 
-    /// Mark `c.fid`'s card node-pinned and keep the ref it carried, in ONE statement (the app
-    /// and the push fetch share the DB): only while `c.author`'s own DM row `c.mid` (not hidden)
-    /// names the file under `c.pin`, the card is that DM file over `c.limit` with no Share, and,
-    /// for the ref, the file has not expired and the slot holds what `c.held` says it may replace.
-    /// False when no card was marked (no ref is held then either).
-    pub(crate) fn pin_node_card(&self, c: &NodeCardWrite<'_>) -> Result<bool, String> {
-        let (json, from, over) = c.held.as_ref().map_or((None, None, None), |h| (Some(h.json), Some(h.from), h.over));
-        self.conn.execute(
-            "UPDATE files SET node_pinned = 1,
-                held_blob_ref = CASE WHEN ?7 IS NOT NULL AND expired_at IS NULL AND held_blob_from IS ?9
-                                     THEN ?7 ELSE held_blob_ref END,
-                held_blob_from = CASE WHEN ?7 IS NOT NULL AND expired_at IS NULL AND held_blob_from IS ?9
-                                      THEN ?8 ELSE held_blob_from END
-              WHERE file_id = ?1 AND context_type = 'dm' AND message_id = ?2
-                AND size_bytes > ?6
-                AND EXISTS (SELECT 1 FROM messages m
-                             WHERE m.message_id = ?2 AND m.file_id = ?1 AND m.blob_pin = ?5 AND m.hidden_at IS NULL
-                               AND ((m.is_mine = 1 AND ?3 = ?4) OR (m.is_mine = 0 AND m.peer_id = ?3)))",
-            params![c.fid, c.mid, c.author, c.local_master, c.pin, c.limit as i64, json, from, over],
-        ).map(|n| n > 0).map_err(|e| format!("Failed to pin a node card: {e}"))
-    }
-
-    /// The device that supplied `fid`'s held blob ref, if one is held.
-    pub(crate) fn held_blob_supplier(&self, fid: &str) -> Option<String> {
-        self.conn
-            .query_row("SELECT held_blob_from FROM files WHERE file_id = ?1 AND held_blob_ref IS NOT NULL", params![fid], |r| r.get(0))
-            .ok()
-    }
-
-    /// The held blob ref of `fid` and the device that supplied it.
+    /// A ref failed as its author's fault: it and its placement job go, and none binds again.
+    /// The node keeps the bytes; a deletion's tombstone stays (R-SN-32).
     #[cfg(test)]
-    pub(crate) fn held_blob_ref(&self, fid: &str) -> Option<(String, String)> {
+    pub(crate) fn kill_file_blob(&self, fid: &str) -> Result<(), String> {
+        in_write_tx(&self.conn, |conn| kill_blob(conn, fid))
+    }
+
+    /// Strip `fid`'s held ref when `failed` says it is the one that failed: for good
+    /// ([`kill_blob`]), or a lent one alone, whose lender is not heard again for this file.
+    pub(crate) fn strip_file_blob(&self, fid: &str, failed: impl FnOnce(&str) -> bool) -> Result<crate::node::blob_ref::Stripped, String> {
+        use crate::node::blob_ref::Stripped;
+        in_write_tx(&self.conn, |conn| {
+            let held: Option<(zeroize::Zeroizing<String>, Option<i64>)> = conn
+                .query_row("SELECT blob_json, blob_lent FROM files WHERE file_id = ?1 AND blob_json IS NOT NULL", params![fid], |r| {
+                    Ok((zeroize::Zeroizing::new(r.get(0)?), r.get(1)?))
+                })
+                .optional()
+                .map_err(|e| e.to_string())?;
+            match held {
+                Some((json, lent)) if failed(&json) => {
+                    if lent != Some(BLOB_LENT) {
+                        kill_blob(conn, fid)?;
+                        return Ok(Stripped::Dead);
+                    }
+                    conn.execute("UPDATE files SET blob_json = NULL, blob_lent = ?2 WHERE file_id = ?1", params![fid, BLOB_LENT_FAILED])
+                        .map_err(|e| e.to_string())?;
+                    Ok(Stripped::Lent)
+                }
+                _ => Ok(Stripped::Replaced),
+            }
+        })
+    }
+
+    /// Whether `fid`'s ref was stripped for good (S6 shows the card as broken).
+    pub(crate) fn file_blob_dead(&self, fid: &str) -> bool {
+        self.conn
+            .query_row("SELECT blob_dead FROM files WHERE file_id = ?1", params![fid], |r| r.get::<_, Option<i64>>(0))
+            .ok()
+            .flatten()
+            .is_some()
+    }
+
+    /// Forget a file's bytes on this device (they were unlinked): the card shows Download.
+    pub(crate) fn forget_file_bytes(&self, fid: &str) -> Result<(), String> {
+        self.conn
+            .execute("UPDATE files SET disk_path = NULL, completed_at = NULL WHERE file_id = ?1", params![fid])
+            .map(|_| ())
+            .map_err(|e| format!("Failed to forget file bytes: {e}"))
+    }
+
+    /// The file ids of one conversation or server (Storage Manager clears their downloads).
+    pub fn file_ids_for_context(&self, context_type: &str, context_id: &str) -> Result<Vec<String>, String> {
+        let mut st = self
+            .conn
+            .prepare("SELECT file_id FROM files WHERE context_type = ?1 AND context_id = ?2")
+            .map_err(|e| format!("Failed to prepare file_ids_for_context: {e}"))?;
+        let ids = st
+            .query_map(params![context_type, context_id], |r| r.get::<_, String>(0))
+            .map_err(|e| format!("Failed to list file ids: {e}"))?
+            .filter_map(Result::ok)
+            .collect();
+        Ok(ids)
+    }
+
+    /// Record that `fid`'s card is node-only: a DM card over `limit`.
+    pub(crate) fn mark_file_node_only(&self, fid: &str, limit: u64) -> Result<bool, String> {
+        self.conn.execute(
+            "UPDATE files SET node_only = 1 WHERE file_id = ?1 AND context_type = 'dm'
+               AND size_bytes > ?2",
+            params![fid, limit as i64],
+        ).map(|n| n > 0).map_err(|e| format!("Failed to mark a node-only card: {e}"))
+    }
+
+    /// Whether `fid`'s card was marked node-only and still is one (a DM card over `limit`).
+    pub(crate) fn file_node_only(&self, fid: &str, limit: u64) -> bool {
         self.conn.query_row(
-            "SELECT COALESCE(held_blob_ref, ''), COALESCE(held_blob_from, '') FROM files
-              WHERE file_id = ?1 AND (held_blob_ref IS NOT NULL OR held_blob_from IS NOT NULL)",
+            "SELECT EXISTS (SELECT 1 FROM files WHERE file_id = ?1 AND node_only = 1 AND context_type = 'dm'
+                AND size_bytes > ?2)",
+            params![fid, limit as i64],
+            |r| r.get::<_, bool>(0),
+        ).unwrap_or(false)
+    }
+
+    /// Our placement job for `fid`: (node id, index bytes, state).
+    pub(crate) fn blob_placement(&self, fid: &str) -> Option<(String, Vec<u8>, String)> {
+        self.conn.query_row(
+            "SELECT node_id, idx, state FROM blob_placements WHERE file_id = ?1",
             params![fid],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         ).ok()
     }
 
@@ -11362,16 +11981,12 @@ impl MessageStore {
         file_id: &str,
         disk_path: &str,
     ) -> Result<(), String> {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as i64;
-        self.conn
-            .execute(
-                "UPDATE files SET completed_at = ?1, disk_path = ?2 WHERE file_id = ?3",
-                params![now, disk_path, file_id],
-            )
-            .map_err(|e| format!("Failed to mark file complete: {e}"))?;
+        // Our own file's bytes are back: a job that failed for want of them goes again (F6).
+        if self.placement_rearm_local(file_id) {
+            crate::node::blob_place::wake_all();
+        }
+        mark_complete_row(&self.conn, file_id, disk_path)?;
+        media_budget::note_completion();
         Ok(())
     }
 
@@ -11625,12 +12240,12 @@ impl MessageStore {
                 "SELECT DISTINCT cm.file_id FROM channel_messages cm
                  WHERE cm.file_id IS NOT NULL
                  AND cm.file_id NOT IN (SELECT file_id FROM files WHERE completed_at IS NOT NULL)
-                 AND cm.file_id NOT IN (SELECT file_id FROM files WHERE expired_at IS NOT NULL)
+                 AND cm.file_id NOT IN (SELECT file_id FROM files WHERE expired_at IS NOT NULL OR evicted_at IS NOT NULL)
                  UNION
                  SELECT DISTINCT m.file_id FROM messages m
                  WHERE m.file_id IS NOT NULL
                  AND m.file_id NOT IN (SELECT file_id FROM files WHERE completed_at IS NOT NULL)
-                 AND m.file_id NOT IN (SELECT file_id FROM files WHERE expired_at IS NOT NULL)",
+                 AND m.file_id NOT IN (SELECT file_id FROM files WHERE expired_at IS NOT NULL OR evicted_at IS NOT NULL)",
             )
             .map_err(|e| format!("Failed to prepare missing files query: {e}"))?;
 
@@ -11677,7 +12292,7 @@ impl MessageStore {
                  WHERE m.peer_id = ?1
                  AND m.file_id IS NOT NULL
                  AND m.file_id NOT IN (SELECT file_id FROM files WHERE completed_at IS NOT NULL)
-                 AND m.file_id NOT IN (SELECT file_id FROM files WHERE expired_at IS NOT NULL)",
+                 AND m.file_id NOT IN (SELECT file_id FROM files WHERE expired_at IS NOT NULL OR evicted_at IS NOT NULL)",
             )
             .map_err(|e| format!("Failed to prepare missing DM files query: {e}"))?;
 
@@ -11697,7 +12312,7 @@ impl MessageStore {
                  WHERE cm.server_id = ?1
                  AND cm.file_id IS NOT NULL
                  AND cm.file_id NOT IN (SELECT file_id FROM files WHERE completed_at IS NOT NULL)
-                 AND cm.file_id NOT IN (SELECT file_id FROM files WHERE expired_at IS NOT NULL)",
+                 AND cm.file_id NOT IN (SELECT file_id FROM files WHERE expired_at IS NOT NULL OR evicted_at IS NOT NULL)",
             )
             .map_err(|e| format!("Failed to prepare missing server files query: {e}"))?;
 
@@ -11715,11 +12330,15 @@ impl MessageStore {
     /// (iOS container rotation, profile changes) while the file is still at the current
     /// `data_dir/files/{file_id}.{ext}`. Those rows are HEALED instead of nulled, since
     /// nulling them marked good files missing and re-downloaded bytes we already hold.
+    ///
+    /// A file a power cut left short is stale too, and what is left of it goes first, or
+    /// its name would count as the bytes ([`Self::filter_ids_not_on_disk`]).
     pub fn reset_stale_file_paths(&self) -> Result<u32, String> {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT file_id, file_ext, disk_path FROM files
+                "SELECT file_id, file_ext, disk_path, size_bytes,
+                        expired_at IS NOT NULL OR evicted_at IS NOT NULL OR hidden_at IS NOT NULL FROM files
                  WHERE completed_at IS NOT NULL AND disk_path IS NOT NULL",
             )
             .map_err(|e| format!("Failed to prepare stale files query: {e}"))?;
@@ -11730,9 +12349,14 @@ impl MessageStore {
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?.max(0) as u64,
+                    row.get::<_, bool>(4)?,
                 ))
             })
-            .map_err(|e| format!("Failed to query completed files: {e}"))?;
+            .map_err(|e| format!("Failed to query completed files: {e}"))?
+            // Read whole first: giving up a file's key below writes through a connection of
+            // its own, which a read still open would keep out under iOS's journal.
+            .collect::<Vec<_>>();
 
         let files_dir = crate::identity::data_dir().ok().map(|d| d.join("files"));
         if let Some(dir) = &files_dir {
@@ -11741,14 +12365,23 @@ impl MessageStore {
         let mut stale_ids = Vec::new();
         let mut healed: Vec<(String, String)> = Vec::new();
         for row in rows {
-            if let Ok((file_id, file_ext, disk_path)) = row {
-                if std::path::Path::new(&disk_path).exists() {
-                    continue;
-                }
+            if let Ok((file_id, file_ext, disk_path, size, given_up)) = row {
                 // Check the current canonical location before declaring the bytes missing.
                 let current = files_dir
                     .as_ref()
                     .map(|d| d.join(format!("{file_id}.{file_ext}")));
+                // Only our own copy is judged, never a file kept where the person has it.
+                if !given_up
+                    && let Some(own) = current.as_deref()
+                    && (own == std::path::Path::new(&disk_path) || !std::path::Path::new(&disk_path).exists())
+                    && Self::drop_cut_file(&file_id, own, size)
+                {
+                    stale_ids.push(file_id);
+                    continue;
+                }
+                if std::path::Path::new(&disk_path).exists() {
+                    continue;
+                }
                 match current {
                     Some(p) if p.exists() => {
                         healed.push((file_id, p.to_string_lossy().to_string()));
@@ -11789,6 +12422,29 @@ impl MessageStore {
         self.conn.execute_batch("COMMIT").map_err(|e| format!("COMMIT: {e}"))?;
 
         Ok(count)
+    }
+
+    /// Whether a power cut left the file at `path` short of the `size` its card names, and
+    /// what was left is gone now. An old id commits to no size, so its card may name a wrong
+    /// one: such a file goes only when it is empty or its end is missing.
+    fn drop_cut_file(file_id: &str, path: &std::path::Path, size: u64) -> bool {
+        use crate::node::{at_rest, file_commit};
+        let Some(len) = at_rest::cut_length(path, size) else { return false };
+        if !file_commit::is_committed_id(file_id) && at_rest::ends_whole(path) {
+            return false;
+        }
+        match at_rest::remove_cut(path, len) {
+            Ok(removed) => {
+                if removed {
+                    crate::hollow_log!("[HOLLOW-FILE] {file_id} was left cut short, its bytes are asked for again");
+                }
+                removed
+            }
+            Err(e) => {
+                crate::hollow_log!("[HOLLOW-FILE] {file_id} is cut short and stays so: {e}");
+                false
+            }
+        }
     }
 
     /// Forget every path an imported database names outside `data_root`: another
@@ -11954,9 +12610,9 @@ impl MessageStore {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT disk_path FROM files
+                &format!("SELECT disk_path FROM files
                  WHERE context_type = ?1 AND context_id = ?2
-                   AND completed_at IS NOT NULL AND disk_path IS NOT NULL",
+                   AND completed_at IS NOT NULL AND disk_path IS NOT NULL {NOT_COPYING}"),
             )
             .map_err(|e| format!("Failed to prepare disk_paths_for_context: {e}"))?;
         let rows = stmt
@@ -11981,14 +12637,32 @@ impl MessageStore {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT disk_path FROM files
-                 WHERE completed_at IS NOT NULL AND disk_path IS NOT NULL",
+                &format!("SELECT disk_path FROM files
+                 WHERE completed_at IS NOT NULL AND disk_path IS NOT NULL {NOT_COPYING}"),
             )
             .map_err(|e| format!("Failed to prepare all_on_disk_paths: {e}"))?;
         let rows = stmt
             .query_map([], |row| row.get::<_, String>(0))
             .map_err(|e| format!("Failed to query all_on_disk_paths: {e}"))?;
         Ok(rows.flatten().collect())
+    }
+
+    /// How many downloaded files Clear downloads keeps because our node still needs them,
+    /// in one context or everywhere (the Storage Manager says why they stayed).
+    pub fn files_kept_for_node(&self, context: Option<(&str, &str)>) -> Result<u32, String> {
+        let (ty, id) = context.unwrap_or(("", ""));
+        self.conn
+            .query_row(
+                concat!(
+                    "SELECT COUNT(*) FROM files WHERE completed_at IS NOT NULL AND disk_path IS NOT NULL
+                       AND (?1 = '' OR (context_type = ?1 AND context_id = ?2)) AND file_id IN (",
+                    copying_ids!(),
+                    ")"
+                ),
+                rusqlite::params![ty, id],
+                |r| r.get::<_, u32>(0),
+            )
+            .map_err(|e| format!("Failed to count files kept for the node: {e}"))
     }
 
     /// Null disk_path and completed_at for one context's files, so the message renders
@@ -12001,9 +12675,9 @@ impl MessageStore {
         let n = self
             .conn
             .execute(
-                "UPDATE files SET disk_path = NULL, completed_at = NULL
+                &format!("UPDATE files SET disk_path = NULL, completed_at = NULL, evicted_at = NULL
                  WHERE context_type = ?1 AND context_id = ?2
-                   AND completed_at IS NOT NULL",
+                   AND (completed_at IS NOT NULL OR evicted_at IS NOT NULL) {NOT_COPYING}"),
                 rusqlite::params![context_type, context_id],
             )
             .map_err(|e| format!("Failed to null disk paths for context: {e}"))?;
@@ -12022,8 +12696,8 @@ impl MessageStore {
         let n = self
             .conn
             .execute(
-                "UPDATE files SET disk_path = NULL, completed_at = NULL
-                 WHERE completed_at IS NOT NULL",
+                &format!("UPDATE files SET disk_path = NULL, completed_at = NULL, evicted_at = NULL
+                 WHERE (completed_at IS NOT NULL OR evicted_at IS NOT NULL) {NOT_COPYING}"),
                 [],
             )
             .map_err(|e| format!("Failed to null all disk paths: {e}"))?;
@@ -12044,7 +12718,8 @@ impl MessageStore {
                  WHERE cm.server_id = ?1
                  AND f.is_image = 1
                  AND f.completed_at IS NULL
-                 AND f.expired_at IS NULL",
+                 AND f.expired_at IS NULL
+                 AND f.evicted_at IS NULL",
             )
             .map_err(|e| format!("Failed to prepare missing image files query: {e}"))?;
 
@@ -12088,7 +12763,7 @@ impl MessageStore {
         rows.collect::<Result<_, _>>().map_err(|e| format!("Failed to read a kept video: {e}"))
     }
 
-    /// Forget the kept videos the storage limit took from `files_dir`.
+    /// Forget the kept videos no longer in `files_dir`.
     fn forget_missing_kept_videos(&self, files_dir: &std::path::Path) -> Result<(), String> {
         let mut stmt = self
             .conn
@@ -12154,8 +12829,7 @@ impl MessageStore {
         let mut stmt = self
             .conn
             .prepare(&format!(
-                "SELECT {FILE_COLS} FROM files WHERE video_thumb_json IS NOT NULL
-                 AND json_extract(video_thumb_json, '$.cid') = ?1"
+                "SELECT {FILE_COLS} FROM files WHERE {POSTER_OF_CONTENT}"
             ))
             .map_err(|e| format!("Failed to prepare poster query: {e}"))?;
         let rows = stmt
@@ -12169,7 +12843,7 @@ impl MessageStore {
     pub fn files_with_content_id(&self, content_id: &str) -> Result<Vec<StoredFile>, String> {
         let mut stmt = self
             .conn
-            .prepare(&format!("SELECT {FILE_COLS} FROM files WHERE content_id = ?1"))
+            .prepare(&format!("SELECT {FILE_COLS} FROM files WHERE {LINKED_TO_CONTENT}"))
             .map_err(|e| format!("Failed to prepare content file query: {e}"))?;
         let rows = stmt
             .query_map(params![content_id], stored_file_from_row)
@@ -12510,12 +13184,16 @@ mod tests {
         store.save_setting("retire_held:dev", "one").unwrap();
         store.save_setting("retire_heldx", "kept").unwrap();
         store.save_setting("settle_owed:lost:dev", "{}").unwrap();
+        store.save_setting(crate::node::lock_keeper::DUE_SETTING, "{}").unwrap();
+        store.save_setting(&format!("{}srv", crate::node::lock_keeper::ONCE_PREFIX), "1").unwrap();
         store.save_setting("restore_witness:srv", "{}").unwrap();
         store.save_setting("restore_witness_cp:srv:cp", "{}").unwrap();
         store.save_setting("restore_witness_rec:srv:rec", "[]").unwrap();
         store.scrub_device_secrets().unwrap();
         assert_eq!(store.load_setting("retire_held:dev").unwrap(), None);
         assert_eq!(store.load_setting("settle_owed:lost:dev").unwrap(), None, "an owed settling is this device's own work too");
+        assert_eq!(store.load_setting(crate::node::lock_keeper::DUE_SETTING).unwrap(), None, "a copy holds no MLS group to judge a due lock move by");
+        assert_eq!(store.load_setting("lock_once:srv").unwrap(), None, "nor made its server's one move");
         assert_eq!(store.load_setting("restore_witness:srv").unwrap(), None, "witness answers to this device's asks are its own");
         assert_eq!(store.load_setting("restore_witness_cp:srv:cp").unwrap(), None, "so are the contents they carried");
         assert_eq!(store.load_setting("restore_witness_rec:srv:rec").unwrap(), None, "and the records they named");
@@ -12549,6 +13227,7 @@ mod tests {
             store.save_setting(key, "x").unwrap();
         }
         store.save_setting("theme", "dark").unwrap();
+        store.save_setting(crate::node::lock_keeper::DUE_SETTING, "{}").unwrap();
         store.record_image_verdict("h", 1, 1).unwrap();
         store.clear_history_in(Some("srv"), &[("srv".into(), "chan".into())], 1_000).unwrap();
         let floor = store.channel_floor("srv", "chan");
@@ -12565,6 +13244,7 @@ mod tests {
         }
         assert_eq!(store.image_verdict("h", 1), None);
         assert_eq!(store.load_setting("theme").unwrap().as_deref(), Some("dark"), "a setting of the database went");
+        assert!(store.load_setting(crate::node::lock_keeper::DUE_SETTING).unwrap().is_some(), "no other device of ours owes the lock moves noted here");
         assert_eq!(store.channel_floor("srv", "chan"), floor, "the floor this machine cleared to went");
     }
 
@@ -13227,6 +13907,46 @@ mod tests {
         assert_eq!(store.read_marker_timestamp(&key, "d1"), Some(1000));
         assert_eq!(store.read_marker_timestamp(&ch_key, "k2"), Some(200));
         assert_eq!(store.read_marker_timestamp(&key, "missing"), None);
+    }
+
+    /// The app marks a DM read by a row it may not be able to place (a chat it has not loaded
+    /// yet): the store keeps the newer one, and says how far the conversation is read.
+    #[test]
+    fn e16fix2_a_dms_read_marker_never_goes_back_to_an_older_row() {
+        let store = mem_store();
+        let peer = "friend_master";
+        for (mid, at) in [("d1", 1000), ("d2", 2000), ("d3", 3000)] {
+            store.insert(peer, "x", false, at, None, None, Some(mid), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
+        }
+        let key = format!("seen:dm:{peer}");
+        let floor = format!("seen_ts:dm:{peer}");
+        assert_eq!(store.load_app_setting(&floor).unwrap(), None);
+        for (mid, held, at) in [("d2", "d2", 2000), ("d1", "d2", 2000), ("d3", "d3", 3000), ("d3", "d3", 3000)] {
+            store.save_app_setting(&key, mid).unwrap();
+            assert_eq!(store.load_app_setting(&key).unwrap().as_deref(), Some(held), "after {mid}");
+            assert_eq!(store.load_app_setting(&floor).unwrap(), Some(at.to_string()), "after {mid}");
+        }
+        // A row not stored yet (a send on its way) is taken, and gives way to any row there is.
+        for mid in ["sending", "d1"] {
+            store.save_app_setting(&key, mid).unwrap();
+            assert_eq!(store.load_app_setting(&key).unwrap().as_deref(), Some(mid));
+        }
+        // What a sibling read counts for how far, and any other setting is only stored.
+        assert_eq!(store.apply_remote_read_marker(&format!("dm:{peer}"), 9000).unwrap(), Some("d3".into()));
+        assert_eq!(store.load_app_setting(&floor).unwrap().as_deref(), Some("9000"));
+        for v in ["b", "a"] {
+            store.save_app_setting("theme", v).unwrap();
+            assert_eq!(store.load_app_setting("theme").unwrap().as_deref(), Some(v));
+        }
+        // The app's own calls go this way.
+        use crate::api::storage as api;
+        let _lock = api::store_test_lock();
+        store.insert("other", "x", false, 500, None, None, Some("o1"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
+        api::set_test_store(store);
+        api::save_setting("seen:dm:other".into(), "o1".into()).unwrap();
+        assert_eq!(api::load_setting("seen_ts:dm:other".into()).unwrap().as_deref(), Some("500"));
+        api::save_setting(key.clone(), "d1".into()).unwrap();
+        assert_eq!(api::load_setting(key).unwrap().as_deref(), Some("d3"));
     }
 
     // ── Storage Manager ────────────────────────────────────────────────────
@@ -14965,6 +15685,38 @@ mod w2c_review_cases {
             assert_eq!(count(&format!("SELECT COUNT(*) FROM {table} WHERE message_id = 'shared'")), 1, "the clear erased a DM's {table}");
         }
     }
+
+    /// e16-catchup: no batch of a paced channel clear touches a DM file's storage-node rows,
+    /// its ref, its placement or a deletion's tombstone, even where a DM shares a cleared
+    /// post's id: only a deletion for everyone deletes from the node (R-SN-32). The prunes
+    /// delete through the same batch statements (`CLEAR_BATCH_DELETE`).
+    #[test]
+    fn e16cu_a_batched_channel_clear_leaves_dm_placements_and_refs() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let store = file_store(tmp.path(), "messages.db");
+        store.conn.execute_batch("BEGIN").unwrap();
+        for i in 0..(2 * CLEAR_BATCH_ROWS + 1) {
+            post(&store, "alice", 1_000 + i, "channel post", &format!("m{i}"));
+        }
+        store.conn.execute_batch("COMMIT").unwrap();
+        for (fid, mid, kind) in [("placed", "m0", "place"), ("deleted", "m1", "delete")] {
+            store.conn.execute("INSERT INTO messages (peer_id, text, is_mine, timestamp, message_id, file_id) VALUES ('friend', '[file:x]', 1, 1000, ?1, ?2)", params![mid, fid]).unwrap();
+            store.insert_file_metadata(fid, "a.bin", "bin", "x", 5, 0, false, None, None, Some(mid), "dm", "friend", "me", true, 1, None, None, None).unwrap();
+            store.conn.execute("UPDATE files SET blob_json = '{}' WHERE file_id = ?1", [fid]).unwrap();
+            store
+                .conn
+                .execute("INSERT INTO blob_placements (file_id, node_id, idx, state, device, kind) VALUES (?1, 'n', x'00', 'queued', 'dev', ?2)", params![fid, kind])
+                .unwrap();
+        }
+        store.mark_cleared_history(None, &[], 1_000_000).unwrap();
+        let cleared = store.finish_cleared_history_paced(&mut |_| {}).unwrap();
+        assert!(cleared.messages > CLEAR_BATCH_ROWS as u64, "premise: more than one batch");
+        let count = |sql: &str| -> i64 { store.conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+        assert_eq!(count("SELECT COUNT(*) FROM channel_messages"), 0, "premise: the posts went");
+        assert_eq!(count("SELECT COUNT(*) FROM blob_placements WHERE kind = 'place'"), 1, "a channel clear dropped a DM's placement");
+        assert_eq!(count("SELECT COUNT(*) FROM blob_placements WHERE kind = 'delete'"), 1, "a channel clear dropped a deletion's tombstone");
+        assert_eq!(count("SELECT COUNT(*) FROM files WHERE blob_json IS NOT NULL AND blob_dead IS NULL"), 2, "a channel clear unbound a DM's ref");
+    }
 }
 
 // w2-c
@@ -15770,8 +16522,8 @@ mod tests_t17_name_color {
         super::ProfileProof { sig, pk: "pk", avatar_hash: "", banner_hash: "", assets_hash: "" }
     }
 
-    fn signed<'a>(sig: &'a str, profile_sig: &'a str) -> Option<super::SignedNameColor<'a>> {
-        Some(super::SignedNameColor { sig, value: Some("1:00ff00"), profile_sig })
+    fn signed<'a>(sig: &'a str, profile_sig: &'a str) -> Option<super::SignedField<'a>> {
+        Some(super::SignedField { sig, value: Some("1:00ff00"), profile_sig })
     }
 
     /// #140: a peer's colour lands only on the row holding the very profile it was
@@ -15802,6 +16554,94 @@ mod tests_t17_name_color {
         assert!(ms.set_name_color("p", "1:555555", signed("b", "P2"), 11).unwrap(), "a stale signature won the tie");
         assert_eq!(color(), "1:555555");
         assert!(!ms.set_name_color("p", "1:666666", signed("a", "P2"), 11).unwrap(), "the tie still holds for this profile");
+    }
+}
+
+#[cfg(test)]
+mod tests_c187_background {
+    /// #187: the background shares the colour's write rule on its own columns, reads as
+    /// "never heard" until somebody writes it, and a card leaves nothing to relay.
+    #[test]
+    fn background_binds_to_its_profile_and_is_unknown_until_written() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let ms = super::MessageStore::open(tmp.path().join("bg.db").to_str().unwrap(), &"ef".repeat(32)).unwrap();
+        let proof = super::ProfileProof { sig: "P1", pk: "pk", avatar_hash: "", banner_hash: "", assets_hash: "" };
+        ms.save_profile("p", "P", "", "", 10, None, None, "", None, None, Some(proof), None, None, None, None).unwrap();
+        let signed = |sig: &'static str, profile_sig: &'static str| {
+            Some((super::SignedField { sig, value: Some("raw"), profile_sig }, 9))
+        };
+        assert!(!ms.set_background("p", "x", signed("m", "P0"), 10).unwrap(), "another profile of the stamp");
+        assert!(!ms.set_background("p", "x", signed("m", "P1"), 9).unwrap(), "another stamp");
+        assert_eq!(ms.load_profile("p").unwrap().unwrap().background, None, "never heard of, not cleared");
+        assert_eq!(ms.load_profile_light("p").unwrap().unwrap().background, None);
+        assert!(ms.set_background("p", "one", signed("m", "P1"), 10).unwrap());
+        assert!(!ms.set_background("p", "two", signed("a", "P1"), 10).unwrap(), "the higher signature stays");
+        assert!(ms.set_name_color("p", "1:ff0000", signed("a", "P1").map(|(s, _)| s), 10).unwrap(), "the colour's tie is its own");
+        let row = ms.load_profile("p").unwrap().unwrap();
+        assert_eq!((row.background.as_deref(), row.background_sig.as_deref(), row.background_signed.as_deref()), (Some("one"), Some("m"), Some("raw")));
+        assert_eq!((row.name_color.as_str(), row.name_color_sig.as_deref()), ("1:ff0000", Some("a")));
+        assert_eq!(ms.load_profile_light("p").unwrap().unwrap().background.as_deref(), Some("one"));
+        assert_eq!(ms.load_all_profiles_light().unwrap()[0].background.as_deref(), Some("one"));
+        ms.save_profile_card("p", "P", 11, "", None).unwrap();
+        assert_eq!(ms.load_profile("p").unwrap().unwrap().background_sig, None, "a card's row has nothing to relay");
+    }
+
+    /// #187 (P1-1): our own row takes a sibling's word on a background it never heard of,
+    /// for the same edit only, and never over one chosen as late or later.
+    #[test]
+    fn background_is_adopted_only_where_none_was_ever_heard() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let ms = super::MessageStore::open(tmp.path().join("bg2.db").to_str().unwrap(), &"ef".repeat(32)).unwrap();
+        // An edit made here: the row keeps no signature of it.
+        ms.save_profile("me", "Me", "", "", 10, None, None, "", None, None, None, None, None, None, None).unwrap();
+        let field = |v: &'static str, at: i64| (super::SignedField { sig: "s", value: Some(v), profile_sig: "P" }, at);
+        let held = || ms.load_profile_light("me").unwrap().unwrap().background;
+        assert!(!ms.adopt_background("me", "old", field("old", 5), 9).unwrap(), "another edit's");
+        assert_eq!(held(), None);
+        assert!(ms.adopt_background("me", "one", field("one", 5), 10).unwrap());
+        assert!(!ms.adopt_background("me", "two", field("two", 5), 10).unwrap(), "over one it has");
+        assert_eq!(held().as_deref(), Some("one"));
+        assert!(ms.set_background("me", "", None, 10).unwrap(), "our own Remove");
+        assert!(!ms.adopt_background("me", "one", field("one", 5), 10).unwrap(), "a Remove is known, not unheard of");
+        assert_eq!(held().as_deref(), Some(""));
+        // An edit made here that says nothing of backgrounds, then a sibling's later choice.
+        ms.save_profile("me", "Me", "", "", 20, None, None, "", None, None, None, None, None, None, None).unwrap();
+        assert!(!ms.adopt_background("me", "old", field("old", 9), 20).unwrap(), "chosen before our Remove");
+        assert!(!ms.adopt_background("me", "new", field("new", 15), 19).unwrap(), "another edit's");
+        assert!(ms.adopt_background("me", "new", field("new", 15), 20).unwrap(), "chosen after it");
+        let row = ms.load_profile("me").unwrap().unwrap();
+        assert_eq!(row.background_to_announce(), Some(("new", 15)));
+    }
+
+    /// The choice made last stays, whatever profile or signature carries an older one.
+    #[test]
+    fn background_an_older_choice_never_replaces_a_later_one() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let ms = super::MessageStore::open(tmp.path().join("bg3.db").to_str().unwrap(), &"ef".repeat(32)).unwrap();
+        let save = |at: i64, sig: &str| {
+            let proof = super::ProfileProof { sig, pk: "pk", avatar_hash: "", banner_hash: "", assets_hash: "" };
+            ms.save_profile("p", "P", "", "", at, None, None, "", None, None, Some(proof), None, None, None, None).unwrap()
+        };
+        let set = |v: &str, sig: &str, profile_sig: &str, chosen: i64, at: i64| {
+            let field = super::SignedField { sig, value: Some("raw"), profile_sig };
+            ms.set_background("p", v, Some((field, chosen)), at).unwrap()
+        };
+        save(10, "P1");
+        assert!(set("one", "z", "P1", 5, 10));
+        assert!(set("two", "a", "P1", 6, 10), "a later choice needs no higher signature");
+        assert!(!set("one", "z", "P1", 5, 10), "nor does a higher one help an older choice");
+        save(20, "P2");
+        assert!(!set("one", "z", "P2", 5, 20), "on a newer profile either");
+        assert!(set("two", "a", "P2", 6, 20), "CONTROL: the same choice, signed for it");
+        assert_eq!(ms.load_profile("p").unwrap().unwrap().background_at, Some(6));
+
+        // A planted profile from far ahead gives way, and its choice with it.
+        let far = i64::MAX / 2;
+        save(far, "P3");
+        assert!(set("planted", "z", "P3", far, far));
+        save(30, "P4");
+        assert_eq!(ms.load_profile("p").unwrap().unwrap().updated_at, 30, "precondition");
+        assert!(set("real", "a", "P4", 25, 30));
     }
 }
 
@@ -16642,154 +17482,43 @@ mod t2_storage {
     }
 }
 
+// Storage node offers and own node settings (S3), a child module for the private connection.
+#[path = "node_store.rs"]
+pub(crate) mod node_store;
 
 #[cfg(test)]
-mod tests_w2_node_card {
+mod tests_w2m {
     use super::*;
 
-    const LIMIT: u64 = crate::node::file_transfer::DEFAULT_MAX_FILE_SIZE;
-    const PIN: &str = "aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11";
-    const REF: &str = r#"{"id":"x","key":"k"}"#;
-
-    fn open(tmp: &crate::test_tmp::TestDir, name: &str) -> MessageStore {
-        MessageStore::open(tmp.path().join(name).to_str().unwrap(), &"ab".repeat(32)).unwrap()
-    }
-
-    /// A friend's DM card `fid` for post `mid`, `size` bytes, and the friend's pinned row.
-    fn card(s: &MessageStore, fid: &str, mid: &str, size: u64) {
-        s.insert_file_metadata(fid, "film.mkv", "mkv", "video/x-matroska", size, 0, false, None, None, Some(mid), "dm", "friend", "friend", false, 1_000, None, None, None).unwrap();
-        s.insert("friend", "the film", false, 1_000, Some("sig"), Some("pk"), Some(mid), None, Some(fid), Some(1_000_000), None, RowV4::new(Some(PIN), None)).unwrap();
-    }
-
-    fn write<'a>(fid: &'a str, mid: &'a str, held: Option<HeldRefWrite<'a>>) -> NodeCardWrite<'a> {
-        NodeCardWrite { fid, mid, author: "friend", local_master: "me", pin: PIN, limit: LIMIT, held }
-    }
-
-    fn held<'a>(json: &'a str, from: &'a str, over: Option<&'a str>) -> Option<HeldRefWrite<'a>> {
-        Some(HeldRefWrite { json, from, over })
-    }
-
-    fn pinned(s: &MessageStore, fid: &str) -> bool {
-        s.get_file_metadata(fid).unwrap().unwrap().node_pinned
-    }
-
+    /// e16-m015: a 0.15 database's held-ref triggers go at the first 0.16 open; its rows,
+    /// held refs included (judged later by `blob_ref::ingest_held_refs`), stay.
     #[test]
-    fn w2_only_an_over_limit_dm_card_its_post_pins_is_marked() {
+    fn w2m_the_held_ref_triggers_are_dropped() {
         let tmp = crate::test_tmp::tempdir().unwrap();
-        let s = open(&tmp, "w2.db");
-        card(&s, "big", "m-big", LIMIT + 1);
-        card(&s, "small", "m-small", LIMIT);
-        s.insert_file_metadata("chan", "a", "mkv", "v", LIMIT + 1, 0, false, None, None, Some("m-chan"), "channel", "srv:gen", "friend", false, 1, None, None, None).unwrap();
-        s.insert("friend", "the film", false, 1_000, Some("sig"), Some("pk"), Some("m-chan"), None, Some("chan"), Some(1_000_000), None, RowV4::new(Some(PIN), None)).unwrap();
-        card(&s, "other", "m-other", LIMIT + 1);
-        assert_eq!(s.pin_node_card(&write("big", "m-big", None)), Ok(true));
-        for (fid, mid, why) in [("small", "m-small", "within the limit"), ("chan", "m-chan", "a channel card"), ("other", "m-big", "another post")] {
-            assert_eq!(s.pin_node_card(&write(fid, mid, held(REF, "friend", None))), Ok(false), "{why}");
-            assert!(!pinned(&s, fid) && s.held_blob_ref(fid).is_none(), "{why}");
-        }
-        assert_eq!(s.pin_node_card(&NodeCardWrite { pin: &"bb".repeat(32), ..write("other", "m-other", None) }), Ok(false), "another pin");
-        assert_eq!(s.pin_node_card(&NodeCardWrite { author: "mallory", ..write("other", "m-other", None) }), Ok(false), "another author");
-        assert!(pinned(&s, "big") && !pinned(&s, "other"));
-    }
-
-    /// 0.15 never creates or sets 0.16's `node_only` mark: a pinned card, ref or not, stays
-    /// pullable here and reaches 0.16 unmarked.
-    #[test]
-    fn w2_a_pinned_card_never_carries_the_016_node_only_mark() {
-        let tmp = crate::test_tmp::tempdir().unwrap();
-        let s = open(&tmp, "w2.db");
-        card(&s, "bare", "m-bare", LIMIT + 1);
-        card(&s, "reffed", "m-reffed", LIMIT + 1);
-        s.pin_node_card(&write("bare", "m-bare", None)).unwrap();
-        s.pin_node_card(&write("reffed", "m-reffed", held(REF, "friend", None))).unwrap();
-        let has_column = |name: &str| {
-            s.conn.query_row("SELECT COUNT(*) FROM pragma_table_info('files') WHERE name = ?1", params![name], |r| r.get::<_, i64>(0)).unwrap() > 0
-        };
-        assert!(!has_column("node_only") && !has_column("blob_json"), "0.15 writes none of 0.16's columns");
-        // 0.16's own migration and read: nothing here is marked.
-        s.conn.execute_batch("ALTER TABLE files ADD COLUMN node_only INTEGER;").unwrap();
-        let marked: i64 = s.conn.query_row("SELECT COUNT(*) FROM files WHERE node_only = 1", [], |r| r.get(0)).unwrap();
-        assert_eq!(marked, 0);
-        assert!(pinned(&s, "bare") && pinned(&s, "reffed"));
-    }
-
-    #[test]
-    fn w2_a_held_ref_lands_only_on_a_live_pinned_card() {
-        let tmp = crate::test_tmp::tempdir().unwrap();
-        let s = open(&tmp, "w2.db");
-        card(&s, "f1", "m1", LIMIT + 1);
-        assert_eq!(s.pin_node_card(&write("f1", "m1", held(REF, "dev-a", None))), Ok(true));
-        assert_eq!(s.held_blob_ref("f1"), Some((REF.to_string(), "dev-a".to_string())));
-        assert_eq!(s.held_blob_supplier("f1").as_deref(), Some("dev-a"));
-        s.pin_node_card(&write("f1", "m1", held("{}", "dev-b", None))).unwrap();
-        assert_eq!(s.held_blob_supplier("f1").as_deref(), Some("dev-a"), "a full slot takes nothing unless the caller may replace its supplier");
-        s.pin_node_card(&write("f1", "m1", held("{}", "dev-b", Some("dev-x")))).unwrap();
-        assert_eq!(s.held_blob_supplier("f1").as_deref(), Some("dev-a"), "a replacement names the supplier it replaces");
-        s.pin_node_card(&write("f1", "m1", held("{}", "dev-b", Some("dev-a")))).unwrap();
-        assert_eq!(s.held_blob_ref("f1"), Some(("{}".to_string(), "dev-b".to_string())), "and then replaces it");
-        card(&s, "f2", "m2", LIMIT + 1);
-        s.conn.execute("UPDATE files SET expired_at = 9 WHERE file_id = 'f2'", []).unwrap();
-        s.pin_node_card(&write("f2", "m2", held(REF, "dev-a", None))).unwrap();
-        assert_eq!(s.held_blob_ref("f2"), None, "an expired file holds no key");
-    }
-
-    /// Review F2: a deletion that lands between `lands` and the write (another process, or
-    /// the sync landing) holds nothing: the write re-checks the post itself.
-    #[test]
-    fn w2_review_a_ref_is_never_held_for_a_post_hidden_after_the_check() {
-        let tmp = crate::test_tmp::tempdir().unwrap();
-        let s = open(&tmp, "w2.db");
-        card(&s, "f1", "m1", LIMIT + 1);
-        assert!(s.dm_row_pins_file("m1", "f1", "friend", "me", PIN), "lands said yes");
-        s.set_dm_message_hidden("m1", 5_000).unwrap();
-        assert_eq!(s.pin_node_card(&write("f1", "m1", held(REF, "dev-a", None))), Ok(false));
-        assert_eq!(s.held_blob_ref("f1"), None, "a key was held for a deleted post");
-    }
-
-    /// The key a held ref carries goes with its post, on every path that ends it.
-    #[test]
-    fn w2_a_held_ref_dies_with_its_post() {
-        let tmp = crate::test_tmp::tempdir().unwrap();
-        let s = open(&tmp, "w2.db");
-        for (fid, mid) in [("hid", "m-hid"), ("del", "m-del"), ("exp", "m-exp"), ("keep", "m-keep")] {
-            card(&s, fid, mid, LIMIT + 1);
-            s.pin_node_card(&write(fid, mid, held(REF, "dev-a", None))).unwrap();
-        }
-        s.set_dm_message_hidden("m-hid", 5_000).unwrap();
-        s.conn.execute("DELETE FROM messages WHERE message_id = 'm-del'", []).unwrap();
-        s.conn.execute("UPDATE files SET expired_at = 9 WHERE file_id = 'exp'", []).unwrap();
-        for fid in ["hid", "del", "exp"] {
-            assert_eq!(s.held_blob_ref(fid), None, "{fid}: the key outlived its post");
-        }
-        assert!(s.held_blob_ref("keep").is_some());
-        // A history prune deletes the row too.
-        assert!(s.prune_dm_messages_before("friend", 2_000).is_ok_and(|n| n > 0));
-        assert_eq!(s.held_blob_ref("keep"), None, "a pruned post keeps no key");
-    }
-
-    /// An older database gains the columns and triggers; its cards are not pinned.
-    #[test]
-    fn w2_an_older_database_takes_the_node_card_columns() {
-        let tmp = crate::test_tmp::tempdir().unwrap();
-        let path = tmp.path().join("old.db");
-        let key = "ab".repeat(32);
+        let db = tmp.path().join("messages.db");
+        let key = "ad".repeat(32);
         {
-            let s = MessageStore::open(path.to_str().unwrap(), &key).unwrap();
-            card(&s, "f1", "m1", LIMIT + 1);
-            s.conn
-                .execute_batch(
-                    "DROP TRIGGER held_ref_dies_on_hide; DROP TRIGGER held_ref_dies_with_row; DROP TRIGGER held_ref_dies_on_expiry;
-                     ALTER TABLE files DROP COLUMN node_pinned; ALTER TABLE files DROP COLUMN held_blob_ref; ALTER TABLE files DROP COLUMN held_blob_from;",
+            let store = MessageStore::open(db.to_str().unwrap(), &key).unwrap();
+            store.conn.execute_batch(crate::node::blob_ref::tests::W2_DDL).unwrap();
+            store
+                .insert_file_metadata(
+                    "big1", "film.mkv", "mkv", "video/x-matroska", 40_000_000, 0, false, None, None, Some("m1"),
+                    "dm", "friend", "friend", false, 1000, None, None, None,
                 )
                 .unwrap();
-            MessageStore::init_schema(&s.conn).expect("the schema over a pre-W2 database");
+            store.conn.execute("UPDATE files SET node_pinned = 1, held_blob_ref = '{}', held_blob_from = 'd' WHERE file_id = 'big1'", []).unwrap();
         }
-        let s = MessageStore::open(path.to_str().unwrap(), &key).unwrap();
-        assert!(!pinned(&s, "f1"), "an old card is not pinned");
-        s.pin_node_card(&write("f1", "m1", held(REF, "dev-a", None))).unwrap();
-        assert!(pinned(&s, "f1"));
-        s.set_dm_message_hidden("m1", 5_000).unwrap();
-        assert_eq!(s.held_blob_ref("f1"), None, "the triggers came back");
+        let store = MessageStore::open(db.to_str().unwrap(), &key).unwrap();
+        // The schema runs once per process per path: the updated app's first open.
+        MessageStore::init_schema(&store.conn).unwrap();
+        let triggers: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'held_ref_%'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(triggers, 0, "a 0.15 held-ref trigger survived");
+        assert_eq!(store.held_blob_refs().len(), 1, "the held ref waits for its judgment");
+        let f = store.get_file_metadata("big1").unwrap().expect("the card still loads");
+        assert_eq!((f.file_name.as_str(), f.size_bytes), ("film.mkv", 40_000_000));
     }
 }
 
@@ -16879,5 +17608,351 @@ mod rr2_probe {
         let (_tmp, _path, s) = store();
         let cache: i64 = s.conn.query_row("PRAGMA cache_size", [], |r| r.get(0)).unwrap();
         assert_eq!(cache, -8000);
+    }
+}
+
+#[cfg(test)]
+mod sr0_content_index {
+    use super::*;
+
+    const KEY: &str = "abababababababababababababababababababababababababababababababab";
+
+    fn plan(store: &MessageStore, rule: &str) -> String {
+        let mut stmt = store.conn.prepare(&format!("EXPLAIN QUERY PLAN SELECT {FILE_COLS} FROM files WHERE {rule}")).unwrap();
+        stmt.query_map(["c"], |r| r.get::<_, String>(3)).unwrap().map(|r| r.unwrap()).collect::<Vec<_>>().join(" | ")
+    }
+
+    /// A 0.15 database of 20,000 cards gains both indexes at its first open and keeps every
+    /// card, one with a damaged poster value included; from then on the cards of a content
+    /// are found without reading the table.
+    #[test]
+    fn sr0_an_old_database_gains_the_content_indexes_and_keeps_its_cards() {
+        const CARDS: i64 = 20_000;
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let path = tmp.path().join("m.db").to_string_lossy().into_owned();
+        {
+            let store = MessageStore::open(&path, KEY).unwrap();
+            store.conn.execute_batch("DROP INDEX idx_files_content; DROP INDEX idx_files_video_content; BEGIN").unwrap();
+            let mut add = store
+                .conn
+                .prepare(
+                    "INSERT INTO files (file_id, file_name, file_ext, mime_type, size_bytes, chunk_count, message_id, context_type, context_id, sender_id, is_mine, created_at, video_thumb_json, thumb_b64, content_id)
+                     VALUES (?1, 'a.pdf', 'pdf', 'application/pdf', 1, 0, ?1, 'channel', 'srv:srv-general', 'x', 0, 1, ?2, ?3, ?4)",
+                )
+                .unwrap();
+            for i in 0..CARDS {
+                let video = match i % 10 {
+                    0 => Some(serde_json::json!({"cid": format!("{i:064x}"), "ext": "mp4", "name": "v.mp4", "size": 1, "dur_ms": 1}).to_string()),
+                    1 if i == 1 => Some("{not json".to_string()),
+                    _ => None,
+                };
+                let linked = (i % 10 == 5).then(|| format!("{i:064x}"));
+                add.execute(params![format!("f{i}"), video, "A".repeat(400), linked]).unwrap();
+            }
+            drop(add);
+            store.conn.execute_batch("COMMIT; PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+            assert!(plan(&store, LINKED_TO_CONTENT).starts_with("SCAN"), "SETUP the old form reads the table");
+        }
+        // A new path, as a fresh process sees it: the schema runs once per path per process.
+        let old = tmp.path().join("old.db").to_string_lossy().into_owned();
+        std::fs::copy(&path, &old).unwrap();
+        let store = MessageStore::open(&old, KEY).unwrap();
+        let indexed = || {
+            for (rule, index) in [(LINKED_TO_CONTENT, "idx_files_content"), (POSTER_OF_CONTENT, "idx_files_video_content")] {
+                let plan = plan(&store, rule);
+                assert!(plan.starts_with("SEARCH") && plan.contains(index) && !plan.contains("SCAN"), "{rule} plans {plan}");
+            }
+        };
+        indexed();
+        // Again by themselves, for what they cost.
+        store.conn.execute_batch("DROP INDEX idx_files_content; DROP INDEX idx_files_video_content").unwrap();
+        let begun = std::time::Instant::now();
+        for sql in [FILES_CONTENT_INDEX, FILES_VIDEO_INDEX] {
+            ddl(&store.conn, "index", sql).unwrap();
+        }
+        let took = begun.elapsed();
+        println!("sr0: both indexes over {CARDS} cards took {took:?}");
+        assert!(took < std::time::Duration::from_secs(5), "the first start after the update waits {took:?}");
+
+        let held: i64 = store.conn.query_row("SELECT COUNT(*) FROM files", [], |r| r.get(0)).unwrap();
+        assert_eq!(held, CARDS);
+        indexed();
+        let ids = |cards: Vec<StoredFile>| cards.into_iter().map(|c| c.file_id).collect::<Vec<_>>();
+        assert_eq!(ids(store.files_with_content_id(&format!("{:064x}", 15)).unwrap()), ["f15"]);
+        assert_eq!(ids(store.posters_of_content(&format!("{:064x}", 20)).unwrap()), ["f20"]);
+        // A damaged value neither stops a write nor another card's lookup.
+        store.conn.execute("UPDATE files SET video_thumb_json = '[' WHERE file_id = 'f30'", []).unwrap();
+        assert!(store.posters_of_content(&format!("{:064x}", 30)).unwrap().is_empty());
+    }
+}
+
+// e16-power
+#[cfg(test)]
+mod e16_power {
+    use super::*;
+    use super::super::store_pool::meter::commits_on_this_thread;
+    use crate::node::at_rest;
+
+    const PASS: &str = "7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a";
+
+    /// A new database is one commit, not one per statement of its schema: each is a disk
+    /// sync, and there are a few hundred.
+    #[test]
+    fn a_new_database_is_one_commit() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let path = tmp.path().join("new.db").to_string_lossy().into_owned();
+        let before = commits_on_this_thread();
+        let _store = MessageStore::open(&path, PASS).unwrap();
+        // Turning the write-ahead log on is a commit of its own.
+        let commits = commits_on_this_thread() - before;
+        assert!(commits <= 2, "a new database took {commits} commits");
+    }
+
+    /// A write inside another is a part of it: its failure undoes itself alone, and what
+    /// both wrote is one commit. The schema's own upgrade steps are such writes.
+    #[test]
+    fn a_write_inside_a_write_stands_or_falls_by_itself() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let store = MessageStore::open(tmp.path().join("n.db").to_str().unwrap(), PASS).unwrap();
+        let before = commits_on_this_thread();
+        store
+            .in_one_write(|| {
+                store.save_setting("outer", "1")?;
+                store.in_one_write(|| store.save_setting("kept", "1"))?;
+                let failed: Result<(), String> = store.in_one_write(|| store.save_setting("lost", "1").and(Err("no".into())));
+                assert!(failed.is_err());
+                Ok(())
+            })
+            .unwrap();
+        let held = |key: &str| store.load_setting(key).unwrap().is_some();
+        assert_eq!((held("outer"), held("kept"), held("lost")), (true, true, false));
+        assert_eq!((commits_on_this_thread() - before, store.in_transaction()), (1, false));
+    }
+
+    /// What a database holds beside its rows: every column, index and trigger, whatever
+    /// order they came in, and the marks of the one-time steps already done.
+    fn shape(conn: &Connection) -> std::collections::BTreeSet<String> {
+        let mut out = std::collections::BTreeSet::new();
+        let strings = |sql: &str| -> Vec<String> {
+            conn.prepare(sql).unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+        };
+        // Removed Hollow Share's downloads still to unseal: only a database that had shares.
+        for table in strings("SELECT name FROM sqlite_master WHERE type = 'table' AND name <> 'share_unseal_pending'") {
+            out.extend(strings(&format!(
+                "SELECT '{table}.' || name || ' ' || type || ' notnull=' || \"notnull\" || ' default=' || COALESCE(dflt_value, '-') || ' pk=' || pk
+                 FROM pragma_table_info('{table}')"
+            )));
+        }
+        for sql in strings("SELECT type || ' ' || name || ': ' || COALESCE(sql, 'its own') FROM sqlite_master WHERE type IN ('index', 'trigger') AND tbl_name <> 'share_unseal_pending'") {
+            out.insert(sql.split_whitespace().collect::<Vec<_>>().join(" "));
+        }
+        out.extend(strings("SELECT 'mark ' || key FROM app_settings"));
+        // What 0.15 kept of refs it could not read yet: read out once, never made anew.
+        out.retain(|l| !["files.held_blob_ref ", "files.held_blob_from ", "files.node_pinned "].iter().any(|c| l.starts_with(c)));
+        out
+    }
+
+    /// One start of the app on the database at `path`: the startup window, then an open.
+    fn start(path: &std::path::Path) -> Result<MessageStore, String> {
+        let path = path.to_str().unwrap();
+        MessageStore::migrate_auto_vacuum_once(path, PASS)?;
+        MessageStore::open(path, PASS)
+    }
+
+    /// Released databases, each with a row, an upgrade of each cut after any of its commits
+    /// and a creation cut anywhere all end as a new database does, their rows kept.
+    #[test]
+    fn every_upgrade_ends_as_a_new_database() {
+        use super::super::store_pool::meter::refuse_commits_after;
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let at = |name: String| tmp.path().join(name);
+        // Three starts, as some steps wait for the one after their column was made, each
+        // under a new name: one process runs the schema once per path.
+        let settled = |path: &std::path::Path| {
+            let mut path = path.to_path_buf();
+            for _ in 0..2 {
+                drop(start(&path).unwrap());
+                let next = path.with_extension(format!("{}n", path.extension().unwrap().to_string_lossy()));
+                std::fs::rename(&path, &next).unwrap();
+                path = next;
+            }
+            start(&path).unwrap()
+        };
+        let new = shape(&settled(&at("new.db".into())).conn);
+        assert!(new.iter().any(|l| l.starts_with("channel_messages.dev_sig")), "precondition: the shape sees columns");
+        let raw = |path: &std::path::Path| {
+            let conn = Connection::open(path).unwrap();
+            conn.execute_batch(&format!("PRAGMA key = \"x'{PASS}'\";")).unwrap();
+            conn
+        };
+        let old = [
+            ("none", ""),
+            ("0.8.5", include_str!("testdata/schema_v0_8_5.sql")),
+            ("0.12.1", include_str!("testdata/schema_v0_12_1.sql")),
+            ("0.15.3", include_str!("testdata/schema_v0_15_3.sql")),
+        ];
+        for (version, sql) in old {
+            let made = at(format!("{version}.db"));
+            if !sql.is_empty() {
+                raw(&made).execute_batch(sql).unwrap();
+                raw(&made)
+                    .execute_batch(
+                        "INSERT INTO messages (peer_id, text, is_mine, timestamp) VALUES ('bob', 'an old dm', 0, 1000);
+                         INSERT INTO channel_messages (server_id, channel_id, sender_id, text, is_mine, timestamp) VALUES ('s', 'c', 'bob', 'an old post', 0, 1000);",
+                    )
+                    .unwrap();
+            }
+            let check = |path: &std::path::Path, how: String| {
+                let store = settled(path);
+                let got = shape(&store.conn);
+                let (lacks, extra): (Vec<_>, Vec<_>) = (new.difference(&got).collect(), got.difference(&new).collect());
+                assert!(lacks.is_empty() && extra.is_empty(), "{version}, {how}: lacks {lacks:#?}, extra {extra:#?}");
+                let rows = |table: &str| store.conn.query_row(&format!("SELECT COUNT(*) FROM {table} WHERE text LIKE 'an old %'"), [], |r| r.get::<_, i64>(0)).unwrap();
+                let kept = i64::from(!sql.is_empty());
+                assert_eq!((rows("messages"), rows("channel_messages")), (kept, kept), "{version}, {how}: the rows");
+            };
+            let whole = at(format!("{version}-whole.db"));
+            if made.exists() {
+                std::fs::copy(&made, &whole).unwrap();
+            }
+            let before = commits_on_this_thread();
+            drop(start(&whole).unwrap());
+            let commits = commits_on_this_thread() - before;
+            check(&whole, "whole".into());
+            for cut in (0..commits).step_by((commits as usize / 40).max(1)) {
+                let (dying, after) = (at(format!("{version}-{cut}.db")), at(format!("{version}-{cut}-after.db")));
+                if made.exists() {
+                    std::fs::copy(&made, &dying).unwrap();
+                }
+                refuse_commits_after(Some(cut));
+                let died = start(&dying);
+                refuse_commits_after(None);
+                drop(died);
+                // Under a new name, as a new process would open it: this one remembers the path.
+                if dying.exists() {
+                    std::fs::rename(&dying, &after).unwrap();
+                }
+                check(&after, format!("cut after {cut} of {commits} commits"));
+            }
+        }
+    }
+
+    /// An upgrade's disk syncs do not grow with the rows it finds.
+    #[test]
+    fn an_upgrade_does_not_commit_row_by_row() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let mut seen = Vec::new();
+        for (version, sql) in [("0.8.5", include_str!("testdata/schema_v0_8_5.sql")), ("0.12.1", include_str!("testdata/schema_v0_12_1.sql")), ("0.15.3", include_str!("testdata/schema_v0_15_3.sql"))] {
+            for n in [1, 5000] {
+                let mut path = tmp.path().join(format!("{version}-{n}.db"));
+                let conn = Connection::open(&path).unwrap();
+                conn.execute_batch(&format!("PRAGMA key = \"x'{PASS}'\";")).unwrap();
+                conn.execute_batch(sql).unwrap();
+                conn.execute_batch(&format!(
+                    "BEGIN; WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < {n})
+                       INSERT INTO messages (peer_id, text, is_mine, timestamp, message_id, edited_at) SELECT 'bob', 'dm ' || i, 0, 1000 + i, 'dm' || i, 5000 + i FROM c;
+                     WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < {n})
+                       INSERT INTO channel_messages (server_id, channel_id, sender_id, text, is_mine, timestamp, message_id, edited_at) SELECT 's', 'c', 'bob', 'post ' || i, 0, 1000 + i, 'ch' || i, 5000 + i FROM c;
+                     WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < {n})
+                       INSERT INTO message_reactions (message_id, emoji, peer_id, added_at) SELECT 'ch' || i, '+1', 'al', 6000 + i FROM c; COMMIT;"
+                )).unwrap();
+                drop(conn);
+                let mut commits = Vec::new();
+                for _ in 0..3 {
+                    let before = commits_on_this_thread();
+                    drop(start(&path).unwrap());
+                    commits.push(commits_on_this_thread() - before);
+                    let next = path.with_extension(format!("{}n", path.extension().unwrap().to_string_lossy()));
+                    std::fs::rename(&path, &next).unwrap();
+                    path = next;
+                }
+                seen.push(commits);
+            }
+        }
+        for pair in seen.chunks(2) {
+            assert!(pair[1].iter().sum::<u64>() < pair[0].iter().sum::<u64>() + 60, "{pair:?}");
+        }
+    }
+
+    /// Files on `dm`'s card, each complete at its place under files/.
+    fn card(store: &MessageStore, fid: &str, size: u64, path: &std::path::Path) {
+        store.insert_file_metadata(fid, "photo", "png", "image/png", size, 1, true, None, None, Some(fid), "dm", "bob", "bob", false, 1_000, None, None, None).unwrap();
+        store.conn.execute("INSERT INTO messages (peer_id, text, is_mine, timestamp, message_id, file_id) VALUES ('bob', '', 0, 1000, ?1, ?1)", [fid]).unwrap();
+        store.mark_file_complete(fid, path.to_str().unwrap()).unwrap();
+    }
+
+    /// A file a power cut left short is asked for again: the start-up check gives up the
+    /// card's bytes and what is left of them. Whole files, files kept elsewhere, a card
+    /// whose old id commits to no size, and what a person or a policy gave up stay as they are.
+    #[test]
+    fn a_file_cut_short_is_asked_for_again() {
+        let _turn = crate::node::resolver::test_lock();
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", tmp.path()) };
+        let root = crate::identity::data_dir().unwrap();
+        let files = root.join("files");
+        std::fs::create_dir_all(&files).unwrap();
+        let db = root.join("messages.db").to_string_lossy().into_owned();
+        at_rest::reset_for_test();
+        at_rest::init(&db, PASS).unwrap();
+        let store = MessageStore::open(&db, PASS).unwrap();
+        const LEN: u64 = 1_500_000;
+        let body = vec![7u8; LEN as usize];
+        let id = |tag: &str| tag.repeat(32);
+        let at = |fid: &str| files.join(format!("{fid}.png"));
+        let sealed = |fid: &str| {
+            at_rest::write_all(&at(fid), &body).unwrap();
+            card(&store, fid, LEN, &at(fid));
+        };
+        let cut_to = |fid: &str, len: u64| std::fs::OpenOptions::new().write(true).open(at(fid)).unwrap().set_len(len).unwrap();
+
+        let (whole, empty, half, swept) = (id("a0"), id("a1"), id("a2"), id("a3"));
+        for fid in [&whole, &empty, &half, &swept] {
+            sealed(fid);
+        }
+        cut_to(&empty, 0);
+        cut_to(&half, 1_100_000);
+        // The boot sweep sealed the empty file before anyone looked at it.
+        at_rest::write_all(&at(&swept), b"").unwrap();
+        // An old plaintext file, not swept yet.
+        let plain = id("a4");
+        std::fs::write(at(&plain), &body).unwrap();
+        card(&store, &plain, LEN, &at(&plain));
+        // Kept where the person has it: never ours to remove.
+        let (outside, theirs) = (id("a5"), tmp.path().join("theirs.png"));
+        std::fs::write(&theirs, b"short").unwrap();
+        card(&store, &outside, LEN, &theirs);
+        // An old id commits to no size, so its card may simply name a wrong one.
+        let (old, old_empty) = ("0dd1".repeat(8), "0dd2".repeat(8));
+        at_rest::write_all(&at(&old), b"what its card calls longer").unwrap();
+        card(&store, &old, LEN, &at(&old));
+        at_rest::write_all(&at(&old_empty), b"").unwrap();
+        card(&store, &old_empty, LEN, &at(&old_empty));
+        // Given up here, by the person, the budget or the server's rule, bytes still short.
+        let given_up = [(id("a6"), "expired_at"), (id("a7"), "evicted_at"), (id("a8"), "hidden_at")];
+        for (fid, column) in &given_up {
+            sealed(fid);
+            cut_to(fid, 0);
+            store.conn.execute(&format!("UPDATE files SET {column} = 5 WHERE file_id = ?1"), [fid]).unwrap();
+        }
+
+        let reset = store.reset_stale_file_paths().unwrap();
+        let mut missing = store.get_missing_file_ids_for_dm("bob").unwrap();
+        missing.sort();
+        let mut cut = vec![empty.clone(), half.clone(), swept.clone(), old_empty.clone()];
+        cut.sort();
+        assert_eq!((reset, missing), (4, cut.clone()), "the files asked for again");
+        assert!(given_up.iter().all(|(fid, _)| at(fid).exists()), "a file somebody gave up was judged");
+        assert!(cut.iter().all(|fid| !at(fid).exists()), "what is left of a cut file still counts as the file");
+        for fid in [&whole, &plain, &old, &outside] {
+            assert!(store.get_file_metadata(fid).unwrap().unwrap().completed_at.is_some(), "{fid} was given up");
+        }
+        assert_eq!(std::fs::read(&theirs).unwrap(), b"short", "a file outside our folder was touched");
+        assert_eq!(at_rest::read_all(&at(&whole)).unwrap(), body);
+        assert_eq!(store.reset_stale_file_paths().unwrap(), 0, "a second look found more");
+        at_rest::write_all(&at(&half), &body).unwrap();
+        store.mark_file_complete(&half, at(&half).to_str().unwrap()).unwrap();
+        assert_eq!(store.reset_stale_file_paths().unwrap(), 0, "the file that came back is given up again");
+        at_rest::reset_for_test();
     }
 }

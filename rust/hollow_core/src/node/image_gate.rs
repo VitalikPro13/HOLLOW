@@ -7,6 +7,7 @@
 
 use std::sync::mpsc;
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -42,7 +43,36 @@ fn slots() -> &'static (Mutex<usize>, Condvar) {
     SLOTS.get_or_init(|| (Mutex::new(0), Condvar::new()))
 }
 
-struct Slot;
+pub(crate) struct Slot;
+
+/// Where a bounded job gets its slot.
+pub(crate) enum SlotFrom {
+    /// Waiting this long for one.
+    Wait(Duration),
+    /// The caller took it, before it read the bytes ([`file_for_ffi`]).
+    Held(Slot),
+}
+
+impl From<Duration> for SlotFrom {
+    fn from(wait: Duration) -> Self {
+        SlotFrom::Wait(wait)
+    }
+}
+
+impl From<Slot> for SlotFrom {
+    fn from(slot: Slot) -> Self {
+        SlotFrom::Held(slot)
+    }
+}
+
+impl SlotFrom {
+    fn take(self) -> Option<Slot> {
+        match self {
+            SlotFrom::Wait(wait) => Slot::take(wait),
+            SlotFrom::Held(slot) => Some(slot),
+        }
+    }
+}
 
 impl Slot {
     fn take(wait: Duration) -> Option<Slot> {
@@ -72,12 +102,12 @@ fn run_bounded(bytes: &[u8], slot_wait: Duration) -> Outcome {
     run_marked(bytes, slot_wait, || {})
 }
 
-/// The check on a thread of its own, at most [`MAX_RUNNING`] at once, waiting at most
-/// `slot_wait` for a slot; `started` runs once a slot is taken, before the decode. A
+/// The check on a thread of its own, at most [`MAX_RUNNING`] at once, in the slot `slot`
+/// gives; `started` runs once a slot is taken, before the decode. A
 /// decoder that never returns keeps only its own slot; the caller stops waiting at the
 /// deadline.
-fn run_marked(bytes: &[u8], slot_wait: Duration, started: impl FnOnce()) -> Outcome {
-    run_on_thread(bytes, Budget::PEER, slot_wait, JOIN_SLACK, image_check::check_with, started)
+fn run_marked(bytes: &[u8], slot: impl Into<SlotFrom>, started: impl FnOnce()) -> Outcome {
+    run_on_thread(bytes, Budget::PEER, slot, JOIN_SLACK, image_check::check_with, started)
 }
 
 /// The check under [budget] on its own thread and slot, keeping no verdict: for a file
@@ -94,12 +124,12 @@ fn run_bounded_with(bytes: &[u8], budget: Budget) -> Outcome {
 fn run_on_thread(
     bytes: &[u8],
     budget: Budget,
-    slot_wait: Duration,
+    slot: impl Into<SlotFrom>,
     slack: Duration,
     check: fn(&[u8], &Budget) -> Result<Facts, Refusal>,
     started: impl FnOnce(),
 ) -> Outcome {
-    match run_job(bytes, budget, slot_wait, slack, check, started) {
+    match run_job(bytes, budget, slot, slack, check, started) {
         Ran::Done(Ok(facts)) => Outcome::Pass(facts),
         Ran::Done(Err(refusal)) => Outcome::Refused(refusal),
         Ran::Busy => Outcome::Busy,
@@ -119,12 +149,12 @@ enum Ran<T> {
 fn run_job<T: Send + 'static>(
     bytes: &[u8],
     budget: Budget,
-    slot_wait: Duration,
+    slot: impl Into<SlotFrom>,
     slack: Duration,
     job: impl FnOnce(&[u8], &Budget) -> Result<T, Refusal> + Send + 'static,
     started: impl FnOnce(),
 ) -> Ran<T> {
-    let Some(slot) = Slot::take(slot_wait) else {
+    let Some(slot) = slot.into().take() else {
         return Ran::Busy;
     };
     started();
@@ -141,6 +171,143 @@ fn run_job<T: Send + 'static>(
         Ok(done) => Ran::Done(done),
         Err(mpsc::RecvTimeoutError::Timeout) => Ran::Done(Err(Refusal::OverTime)),
         Err(mpsc::RecvTimeoutError::Disconnected) => Ran::Done(Err(Refusal::Panicked)),
+    }
+}
+
+/// The bytes of a stored picture, `None` for a file over what the check takes. That one is
+/// never read: a storage node carries files of gigabytes, a picture's name is its sender's
+/// word, and a chat opens its pictures with no tap.
+pub(crate) fn file_bytes(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    if super::at_rest::plaintext_len(path)? > Budget::PEER.max_bytes as u64 {
+        return Ok(None);
+    }
+    super::at_rest::read_all(path).map(Some)
+}
+
+/// A stored picture over this many bytes is read only by a caller holding a check slot: a chat
+/// opens its pictures all at once, and each would otherwise sit in memory whole while it waits
+/// to be checked. Smaller ones are read first, so one judged before never waits for a slot.
+const READ_IN_SLOT_OVER: u64 = 8 * 1024 * 1024;
+
+/// How a stored picture may be shown now.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Shown {
+    Yes(Vec<u8>),
+    Refused,
+    /// See [`Verdict::NotYet`].
+    NotYet,
+}
+
+impl Shown {
+    fn of(verdict: Verdict, bytes: Vec<u8>) -> Shown {
+        match verdict {
+            Verdict::Pass => Shown::Yes(bytes),
+            Verdict::Refused => Shown::Refused,
+            Verdict::NotYet => Shown::NotYet,
+        }
+    }
+}
+
+/// The large pictures judged this run: each is read again without waiting for a slot. Only the
+/// kept verdict on the bytes read decides whether one is shown.
+fn judged_files() -> &'static Mutex<HashSet<PathBuf>> {
+    static SET: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    SET.get_or_init(Default::default)
+}
+const JUDGED_FILES_MAX: usize = 4_096;
+
+/// The stored picture at `path` for a caller on Flutter's FFI pool ([`judge_for_ffi`]'s waits).
+/// A large one takes its slot before a byte of it is read; with none free, a thread of our own
+/// waits for one holding nothing, and Dart asks again.
+pub(crate) fn file_for_ffi(path: &Path) -> Result<Shown, String> {
+    let len = super::at_rest::plaintext_len(path)?;
+    if len > Budget::PEER.max_bytes as u64 {
+        return Ok(Shown::Refused);
+    }
+    if len <= READ_IN_SLOT_OVER || judged_files().lock().is_ok_and(|j| j.contains(path)) {
+        let bytes = super::at_rest::read_all(path)?;
+        return Ok(Shown::of(judge_for_ffi(&bytes), bytes));
+    }
+    if rechecking_files().lock().is_ok_and(|r| r.contains(path)) {
+        return Ok(Shown::NotYet);
+    }
+    match Slot::take(FFI_SLOT_WAIT) {
+        Some(slot) => file_in_slot(path, slot),
+        None => {
+            recheck_file_later(path.to_path_buf());
+            Ok(Shown::NotYet)
+        }
+    }
+}
+
+fn file_in_slot(path: &Path, slot: Slot) -> Result<Shown, String> {
+    let (bytes, slot) = read_in_slot(path, slot, Budget::PEER.max_time, super::at_rest::read_all)?;
+    let verdict = judge_shared(&bytes, slot);
+    if verdict != Verdict::NotYet
+        && let Ok(mut judged) = judged_files().lock()
+    {
+        if judged.len() >= JUDGED_FILES_MAX {
+            judged.clear();
+        }
+        judged.insert(path.to_path_buf());
+    }
+    Ok(Shown::of(verdict, bytes))
+}
+
+/// `read` of `path` on a thread of its own while the caller keeps `slot`: a disk that never
+/// answers keeps that thread, and the slot goes back after `max`.
+fn read_in_slot(
+    path: &Path,
+    slot: Slot,
+    max: Duration,
+    read: fn(&Path) -> Result<Vec<u8>, String>,
+) -> Result<(Vec<u8>, Slot), String> {
+    let (tx, rx) = mpsc::channel();
+    let p = path.to_path_buf();
+    std::thread::Builder::new()
+        .name("image-read".into())
+        .spawn(move || {
+            let _ = tx.send(read(&p));
+        })
+        .map_err(|e| format!("Failed to read file: {e}"))?;
+    match rx.recv_timeout(max) {
+        Ok(bytes) => Ok((bytes?, slot)),
+        Err(_) => Err("Failed to read file: the disk did not answer".into()),
+    }
+}
+
+fn rechecking_files() -> &'static Mutex<HashSet<PathBuf>> {
+    static SET: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    SET.get_or_init(Default::default)
+}
+
+/// Judges the large picture at `path` on a thread of our own with the background slot wait.
+/// Until it is done Dart's asks answer "not yet" at once.
+fn recheck_file_later(path: PathBuf) {
+    if !rechecking_files().lock().is_ok_and(|mut r| r.insert(path.clone())) {
+        return;
+    }
+    let ours = path.clone();
+    let spawned = std::thread::Builder::new().name("image-recheck".into()).spawn(move || {
+        let deadline = std::time::Instant::now() + SLOT_WAIT + Budget::PEER.max_time;
+        loop {
+            let pending = match Slot::take(SLOT_WAIT) {
+                Some(slot) => file_in_slot(&ours, slot) == Ok(Shown::NotYet),
+                None => true,
+            };
+            if !pending || std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        if let Ok(mut r) = rechecking_files().lock() {
+            r.remove(&ours);
+        }
+    });
+    if spawned.is_err()
+        && let Ok(mut r) = rechecking_files().lock()
+    {
+        r.remove(&path);
     }
 }
 
@@ -228,7 +395,7 @@ fn read_row(hash: &str, code: i64, checked_at: i64) -> Option<Verdict> {
 /// keeps a code; `None` forgets the row.
 pub(crate) fn judge_with(
     bytes: &[u8],
-    slot_wait: Duration,
+    slot: impl Into<SlotFrom>,
     lookup: impl FnOnce(&str) -> Option<(i64, i64)>,
     mut record: impl FnMut(&str, Option<i64>),
 ) -> Verdict {
@@ -248,7 +415,7 @@ pub(crate) fn judge_with(
     if !in_flight().lock().is_ok_and(|mut f| f.insert(hash.clone())) {
         return Verdict::NotYet;
     }
-    let outcome = run_marked(bytes, slot_wait, || record(&hash, Some(mark)));
+    let outcome = run_marked(bytes, slot, || record(&hash, Some(mark)));
     let verdict = match outcome {
         Outcome::Pass(_) => {
             record(&hash, Some(CODE_PASS));
@@ -281,11 +448,11 @@ pub(crate) fn judge_in(store: &MessageStore, bytes: &[u8], slot_wait: Duration) 
 
 /// [`judge_with`] against the app's shared store, locked only around the lookup and
 /// the record, never across the decode. The caller must not hold that lock.
-pub(crate) fn judge_shared(bytes: &[u8], slot_wait: Duration) -> Verdict {
+pub(crate) fn judge_shared(bytes: &[u8], slot: impl Into<SlotFrom>) -> Verdict {
     let store = crate::api::storage::get_store();
     judge_with(
         bytes,
-        slot_wait,
+        slot,
         |h| store.lock().ok()?.as_ref()?.image_verdict(h, RULE),
         |h, code| {
             if let Ok(guard) = store.lock()
@@ -957,6 +1124,120 @@ mod tests {
         drop(held);
         assert_eq!(v, Verdict::NotYet);
         assert!(waited < Duration::from_secs(2), "an FFI caller waited {waited:?} for a slot");
+    }
+
+    /// Every slot taken, so nothing is checked until the answer is dropped. The caller holds
+    /// `store_test_lock`: a test beside it that needs a slot within the FFI wait would fail.
+    fn all_slots() -> Vec<Slot> {
+        let held: Vec<Slot> = (0..MAX_RUNNING).filter_map(|_| Slot::take(SLOT_WAIT)).collect();
+        assert_eq!(held.len(), MAX_RUNNING);
+        held
+    }
+
+    fn sealed(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+        let path = dir.join(name);
+        super::super::at_rest::write_all(&path, bytes).unwrap();
+        path
+    }
+
+    /// The one at-rest key ring of these tests, over a throwaway database.
+    fn ring(dir: &Path) {
+        super::super::at_rest::reset_for_test();
+        super::super::at_rest::init(&dir.join("ring.db").to_string_lossy(), &"ab".repeat(32)).expect("ring");
+    }
+
+    /// A chat opens its pictures all at once: a large one is not read before a check slot is
+    /// free for it. Its body is torn, so a read shows itself as an error.
+    #[test]
+    fn p2_a_large_picture_is_not_read_before_it_has_a_slot() {
+        let _l = crate::api::storage::store_test_lock();
+        let dir = crate::test_tmp::tempdir().unwrap();
+        ring(dir.path());
+        let torn = |name: &str, len: usize| {
+            let path = sealed(dir.path(), name, &vec![7u8; len]);
+            let mut raw = std::fs::read(&path).unwrap();
+            let at = raw.len() / 2;
+            raw[at] ^= 1;
+            std::fs::write(&path, raw).unwrap();
+            path
+        };
+        let large = torn("large.webp", READ_IN_SLOT_OVER as usize + 1);
+        let small = torn("small.webp", READ_IN_SLOT_OVER as usize);
+        let held = all_slots();
+        assert!(file_for_ffi(&small).is_err(), "premise: a read of a torn file fails");
+        assert_eq!(file_for_ffi(&large), Ok(Shown::NotYet), "read with no slot free");
+        let started = std::time::Instant::now();
+        for _ in 0..8 {
+            assert_eq!(file_for_ffi(&large), Ok(Shown::NotYet));
+        }
+        assert!(started.elapsed() < FFI_SLOT_WAIT, "each ask parked an FFI thread though one of ours waits");
+        drop(held);
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while file_for_ffi(&large) == Ok(Shown::NotYet) {
+            assert!(std::time::Instant::now() < deadline, "never judged");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(file_for_ffi(&large).is_err());
+    }
+
+    /// A large picture that waited is shown once judged, and one judged before never waits for
+    /// a slot again, nor does its verdict carry to other bytes under its name.
+    #[test]
+    fn p2_a_large_picture_shows_after_its_wait_and_then_at_once() {
+        let _l = crate::api::storage::store_test_lock();
+        crate::api::storage::set_test_store(MessageStore::open(":memory:", &"ab".repeat(32)).unwrap());
+        let dir = crate::test_tmp::tempdir().unwrap();
+        ring(dir.path());
+        let mut n = 1u32;
+        let noise = image::RgbImage::from_fn(1800, 1800, |_, _| {
+            n = n.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            image::Rgb([(n >> 8) as u8, (n >> 16) as u8, (n >> 24) as u8])
+        });
+        let mut picture = Vec::new();
+        image::DynamicImage::ImageRgb8(noise).write_to(&mut std::io::Cursor::new(&mut picture), ImageFormat::Png).unwrap();
+        assert!(picture.len() as u64 > READ_IN_SLOT_OVER, "premise: {}", picture.len());
+        let path = sealed(dir.path(), "large.png", &picture);
+
+        let held = all_slots();
+        assert_eq!(file_for_ffi(&path), Ok(Shown::NotYet));
+        drop(held);
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            match file_for_ffi(&path).unwrap() {
+                Shown::Yes(bytes) => break assert!(bytes == picture),
+                Shown::Refused => panic!("a good picture was refused"),
+                Shown::NotYet => assert!(std::time::Instant::now() < deadline, "never judged"),
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let held = all_slots();
+        assert!(matches!(file_for_ffi(&path), Ok(Shown::Yes(_))), "a picture judged before waited for a slot");
+        picture.truncate(picture.len() - 2_000);
+        let path = sealed(dir.path(), "large.png", &picture);
+        assert_eq!(file_for_ffi(&path), Ok(Shown::NotYet), "other bytes took the old verdict");
+        drop(held);
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while file_for_ffi(&path) == Ok(Shown::NotYet) {
+            assert!(std::time::Instant::now() < deadline, "never judged");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(file_for_ffi(&path), Ok(Shown::Refused));
+    }
+
+    /// A disk that never answers gives the slot back: pictures elsewhere are still checked.
+    #[test]
+    fn p2_a_read_that_hangs_gives_its_slot_back() {
+        fn stuck(_: &Path) -> Result<Vec<u8>, String> {
+            std::thread::sleep(Duration::from_secs(8));
+            Ok(Vec::new())
+        }
+        let _l = crate::api::storage::store_test_lock();
+        let started = std::time::Instant::now();
+        for slot in all_slots() {
+            assert!(read_in_slot(Path::new("x"), slot, Duration::from_millis(50), stuck).is_err());
+        }
+        assert!(Slot::take(Duration::from_millis(50)).is_some(), "the hung reads kept every slot");
+        assert!(started.elapsed() < Duration::from_secs(6), "the caller waited for the disk");
     }
 
     #[test]

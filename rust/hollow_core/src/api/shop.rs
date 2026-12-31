@@ -1551,6 +1551,7 @@ pub(crate) fn announce_support_creds(master: &str, json: String) -> Result<(), S
             banner_anim: None,
             support_creds: Some(json),
             name_color: None,
+            background: None,
         },
     ));
     if sent.is_err() {

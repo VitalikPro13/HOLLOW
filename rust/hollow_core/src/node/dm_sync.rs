@@ -9,12 +9,12 @@
 //! its keys are fresh. The asker lands every change under its own proof, settles a day a
 //! page applied nothing for, and continues a cut page one continuation at a time.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
 
 use super::crypto_handler::{self, check_backfill_signature, BackfillSig, PkCache};
 use super::dm_history::{self, AskKind, Asked, Counted};
-use super::dm_change_asks::{Book, BookAt, DmChangeAsks, DmSent, Due, Heard, ParkedAnswer, ParkedAsk, Part, DM_PAGES_PER_ASK, DM_SIBLING_COMPARE_MAX};
+use super::dm_change_asks::{Book, BookAt, DmChangeAsks, DmSent, Due, Heard, ParkedAnswer, ParkedAsk, Part, DM_PAGES_PER_ASK, DM_SIBLING_COMPARE_MAX, REFS_PER_ASK, REFS_READ_MAX};
 use super::types::*;
 use super::{file_handler, message_ops};
 use crate::storage::messages::{StampLimit, StoredMessage, CHANGE_PAGE_ROWS, CHANGE_SCAN_MAX, DM_GAP_PAGE_ROWS};
@@ -103,11 +103,14 @@ pub(crate) fn dm_sync_request(store: &MessageStore, asks: &mut impl Book, device
             HavenMessage::DmSyncRequest {
                 since_timestamp: since, both_directions: multi_device, gap, changes: None, changes_after: None, gap_after: None, ask: Some(nonce),
                 newest_first: false, limit: None, until: None, until_mid: None,
+                refs: Vec::new(),
             }
         }));
     }
     let ours = read_our_changes(store, convo);
+    let lacking = posts_without_ref(store, Some(convo));
     Some(asks.with(|asks| {
+        let refs = asks.refs_to_ask(device, lacking, now);
         asks.grant_pages(device, DM_PAGES_PER_ASK, now);
         let nonce = asks.next_nonce();
         count(asks, nonce);
@@ -136,8 +139,36 @@ pub(crate) fn dm_sync_request(store: &MessageStore, asks: &mut impl Book, device
             limit: None,
             until: None,
             until_mid: None,
+            refs,
         }
     }))
+}
+
+/// The message ids of the large posts held here without the storage-node ref their author
+/// pinned, that a device could give us: our own devices any (a friend's word included, which
+/// theirs replaces), the friend `partner` only for our own posts to them, until they handed one
+/// back that names our node (one that does not is never tried: they may have a better one).
+/// Whether we count the device is judged when its answer lands, not here: a sibling just met is
+/// asked before its roster reaches us.
+fn posts_without_ref(store: &MessageStore, partner: Option<&str>) -> Vec<String> {
+    let lacking = match store.dm_posts_without_ref(super::file_transfer::DEFAULT_MAX_FILE_SIZE, REFS_READ_MAX) {
+        Ok(lacking) => lacking,
+        Err(e) => {
+            hollow_log!("[HOLLOW-SYNC] Posts without their storage node ref not read: {e}");
+            return Vec::new();
+        }
+    };
+    let mut ours: Option<Option<String>> = None;
+    let mut led_elsewhere = |m: &crate::storage::messages::MissingRef| {
+        let ours = ours.get_or_insert_with(|| super::node_offer::own_node(store, &m.author).and_then(|n| n.node_id()));
+        ours.as_deref().is_some_and(|id| !super::blob_ref::held_names_node(store, &m.fid, id))
+    };
+    lacking
+        .into_iter()
+        .filter(|m| !super::blocklist::is_blocked(&m.convo))
+        .filter(|m| partner.is_none_or(|p| m.mine && m.convo == p && !m.lent_failed && (!m.lent || led_elsewhere(m))))
+        .map(|m| m.mid)
+        .collect()
 }
 
 /// [`dm_sync_request`] on a blocking thread: its digests are store scans the event loop
@@ -177,6 +208,7 @@ pub(crate) fn dm_next_page_request(since: i64, both: bool) -> HavenMessage {
     HavenMessage::DmSyncRequest {
         since_timestamp: since, both_directions: both, gap: None, changes: None, changes_after: None, gap_after: None, ask: None,
         newest_first: false, limit: None, until: None, until_mid: None,
+        refs: Vec::new(),
     }
 }
 
@@ -201,8 +233,10 @@ pub(crate) fn dm_sibling_sync_request(store: &MessageStore, asks: &mut impl Book
     }
     let names: Vec<String> = keyed.iter().map(|(c, _)| c.clone()).collect();
     // A2: what we hold of each named stretch, as the sibling counts its `total`.
+    let lacking = posts_without_ref(store, None);
     let counts: Vec<(String, i64, u32)> = per_convo_since.iter().map(|(c, since)| (c.clone(), *since, store.dm_rows_from(c, since + 1, None))).collect();
-    let (nonce, compared, tails) = asks.with(|asks| {
+    let (nonce, compared, tails, refs) = asks.with(|asks| {
+        let refs = asks.refs_to_ask(device, lacking, now);
         asks.grant_sibling(device, now);
         let nonce = asks.next_nonce();
         // 0.15.1: every conversation we hold nothing of comes as its newest page.
@@ -213,7 +247,7 @@ pub(crate) fn dm_sibling_sync_request(store: &MessageStore, asks: &mut impl Book
         for (convo, since, held) in counts {
             asks.history.count(nonce, Counted { device: device.to_string(), convo, since, held, strict: true, sibling: true, at: now });
         }
-        (nonce, asks.rotate(&names, DM_SIBLING_COMPARE_MAX), tails)
+        (nonce, asks.rotate(&names, DM_SIBLING_COMPARE_MAX), tails, refs)
     });
     let ours: Vec<(String, OurChanges)> = compared.into_iter().map(|c| {
         let o = read_our_changes(store, &c);
@@ -249,7 +283,7 @@ pub(crate) fn dm_sibling_sync_request(store: &MessageStore, asks: &mut impl Book
     });
     HavenMessage::DmSiblingSyncRequest {
         per_convo_since, gaps, changes, changes_after: HashMap::new(), gap_after: HashMap::new(), ask: Some(nonce),
-        tails, limit: tails.then_some(dm_history::TAIL_LIMIT), desc: HashMap::new(),
+        tails, limit: tails.then_some(dm_history::TAIL_LIMIT), desc: HashMap::new(), refs,
     }
 }
 
@@ -340,12 +374,14 @@ pub(crate) fn ready_asks(store: &MessageStore, asks: &mut impl Book, now: Instan
                 gap_after: HashMap::new(),
                 ask: Some(nonce),
                 tails: false, limit: None, desc: HashMap::new(),
+                refs: Vec::new(),
             }
         } else {
             HavenMessage::DmSyncRequest {
                 since_timestamp: NOTHING_NEWER, both_directions: p.both, gap: None,
                 changes: Some(Box::new(sent)), changes_after: Some(Box::new(chain_start())), gap_after: None, ask: Some(nonce),
                 newest_first: false, limit: None, until: None, until_mid: None,
+                refs: Vec::new(),
             }
         };
         out.push((device, msg));
@@ -391,6 +427,7 @@ pub(crate) fn due_continuations(store: &MessageStore, asks: &mut impl Book, now:
                 gap_after: d.convos.iter().filter_map(|c| c.gap.as_ref().map(|(_, k)| (c.convo.clone(), k.clone()))).collect(),
                 ask: Some(nonce),
                 tails: false, limit: None, desc: HashMap::new(),
+                refs: Vec::new(),
             }
         } else {
             let c = &d.convos[0];
@@ -403,6 +440,7 @@ pub(crate) fn due_continuations(store: &MessageStore, asks: &mut impl Book, now:
                 gap_after: c.gap.as_ref().map(|(_, k)| Box::new(k.clone())),
                 ask: Some(nonce),
                 newest_first: false, limit: None, until: None, until_mid: None,
+                refs: Vec::new(),
             }
         };
         hollow_log!("[HOLLOW-SYNC] Asking {} to continue its DM compare of {} conversation(s)", d.device, d.convos.len());
@@ -425,6 +463,7 @@ pub(crate) struct FriendAsk {
     pub newest_first: bool,
     pub limit: Option<u16>,
     pub until: Option<(i64, String)>,
+    pub refs: Vec<String>,
 }
 
 /// The pages answering a friend's ask, in send order, and whether to consider asking
@@ -444,8 +483,8 @@ struct PartPage {
 /// Pack `rows` into a part page: `more` = the cursor past the last row the page
 /// covered when rows of the compared days remain: the last item served when a budget
 /// ended the page, else `cut_at` (the last row the read covered, served or not).
-fn part_page(store: &MessageStore, rows: &[StoredMessage], cut_at: Option<RowCursor>, days: Vec<GapDay>, local_master: &str) -> PartPage {
-    let super::sync_handler::SyncPage { items, truncated } = super::sync_handler::dm_sync_items(store, rows, local_master);
+fn part_page(store: &MessageStore, rows: &[StoredMessage], cut_at: Option<RowCursor>, days: Vec<GapDay>, local_master: &str, asker: &str) -> PartPage {
+    let super::sync_handler::SyncPage { items, truncated } = super::sync_handler::dm_sync_items_for(store, rows, local_master, Some(asker));
     let more = if truncated { items.last().map(|i| cursor_of(i.ts, i.mid.as_deref())) } else { cut_at };
     PartPage { items, echo: ChangeEcho { days, more } }
 }
@@ -503,13 +542,13 @@ fn change_part(
     let cut_at = cut_cursor(found.cut, &found.rows);
     let rows: Vec<StoredMessage> = found.rows.into_iter().filter(|r| r.message_id.as_ref().is_none_or(|m| !already.contains(m))).collect();
     let entries: Vec<GapDay> = ours.days.iter().filter(|d| days.contains(&d.d)).copied().collect();
-    ChangePart::Page(part_page(store, &rows, cut_at, entries, local_master))
+    ChangePart::Page(part_page(store, &rows, cut_at, entries, local_master, asker))
 }
 
 /// The gap part of an ask: `None` when no day differs (nothing to send) or it was not
 /// compared.
 #[allow(clippy::too_many_arguments)]
-fn gap_part(store: &MessageStore, convo: &str, gap: &GapDigest, mine_only: bool, after: Option<&RowCursor>, local_master: &str) -> Option<PartPage> {
+fn gap_part(store: &MessageStore, convo: &str, gap: &GapDigest, mine_only: bool, after: Option<&RowCursor>, local_master: &str, asker: &str) -> Option<PartPage> {
     if !cursor_ok(after) {
         return None;
     }
@@ -524,7 +563,7 @@ fn gap_part(store: &MessageStore, convo: &str, gap: &GapDigest, mine_only: bool,
     if found.ours.is_empty() {
         return None;
     }
-    Some(part_page(store, &found.rows, cut_cursor(found.cut, &found.rows), found.ours, local_master))
+    Some(part_page(store, &found.rows, cut_cursor(found.cut, &found.rows), found.ours, local_master, asker))
 }
 
 /// The cursor past the last row of a read that was cut, taken before any row is left
@@ -538,6 +577,30 @@ fn cut_cursor(cut: bool, rows: &[StoredMessage]) -> Option<RowCursor> {
 
 fn mids_of(items: &[DmSyncItem]) -> impl Iterator<Item = String> + '_ {
     items.iter().filter_map(|i| i.mid.clone())
+}
+
+/// The posts `refs` names that `asker` lacks the storage-node ref of and may have it from us
+/// (`blob_ref::serve_for`), per conversation (only `convo`'s when given), less those already on
+/// this answer. A post served without its ref would tell the asker nothing, so it is left out.
+fn ref_pages(store: &MessageStore, refs: &[String], convo: Option<&str>, already: &HashSet<String>, local_master: &str, asker: &str) -> Vec<(String, Vec<DmSyncItem>)> {
+    let mut rows: BTreeMap<String, Vec<StoredMessage>> = BTreeMap::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    for mid in refs.iter().take(REFS_PER_ASK) {
+        if already.contains(mid) || !seen.insert(mid) || !crate::storage::messages::is_row_message_id(Some(mid)) {
+            continue;
+        }
+        let Some(row) = store.dm_row_of(mid) else { continue };
+        if convo.is_none_or(|c| c == row.peer_id) && !super::blocklist::is_blocked(&row.peer_id) {
+            rows.entry(row.peer_id.clone()).or_default().push(row);
+        }
+    }
+    rows.into_iter()
+        .filter_map(|(convo, rows)| {
+            let super::sync_handler::SyncPage { mut items, .. } = super::sync_handler::dm_sync_items_for(store, &rows, local_master, Some(asker));
+            items.retain(|i| i.file_meta.as_ref().is_some_and(|f| f.blob.is_some()));
+            (!items.is_empty()).then_some((convo, items))
+        })
+        .collect()
 }
 
 /// Answer a FRIEND's catch-up ask from `asker` (a device). A blocked asker and a
@@ -556,7 +619,7 @@ pub(crate) fn answer_friend(store: &MessageStore, asks: &mut impl Book, asker: &
     let convo = super::resolver::resolve(asker);
     if req.newest_first {
         let cursor = req.until.as_ref().map(|(ts, mid)| (*ts, mid.as_str()));
-        let Some(p) = dm_history::desc_page(store, &convo, !req.both, req.since, cursor, req.limit, local_master) else {
+        let Some(p) = dm_history::desc_page(store, &convo, !req.both, req.since, cursor, req.limit, local_master, asker) else {
             return FriendAnswer::default();
         };
         hollow_log!("[HOLLOW-SYNC] Serving {} DM(s) of {convo} newest first to {asker} (more={:?}, held_from={:?})", p.items.len(), p.has_more, p.held_from);
@@ -573,7 +636,7 @@ pub(crate) fn answer_friend(store: &MessageStore, asks: &mut impl Book, asker: &
         newest_first: false, held_from: None, total: None,
     };
     if let Some(gap) = req.gap.as_ref().filter(|_| !continuation || req.gap_after.is_some())
-        && let Some(p) = gap_part(store, &convo, gap, !req.both, req.gap_after.as_ref(), local_master)
+        && let Some(p) = gap_part(store, &convo, gap, !req.both, req.gap_after.as_ref(), local_master, asker)
     {
         hollow_log!("[HOLLOW-SYNC] Re-serving {} DM(s) behind {} to {asker} (convo {convo})", p.items.len(), req.since);
         already.extend(mids_of(&p.items));
@@ -588,7 +651,7 @@ pub(crate) fn answer_friend(store: &MessageStore, asks: &mut impl Book, asker: &
             store.get_dm_messages_since(&convo, since, 200)
         };
         if let Ok(rows) = rows {
-            let super::sync_handler::SyncPage { items, truncated } = super::sync_handler::dm_sync_items(store, &rows, local_master);
+            let super::sync_handler::SyncPage { items, truncated } = super::sync_handler::dm_sync_items_for(store, &rows, local_master, Some(asker));
             hollow_log!("[HOLLOW-SYNC] Sending {} DM sync messages to {asker} (convo {convo}, both_directions={})", items.len(), req.both);
             if !items.is_empty() || held_from.is_some() {
                 // `truncated` = a budget ended the page early: more remains however short it is.
@@ -606,7 +669,14 @@ pub(crate) fn answer_friend(store: &MessageStore, asks: &mut impl Book, asker: &
         && let ChangePart::Page(p) = change_part(store, asks, asker, &convo, local_master, changes, req.changes_after.as_ref(), req.ask, false, &already, now)
     {
         hollow_log!("[HOLLOW-SYNC] Serving {} changed DM(s) to {asker} (convo {convo})", p.items.len());
+        already.extend(mids_of(&p.items));
         pages.push(page(p.items, None, None, Some(p.echo)));
+    }
+    if !continuation {
+        for (_, items) in ref_pages(store, &req.refs, Some(&convo), &already, local_master, asker) {
+            hollow_log!("[HOLLOW-SYNC] Handing {asker} back the storage node refs of {} post(s) of its own", items.len());
+            pages.push(page(items, None, None, None));
+        }
     }
     FriendAnswer { pages, ask_back: !continuation }
 }
@@ -635,6 +705,7 @@ pub(crate) struct SiblingAsk {
     pub tails: bool,
     pub limit: Option<u16>,
     pub desc: HashMap<String, DescCursor>,
+    pub refs: Vec<String>,
 }
 
 /// Answer our own SIBLING's backfill ask: every conversation, both directions. Only our
@@ -653,7 +724,7 @@ pub(crate) fn answer_sibling(store: &MessageStore, asks: &mut impl Book, asker: 
     }
     let desc_page = |convo: &str, since: i64, until: Option<&RowCursor>| {
         let cursor = until.map(|c| (c.ts, c.mid.as_str()));
-        dm_history::desc_page(store, convo, false, since, cursor, req.limit, local_master).map(|p| MessageEnvelope::DmSiblingSyncBatch {
+        dm_history::desc_page(store, convo, false, since, cursor, req.limit, local_master, asker).map(|p| MessageEnvelope::DmSiblingSyncBatch {
             convo: convo.to_string(), messages: p.items, has_more: p.has_more, changes_seen: None, gap_seen: None, ask: req.ask,
             newest_first: true, held_from: p.held_from, total: None,
         })
@@ -675,6 +746,8 @@ pub(crate) fn answer_sibling(store: &MessageStore, asks: &mut impl Book, asker: 
     hollow_log!("[HOLLOW-SYNC] DmSiblingSyncRequest from sibling {asker}: serving {} conversation(s)", convos.len());
     let mut pages = Vec::new();
     let mut compared = 0usize;
+    // Every row this answer serves, each once (an id belongs to one conversation).
+    let mut already: HashSet<String> = HashSet::new();
     for convo in convos {
         // 0.15.1: a conversation the asker holds nothing of comes as its newest page.
         if req.tails && !continuation && !since_map.contains_key(convo.as_str()) {
@@ -686,12 +759,11 @@ pub(crate) fn answer_sibling(store: &MessageStore, asks: &mut impl Book, asker: 
             newest_first: false, held_from: None, total: None,
         };
         let blocked = super::blocklist::is_blocked(&convo);
-        let mut already: HashSet<String> = HashSet::new();
         let gap_after = req.gap_after.get(&convo);
         if !blocked
             && (!continuation || gap_after.is_some())
             && let Some(gap) = req.gaps.get(&convo)
-            && let Some(p) = gap_part(store, &convo, gap, false, gap_after, local_master)
+            && let Some(p) = gap_part(store, &convo, gap, false, gap_after, local_master, asker)
         {
             already.extend(mids_of(&p.items));
             pages.push(page(p.items, None, Some(p.echo), None));
@@ -701,7 +773,7 @@ pub(crate) fn answer_sibling(store: &MessageStore, asks: &mut impl Book, asker: 
             let (since, held_from) = vouched_since(store, &convo, asked_since, true);
             match store.get_dm_messages_for_sibling(&convo, since, 200) {
                 Ok(rows) if !rows.is_empty() || held_from.is_some() && asked_since < NOTHING_NEWER => {
-                    let super::sync_handler::SyncPage { items, truncated } = super::sync_handler::dm_sync_items(store, &rows, local_master);
+                    let super::sync_handler::SyncPage { items, truncated } = super::sync_handler::dm_sync_items_for(store, &rows, local_master, Some(asker));
                     let has_more = (truncated || rows.len() >= 200).then_some(true);
                     hollow_log!("[HOLLOW-SYNC] Sending {} sibling DM(s) for convo {convo} to {asker} (has_more={has_more:?})", items.len());
                     already.extend(mids_of(&items));
@@ -722,8 +794,17 @@ pub(crate) fn answer_sibling(store: &MessageStore, asks: &mut impl Book, asker: 
         {
             compared += 1;
             if let ChangePart::Page(p) = change_part(store, asks, asker, &convo, local_master, changes, changes_after, req.ask, true, &already, now) {
+                already.extend(mids_of(&p.items));
                 pages.push(page(p.items, None, None, Some(p.echo)));
             }
+        }
+    }
+    if !continuation {
+        for (convo, messages) in ref_pages(store, &req.refs, None, &already, local_master, asker) {
+            hollow_log!("[HOLLOW-SYNC] Handing sibling {asker} the storage node refs of {} post(s) of {convo}", messages.len());
+            pages.push(MessageEnvelope::DmSiblingSyncBatch {
+                convo, messages, has_more: None, changes_seen: None, gap_seen: None, ask: req.ask, newest_first: false, held_from: None, total: None,
+            });
         }
     }
     pages
@@ -827,6 +908,8 @@ pub(crate) struct Landed {
     pub events: Vec<NetworkEvent>,
     pub new_count: u32,
     pub heard: Heard,
+    /// The page's transaction failed, so none of it is here: the next catch-up brings it.
+    pub dropped: bool,
 }
 
 /// Land one DM page's items into `convo`. `invert` = the items come from a friend, whose
@@ -842,7 +925,13 @@ pub(crate) fn land_dm_items(store: &MessageStore, items: &[DmSyncItem], convo: &
     let before = store.dm_change_snapshot(&held, local_peer, key_limit).ok();
     let mut landed = Landed::default();
     let mut inserted = false;
-    let _ = store.begin_transaction();
+    let dropped = |e: String| {
+        hollow_log!("[HOLLOW-SYNC] Dropped a page of DMs from {peer_str}: {e}");
+        Landed { dropped: true, ..Landed::default() }
+    };
+    if let Err(e) = store.begin_transaction() {
+        return dropped(e);
+    }
     let mut pk_cache = PkCache::new();
     for msg in items {
         let is_mine = if invert { !msg.mine } else { msg.mine };
@@ -951,7 +1040,8 @@ pub(crate) fn land_dm_items(store: &MessageStore, items: &[DmSyncItem], convo: &
                 &fm.fid, &fm.name, &fm.ext, &fm.mime, fm.size, 0, fm.img, fm.w, fm.h,
                 Some(mid), "dm", convo, sender_m, false, fm.ts, fm.vthumb.as_ref(), thumb.as_deref(), fm.sha256.as_deref(),
             );
-            super::node_placeholder::land_synced(store, local_peer, peer_str, fm, mid, sender_m, msg.blob_pin.as_deref().map(String::as_str));
+            // A carried blob ref is judged on its own (author's counted device, grant, size).
+            super::blob_ref::ingest_synced(store, local_peer, peer_str, fm);
             landed.events.push(NetworkEvent::FileHeaderReceived {
                 file_id: fm.fid.clone(), file_name: fm.name.clone(), size_bytes: fm.size, is_image: fm.img,
                 width: fm.w, height: fm.h, message_id: mid.to_string(), sender_id: sender_m.to_string(),
@@ -961,7 +1051,10 @@ pub(crate) fn land_dm_items(store: &MessageStore, items: &[DmSyncItem], convo: &
         }
         landed.events.extend(message_ops::land_synced_dm_reactions(store, convo, mid, &msg.reactions, &msg.unreacts, local_peer, limit));
     }
-    let _ = store.commit_transaction();
+    if let Err(e) = store.commit_transaction() {
+        let _ = store.rollback_transaction();
+        return dropped(e);
+    }
     let after = store.dm_change_snapshot(&held, local_peer, key_limit).ok();
     landed.heard = Heard { applied_nothing: !cut && !inserted && before.is_some() && before == after, inserted };
     landed
@@ -1021,6 +1114,11 @@ pub(crate) async fn receive_friend_batch(
     let cut = cap_dm_page_changes(&mut messages);
     let Ok(store) = MessageStore::lease(db_path, db_passphrase) else { return };
     let landed = land_dm_items(&store, &messages, &convo, local_peer_str, !from_sibling, peer_str, cut);
+    if landed.dropped {
+        // Ends the chain: a next page past rows that are not here would leave them out.
+        let _ = event_tx.send(NetworkEvent::DmSyncCompleted { peer_id: convo, new_message_count: 0 }).await;
+        return;
+    }
     if has_more != Some(true) {
         store.answered_mid_reask("dm", &convo, "");
     }
@@ -1140,6 +1238,11 @@ pub(crate) async fn receive_sibling_batch(
     let cut = cap_dm_page_changes(&mut messages);
     let Ok(store) = MessageStore::lease(db_path, db_passphrase) else { return };
     let landed = land_dm_items(&store, &messages, &convo, local_peer_str, false, peer_str, cut);
+    if landed.dropped {
+        // Ends the chain: a next page past rows that are not here would leave them out.
+        let _ = event_tx.send(NetworkEvent::DmSyncCompleted { peer_id: convo, new_message_count: 0 }).await;
+        return;
+    }
     for ev in landed.events {
         let _ = event_tx.send(ev).await;
     }

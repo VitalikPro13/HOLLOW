@@ -33,6 +33,7 @@ Your identity is a cryptographic keypair. Zero registrations. One recovery phras
 
 - Messages sent while you're offline are waiting when you come back. The relay holds them as ciphertext, in memory only, for a short time.
 - Files up to 34 MB go directly between friends' devices, and through the relay with everyone else.
+- You can run a storage box, a program on your own server or NAS that keeps encrypted copies of the files you send in direct messages. Your friends and your other devices can download them while you're offline, and files larger than 34 MB go through it.
 - Vault splits encrypted files into erasure-coded shards across server members, so a file survives when some of them go offline.
 - The Archive tab shows every message in your local encrypted database, and you can export all of it.
 
@@ -79,6 +80,8 @@ sudo bash relay-uws/install.sh
 ```
 
 When it finishes, point the app at your relay in Settings, under Network. Later, `sudo hollow-relay-setup` shows the relay's status and offers updates and settings. [relay-uws/SELF_HOSTING.md](relay-uws/SELF_HOSTING.md) is the full guide, including Docker, setting it up by hand and taking over a relay you already run. If you run one already, its [operator changelog](relay-uws/SELF_HOSTING.md#operator-changelog) lists what changed.
+
+The same guide covers [storage boxes](relay-uws/SELF_HOSTING.md#a-storage-box), which work with any relay, ours included.
 
 The relay is written in C++ on uWebSockets. It handles TLS 1.3 itself, with no reverse proxy, and fits about 572,000 concurrent connections on an $8/month VPS ([BENCHMARK.md](relay-uws/BENCHMARK.md)).
 

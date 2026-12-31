@@ -13,6 +13,7 @@ import 'package:hollow/src/core/providers/chat_provider.dart';
 import 'package:hollow/src/core/providers/connection_status_provider.dart';
 import 'package:hollow/src/core/providers/dm_older_progress_provider.dart';
 import 'package:hollow/src/rust/api/storage.dart' as storage_api;
+import 'package:hollow/src/rust/api/storage_node.dart' as node_api;
 import 'package:hollow/src/rust/frb_generated.dart';
 import 'package:hollow/src/theme/hollow_theme_data.dart';
 import 'package:hollow/src/ui/chat/chat_pane.dart';
@@ -80,6 +81,10 @@ class _Db implements RustLibApi {
   Future<List<storage_api.StoredReaction>> crateApiStorageLoadReactions(
           {required List<String> messageIds}) async =>
       const [];
+
+  @override
+  Future<List<node_api.LargeSendFfi>>
+      crateApiStorageNodeStorageNodeLargeSends() async => const [];
 
   @override
   dynamic noSuchMethod(Invocation invocation) => Completer<Never>().future;

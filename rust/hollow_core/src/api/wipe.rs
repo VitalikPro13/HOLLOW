@@ -426,6 +426,13 @@ fn destroy_with(root: &Path, outside: &Outside) -> Result<(), String> {
     crate::identity::encryption::clear_session_key();
     crate::node::at_rest::forget_stores();
     crate::node::overlay_server::stop_for_wipe();
+    // Storage-node fills lease the store and write partials: none may recreate either (S6).
+    crate::node::blob_fill::stop_for_wipe();
+    // No media budget pass or view flush may write into the erased root (S10).
+    crate::node::media_budget::forget_all();
+    // Nor may uploads to our own node go on, or a large send write its copy (S7).
+    crate::node::blob_place::stop_for_wipe();
+    crate::node::large_send::stop_for_wipe();
     // The log goes with the identity, before anything else can add a line to it.
     crate::log::erase();
 
@@ -464,6 +471,11 @@ static DESTROYED_HERE: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Ve
 #[frb(ignore)]
 pub(crate) fn destroyed_in_this_process(root: &Path) -> bool {
     DESTROYED_HERE.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|r| r == root)
+}
+
+/// Every root destroyed in this process, as the wipe spelled it.
+pub(crate) fn destroyed_roots() -> Vec<std::path::PathBuf> {
+    DESTROYED_HERE.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 #[cfg(test)]

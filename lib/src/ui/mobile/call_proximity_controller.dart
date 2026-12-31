@@ -75,7 +75,8 @@ class _CallProximityControllerState
         !call.isVideoEnabled &&
         !call.remoteVideoEnabled;
 
-    final vcEarpiece = vc.isInVoiceChannel &&
+    // Between two rooms the phone is still at the ear.
+    final vcEarpiece = vc.inVoiceSession &&
         (onEarpiece ?? !vc.isSpeakerOn) &&
         !_vcHasVideo(vc);
 

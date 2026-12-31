@@ -5,18 +5,20 @@ import 'dart:math' show min;
 import 'dart:typed_data' show Uint8List;
 import 'dart:ui' show ImageFilter;
 
+import 'package:hollow/src/core/byte_size_format.dart';
+import 'package:hollow/src/core/file_send_limit.dart' show kNodeOpenSettings;
 import 'package:hollow/src/core/friendly_error.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/models/file_attachment.dart';
 import 'package:hollow/src/core/providers/file_transfer_provider.dart';
 import 'package:hollow/src/core/providers/profile_provider.dart';
-import 'package:hollow/src/core/providers/unsent_files_provider.dart';
 import 'package:hollow/src/core/providers/vault_status_provider.dart';
 import 'package:hollow/src/rust/api/network.dart' as network_api;
 import 'package:hollow/src/rust/api/storage.dart' as storage_api;
 import 'package:hollow/src/rust/api/storage.dart'
     show VaultCardPress, VaultCardPress_Linked, VaultCardPress_NotVaulted, VaultCardPress_Pulling;
+import 'package:hollow/src/ui/chat/own_placement_line.dart';
 import 'package:hollow/src/ui/components/hollow_badge.dart';
 import 'package:hollow/src/ui/components/hollow_toast.dart';
 import 'package:hollow/src/ui/components/hollow_focus_ring.dart';
@@ -38,6 +40,8 @@ import 'package:hollow/src/ui/media/media_viewer_route.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:hollow/src/ui/components/hollow_spinner.dart';
 import 'package:hollow/src/ui/components/hollow_tooltip.dart';
+import 'package:hollow/src/ui/storage_node/node_link_status.dart'
+    show openStorageNodeSettings;
 
 /// File extensions that route to the video bubble.
 const _videoExtensions = kMediaVideoExtensions;
@@ -103,20 +107,23 @@ class FileAttachmentWidget extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     // Our own file that was not sent goes by its message id.
-    final notSent = isMine &&
-        ref.watch(unsentFilesProvider
-            .select((files) => files.containsKey(attachment.fileId)));
+    final notSent = isMine && unsentFileOf(ref, attachment) != null;
     final body = _buildBody(context, ref, notSent: notSent);
-    if (!notSent) return body;
     if (tileSize != null) {
-      return Stack(children: [body, _NotSentMark(tile: tileSize!)]);
+      if (!isMine) return body;
+      return Stack(children: [body, if (notSent) _NotSentMark(tile: tileSize!)]);
     }
+    // Our own post says where its storage node copy stands; an album cell has
+    // no room for a line of its own.
+    if (!isMine || attachment.isExpired) return body;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,
       children: [
         body,
-        UnsentFilesLine(messageIds: [attachment.fileId]),
+        notSent
+            ? UnsentFilesLine(files: [attachment])
+            : OwnPlacementLine(attachment: attachment),
       ],
     );
   }
@@ -171,6 +178,16 @@ class FileAttachmentWidget extends ConsumerWidget {
     // The same flow as the hover-bar Download button (issue #41).
     void onDownload() => startManualAttachmentDownload(context, ref, attachment);
 
+    if (status.control == FileCardControl.retry) {
+      return _buildUnavailableCard(hollow, status, onDownload,
+          tapLabel: 'Retry download of ${attachment.fileName}');
+    }
+    if (status.control == FileCardControl.nodeSettings) {
+      return _buildUnavailableCard(
+          hollow, status, () => openStorageNodeSettings(context, ref),
+          tapLabel: '$kNodeOpenSettings to download ${attachment.fileName}');
+    }
+
     // The video bubble owns EVERY state, poster through download and progress
     // to play, so a video keeps one face instead of hopping between a
     // placeholder and the bubble.
@@ -219,7 +236,9 @@ class FileAttachmentWidget extends ConsumerWidget {
         ? () => unawaited(saveAttachment(context, ref, attachment,
             sourcePath: diskPath))
         : null;
-    return _buildFileCard(hollow, isComplete, isDownloading, progress, bytesReceived, status, onDownload, onSave);
+    return _buildFileCard(hollow, isComplete, isDownloading, progress, bytesReceived, status, onDownload, onSave,
+        saving: ref.watch(
+            savingFileProvider.select((id) => id == attachment.fileId)));
   }
 
   /// True for a vault video, or for a direct P2P video by extension.
@@ -275,6 +294,56 @@ class FileAttachmentWidget extends ConsumerWidget {
               ),
             ),
           ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildUnavailableCard(
+      HollowTheme hollow, FileCardStatus status, VoidCallback onTap,
+      {required String tapLabel}) {
+    return HollowPressable(
+      onTap: onTap,
+      semanticLabel: tapLabel,
+      borderRadius: BorderRadius.circular(HollowSpacing.sm),
+      child: Container(
+        constraints: const BoxConstraints(maxWidth: 280),
+        clipBehavior: Clip.antiAlias,
+        decoration: BoxDecoration(
+          color: hollow.elevated,
+          borderRadius: BorderRadius.circular(HollowSpacing.sm),
+        ),
+        child: Padding(
+          padding: const EdgeInsets.all(HollowSpacing.md),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(LucideIcons.cloudOff, size: 24, color: hollow.textSecondary),
+              const SizedBox(width: HollowSpacing.md),
+              Flexible(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      attachment.fileName,
+                      style: HollowTypography.label.copyWith(color: hollow.textSecondary),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    const SizedBox(height: HollowSpacing.xxs),
+                    Text(
+                      status.caption ?? kFileCardWaitingCaption,
+                      style: HollowTypography.caption.copyWith(
+                        color: hollow.textSecondary,
+                        fontStyle: FontStyle.italic,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -516,7 +585,7 @@ class FileAttachmentWidget extends ConsumerWidget {
             const SizedBox(height: HollowSpacing.sm),
             Text(
               progress > 0
-                  ? '${_formatSize(bytesReceived)} / ${attachment.formattedSize}'
+                  ? formatByteProgress(bytesReceived, attachment.sizeBytes)
                   : 'Downloading...',
               style: HollowTypography.micro.copyWith(color: hollow.textSecondary),
             ),
@@ -547,15 +616,7 @@ class FileAttachmentWidget extends ConsumerWidget {
     );
   }
 
-  String _formatSize(int bytes) {
-    final b = bytes.toDouble();
-    if (b < 1024) return '${b.toInt()} B';
-    if (b < 1024 * 1024) return '${(b / 1024).toStringAsFixed(1)} KB';
-    if (b < 1024 * 1024 * 1024) return '${(b / (1024 * 1024)).toStringAsFixed(1)} MB';
-    return '${(b / (1024 * 1024 * 1024)).toStringAsFixed(1)} GB';
-  }
-
-  Widget _buildFileCard(HollowTheme hollow, bool isComplete, bool isDownloading, double progress, int bytesReceived, FileCardStatus status, VoidCallback onDownload, VoidCallback? onSave) {
+  Widget _buildFileCard(HollowTheme hollow, bool isComplete, bool isDownloading, double progress, int bytesReceived, FileCardStatus status, VoidCallback onDownload, VoidCallback? onSave, {required bool saving}) {
     final idle = !isComplete && !isDownloading;
     final showDownload = idle && status.control == FileCardControl.download;
     // Same footprint, a spinner and no tap target, so a second press cannot
@@ -622,7 +683,7 @@ class FileAttachmentWidget extends ConsumerWidget {
                           showCaption
                               ? status.caption!
                               : isDownloading && progress > 0
-                                  ? '${_formatSize(bytesReceived)} / ${attachment.formattedSize}'
+                                  ? formatByteProgress(bytesReceived, attachment.sizeBytes)
                                   : isDownloading
                                       ? 'Downloading... ${attachment.formattedSize}'
                                       // The name column ellipsizes, so a long
@@ -640,7 +701,7 @@ class FileAttachmentWidget extends ConsumerWidget {
                 if (showDownload)
                   action(LucideIcons.download,
                       'Download ${attachment.fileName}', onDownload)
-                else if (showBusy)
+                else if (showBusy || saving)
                   Padding(
                     padding: EdgeInsets.all(HollowSpacing.xs + reach),
                     child: const HollowSpinner(),
@@ -815,7 +876,7 @@ Future<void> startManualAttachmentDownload(
       if (!context.mounted) return;
     }
     await network_api.requestFileFromPeer(
-        fileId: attachment.fileId, peerId: target, chunks: []);
+        fileId: attachment.fileId, peerId: target, chunks: [], explicit: true);
   } catch (e) {
     if (context.mounted) {
       HollowToast.show(context, friendlyError(e, fallback: "Couldn't download the file. Try again."),

@@ -11,7 +11,8 @@ It writes installer\\Output\\hollow-X.Y.Z.provenance.json (a patch:
 hollow-X.Y.Z-bN.provenance.json over the hollow-X.Y.Z-bN-* files it rebuilt,
 which build_release.ps1 names from APP_BUILD): an in-toto
 Statement v1 with a SLSA Provenance v1 predicate naming the sha256 of each of
-the seven published artifacts, the source commit (plus a digest of the
+the seven published artifacts and of the storage box program's two files (their
+version is its own; a release without them needs --no-box), the source commit (plus a digest of the
 tracked diff against it, since the release commit lands after go-live), the
 lockfiles, the pinned native binaries the builds took from outside the repo
 (ffmpeg, OpenSSL's libcrypto and the mdk DLLs are checked against the copies
@@ -41,7 +42,9 @@ import re
 import struct
 import subprocess
 import sys
+import tarfile
 import zipfile
+import zlib
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SOURCE_URI = "git+https://github.com/VitalikPro13/HOLLOW"
@@ -69,6 +72,14 @@ ARTIFACTS = [
     ("hollow-{v}.dmg", "mac-mini", "scripts/build_macos_release.sh"),
     ("hollow-{v}-macos.zip", "mac-mini", "scripts/build_macos_release.sh"),
 ]
+
+# The storage box program (rust/hollow_blobd): both files, under its own version.
+BOX_DIR = "rust/hollow_blobd"
+BOX_CARGO = BOX_DIR + "/Cargo.toml"
+BOX_LOCK = BOX_DIR + "/Cargo.lock"
+# What its tarball holds from outside that folder.
+BOX_PACKED = ("LICENSE", "relay-uws/deploy/hollow-blobd.env.example", "relay-uws/deploy/hollow-blobd.service")
+BOX_ARCHES = ("x86_64", "aarch64")
 
 
 def sha256_file(path):
@@ -222,6 +233,79 @@ def native_dependencies(tag, artifact_dir, openssl_bin, mdk_bin):
     return deps
 
 
+def box_sources():
+    """Everything in the repo the storage box's tarball is made of: its folder, the files
+    that includes from hollow_core by #[path], and what is packed beside the program."""
+    out = {BOX_DIR, *BOX_PACKED}
+    for folder, _, names in os.walk(os.path.join(REPO, BOX_DIR, "src")):
+        for name in names:
+            if not name.endswith(".rs"):
+                continue
+            for m in re.finditer(r'^\s*#\[path\s*=\s*"([^"]+)"\]', repo_text(os.path.relpath(os.path.join(folder, name), REPO)), re.M):
+                rel = os.path.relpath(os.path.normpath(os.path.join(folder, m.group(1))), REPO).replace(os.sep, "/")
+                if not os.path.isfile(os.path.join(REPO, rel)):
+                    raise SystemExit("%s includes %s, which is not there" % (name, rel))
+                out.add(rel)
+    return sorted(out)
+
+
+def lockfiles(with_box):
+    """The lockfiles' digests, of the bytes git stores: a Windows checkout has CRLF."""
+    out = []
+    for rel in LOCKFILES + ([BOX_LOCK] if with_box else []):
+        path = os.path.join(REPO, rel)
+        if os.path.isfile(path):
+            with open(path, "rb") as f:
+                data = f.read().replace(b"\r\n", b"\n")
+            out.append({"name": rel, "digest": {"sha256": hashlib.sha256(data).hexdigest()}})
+    return out
+
+
+def box_artifacts(artifact_dir, optional=False):
+    """The storage box program's files as (name, commit its VERSION names), both or
+    none, built from what this tree holds. People check their download against this
+    statement (SELF_HOSTING.md), so a folder without them stops unless `optional`."""
+    found = re.search(r'^version = "([0-9]+\.[0-9]+\.[0-9]+)"$', repo_text(BOX_CARGO), re.M)
+    if not found:
+        raise SystemExit("%s has no three-part version" % BOX_CARGO)
+    version = found.group(1)
+    folders = ["hollow-blobd-%s-linux-%s" % (version, arch) for arch in BOX_ARCHES]
+    here = [f for f in folders if os.path.isfile(os.path.join(artifact_dir, f + ".tar.gz"))]
+    if not here:
+        others = sorted(n for n in os.listdir(artifact_dir) if n.startswith("hollow-blobd-"))
+        said = "no hollow-blobd-%s tarballs in %s%s" % (version, artifact_dir, " (only %s)" % ", ".join(others) if others else "")
+        if not optional:
+            raise SystemExit("%s: people check a storage box download against this statement, so put both there. "
+                             "--no-box if this release has none" % said)
+        print("NOTE: %s, so the statement names no storage box" % said, file=sys.stderr)
+        return []
+    if here != folders:
+        raise SystemExit("only %s.tar.gz is in %s; the storage box needs both machines' files" % (here[0], artifact_dir))
+    out = []
+    for folder in folders:
+        try:
+            with tarfile.open(os.path.join(artifact_dir, folder + ".tar.gz"), "r:gz") as t:
+                text = t.extractfile(folder + "/VERSION").read(4096).decode("ascii")
+        except (KeyError, AttributeError, UnicodeDecodeError, tarfile.TarError, OSError, EOFError, zlib.error) as e:
+            raise SystemExit("%s.tar.gz has no readable VERSION: %s" % (folder, e))
+        m = re.fullmatch(r"version=(\S+)\ncommit=([0-9a-f]{40})\n", text)
+        if not m or m.group(1) != version:
+            raise SystemExit("%s.tar.gz says it is %r" % (folder, text))
+        out.append((folder + ".tar.gz", m.group(2)))
+    if out[0][1] != out[1][1]:
+        raise SystemExit("the two storage box files were built from different commits; build them together")
+    built = out[0][1]
+    if run("git", "merge-base", "--is-ancestor", built, "HEAD") is None:
+        raise SystemExit("the storage box files were built from %s, which is not part of this branch" % built)
+    changed = run("git", "diff", "--name-only", built, "--", *box_sources())
+    if changed is None:
+        raise SystemExit("git cannot compare the storage box's source with %s" % built)
+    if changed:
+        raise SystemExit("the storage box changed since its files were built from %s, so build them again (under a new "
+                         "version if %s is published): %s" % (built, version, ", ".join(changed.decode("utf-8", "replace").split())))
+    return out
+
+
 def uncommitted_change():
     """The tracked diff against HEAD, which anyone holding the same tree can recompute."""
     return run("git", "diff", "HEAD", "--binary") or b""
@@ -232,8 +316,9 @@ def release_tag(version, build):
     return "%s-b%d" % (version, build) if build else version
 
 
-def statement(version, artifact_dir, host, now, openssl_bin=DEFAULT_OPENSSL_BIN, build=0, mdk_bin=DEFAULT_MDK_BIN):
-    """A release names all seven artifacts; a patch names the ones it rebuilt."""
+def statement(version, artifact_dir, host, now, openssl_bin=DEFAULT_OPENSSL_BIN, build=0, mdk_bin=DEFAULT_MDK_BIN, no_box=False):
+    """A release names all seven artifacts; a patch names the ones it rebuilt. A release
+    names the storage box program's two files too, a patch when the folder has them."""
     tag = release_tag(version, build)
     subjects, byproducts, missing = [], [], []
     for pattern, built_on, script in ARTIFACTS:
@@ -248,6 +333,14 @@ def statement(version, artifact_dir, host, now, openssl_bin=DEFAULT_OPENSSL_BIN,
         raise SystemExit("missing artifacts in %s: %s" % (artifact_dir, ", ".join(missing)))
     if not subjects:
         raise SystemExit("no hollow-%s-* artifacts in %s" % (tag, artifact_dir))
+    boxes = box_artifacts(artifact_dir, optional=no_box or bool(build))
+    if no_box and boxes:
+        raise SystemExit("--no-box, but %s is in %s" % (boxes[0][0], artifact_dir))
+    for name, box_commit in boxes:
+        subjects.append({"name": name, "digest": {"sha256": sha256_file(os.path.join(artifact_dir, name))}})
+        # A box that did not change since an older release keeps that release's files.
+        byproducts.append({"name": name, "annotations": {"builtOn": "linux-vm", "commit": box_commit,
+                                                         "buildScript": "scripts/build_relay_binaries.sh"}})
 
     commit = run("git", "rev-parse", "HEAD")
     if not commit:
@@ -259,10 +352,7 @@ def statement(version, artifact_dir, host, now, openssl_bin=DEFAULT_OPENSSL_BIN,
         source["uncommittedDiffSha256"] = hashlib.sha256(change).hexdigest()
 
     deps = [{"uri": "%s@%s" % (SOURCE_URI, commit), "digest": {"gitCommit": commit}}]
-    for rel in LOCKFILES:
-        path = os.path.join(REPO, rel)
-        if os.path.isfile(path):
-            deps.append({"name": rel, "digest": {"sha256": sha256_file(path)}})
+    deps.extend(lockfiles(bool(boxes)))
     deps.extend(native_dependencies(tag, artifact_dir, openssl_bin, mdk_bin))
     params = {"version": version, "source": source}
     if build:
@@ -299,7 +389,7 @@ def statement(version, artifact_dir, host, now, openssl_bin=DEFAULT_OPENSSL_BIN,
 def main(argv):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("version", help="three-part release version, e.g. 0.13.0")
-    ap.add_argument("artifact_dir", help="folder holding the seven artifacts (installer\\Output)")
+    ap.add_argument("artifact_dir", help="folder holding the seven artifacts and the storage box's two (installer\\Output)")
     ap.add_argument("--host", default="windows-pc", help="the host running this script")
     ap.add_argument("--openssl-bin", default=DEFAULT_OPENSSL_BIN,
                     help="the Win64 OpenSSL bin folder the Windows build copied libcrypto from")
@@ -307,13 +397,16 @@ def main(argv):
                     help="the mdk-sdk bin/x64 folder fvp extracted the pinned archive into")
     ap.add_argument("--build", type=int, default=0,
                     help="quick patch N (APP_BUILD): the statement covers the hollow-X.Y.Z-bN-* files")
+    ap.add_argument("--no-box", action="store_true",
+                    help="this release has no storage box tarballs (without it, missing ones stop a release)")
     args = ap.parse_args(argv)
     if not 0 <= args.build <= 9999:
         raise SystemExit("--build must be 0 to 9999, like the manifest's")
     if len(args.version.split(".")) != 3 or not all(p.isdigit() for p in args.version.split(".")):
         raise SystemExit("version must be three numeric parts, like the manifest's")
     now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    doc = statement(args.version, args.artifact_dir, args.host, now, args.openssl_bin, args.build, args.mdk_bin)
+    doc = statement(args.version, args.artifact_dir, args.host, now, args.openssl_bin, args.build, args.mdk_bin,
+                    args.no_box)
     out = os.path.join(args.artifact_dir, "hollow-%s.provenance.json" % release_tag(args.version, args.build))
     with open(out, "w", encoding="utf-8", newline="\n") as f:
         json.dump(doc, f, indent=2)

@@ -74,6 +74,7 @@ class _SeededProfiles extends ProfileNotifier {
           bannerAnim: '',
           supportCreds: '',
           nameColor: '',
+          background: '',
         ),
       };
 }

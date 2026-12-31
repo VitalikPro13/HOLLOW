@@ -820,6 +820,7 @@ class ChannelChatNotifier
       diskPath: info.diskPath,
       videoThumb: info.videoThumb,
       expiredAt: info.expiredAt?.toInt(),
+      evictedAt: info.evictedAt?.toInt(),
       thumbB64: info.thumbB64,
     );
   }
@@ -1811,7 +1812,7 @@ class ChannelChatNotifier
       for (var i = lastVisible + 1; i <= end; i++) messages[i],
     ]) {
       final att = msg.fileAttachment;
-      if (att == null || att.isComplete || att.diskPath != null) continue;
+      if (att == null || !viewportSweepWants(att)) continue;
       if (att.isExpired || transfers.isStopped(att.fileId)) continue;
       // The name alone would let a sender label any bytes `voice_x.ogg` and have a
       // gated client pull them. The wire header's `voice` flag is not surfaced to
@@ -1864,7 +1865,7 @@ class ChannelChatNotifier
       for (final peerId in candidates) {
         try {
           await network_api.requestFileFromPeer(
-              fileId: att.fileId, peerId: peerId, chunks: []);
+              fileId: att.fileId, peerId: peerId, chunks: [], explicit: false);
           break;
         } catch (_) {}
       }
@@ -1885,6 +1886,12 @@ List<ChannelChatMessage> _stableSortByTimestamp(List<ChannelChatMessage> list) {
   return [for (final e in entries) e.value];
 }
 
+
+/// Whether the viewport sweep may ask for [att] at all: not while its bytes are
+/// here, and never for bytes the media budget took, which only a tap brings back
+/// (Rust drops a sweep's ask for them too).
+bool viewportSweepWants(FileAttachment att) =>
+    !att.isComplete && att.diskPath == null && !att.isEvicted;
 
 /// Whether the channel viewport sweep pulls a file of [sizeBytes] under a
 /// server auto-download limit of [limitMb] (0 = off). Voice notes are exempt.

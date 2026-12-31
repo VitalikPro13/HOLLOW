@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:hollow/src/ui/server_settings/afk_room_setting.dart';
 import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/providers/server_settings_provider.dart';
 import 'package:hollow/src/rust/api/crdt.dart' as crdt_api;
@@ -67,6 +68,7 @@ class _VoiceRoomsChatSectionState extends ConsumerState<VoiceRoomsChatSection> {
           value: value,
           onChanged: saved.hasValue ? _set : null,
         ),
+        AfkRoomRows(serverId: widget.serverId),
       ],
     );
   }

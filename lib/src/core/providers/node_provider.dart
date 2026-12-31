@@ -56,7 +56,12 @@ class NodeNotifier extends Notifier<NodeState> {
         debugPrint('[HOLLOW] Failed to reset stale files: $e');
       }
 
-      ref.read(eventStreamProvider.notifier).start();
+      final events = ref.read(eventStreamProvider.notifier);
+      // Before this node reports anything about a send of its own.
+      await events.settleInterruptedSends().catchError((Object e) {
+        debugPrint('[HOLLOW] Failed to settle interrupted sends: $e');
+      });
+      events.start();
 
       // Initialize push notifications on mobile. Both guards are needed: the
       // Firebase getters throw SYNCHRONOUSLY when no Firebase app exists, and a

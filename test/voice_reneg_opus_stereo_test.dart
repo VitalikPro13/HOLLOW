@@ -5,6 +5,7 @@ import 'package:hollow/src/core/services/voice_channel_service.dart';
 import 'package:hollow/src/core/services/voice_service.dart';
 import 'package:hollow/src/rust/frb_generated.dart';
 
+import 'helpers/fake_frame_cryptor.dart';
 import 'helpers/fake_jsep.dart';
 import 'helpers/vc_pair.dart';
 
@@ -91,6 +92,7 @@ void main() {
 
   Future<_End> end(String id, {required bool stereo}) async {
     final svc = VoiceService(localPeerId: id, iceServers: const {})
+      ..debugCryptorFactory = FakeFrameCryptorFactory()
       ..opusStereo = stereo
       ..opusBitrate = stereo ? 128000 : 64000;
     final pc = _OpusPc(id);
@@ -159,6 +161,7 @@ void main() {
           stop: (_) async {},
         ),
       )
+        ..debugCryptorFactory = FakeFrameCryptorFactory()
         ..opusStereo = true
         ..opusBitrate = 128000;
       svc.pcFactory = (_) async => legs[id] = _OpusPc(id);

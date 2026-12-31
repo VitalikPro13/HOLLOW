@@ -1,8 +1,14 @@
+import 'dart:convert';
+import 'dart:typed_data';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hollow/src/core/models/showcase_board.dart';
 import 'package:hollow/src/theme/hollow_theme_data.dart';
+import 'package:hollow/src/ui/components/hollow_scroll_behavior.dart';
 import 'package:hollow/src/ui/dialogs/game_card_dialog.dart';
+
+const _pixel = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
 
 /// Game card dialog layout guards. The card must build WITHOUT layout
 /// exceptions for both data generations:
@@ -55,6 +61,7 @@ void main() {
     Brightness brightness = Brightness.dark,
     Size size = const Size(1280, 900),
     String? ownerName,
+    Uint8List? artBytes,
   }) async {
     tester.view.physicalSize = size;
     tester.view.devicePixelRatio = 1.0;
@@ -65,6 +72,7 @@ void main() {
 
     await tester.pumpWidget(
       MaterialApp(
+        scrollBehavior: const HollowScrollBehavior(),
         theme: brightness == Brightness.dark
             ? HollowThemeData.dark()
             : HollowThemeData.light(),
@@ -78,7 +86,7 @@ void main() {
                   year: 2016,
                   blurb: 'The best one.',
                   coverBytes: null,
-                  artBytes: null,
+                  artBytes: artBytes,
                   details: details,
                   assets: const {},
                   ownerName: ownerName,
@@ -92,6 +100,19 @@ void main() {
     );
     await tester.tap(find.text('open card'));
     await tester.pumpAndSettle();
+  }
+
+  for (final (name, details) in [
+    ('without details', const GameDetails()),
+    ('with its details pane', legacyDetails),
+  ]) {
+    testWidgets('the key art reaches both edges, $name', (tester) async {
+      await pumpCard(tester, details, artBytes: base64Decode(_pixel));
+      final art = tester.getRect(find.bySemanticsLabel(RegExp('key art')));
+      final card = tester.getRect(find.byType(ClipRRect).first);
+      expect((art.left, art.right), (card.left, card.left + 600),
+          reason: 'no gutter beside it');
+    }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
   }
 
   testWidgets('legacy details build a full card (no layout exception)', (

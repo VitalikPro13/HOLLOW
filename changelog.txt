@@ -1,3 +1,34 @@
+v0.16 - Storage Box
+
+0.15.1 and later work with 0.16. The relay no longer lets in 0.15.0 and older, so apps that old need an update to connect. Someone still on 0.15.1 to 0.15.3 gets everything as before, except files over 34 MB, where the card asks them to update. Phones on Android 7 to 8.1 can't run anything newer than 0.15.0, so they can no longer connect to the official relay. Self-hosters, update your relay too, so people on it can send files through a storage box.
+
+STORAGE BOX
+
+- You can now run your own storage box, a program on a server or NAS of yours that keeps encrypted copies of the files you send in direct messages, so your other devices and friends can download them while you're offline
+- Direct messages and Saved messages now take files larger than 34 MB when your storage box has room for them (500 MB each unless you set another limit)
+- Friends can use your box if you let them, and each of them decides whether to accept
+- A large file finishes sending after you close or restart Hollow, and on Android it also goes on in the background
+- A large video plays while it's still downloading from a storage box
+
+MESSAGES
+
+- A direct message that arrives late now shows a badge and a notification when its place in the chat is out of view
+- Coming back to more than 200 new direct messages from one person no longer leaves the newest ones missing until you reconnect
+- When someone sends many posts to a channel at once, they now all appear in order within seconds instead of some going missing
+
+FILES
+
+- Each device now keeps up to 25 GB of files other people post in your servers, 10 GB on a phone, and removes the ones you haven't opened for longest, which you can change under Server media limit in Settings, Files & storage
+- Backups and linked devices now include the file pieces you keep for your servers, up to 512 MB in a backup and 256 MB in a link
+
+SECURITY
+
+- Fixed several security issues in servers, direct messages and sound recordings
+
+SELF-HOSTING
+
+- The relay now turns away apps older than 0.15.1 by default, and CLIENT_FLOOR sets another version
+
 v0.15.3 - Custom Themes, NSFW Channels & Sharper Screen Shares
 
 No breaking changes, so 0.15.2 and 0.15.3 work together. This release closes two flaws in direct calls that let someone with a modified app hear your microphone, so please update soon. Apps older than 0.15.3 still show NSFW channels like any other channel. Self-hosters, update your relay and forwarder too, so locked phones stay quiet for things that aren't messages and relayed shares keep moving when a connection dips.

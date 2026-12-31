@@ -20,7 +20,8 @@ import 'package:hollow/src/ui/mobile/server/mobile_server_navigation.dart';
 /// route mobile relies on OS notifications instead, and deliberately shows no
 /// in-app banner.
 class MobileInChatBanner extends ConsumerStatefulWidget {
-  /// The conversation open in this route; its own banners are suppressed.
+  /// The conversation open in this route; its own banners are suppressed, but for a
+  /// late post that landed out of sight.
   final String? currentPeerId;
   final String? currentServerId;
   final String? currentChannelId;
@@ -58,9 +59,13 @@ class _MobileInChatBannerState extends ConsumerState<MobileInChatBanner>
   NotificationCard? _currentCard;
   int _lastMessageCount = 0;
 
+  /// Kept because `ref` is gone by the time the banner disposes.
+  late final SystemNotificationNotifier _notifications;
+
   @override
   void initState() {
     super.initState();
+    _notifications = ref.read(systemNotificationProvider.notifier);
     _controller = AnimationController(vsync: this);
     // Travels its full height: it hangs from the top edge and is swiped up.
     _slide = Tween<Offset>(
@@ -83,7 +88,7 @@ class _MobileInChatBannerState extends ConsumerState<MobileInChatBanner>
     // mutated while the tree is locked for dismantling.
     final shownKey = _currentCard?.sourceKey;
     if (shownKey != null) {
-      final notifier = ref.read(systemNotificationProvider.notifier);
+      final notifier = _notifications;
       WidgetsBinding.instance
           .addPostFrameCallback((_) => notifier.dismissCard(shownKey));
     }
@@ -178,6 +183,7 @@ class _MobileInChatBannerState extends ConsumerState<MobileInChatBanner>
   }
 
   bool _isCurrentConversation(NotificationCard card) {
+    if (card.messages.lastOrNull?.outOfSight ?? false) return false;
     if (card.isDm) return card.peerId == widget.currentPeerId;
     return card.serverId == widget.currentServerId &&
         card.channelId == widget.currentChannelId;

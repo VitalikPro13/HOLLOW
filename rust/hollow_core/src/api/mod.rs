@@ -22,6 +22,7 @@ pub mod showcase;
 pub mod simple;
 pub mod stickers;
 pub mod storage;
+pub mod storage_node;
 pub mod twitch;
 pub mod updater;
 pub mod verification;

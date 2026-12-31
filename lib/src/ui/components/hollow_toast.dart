@@ -3,6 +3,7 @@ import 'package:hollow/src/theme/hollow_spacing.dart';
 import 'package:hollow/src/theme/hollow_theme.dart';
 import 'package:hollow/src/ui/animations/hollow_curves.dart';
 import 'package:hollow/src/theme/hollow_typography.dart';
+import 'package:hollow/src/ui/components/hollow_button.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
 enum HollowToastType { success, error, info }
@@ -25,6 +26,10 @@ class HollowToast {
   /// the Navigator key: `Overlay.of(navKey.currentContext)` throws, because the
   /// Navigator's own context has no Overlay ancestor. Omitted, the Overlay
   /// resolves from [context].
+  ///
+  /// [actionLabel] with [onAction] adds one button after the message; a tap
+  /// closes the toast and runs it. [actionSemanticLabel] is what a screen
+  /// reader hears for it when the label alone does not say what it acts on.
   static void show(
     BuildContext context,
     String message, {
@@ -32,6 +37,9 @@ class HollowToast {
     Duration duration = const Duration(seconds: 3),
     OverlayState? overlayState,
     bool allowWhileLocked = false,
+    String? actionLabel,
+    String? actionSemanticLabel,
+    VoidCallback? onAction,
   }) {
     if (lockedOut && !allowWhileLocked) return;
     _dismiss();
@@ -44,6 +52,14 @@ class HollowToast {
       builder: (context) => _HollowToastWidget(
         message: message,
         type: type,
+        actionLabel: onAction == null ? null : actionLabel,
+        actionSemanticLabel: actionSemanticLabel,
+        onAction: onAction == null
+            ? null
+            : () {
+                if (_currentEntry == entry) _dismiss();
+                onAction();
+              },
         onControllerReady: (c) {
           controller = c;
           Future.delayed(duration, () {
@@ -132,11 +148,17 @@ class _ToastKeepClearState extends State<ToastKeepClear> {
 class _HollowToastWidget extends StatefulWidget {
   final String message;
   final HollowToastType type;
+  final String? actionLabel;
+  final String? actionSemanticLabel;
+  final VoidCallback? onAction;
   final ValueChanged<AnimationController> onControllerReady;
 
   const _HollowToastWidget({
     required this.message,
     required this.type,
+    this.actionLabel,
+    this.actionSemanticLabel,
+    this.onAction,
     required this.onControllerReady,
   });
 
@@ -285,6 +307,16 @@ class _HollowToastWidgetState extends State<_HollowToastWidget>
                             .copyWith(color: hollow.textPrimary),
                       ),
                     ),
+                    if (widget.actionLabel case final label?) ...[
+                      const SizedBox(width: HollowSpacing.sm),
+                      HollowButton.outline(
+                        compact: !isMobileLayout,
+                        touch: isMobileLayout,
+                        onPressed: widget.onAction,
+                        child: Text(label,
+                            semanticsLabel: widget.actionSemanticLabel),
+                      ),
+                    ],
                   ],
                 ),
               ),

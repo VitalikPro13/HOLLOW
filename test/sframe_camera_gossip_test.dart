@@ -287,18 +287,58 @@ void main() {
     });
   });
 
+  test('a room has one door for camera senders, and descriptions wait for it',
+      () {
+    final src = _src('lib/src/core/services/voice_channel_service.dart');
+    final door = _body(src, 'Future<bool?> _sendCameraTo(');
+    expect(door, contains('_enableSframeSenderVideo(peerId, pc, fresh: true)'));
+    expect(door, contains('frameCryptor?.isEnabled != true'));
+    for (final signature in [
+      'Future<bool> _addCameraTrackToPeers(',
+      'Future<void> _swapVideoSendersTo(',
+      'Future<bool> _bringCameraLocked(',
+      'Future<bool> _healLostTrack(',
+    ]) {
+      expect(_body(src, signature), contains('_sendCameraTo('));
+    }
+    // The camera's door and the microphone's, a forwarded voice, and two
+    // streams for a renderer.
+    expect('.addTrack('.allMatches(src).length, 5,
+        reason: 'a sender made outside _sendCameraTo and _sendMicTo');
+    final described = RegExp(r'\.setLocal\((?!RTCSessionDescription\((null|' "''" r'), .rollback)')
+        .allMatches(src)
+        .length;
+    expect(described, 1, reason: 'a description that waits for no seal');
+  });
+
   test('every camera sender and receiver of a 1:1 call is bound', () {
     final src = _src('lib/src/core/services/voice_service.dart');
     for (final signature in [
-      'Future<void> _addLocalVideoTracks(',
-      'Future<bool> _enableVideoDesktop(',
-      'Future<bool> _toggleVideoLinux(',
-      'Future<bool> _swapVideoSender(',
+      'Future<bool> _sendCamera(',
+      'Future<bool> _resumeCamera(',
       'Future<void> setSframeKey(',
     ]) {
-      expect(_body(src, signature), contains('_bindSframeVideoSender('),
+      expect(_body(src, signature), contains('_sealCamera('),
           reason: '$signature sends the camera without SFrame');
     }
+    // Every path that puts the camera on a sender: on, on again, another
+    // device, another mode.
+    for (final signature in [
+      'Future<bool> _turnCameraOn(',
+      'Future<bool> _resumeCamera(',
+      'Future<bool> _switchCameraDeviceLocked(',
+      'Future<void> _reopenCamera(',
+      'Future<bool> _healLostTrack(',
+    ]) {
+      expect(_body(src, signature), contains('_sendCamera('));
+    }
+    // The camera's door and the microphone's, and two streams for a renderer.
+    expect('.addTrack('.allMatches(src).length, 4,
+        reason: 'a sender made outside _sendCamera and _sendMic');
+    final seal = _body(src, 'Future<bool> _sealCamera(');
+    expect(seal, contains('_bindSframeVideoSender(fresh: fresh)'));
+    expect(seal, contains('_takeCameraOff('),
+        reason: 'a camera without a cryptor stays on its sender');
     for (final signature in [
       'void _onRemoteTrack(',
       'Future<void> setSframeKey(',
@@ -308,10 +348,70 @@ void main() {
       expect(_body(src, signature), contains('_bindSframeVideoReceiver('),
           reason: '$signature leaves the camera undecrypted');
     }
+    // An ICE restart keeps our senders: only what we receive is bound again.
     expect(_body(src, 'Future<void> healSframeAfterTransportRebuild('),
-        contains("kind: 'video'"));
-    expect(_body(src, 'Future<void> _disableVideoDesktop('),
+        allOf(contains('_bindSframeVideoReceiver('), isNot(contains('_seal'))));
+    expect(_body(src, 'Future<void> _turnCameraOff('),
         contains("disableSender(peerId, kind: 'video')"));
+  });
+
+  test('every microphone sender goes through the one door that seals it', () {
+    for (final (path, door, seal, users) in [
+      (
+        'lib/src/core/services/voice_service.dart',
+        'Future<bool> _sendMic(',
+        '_sealMic(pc, sender, fresh: true)',
+        [
+          'Future<void> _addLocalAudioTracks(',
+          'Future<bool> _swapAudioSender(',
+          'Future<bool> _healLostTrack(',
+          'Future<void> _sendMicAgain(',
+        ],
+      ),
+      (
+        'lib/src/core/services/voice_channel_service.dart',
+        'Future<bool> _sendMicTo(',
+        '_sealMicTo(peerId, pc, sender, fresh: true)',
+        [
+          'Future<void> _addLocalAudioTracks(',
+          'Future<void> _swapAudioSendersToTrack(',
+          'Future<bool> _healLostTrack(',
+          'Future<void> _sendMicAgain(',
+        ],
+      ),
+    ]) {
+      final src = _src(path);
+      // Up to the next member: its named arguments open a brace too.
+      final at = src.indexOf(door);
+      final body = src.substring(at, src.indexOf('\n  /// ', at));
+      expect(body, contains('_whileSealing('));
+      expect(body.indexOf(seal), greaterThan(body.indexOf('.addTrack(')));
+      final name = door.split(' ').last;
+      for (final user in users) {
+        expect(_body(src, user), contains(name), reason: '$path $user');
+      }
+      expect(src, isNot(contains('enableForSender(')),
+          reason: '$path: its answer is easily dropped');
+    }
+  });
+
+  test('every camera is opened in the chosen mode, through one door', () {
+    for (final path in [
+      'lib/src/core/services/voice_service.dart',
+      'lib/src/core/services/voice_channel_service.dart',
+    ]) {
+      final src = _src(path);
+      expect(src, isNot(contains("'ideal'")),
+          reason: '$path asks for a size of its own');
+      expect(_body(src, 'Future<OpenedCamera?> _openCamera('),
+          contains('openCameraCapture('));
+      expect('openCameraCapture('.allMatches(src), hasLength(1));
+      expect(RegExp(r'await _capture\(').allMatches(src), hasLength(1),
+          reason: 'the microphone, nothing beside it');
+    }
+    // What is left of getUserMedia: test/camera_open_guard_test.dart.
+    expect(_src('lib/src/core/services/camera_open.dart'),
+        contains('cameraCaptureConstraints('));
   });
 
   test('a voice is forwarded only under SFrame and read back as forwarded', () {

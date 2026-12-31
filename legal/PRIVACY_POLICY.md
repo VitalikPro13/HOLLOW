@@ -1,6 +1,6 @@
 # Hollow: Privacy Policy
 
-**Last updated: December 25, 2026**
+**Last updated: January 1, 2027**
 
 Hollow is built on one principle: your conversations are yours. We cannot read your messages, listen to your calls, or identify you. This policy explains what data exists, where it exists, and what we can and cannot access.
 
@@ -19,7 +19,7 @@ Hollow is a fully distributed, encrypted communication platform. There is no cen
 - **Your identity** is a cryptographic keypair (Ed25519) generated on your device from a BIP-39 mnemonic phrase. We never see or store this keypair.
 - **Messages** are end-to-end encrypted using the Olm/Double Ratchet protocol (for direct messages) and OpenMLS (for group/server channels). Only the intended recipients can decrypt them.
 - **Voice and video calls** run over WebRTC, directly between devices or through a TURN server, and are encrypted between the participants (DTLS-SRTP), with an extra end-to-end layer (SFrame, AES-128-GCM) on voice, camera video and the picture of a screen share. The sound of a screen share normally has that layer too when both people use Hollow 0.15.3 or newer on Windows or Linux and no media forwarder carries the share to the viewer. Otherwise that sound is protected only by the encrypted connection between the two devices (DTLS). Call content never passes through our infrastructure in a readable form.
-- **Files** are end-to-end encrypted and sent between devices, directly or through the relay. The sender and everyone who opens or downloads a file keep a complete copy on their devices. In servers with 6 or more members, files other than images are also backed up as encrypted fragments spread across members' devices; a device holding fragments sees only encrypted data. Files in restricted channels are never backed up this way.
+- **Files** are end-to-end encrypted and sent between devices, directly or through the relay. In direct messages they can also go through a storage box that you or a friend runs (see [Storage boxes](#storage-boxes)). The sender and everyone who opens or downloads a file keep a complete copy on their devices. In servers with 6 or more members, files other than images are also backed up as encrypted fragments spread across members' devices; a device holding fragments sees only encrypted data. Files in restricted channels are never backed up this way.
 - **Where your history begins** can be seen by other members. When a device has cleared a server's messages, keeps only a limited window of history, or joined a server late, its answers to other members' catch-up requests say which message its copy of a channel starts from. Their devices can tell from this that your history on that device begins later, but not what any cleared messages said.
 - **All local data** is stored in an encrypted database (SQLCipher) on your device.
 
@@ -56,6 +56,18 @@ Hollow uses a WebSocket relay server for signaling and message routing. The rela
 
 Calls and transfers with people who aren't your friends, and calls where a direct connection cannot be set up (for example behind a strict network), are relayed through a TURN server. The TURN server handles only encrypted data and cannot decrypt call content. It runs with logging disabled, so no session metadata, IP addresses, or bandwidth data is recorded.
 
+## Storage boxes
+
+A storage box is a program that a person runs on their own server, NAS or computer. You don't need one to use Hollow, and we don't run any.
+
+**What a box holds.** When you connect a box of your own, your app copies every file you send in direct messages and in Saved messages to it. Your app encrypts each copy before it leaves your device, and the box never gets the key. Neither the box nor anyone with access to the machine, such as the company that hosts it, can open a file or learn its name or who it is for. A copy stays until you delete the message for everyone, or until the box is full and drops its oldest files to make room. Files you send in servers are never copied to a box.
+
+**What the person who runs it can see.** A box sees the IP address of every device that uploads to it or downloads from it, roughly how large each file is, and when it was uploaded or downloaded. The program doesn't write addresses to its log, but the person who runs the box, and the company that hosts the machine if there is one, can still see who connects to it.
+
+**A friend's box is your choice.** A friend can offer you their box, and your app uses it only if you accept. You can answer each offer yourself, or accept or refuse all of them in Settings › Security, and your friend sees the answer. You can stop using a box later in your friend's profile. Once you accept, your app downloads files that friend sent you straight from the box, including the ones it downloads by itself. The box then sees your IP address, even with **Always relay calls** on. When you offer your own box to a friend, their app gets its address.
+
+**Our relay doesn't see these transfers.** They go straight between a device and the box. The relay only carries the message the file belongs to, end-to-end encrypted like any other.
+
 ## Who can see your IP address
 
 The relay you use sees your IP address, as any server you connect to does. It keeps it in memory only and never writes it to a log.
@@ -65,7 +77,7 @@ If your relay runs a media forwarder for screen shares, the forwarder sees the s
 Calls, voice channels, meetings, screen shares and file transfers can also connect two people's devices directly, and a direct connection shows each side the other's IP address. Who that can be depends on two settings in Settings › Security:
 
 - With the default settings, only your friends and your own devices connect to you directly. Everyone else, such as other members of your servers and people in a meeting, connects through the relay and sees only the relay's address.
-- With **Always relay calls** on, your friends connect through the relay too, so no one you talk to sees your IP address.
+- With **Always relay calls** on, your friends connect through the relay too, so no one you talk to sees your IP address. The one exception is a friend's storage box you agreed to use, which still sees it when you download from it.
 - With **Direct connections with non-friends** on, your app sends your address to the people you connect with in servers and meetings, so they can see your IP address even if they left the setting off. The connection goes direct only when both of you turned it on.
 
 To find a direct route, the app asks a STUN server how your address looks from the internet. The only STUN server Hollow uses is your relay's own, so no outside company is asked.
@@ -178,7 +190,7 @@ Hollow does not integrate with any analytics, advertising, or tracking services.
 
 The Get help page in Settings, which lists emergency numbers and help services for your country, uses a list that ships with the app. Opening it sends nothing, and a service's page opens in your browser only when you tap it.
 
-The only third parties Hollow ever communicates with are the ones described in this policy: Google/Apple push services on mobile (wake signals only, no content) and, only if you choose to use the corresponding optional features, Twitch (verification), IGDB/Steam via our proxy (game showcase), FrankerFaceZ/KLIPY via our proxy (emote and GIF search), or KLIPY directly if you supply your own API key. Sharing a web link also contacts that link's own site directly to build its preview card, unless you turn link previews off (see [Link previews](#link-previews)). Calls and file transfers use no outside service to find a direct route, only your relay's own STUN server. The app also fetches three files from our website, anonlisten.com, whichever relay you use. It checks for service notices when it starts and every minute while it runs, for updates every two hours, and for news when the news card first loads. These requests carry nothing that identifies you in Hollow. The site is hosted by Hostinger, which sees your IP address as any web host does.
+The only third parties Hollow ever communicates with are the ones described in this policy: Google/Apple push services on mobile (wake signals only, no content) and, only if you choose to use the corresponding optional features, Twitch (verification), IGDB/Steam via our proxy (game showcase), FrankerFaceZ/KLIPY via our proxy (emote and GIF search), KLIPY directly if you supply your own API key, or a storage box you connected or accepted from a friend (see [Storage boxes](#storage-boxes)). Sharing a web link also contacts that link's own site directly to build its preview card, unless you turn link previews off (see [Link previews](#link-previews)). Calls and file transfers use no outside service to find a direct route, only your relay's own STUN server. The app also fetches three files from our website, anonlisten.com, whichever relay you use. It checks for service notices when it starts and every minute while it runs, for updates every two hours, and for news when the news card first loads. These requests carry nothing that identifies you in Hollow. The site is hosted by Hostinger, which sees your IP address as any web host does.
 
 If you download Hollow from a third-party platform (e.g., GitHub), that platform's own privacy policy governs your interaction with their service.
 

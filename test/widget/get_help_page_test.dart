@@ -1034,6 +1034,9 @@ void main() {
         200,
         scrollable: find.byType(Scrollable).last,
       );
+      // Built is not yet clear of the tab bar on a small phone at large text.
+      await tester.ensureVisible(find.text('Get help'));
+      await tester.pumpAndSettle();
       await tester.tap(find.text('Get help'));
       await tester.pumpAndSettle();
     }

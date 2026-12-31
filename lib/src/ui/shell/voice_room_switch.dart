@@ -28,6 +28,8 @@ bool voiceSwitchLeavesPeople(
   final fromChannel = vc.currentChannelId;
   if (fromServer == null || fromChannel == null) return false;
   if (fromServer == serverId && fromChannel == channelId) return false;
+  // Nobody talks in the AFK room.
+  if (vc.isSilent) return false;
   return vc.getParticipants(fromServer, fromChannel).any((p) =>
       p.isNotEmpty && p != master && (device == null || p != device));
 }

@@ -46,7 +46,8 @@ class ProfileNotifier extends Notifier<Map<String, storage_api.UserProfile>> {
   /// `still` as avatarBytes/bannerBytes; pass `''` for a STILL pick or the
   /// previous animation keeps playing over the new still. supportCreds is
   /// normally null: Rust rebuilds the field from its own table on redeem.
-  /// nameColor is `''` (the hashed colour) or a `nameColorField` value.
+  /// nameColor is `''` (the hashed colour) or a `nameColorField` value; background
+  /// is `''` or the value `processAndStoreBackground` answered.
   Future<void> updateMyProfile({
     required String displayName,
     String status = '',
@@ -61,6 +62,7 @@ class ProfileNotifier extends Notifier<Map<String, storage_api.UserProfile>> {
     String? bannerAnim,
     String? supportCreds,
     String? nameColor,
+    String? background,
   }) async {
     // `updateProfile` resolves once the command is QUEUED on the node's channel:
     // the surfaced failures are a dead node, oversized showcase assets and a
@@ -80,6 +82,7 @@ class ProfileNotifier extends Notifier<Map<String, storage_api.UserProfile>> {
         bannerAnim: bannerAnim,
         supportCreds: supportCreds,
         nameColor: nameColor,
+        background: background,
       );
     } catch (e) {
       // Rethrow so save UIs show a REAL failure instead of a false success toast.
@@ -123,6 +126,7 @@ class ProfileNotifier extends Notifier<Map<String, storage_api.UserProfile>> {
           bannerAnim: current.bannerAnim,
           supportCreds: current.supportCreds,
           nameColor: current.nameColor,
+          background: current.background,
         ),
       };
     }
@@ -137,6 +141,7 @@ class ProfileNotifier extends Notifier<Map<String, storage_api.UserProfile>> {
     String? avatarFrame,
     String? avatarAnim,
     String? bannerAnim,
+    String? background,
     Uint8List? avatarBytes,
     Uint8List? bannerBytes,
   }) {
@@ -161,6 +166,7 @@ class ProfileNotifier extends Notifier<Map<String, storage_api.UserProfile>> {
         bannerAnim: bannerAnim ?? current.bannerAnim,
         supportCreds: current.supportCreds,
         nameColor: current.nameColor,
+        background: background ?? current.background,
       ),
     };
   }

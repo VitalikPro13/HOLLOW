@@ -29,6 +29,7 @@ import 'api/showcase.dart';
 import 'api/simple.dart';
 import 'api/stickers.dart';
 import 'api/storage.dart';
+import 'api/storage_node.dart';
 import 'api/twitch.dart';
 import 'api/updater.dart';
 import 'api/verification.dart';
@@ -68,6 +69,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   EventSink dco_decode_TraitDef_EventSink(dynamic raw);
+
+  @protected
+  AfkVoiceFfi dco_decode_afk_voice_ffi(dynamic raw);
 
   @protected
   AgeGateFfi dco_decode_age_gate_ffi(dynamic raw);
@@ -114,7 +118,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   AudioWaveform dco_decode_audio_waveform(dynamic raw);
 
   @protected
+  BackgroundArt dco_decode_background_art(dynamic raw);
+
+  @protected
   bool dco_decode_bool(dynamic raw);
+
+  @protected
+  AfkVoiceFfi dco_decode_box_autoadd_afk_voice_ffi(dynamic raw);
+
+  @protected
+  BackgroundArt dco_decode_box_autoadd_background_art(dynamic raw);
 
   @protected
   bool dco_decode_box_autoadd_bool(dynamic raw);
@@ -155,6 +168,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   NetworkEvent dco_decode_box_autoadd_network_event(dynamic raw);
 
   @protected
+  OwnNodeFfi dco_decode_box_autoadd_own_node_ffi(dynamic raw);
+
+  @protected
+  OwnNodeHealthFfi dco_decode_box_autoadd_own_node_health_ffi(dynamic raw);
+
+  @protected
   PeekFileFfi dco_decode_box_autoadd_peek_file_ffi(dynamic raw);
 
   @protected
@@ -190,6 +209,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   int dco_decode_box_autoadd_u_32(dynamic raw);
 
   @protected
+  BigInt dco_decode_box_autoadd_u_64(dynamic raw);
+
+  @protected
   UserProfile dco_decode_box_autoadd_user_profile(dynamic raw);
 
   @protected
@@ -200,6 +222,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   WelcomeRestoreState dco_decode_box_autoadd_welcome_restore_state(dynamic raw);
+
+  @protected
+  BusyFfi dco_decode_busy_ffi(dynamic raw);
 
   @protected
   CallRecord dco_decode_call_record(dynamic raw);
@@ -289,6 +314,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   IdentityInfo dco_decode_identity_info(dynamic raw);
 
   @protected
+  IncomingOfferFfi dco_decode_incoming_offer_ffi(dynamic raw);
+
+  @protected
   InviteLinkFfi dco_decode_invite_link_ffi(dynamic raw);
 
   @protected
@@ -299,6 +327,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   LabelFfi dco_decode_label_ffi(dynamic raw);
+
+  @protected
+  LargeSendFfi dco_decode_large_send_ffi(dynamic raw);
 
   @protected
   LinkPreviewRef dco_decode_link_preview_ref(dynamic raw);
@@ -380,10 +411,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<HollowpackFile> dco_decode_list_hollowpack_file(dynamic raw);
 
   @protected
+  List<IncomingOfferFfi> dco_decode_list_incoming_offer_ffi(dynamic raw);
+
+  @protected
   List<KeptRedeemCode> dco_decode_list_kept_redeem_code(dynamic raw);
 
   @protected
   List<LabelFfi> dco_decode_list_label_ffi(dynamic raw);
+
+  @protected
+  List<LargeSendFfi> dco_decode_list_large_send_ffi(dynamic raw);
 
   @protected
   List<Uint8List> dco_decode_list_list_prim_u_8_strict(dynamic raw);
@@ -426,6 +463,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<PersonalSticker> dco_decode_list_personal_sticker(dynamic raw);
+
+  @protected
+  List<PlacementFfi> dco_decode_list_placement_ffi(dynamic raw);
 
   @protected
   Float32List dco_decode_list_prim_f_32_strict(dynamic raw);
@@ -477,6 +517,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<SecurityAlertFfi> dco_decode_list_security_alert_ffi(dynamic raw);
+
+  @protected
+  List<SendRouteAsk> dco_decode_list_send_route_ask(dynamic raw);
+
+  @protected
+  List<SendRouteFfi> dco_decode_list_send_route_ffi(dynamic raw);
 
   @protected
   List<ServerEmote> dco_decode_list_server_emote(dynamic raw);
@@ -535,6 +581,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<VaultFileStatusFfi> dco_decode_list_vault_file_status_ffi(dynamic raw);
 
   @protected
+  MediaBudget dco_decode_media_budget(dynamic raw);
+
+  @protected
   MediaListItem dco_decode_media_list_item(dynamic raw);
 
   @protected
@@ -550,6 +599,15 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   NetworkEvent dco_decode_network_event(dynamic raw);
 
   @protected
+  NodeGrantsFfi dco_decode_node_grants_ffi(dynamic raw);
+
+  @protected
+  NodeLinkFfi dco_decode_node_link_ffi(dynamic raw);
+
+  @protected
+  NodeProbeFfi dco_decode_node_probe_ffi(dynamic raw);
+
+  @protected
   NotificationAvatar dco_decode_notification_avatar(dynamic raw);
 
   @protected
@@ -557,6 +615,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   String? dco_decode_opt_String(dynamic raw);
+
+  @protected
+  AfkVoiceFfi? dco_decode_opt_box_autoadd_afk_voice_ffi(dynamic raw);
+
+  @protected
+  BackgroundArt? dco_decode_opt_box_autoadd_background_art(dynamic raw);
 
   @protected
   bool? dco_decode_opt_box_autoadd_bool(dynamic raw);
@@ -589,6 +653,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   NetworkEvent? dco_decode_opt_box_autoadd_network_event(dynamic raw);
+
+  @protected
+  OwnNodeFfi? dco_decode_opt_box_autoadd_own_node_ffi(dynamic raw);
+
+  @protected
+  OwnNodeHealthFfi? dco_decode_opt_box_autoadd_own_node_health_ffi(dynamic raw);
 
   @protected
   PeekFileFfi? dco_decode_opt_box_autoadd_peek_file_ffi(dynamic raw);
@@ -628,6 +698,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   int? dco_decode_opt_box_autoadd_u_32(dynamic raw);
 
   @protected
+  BigInt? dco_decode_opt_box_autoadd_u_64(dynamic raw);
+
+  @protected
   UserProfile? dco_decode_opt_box_autoadd_user_profile(dynamic raw);
 
   @protected
@@ -658,6 +731,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   OverlaySettingsFfi dco_decode_overlay_settings_ffi(dynamic raw);
+
+  @protected
+  OwnNodeFfi dco_decode_own_node_ffi(dynamic raw);
+
+  @protected
+  OwnNodeHealthFfi dco_decode_own_node_health_ffi(dynamic raw);
 
   @protected
   OwnSupportCred dco_decode_own_support_cred(dynamic raw);
@@ -691,6 +770,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   PinnedHeld dco_decode_pinned_held(dynamic raw);
+
+  @protected
+  PlacementFfi dco_decode_placement_ffi(dynamic raw);
 
   @protected
   ProcessedEmote dco_decode_processed_emote(dynamic raw);
@@ -787,6 +869,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   SecurityAlertFfi dco_decode_security_alert_ffi(dynamic raw);
+
+  @protected
+  SendRouteAsk dco_decode_send_route_ask(dynamic raw);
+
+  @protected
+  SendRouteFfi dco_decode_send_route_ffi(dynamic raw);
 
   @protected
   ServerAvatarAnimData dco_decode_server_avatar_anim_data(dynamic raw);
@@ -945,6 +1033,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   String sse_decode_String(SseDeserializer deserializer);
 
   @protected
+  AfkVoiceFfi sse_decode_afk_voice_ffi(SseDeserializer deserializer);
+
+  @protected
   AgeGateFfi sse_decode_age_gate_ffi(SseDeserializer deserializer);
 
   @protected
@@ -1001,7 +1092,20 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   AudioWaveform sse_decode_audio_waveform(SseDeserializer deserializer);
 
   @protected
+  BackgroundArt sse_decode_background_art(SseDeserializer deserializer);
+
+  @protected
   bool sse_decode_bool(SseDeserializer deserializer);
+
+  @protected
+  AfkVoiceFfi sse_decode_box_autoadd_afk_voice_ffi(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  BackgroundArt sse_decode_box_autoadd_background_art(
+    SseDeserializer deserializer,
+  );
 
   @protected
   bool sse_decode_box_autoadd_bool(SseDeserializer deserializer);
@@ -1052,6 +1156,14 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   NetworkEvent sse_decode_box_autoadd_network_event(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  OwnNodeFfi sse_decode_box_autoadd_own_node_ffi(SseDeserializer deserializer);
+
+  @protected
+  OwnNodeHealthFfi sse_decode_box_autoadd_own_node_health_ffi(
     SseDeserializer deserializer,
   );
 
@@ -1107,6 +1219,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   int sse_decode_box_autoadd_u_32(SseDeserializer deserializer);
 
   @protected
+  BigInt sse_decode_box_autoadd_u_64(SseDeserializer deserializer);
+
+  @protected
   UserProfile sse_decode_box_autoadd_user_profile(SseDeserializer deserializer);
 
   @protected
@@ -1123,6 +1238,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   WelcomeRestoreState sse_decode_box_autoadd_welcome_restore_state(
     SseDeserializer deserializer,
   );
+
+  @protected
+  BusyFfi sse_decode_busy_ffi(SseDeserializer deserializer);
 
   @protected
   CallRecord sse_decode_call_record(SseDeserializer deserializer);
@@ -1218,6 +1336,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   IdentityInfo sse_decode_identity_info(SseDeserializer deserializer);
 
   @protected
+  IncomingOfferFfi sse_decode_incoming_offer_ffi(SseDeserializer deserializer);
+
+  @protected
   InviteLinkFfi sse_decode_invite_link_ffi(SseDeserializer deserializer);
 
   @protected
@@ -1228,6 +1349,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   LabelFfi sse_decode_label_ffi(SseDeserializer deserializer);
+
+  @protected
+  LargeSendFfi sse_decode_large_send_ffi(SseDeserializer deserializer);
 
   @protected
   LinkPreviewRef sse_decode_link_preview_ref(SseDeserializer deserializer);
@@ -1333,12 +1457,22 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  List<IncomingOfferFfi> sse_decode_list_incoming_offer_ffi(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   List<KeptRedeemCode> sse_decode_list_kept_redeem_code(
     SseDeserializer deserializer,
   );
 
   @protected
   List<LabelFfi> sse_decode_list_label_ffi(SseDeserializer deserializer);
+
+  @protected
+  List<LargeSendFfi> sse_decode_list_large_send_ffi(
+    SseDeserializer deserializer,
+  );
 
   @protected
   List<Uint8List> sse_decode_list_list_prim_u_8_strict(
@@ -1397,6 +1531,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<PersonalSticker> sse_decode_list_personal_sticker(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<PlacementFfi> sse_decode_list_placement_ffi(
     SseDeserializer deserializer,
   );
 
@@ -1470,6 +1609,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<SecurityAlertFfi> sse_decode_list_security_alert_ffi(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<SendRouteAsk> sse_decode_list_send_route_ask(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<SendRouteFfi> sse_decode_list_send_route_ffi(
     SseDeserializer deserializer,
   );
 
@@ -1550,6 +1699,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  MediaBudget sse_decode_media_budget(SseDeserializer deserializer);
+
+  @protected
   MediaListItem sse_decode_media_list_item(SseDeserializer deserializer);
 
   @protected
@@ -1565,6 +1717,15 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   NetworkEvent sse_decode_network_event(SseDeserializer deserializer);
 
   @protected
+  NodeGrantsFfi sse_decode_node_grants_ffi(SseDeserializer deserializer);
+
+  @protected
+  NodeLinkFfi sse_decode_node_link_ffi(SseDeserializer deserializer);
+
+  @protected
+  NodeProbeFfi sse_decode_node_probe_ffi(SseDeserializer deserializer);
+
+  @protected
   NotificationAvatar sse_decode_notification_avatar(
     SseDeserializer deserializer,
   );
@@ -1576,6 +1737,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   String? sse_decode_opt_String(SseDeserializer deserializer);
+
+  @protected
+  AfkVoiceFfi? sse_decode_opt_box_autoadd_afk_voice_ffi(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  BackgroundArt? sse_decode_opt_box_autoadd_background_art(
+    SseDeserializer deserializer,
+  );
 
   @protected
   bool? sse_decode_opt_box_autoadd_bool(SseDeserializer deserializer);
@@ -1618,6 +1789,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   NetworkEvent? sse_decode_opt_box_autoadd_network_event(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  OwnNodeFfi? sse_decode_opt_box_autoadd_own_node_ffi(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  OwnNodeHealthFfi? sse_decode_opt_box_autoadd_own_node_health_ffi(
     SseDeserializer deserializer,
   );
 
@@ -1675,6 +1856,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   int? sse_decode_opt_box_autoadd_u_32(SseDeserializer deserializer);
 
   @protected
+  BigInt? sse_decode_opt_box_autoadd_u_64(SseDeserializer deserializer);
+
+  @protected
   UserProfile? sse_decode_opt_box_autoadd_user_profile(
     SseDeserializer deserializer,
   );
@@ -1717,6 +1901,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  OwnNodeFfi sse_decode_own_node_ffi(SseDeserializer deserializer);
+
+  @protected
+  OwnNodeHealthFfi sse_decode_own_node_health_ffi(SseDeserializer deserializer);
+
+  @protected
   OwnSupportCred sse_decode_own_support_cred(SseDeserializer deserializer);
 
   @protected
@@ -1748,6 +1938,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   PinnedHeld sse_decode_pinned_held(SseDeserializer deserializer);
+
+  @protected
+  PlacementFfi sse_decode_placement_ffi(SseDeserializer deserializer);
 
   @protected
   ProcessedEmote sse_decode_processed_emote(SseDeserializer deserializer);
@@ -1852,6 +2045,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   SecurityAlertFfi sse_decode_security_alert_ffi(SseDeserializer deserializer);
+
+  @protected
+  SendRouteAsk sse_decode_send_route_ask(SseDeserializer deserializer);
+
+  @protected
+  SendRouteFfi sse_decode_send_route_ffi(SseDeserializer deserializer);
 
   @protected
   ServerAvatarAnimData sse_decode_server_avatar_anim_data(
@@ -2046,6 +2245,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_String(String self, SseSerializer serializer);
 
   @protected
+  void sse_encode_afk_voice_ffi(AfkVoiceFfi self, SseSerializer serializer);
+
+  @protected
   void sse_encode_age_gate_ffi(AgeGateFfi self, SseSerializer serializer);
 
   @protected
@@ -2118,7 +2320,22 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_audio_waveform(AudioWaveform self, SseSerializer serializer);
 
   @protected
+  void sse_encode_background_art(BackgroundArt self, SseSerializer serializer);
+
+  @protected
   void sse_encode_bool(bool self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_box_autoadd_afk_voice_ffi(
+    AfkVoiceFfi self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_background_art(
+    BackgroundArt self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_box_autoadd_bool(bool self, SseSerializer serializer);
@@ -2187,6 +2404,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_box_autoadd_own_node_ffi(
+    OwnNodeFfi self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_own_node_health_ffi(
+    OwnNodeHealthFfi self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_box_autoadd_peek_file_ffi(
     PeekFileFfi self,
     SseSerializer serializer,
@@ -2250,6 +2479,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_box_autoadd_u_32(int self, SseSerializer serializer);
 
   @protected
+  void sse_encode_box_autoadd_u_64(BigInt self, SseSerializer serializer);
+
+  @protected
   void sse_encode_box_autoadd_user_profile(
     UserProfile self,
     SseSerializer serializer,
@@ -2272,6 +2504,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
     WelcomeRestoreState self,
     SseSerializer serializer,
   );
+
+  @protected
+  void sse_encode_busy_ffi(BusyFfi self, SseSerializer serializer);
 
   @protected
   void sse_encode_call_record(CallRecord self, SseSerializer serializer);
@@ -2400,6 +2635,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_identity_info(IdentityInfo self, SseSerializer serializer);
 
   @protected
+  void sse_encode_incoming_offer_ffi(
+    IncomingOfferFfi self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_invite_link_ffi(InviteLinkFfi self, SseSerializer serializer);
 
   @protected
@@ -2416,6 +2657,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_label_ffi(LabelFfi self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_large_send_ffi(LargeSendFfi self, SseSerializer serializer);
 
   @protected
   void sse_encode_link_preview_ref(
@@ -2556,6 +2800,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_list_incoming_offer_ffi(
+    List<IncomingOfferFfi> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_list_kept_redeem_code(
     List<KeptRedeemCode> self,
     SseSerializer serializer,
@@ -2563,6 +2813,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_list_label_ffi(List<LabelFfi> self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_list_large_send_ffi(
+    List<LargeSendFfi> self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_list_list_prim_u_8_strict(
@@ -2639,6 +2895,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_list_personal_sticker(
     List<PersonalSticker> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_placement_ffi(
+    List<PlacementFfi> self,
     SseSerializer serializer,
   );
 
@@ -2738,6 +3000,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_list_security_alert_ffi(
     List<SecurityAlertFfi> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_send_route_ask(
+    List<SendRouteAsk> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_send_route_ffi(
+    List<SendRouteFfi> self,
     SseSerializer serializer,
   );
 
@@ -2844,6 +3118,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_media_budget(MediaBudget self, SseSerializer serializer);
+
+  @protected
   void sse_encode_media_list_item(MediaListItem self, SseSerializer serializer);
 
   @protected
@@ -2865,6 +3142,15 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_network_event(NetworkEvent self, SseSerializer serializer);
 
   @protected
+  void sse_encode_node_grants_ffi(NodeGrantsFfi self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_node_link_ffi(NodeLinkFfi self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_node_probe_ffi(NodeProbeFfi self, SseSerializer serializer);
+
+  @protected
   void sse_encode_notification_avatar(
     NotificationAvatar self,
     SseSerializer serializer,
@@ -2878,6 +3164,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_opt_String(String? self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_opt_box_autoadd_afk_voice_ffi(
+    AfkVoiceFfi? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_background_art(
+    BackgroundArt? self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_opt_box_autoadd_bool(bool? self, SseSerializer serializer);
@@ -2930,6 +3228,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_opt_box_autoadd_network_event(
     NetworkEvent? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_own_node_ffi(
+    OwnNodeFfi? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_own_node_health_ffi(
+    OwnNodeHealthFfi? self,
     SseSerializer serializer,
   );
 
@@ -2997,6 +3307,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_opt_box_autoadd_u_32(int? self, SseSerializer serializer);
 
   @protected
+  void sse_encode_opt_box_autoadd_u_64(BigInt? self, SseSerializer serializer);
+
+  @protected
   void sse_encode_opt_box_autoadd_user_profile(
     UserProfile? self,
     SseSerializer serializer,
@@ -3057,6 +3370,15 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_own_node_ffi(OwnNodeFfi self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_own_node_health_ffi(
+    OwnNodeHealthFfi self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_own_support_cred(
     OwnSupportCred self,
     SseSerializer serializer,
@@ -3100,6 +3422,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_pinned_held(PinnedHeld self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_placement_ffi(PlacementFfi self, SseSerializer serializer);
 
   @protected
   void sse_encode_processed_emote(
@@ -3247,6 +3572,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
     SecurityAlertFfi self,
     SseSerializer serializer,
   );
+
+  @protected
+  void sse_encode_send_route_ask(SendRouteAsk self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_send_route_ffi(SendRouteFfi self, SseSerializer serializer);
 
   @protected
   void sse_encode_server_avatar_anim_data(

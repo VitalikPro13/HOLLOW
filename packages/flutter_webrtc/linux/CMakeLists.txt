@@ -32,6 +32,8 @@ add_library(${PLUGIN_NAME} SHARED
   "../common/cpp/src/flutter_webrtc_base.cc"
   "../common/cpp/src/flutter_capture_gain_processor.cc"
   "../common/cpp/src/hollow_voice_binding.cc"
+  "../common/cpp/src/hollow_blur_binding.cc"
+  "../common/cpp/src/flutter_camera_filter.cc"
   "../common/cpp/src/flutter_common.cc"
   "hollow_helper_pipe_posix.cc"
   "hollow_pulse_devices.cc"

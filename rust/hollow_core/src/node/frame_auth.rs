@@ -255,6 +255,13 @@ fn split(bytes: &[u8], n: usize) -> Result<(&[u8], &[u8]), Refusal> {
     Ok(bytes.split_at(n))
 }
 
+/// When a frame says it was sealed, read before its signature is: good enough to choose
+/// what to ask for, never to judge a frame by.
+pub(crate) fn claimed_ts(frame: &[u8]) -> Option<i64> {
+    let rest = frame.strip_prefix(&MAGIC[..])?;
+    rest.get(..8)?.try_into().ok().map(i64::from_be_bytes)
+}
+
 /// Seal the payload of one relay command, addressed as the relay will deliver it.
 pub(crate) fn seal_command(keypair: &NativeKeypair, cmd: WsCommand) -> WsCommand {
     match cmd {

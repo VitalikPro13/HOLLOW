@@ -4,6 +4,7 @@
 #include <vector>
 
 #include "flutter_utf8_sanitize.h"
+#include "hollow_blur_binding.h"
 #include "task_runner.h"
 #ifdef __linux__
 #include "../../../linux/hollow_pulse_devices.h"
@@ -16,6 +17,10 @@
 namespace flutter_webrtc_plugin {
 
 namespace {
+
+constexpr char kBlurUnavailable[] = "blur_unavailable";
+// Dart's getUserMedia passes on only an error's text, so the text names it too.
+constexpr char kNoBlur[] = "blur_unavailable: this camera has no working blur";
 
 #ifdef __linux__
 void SelectPulseDevice(FlutterWebRTCBase* base, TaskRunner* runner,
@@ -58,6 +63,21 @@ FlutterMediaStream::FlutterMediaStream(FlutterWebRTCBase* base) : base_(base) {
 void FlutterMediaStream::GetUserMedia(
     const EncodableMap& constraints,
     std::unique_ptr<MethodResultProxy> result) {
+  // The blur filter comes first: without the one asked for there is no capture,
+  // no camera light and no microphone.
+  std::unique_ptr<FlutterCameraFilter> filter;
+  const EncodableMap video_wish = findMap(constraints, "video");
+  auto blur = video_wish.find(EncodableValue("backgroundBlur"));
+  if (blur != video_wish.end()) {
+    // A wish that cannot be read counts as on.
+    const bool on = !TypeIs<bool>(blur->second) || GetValue<bool>(blur->second);
+    filter = std::make_unique<FlutterCameraFilter>(hollow_blur::Create(), on);
+    if (on && !filter->usable()) {
+      result->Error(kBlurUnavailable, kNoBlur);
+      return;
+    }
+  }
+
   std::string uuid = base_->GenerateUUID();
   scoped_refptr<RTCMediaStream> stream =
       base_->factory_->CreateStream(uuid.c_str());
@@ -87,10 +107,10 @@ void FlutterMediaStream::GetUserMedia(
     EncodableValue video = it->second;
     if (TypeIs<bool>(video)) {
       if (true == GetValue<bool>(video)) {
-        GetUserVideo(constraints, stream, params);
+        GetUserVideo(constraints, stream, params, nullptr);
       }
     } else if (TypeIs<EncodableMap>(video)) {
-      GetUserVideo(constraints, stream, params);
+      GetUserVideo(constraints, stream, params, std::move(filter));
     }
   }
 
@@ -311,9 +331,11 @@ EncodableValue getConstrainInt(const EncodableMap& constraints,
   return EncodableValue();
 }
 
-void FlutterMediaStream::GetUserVideo(const EncodableMap& constraints,
-                                      scoped_refptr<RTCMediaStream> stream,
-                                      EncodableMap& params) {
+void FlutterMediaStream::GetUserVideo(
+    const EncodableMap& constraints,
+    scoped_refptr<RTCMediaStream> stream,
+    EncodableMap& params,
+    std::unique_ptr<FlutterCameraFilter> filter) {
   EncodableMap video_constraints;
   EncodableMap video_mandatory;
   auto it = constraints.find(EncodableValue("video"));
@@ -387,14 +409,27 @@ void FlutterMediaStream::GetUserVideo(const EncodableMap& constraints,
   if (!video_capturer.get())
     return;
 
-  video_capturer->StartCapture();
+  // A camera that will not run in this mode, or is taken by another app, has to
+  // read as no camera: a track that never sends a frame leaves the caller with a
+  // black picture and no reason to try another mode.
+  if (!video_capturer->StartCapture())
+    return;
 
   const char* video_source_label = "video_input";
   scoped_refptr<RTCVideoSource> source = base_->factory_->CreateVideoSource(
       video_capturer, video_source_label,
       base_->ParseMediaConstraints(video_constraints));
 
+  // The filter goes on while the source has no track yet, so nobody could have
+  // seen a picture from before it.
   std::string uuid = base_->GenerateUUID();
+  base_->video_sources_[uuid] = {source};
+  // A camera opened without the key gets a gate too: blur asked for later must
+  // be able to hold everything.
+  const bool blur_named = filter != nullptr;
+  if (!filter) filter = std::make_unique<FlutterCameraFilter>(nullptr, false);
+  base_->SetCameraFilter(uuid, std::move(filter));
+
   scoped_refptr<RTCVideoTrack> track =
       base_->factory_->CreateVideoTrack(source, uuid.c_str());
 
@@ -412,6 +447,10 @@ void FlutterMediaStream::GetUserVideo(const EncodableMap& constraints,
   settings[EncodableValue("width")] = EncodableValue(width);
   settings[EncodableValue("height")] = EncodableValue(height);
   settings[EncodableValue("frameRate")] = EncodableValue(fps);
+  if (blur_named) {
+    settings[EncodableValue("backgroundBlur")] =
+        EncodableValue(base_->CameraFilterForId(uuid)->on());
+  }
   info[EncodableValue("settings")] = EncodableValue(settings);
 
   videoTracks.push_back(EncodableValue(info));
@@ -421,7 +460,44 @@ void FlutterMediaStream::GetUserVideo(const EncodableMap& constraints,
 
   base_->local_tracks_[track->id().std_string()] = track;
   base_->video_capturers_[track->id().std_string()] = video_capturer;
-  base_->video_sources_[track->id().std_string()] = {source};
+}
+
+void FlutterMediaStream::CameraBlurSet(
+    const std::string& track_id,
+    bool on,
+    std::unique_ptr<MethodResultProxy> result) {
+  FlutterCameraFilter* filter = base_->CameraFilterForId(track_id);
+  if (filter == nullptr || !filter->SetOn(on)) {
+    result->Error(kBlurUnavailable, kNoBlur);
+    return;
+  }
+  EncodableMap answer;
+  answer[EncodableValue("on")] = EncodableValue(on);
+  result->Success(EncodableValue(answer));
+}
+
+void FlutterMediaStream::CameraBlurStats(
+    const std::string& track_id,
+    std::unique_ptr<MethodResultProxy> result) {
+  FlutterCameraFilter* filter = base_->CameraFilterForId(track_id);
+  if (filter == nullptr) {
+    result->Error(kBlurUnavailable, kNoBlur);
+    return;
+  }
+  const FlutterCameraFilter::State now = filter->Snapshot();
+  EncodableMap stats;
+  stats[EncodableValue("on")] = EncodableValue(now.on);
+  stats[EncodableValue("level")] = EncodableValue(static_cast<int>(now.level));
+  stats[EncodableValue("trouble")] =
+      EncodableValue(static_cast<int>(now.trouble));
+  stats[EncodableValue("wants30")] = EncodableValue(now.wants_30 ? 1 : 0);
+  stats[EncodableValue("width")] = EncodableValue(now.width);
+  stats[EncodableValue("height")] = EncodableValue(now.height);
+  stats[EncodableValue("msAverage")] = EncodableValue(now.ms_average);
+  stats[EncodableValue("sent")] = EncodableValue(now.sent);
+  stats[EncodableValue("held")] = EncodableValue(now.held);
+  stats[EncodableValue("msSinceSent")] = EncodableValue(now.ms_since_sent);
+  result->Success(EncodableValue(stats));
 }
 
 void FlutterMediaStream::GetSources(std::unique_ptr<MethodResultProxy> result) {

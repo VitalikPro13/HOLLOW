@@ -606,6 +606,10 @@ pub struct ServerState {
     /// (section 8.2, read by section 13's gate).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cp_posts_until: Vec<super::operations::PostsUntil>,
+    /// In an owner checkpoint's own state: the owner's devices its writer says are decided
+    /// (`owner_mark`). Builds up to 0.15.3 neither write nor carry it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cp_decided: Vec<super::operations::DecidedDevice>,
     /// In a 0.14 owner checkpoint's own state: one entry per re-folded (member, device)
     /// pair and the owner's review of it (section 8.3).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -621,6 +625,10 @@ pub struct ServerState {
     /// the same set skips the refold.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retained_print: Option<String>,
+    /// What this device remembers of its own identity's devices in a server we own: saved
+    /// here, never in a checkpoint.
+    #[serde(default, skip_serializing_if = "super::owner_mark::OwnerMark::is_empty")]
+    pub(crate) owner_mark: super::owner_mark::OwnerMark,
     /// Admitted ops since the anchor, HLC-sorted. Persisted in `crdt_ops`, never in
     /// the state JSON. Capped at `LEGACY_OP_LOG_CAP` only while `Anchor::Legacy`.
     #[serde(default, skip_serializing)]
@@ -687,6 +695,10 @@ pub struct ServerState {
     /// 8.3, two at once), as the last plan found them.
     #[serde(skip)]
     pub(crate) rival_settles: std::sync::Arc<Vec<super::operations::SettleStamp>>,
+    /// The settlings on the base's line, earlier ones included, as the last plan found
+    /// them (read by `ServerState::decisions`).
+    #[serde(skip)]
+    pub(crate) line_settles: std::sync::Arc<Vec<super::fold::LineSettling>>,
     /// When each of our own `Own` rows was first dominated (`own_kept`, loaded by the
     /// node before the restore).
     #[serde(skip)]
@@ -737,9 +749,9 @@ impl ServerState {
             settings, role_permissions, banned_members, muted_members,
             channel_grants, labels, label_assignments, emotes, stickers, deleted,
             member_record, join_secret, join_secrets_retired, join_lock, owner_pin, checkpoint_hlc, member_events, stamps,
-            cp_generation, cp_parent, cp_stamped, cp_floor, cp_elem_floor, cp_lineage, cp_cut, cp_settled, cp_retired, cp_endorsed, cp_posts_until, cp_refolded, cp_settles: _, cp_roster: _, retained_print,
+            cp_generation, cp_parent, cp_stamped, cp_floor, cp_elem_floor, cp_lineage, cp_cut, cp_settled, cp_retired, cp_endorsed, cp_posts_until, cp_decided, cp_refolded, cp_settles: _, cp_roster: _, retained_print, owner_mark,
             op_log: _, hlc: _, op_log_dedup: _, held: _, id_memo: _, stored: _, base: _, parent: _, signer: _,
-            quota: _, ahead: _, cp_retry_at_ms: _, authority: _, cut: _, endorsed: _, view_source: _, retire_rebuilds: _, first_folds: _, cp_rosters: _, settle_base: _, rival_settles: _, own_since: _, recovery: _, floor_base: _, refold_answers: _, post_rosters_wanted: _,
+            quota: _, ahead: _, cp_retry_at_ms: _, authority: _, cut: _, endorsed: _, view_source: _, retire_rebuilds: _, first_folds: _, cp_rosters: _, settle_base: _, rival_settles: _, line_settles: _, own_since: _, recovery: _, floor_base: _, refold_answers: _, post_rosters_wanted: _,
         } = self;
         // Judged against this replica's own checkpoint: a snapshot or a new checkpoint
         // made from it carries none.
@@ -785,9 +797,11 @@ impl ServerState {
             cp_retired: cp_retired.clone(),
             cp_endorsed: cp_endorsed.clone(),
             cp_posts_until: cp_posts_until.clone(),
+            cp_decided: cp_decided.clone(),
             cp_refolded: cp_refolded.clone(),
             cp_settles: None,
             cp_roster: None,
+            owner_mark: owner_mark.clone(),
             retained_print: if self.anchor() == Anchor::Legacy { retained_print.clone() } else { Some(self.current_print()) },
             op_log: Vec::new(),
             hlc: None,
@@ -807,6 +821,7 @@ impl ServerState {
             first_folds: Default::default(),
             cp_rosters: Default::default(),
             rival_settles: Default::default(),
+            line_settles: Default::default(),
             recovery: None,
             floor_base: false,
             refold_answers: Vec::new(),
@@ -863,10 +878,12 @@ impl ServerState {
             cp_retired: Vec::new(),
             cp_endorsed: Vec::new(),
             cp_posts_until: Vec::new(),
+            cp_decided: Vec::new(),
             cp_refolded: Vec::new(),
             cp_settles: None,
             cp_roster: None,
             retained_print: None,
+            owner_mark: Default::default(),
             op_log: Vec::new(),
             hlc: None,
             op_log_dedup: OpKeys::default(),
@@ -885,6 +902,7 @@ impl ServerState {
             first_folds: Default::default(),
             cp_rosters: Default::default(),
             rival_settles: Default::default(),
+            line_settles: Default::default(),
             recovery: None,
             floor_base: false,
             refold_answers: Vec::new(),
@@ -1394,7 +1412,7 @@ impl ServerState {
             stickers: _, deleted: _, member_record: _, owner_pin: _, join_secrets_retired: _,
             checkpoint_hlc: _, op_log: _, hlc: _, op_log_dedup: _, held: _,
             id_memo: _, stored: _, base: _, parent: _, signer: _, member_events: _,
-            cp_generation: _, cp_parent: _, cp_stamped: _, cp_floor, cp_elem_floor, cp_lineage: _, cp_cut: _, cp_settled: _, cp_retired: _, cp_endorsed: _, cp_posts_until: _, cp_refolded: _, cp_settles: _, cp_roster: _, retained_print: _, quota: _, ahead: _, cp_retry_at_ms: _, authority: _, cut: _, endorsed: _, view_source: _, retire_rebuilds: _, first_folds: _, cp_rosters: _, settle_base: _, rival_settles: _, own_since: _, recovery: _, floor_base: _, refold_answers: _, post_rosters_wanted: _,
+            cp_generation: _, cp_parent: _, cp_stamped: _, cp_floor, cp_elem_floor, cp_lineage: _, cp_cut: _, cp_settled: _, cp_retired: _, cp_endorsed: _, cp_posts_until: _, cp_decided: _, cp_refolded: _, cp_settles: _, cp_roster: _, retained_print: _, owner_mark: _, quota: _, ahead: _, cp_retry_at_ms: _, authority: _, cut: _, endorsed: _, view_source: _, retire_rebuilds: _, first_folds: _, cp_rosters: _, settle_base: _, rival_settles: _, line_settles: _, own_since: _, recovery: _, floor_base: _, refold_answers: _, post_rosters_wanted: _,
         } = self;
 
         if name.clamp_hlc(max_ms) {
@@ -1726,6 +1744,14 @@ impl ServerState {
                 if self.channels.contains_key(channel_id) && !made_after {
                     let priority = self.author_priority(&op.author);
                     merge_into(&mut self.settings, &super::limits::nsfw_key(channel_id), nsfw.to_string(), at, priority);
+                }
+            }
+
+            CrdtPayload::VoiceAfkChanged { channel_id, minutes } => {
+                let made_after = self.stamps.channels.get(channel_id).and_then(|c| c.created.as_ref()).is_some_and(|c| c > at);
+                if !made_after {
+                    let priority = self.author_priority(&op.author);
+                    merge_into(&mut self.settings, super::limits::AFK_VOICE_KEY, super::limits::afk_voice_value(channel_id, *minutes), at, priority);
                 }
             }
 
@@ -2255,7 +2281,7 @@ impl ServerState {
             member_record, join_secret, join_secrets_retired, join_lock, member_events, stamps,
             owner_pin: _, checkpoint_hlc: _, op_log: _, hlc: _, op_log_dedup: _,
             held: _, id_memo: _, stored: _, base: _, parent: _, signer: _,
-            cp_generation: _, cp_parent: _, cp_stamped, cp_floor, cp_elem_floor, cp_lineage: _, cp_cut: _, cp_settled: _, cp_retired: _, cp_endorsed: _, cp_posts_until: _, cp_refolded: _, cp_settles: _, cp_roster: _, retained_print: _, quota: _, ahead: _, cp_retry_at_ms: _, authority: _, cut: _, endorsed: _, view_source: _, retire_rebuilds: _, first_folds: _, cp_rosters: _, settle_base: _, rival_settles: _, own_since: _, recovery: _, floor_base: _, refold_answers: _, post_rosters_wanted: _,
+            cp_generation: _, cp_parent: _, cp_stamped, cp_floor, cp_elem_floor, cp_lineage: _, cp_cut: _, cp_settled: _, cp_retired: _, cp_endorsed: _, cp_posts_until: _, cp_decided: _, cp_refolded: _, cp_settles: _, cp_roster: _, retained_print: _, owner_mark: _, quota: _, ahead: _, cp_retry_at_ms: _, authority: _, cut: _, endorsed: _, view_source: _, retire_rebuilds: _, first_folds: _, cp_rosters: _, settle_base: _, rival_settles: _, line_settles: _, own_since: _, recovery: _, floor_base: _, refold_answers: _, post_rosters_wanted: _,
         } = base;
         self.name = name;
         self.channels = channels;
@@ -2322,6 +2348,7 @@ impl ServerState {
             let value = r.read();
             setting_bound(key).is_none_or(|max| value.len() <= max) && limits::setting_shape_fits(key, value)
         });
+        self.settings.retain(|key, r| key != limits::AFK_VOICE_KEY || limits::afk_voice_parse(r.read()).is_some());
         // A mark stands only on a channel the state holds, made no later than the mark.
         let (channels, stamps) = (&self.channels, &self.stamps.channels);
         self.settings.retain(|key, r| {
@@ -2333,7 +2360,7 @@ impl ServerState {
         });
         // Unknown keys share one budget, kept in key order so every replica keeps the same.
         let mut unknown: Vec<(String, usize)> =
-            self.settings.iter().filter(|(k, _)| setting_bound(k).is_none() && limits::nsfw_key_channel(k).is_none()).map(|(k, r)| (k.clone(), k.len() + r.read().len())).collect();
+            self.settings.iter().filter(|(k, _)| setting_bound(k).is_none() && !limits::own_payload_key(k)).map(|(k, r)| (k.clone(), k.len() + r.read().len())).collect();
         unknown.sort();
         let mut left = MAX_UNKNOWN_SETTING_BYTES;
         for (key, bytes) in unknown {
@@ -2383,7 +2410,7 @@ impl ServerState {
             member_record, join_secret, join_secrets_retired, join_lock, checkpoint_hlc, member_events, stamps,
             owner_pin: _, op_log: _, hlc: _, op_log_dedup: _, held: _, id_memo: _,
             stored: _, base: _, parent: _, signer: _,
-            cp_generation: _, cp_parent: _, cp_stamped: _, cp_floor, cp_elem_floor, cp_lineage: _, cp_cut: _, cp_settled: _, cp_retired: _, cp_endorsed: _, cp_posts_until: _, cp_refolded: _, cp_settles: _, cp_roster: _, retained_print: _, quota: _, ahead: _, cp_retry_at_ms: _, authority: _, cut: _, endorsed: _, view_source: _, retire_rebuilds: _, first_folds: _, cp_rosters: _, settle_base: _, rival_settles: _, own_since: _, recovery: _, floor_base: _, refold_answers: _, post_rosters_wanted: _,
+            cp_generation: _, cp_parent: _, cp_stamped: _, cp_floor, cp_elem_floor, cp_lineage: _, cp_cut: _, cp_settled: _, cp_retired: _, cp_endorsed: _, cp_posts_until: _, cp_decided: _, cp_refolded: _, cp_settles: _, cp_roster: _, retained_print: _, owner_mark: _, quota: _, ahead: _, cp_retry_at_ms: _, authority: _, cut: _, endorsed: _, view_source: _, retire_rebuilds: _, first_folds: _, cp_rosters: _, settle_base: _, rival_settles: _, line_settles: _, own_since: _, recovery: _, floor_base: _, refold_answers: _, post_rosters_wanted: _,
         } = fresh;
         self.name = name;
         self.channels = channels;
@@ -2579,6 +2606,23 @@ impl ServerState {
     /// access: what we serve and who holds keys never ask it.
     pub fn is_channel_nsfw(&self, channel_id: &str) -> bool {
         self.settings.get(&super::limits::nsfw_key(channel_id)).is_some_and(|reg| reg.read() == "true")
+    }
+
+    /// The AFK register as last written, its room deleted since or not.
+    pub(crate) fn afk_voice_set(&self) -> Option<(String, u32)> {
+        let value = self.settings.get(super::limits::AFK_VOICE_KEY)?.read();
+        super::limits::afk_voice_parse(value)?.map(|(c, m)| (c.to_string(), m))
+    }
+
+    /// The server's AFK voice room and the minutes away before a member's own app goes
+    /// there (#109). A room that is gone is none: the register keeps its name and stamp,
+    /// so every replica decides a late write alike and a room brought back is AFK again.
+    pub fn afk_voice(&self) -> Option<(String, u32)> {
+        let at = self.settings.get(super::limits::AFK_VOICE_KEY)?.hlc();
+        self.afk_voice_set().filter(|(c, _)| {
+            self.channels.get(c).is_some_and(|ch| ch.channel_type == ChannelType::Voice)
+                && self.stamps.channels.get(c).and_then(|s| s.created.as_ref()).is_none_or(|made| made <= at)
+        })
     }
 
     /// Whether any channel is marked NSFW.
@@ -2985,6 +3029,15 @@ impl ServerState {
             CrdtPayload::ChannelVoiceChatChanged { channel_id, .. } => {
                 has(Permission::MANAGE_CHANNELS)
                     && self.channels.get(channel_id).is_some_and(|c| c.channel_type == ChannelType::Voice)
+            }
+            CrdtPayload::VoiceAfkChanged { channel_id, minutes } => {
+                has(Permission::MANAGE_CHANNELS)
+                    && if channel_id.is_empty() {
+                        *minutes == 0
+                    } else {
+                        super::limits::AFK_MINUTES.contains(minutes)
+                            && self.channels.get(channel_id).is_some_and(|c| c.channel_type == ChannelType::Voice)
+                    }
             }
             CrdtPayload::ServerRenamed { new_name } => {
                 has(Permission::MANAGE_SERVER) && (!new || super::limits::valid_text(new_name, super::limits::MAX_SERVER_NAME_CHARS))
@@ -3445,6 +3498,22 @@ impl ServerState {
     /// Check if `actor` can mute `target`. Same hierarchy as kick/ban.
     pub fn can_mute(&self, actor: &str, target: &str) -> bool {
         self.can_kick(actor, target)
+    }
+
+    /// Whether `actor` may move `target` from one voice room to another (#109), by this fold
+    /// alone: a recovery hold revives no moderator's power. KICK_MEMBERS may be granted to
+    /// plain members, who would then all move each other, so the rank is asked too. A
+    /// person of the same rank may be moved, unlike a mute or a kick, and the owner by
+    /// nobody.
+    pub fn can_move(&self, actor: &str, target: &str) -> bool {
+        let (role, theirs) = (self.get_role(actor), self.get_role(target));
+        self.is_member(actor)
+            && self.is_member(target)
+            && super::resolve_identity(actor) != super::resolve_identity(target)
+            && role.priority() >= MemberRole::Moderator.priority()
+            && self.permissions_of(&role) & Permission::KICK_MEMBERS != 0
+            && theirs != MemberRole::Owner
+            && !theirs.outranks(&role)
     }
 
     /// List active mutes at `now_ms` as (master peer_id, expiry ms) pairs.
@@ -4199,6 +4268,7 @@ mod tests {
             covers: HlcTimestamp { physical_ms: 0, counter: 0, actor: String::new() },
             generation: 0,
             parent: None,
+            writer: None,
             state: std::sync::Arc::new(s),
             floors: Default::default(),
         };
@@ -7080,3 +7150,6 @@ mod app_bound_tests;
 #[cfg(test)]
 #[path = "nsfw_tests.rs"]
 mod nsfw_tests;
+#[cfg(test)]
+#[path = "afk_voice_tests.rs"]
+mod afk_voice_tests;

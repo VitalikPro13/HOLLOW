@@ -14,6 +14,10 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
   seals into a temp named by its own key; a read takes the header and the bytes from ONE
   handle. Two writers sharing one temp lost a file's key and a member was told "gone" for a
   file the poster held (9dca9022).
+- A content file's bytes are synced BEFORE it takes its name (0.16, `storage/durable.rs`): its
+  row says complete at once, and nobody asks for a complete file again. A new way for a file to
+  land goes through `at_rest::{write_all, seal_from, rename}`. Files left short by a power cut
+  heal at start (`reset_stale_file_paths`, `rust_storage_db`).
 - A zip from someone else goes through `zip_budget.rs`: a per-entry cap plus a whole-file
   budget counted in the bytes entries YIELD, and the index walked from the tail and refused
   before `ZipArchive::new` (HOL-SEC-205). A shards bundle names no sender: manifests only
@@ -39,6 +43,116 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
   listing needs `kofi_code`. `project_shop_kofi_code_model`,
   `project_support_credentials_phase2`, `project_twitch_signed_credential`; wiki
   `hollowpack`, `support_credentials`.
+
+## Storage nodes, client side (0.16, tracks S3, S4)
+
+Gates and tests: `security_write_gates.md` section 121 (the node itself: section 101; the HTTP client: section 103). Traps:
+- Anything naming a node endpoint (an offer, a NodeBook page, an own node setting) goes only to devices `Roster::authority()` counts (`node_offer::endpoint_audience`), never by the DM fan-out's or `devices_for`'s list alone: those hold devices that only waited seven days.
+- The node's clock comes only from a `/status` signed over OUR challenge (`storage_nodes::fresh_status`); `Hbp-Time` and pass times are node time, so a skewed phone still writes. Passes live in RAM, one per device and node, minted again under 7 days left.
+- Request bytes are signed in ONE place, `storage_nodes::signed_headers`, over `hbp_auth::req_bytes` (S2's file, copied unchanged; never edit it here).
+- The pusher (`storage_nodes::tick` on a 30 s timer, a background task per device) sends our roster to the current node while it lacks it and to a node used in 30 days (`node_endpoints_seen`) that lacks a removal, while a device that named it still counts (three tries a day); it needs `storage_nodes::set_transport` (S4's HTTP client), and does nothing until one is set. A served roster lands with no transport sender and no pending joins (`ingest_node_served`).
+- An answer (`NodeChoiceStmt`) names the exact offer it answers (`offer_hash`); read answers only through `node_offer::current_choice`, never `row.choice()` with an address compare: an answer to a withdrawn offer of the same address answers nothing, and a re-signed offer is asked about again.
+- An old node (not our current one) is pushed to only while a device that named it still counts, at most three times a day; a removed device's own node gets nothing.
+- Periodic offer passes sign only on our lowest counted online device and start a full period after launch; the person's own change signs on the device it was made on.
+- Log lines name no endpoint, node key or blob id.
+- Talk to a node ONLY through `node/hbp_client.rs` (S4): it pins judged addresses (a friend's node: public only), never follows redirects, proves the node's key by a challenge-signed status before every use, and hands up only chunks that verified. A new caller passes `NodeTarget { own }` honestly (`own` = our identity's own node; it lifts the address rule only). `ReadFailure::bad_ref()` = strip the BlobRef; `gone_everywhere()` = honest "gone"; anything else = try another way. The pusher's transport is installed at swarm start (`hbp_client::install`, not under `cfg(test)`).
+- The log scan (`hbp_client_scan.rs`) reads every `hollow_log!` in the crate: nowhere `url`, `uri`, `host`, `reqwest` or an `id.hex()`; in the storage files only `why`, `sender`, `n`, `count`, `code`, `status`, never inside a `map_err` closure (map a reqwest error to `HbpError` first; its text names the URL). A new storage-node file (S5, S6) joins `STORAGE_FILES` when it lands; a type carrying an endpoint, key or pass gets a redacted `Debug`.
+- No client-wide read timeout on a node's reqwest client (it runs from the request's start and cuts slow uploads): body reads time out per read (`next_piece`), a range read per chunk at the rate floor.
+- The pusher skips its store lease while this device has no node of its own and none used, until an own node setting lands (`storage_nodes::nodes_moved`, called by `node_offer::ingest_own`), the roster moves, or 10 minutes pass.
+
+## Storage node blobs (0.16, track S5)
+
+Gates and tests: `security_write_gates.md` section 104. Traps:
+- A blob ref is a claim: it is used only through `blob_ref::bound_blob` (pin recomputed against the author's own v4 row at every read). Never read `files.blob_json` anywhere else and never add it to FILE_COLS or StoredFile (source guard).
+- A bad ref is STRIPPED (`blob_ref::lenient`, `ingest_*`), never a refusal of its header, card or item; any new carrier of a `blob` slot uses `deserialize_with = "blob_ref::lenient"`.
+- The supply rule and the serve rule are the same rule: a holder serves a ref only to devices that would accept it from that holder (`serve_for`); keep them in step.
+- A friend may hand back the ref of OUR own post (by DM catch-up only: we may have lost every device). It is LENT (`files.blob_lent`, R-SN-34): our own device's ref replaces it, `serve_for` gives it to nobody, and only a completed fill proves it, in the write that completes the file (`complete_from_blob`: two writes left a good ref lent for ever after a crash between them). A lent ref that names no node of ours is never fetched, so it never fails: a later one that names our node takes its place, and the friend stays on the ask list until one does. A new path that binds, serves or strips a ref must ask which it is; strip through `strip_blob` with the failed partial's tag, never by file id alone. The pin does NOT cover the key, so a bound ref can still be false.
+- A device holding a large post without its ref asks for it in its next DM ask (`refs`, R-SN-35). Do not put the ref into the DM change key: a copy that may never have the ref (a friend who declined our node, any 0.15 app) would differ at every connect.
+- No Relay-lane frame carries a file card (public channels are gone, 0.14.4); a new one would need a type that can never hold a `blob` ref.
+- v4 only behind `blob_send::sends_allowed(device)` (the relay's stated floor on THIS session); a seal and the file id come from ONE pass (`seal_for_send`).
+- A node-only card (`blob_ref::node_only`) takes bytes only from a node: every new peer-bytes path asks it. Node-only is a RECORDED mark (`files.node_only`, set where a ref landed the card), never "over the limit": a card over the limit that came without a ref stays pullable from its holder. Only an UNASKED header takes the node exemption; an asked holder's answer is held to the send limit (MR-1).
+- Our own post's placement job goes to the placer only after its DM row is written; the placer re-checks `bound_blob` first.
+- The relay floor (`blob_send::note_relay_floor`) is written only by the main node's loop, from `WsEvent::RelayFloor` (the relay's `client_floor` at login and resume, e16-a9): the push fetch logs in as the same device. `SessionLost` and the loop's start clear it (`forget_relay_floor`): "no session" and "a relay that told no floor" are different answers (`relay_answered`), since a large send waits for the first and is refused by the second; never read a floor through `ws_client::relay_domain()` (a node-loop task-local the staging FFI cannot see).
+
+## Storage node fills (0.16, track S6)
+
+Gates and tests: `security_write_gates.md` section 105. Traps:
+- A fill reads its ref only through `bound_blob` (source guard `s6_only_bound_blob_feeds_a_fill`) and re-judges ref, node and block before every window and at completion.
+- A node can never strip a ref: only a Ref fault or bytes whose hash differs from the committed one do. A gate refusal of bytes that hash right is OUR slip (`Local`).
+- The partial's name is bound to (file id, blob id, key and nonce prefix: `part_tag`); never reopen a partial for another ref (GCM nonce reuse). The path route refuses only partials and transfer temps by their exact prefixes (`at_rest_server::in_flight_name`); a dot-named user file plays, so never refuse dot-files wholesale (HOL-SEC-254). Only the `~fill/` stream serves a partial.
+- A partial whose ref no longer binds (prune, clear, strip, re-pin) is unlinked at the fill's next window (`Halt::Unbound`); a block or withdrawn offer (`Halt::Paused`) keeps it. A file that lands any other way moves its live stream to the final file (`blob_stream::file_landed`, from `to_ffi_event` and the fill's own re-checks), so a player mid-file goes on.
+- A fill's `NodeFillEnded` applies only while its leg is `Running` with the same fill generation (`NodeAsk.fill_gen`, from `blob_fill::start_fill`): a cancelled fill learns of the cancel only at its next window (up to 16 MiB later), and its late end must not decide the new tap's leg, even when the new tap's own fill already runs. Its guard frees only its own generation's slot. Clear downloads sends `ForgetFileAsks` so neither a peer retry nor a node leg brings a cleared file back.
+- **No message says that a copy to the node has ended** (a placement row is the sending device's own; the ref reaches our other devices with the post, before the copy), so a device that asked too early asks again (`file_asks::pending_due`, at most two files of one author at a time, as many as load at once). While a device of the author is online it waits an eighth of the time waited so far, 15 s to an hour (`pending_wait`, about 200 rounds in a week on a steady connection; the retry tick is 20 s in the app, so the real waits are 20, 40, 60 s: after a copy of 3 to 5 minutes up to about 40 s; counted from when they came online or the author's newest waiting file was asked for); with none online nothing is being copied and the old steps hold (1, 5, 15, 30, 60 min). The files waiting on one node take turns (`NodeAsk.probed`), so a copy that never comes holds back no other. A running one that is stopped never says it ended (`cancel` drops the ask), so the next look notices that none runs and goes on. Reads have no budget on the box; do not go under 15 s.
+- Our own post on a node this identity has not set (a phrase restore) reads `own_node_unset`: "Connect your storage node to download this file.", and a tap on the card opens Settings > Storage node. Only when that is the cause (`blob_ref::wants_own_node`: ours, pinned, no node set) and no peer can help (over the send limit, or a peer said it has no copy). `NodeAsk.unset` holds our node's generation. Any statement about our node moves it, a removal too, so the retry tick (`file_asks::rearm_node_legs`, the one place that acts on it) reads `own_node` before it clears the mark, asks again and corrects the card. Whatever clears it must leave a new state on the card: with both fill slots busy the leg only queues, which says nothing by itself, so the tick says `requesting`.
+- A peer may answer an ask after minutes (its queue, wiki `security_write_gates` §117), when the node already fills the file: the fill gives way to its BYTES (`fills_give_way`), never to a header on the relay, and never while played. A new path that brings a file's bytes from a peer calls `blob_fill::give_way`; one that asks a peer by itself checks `blob_fill::fills` first. The re-ask of a cut stream goes to the node first, so a friend who left half way costs nothing.
+- While a node leg runs, no peer is asked (one holder at a time); with no free fill slot the peers go first. Only a TAP (`RequestFileTapped`, Dart `explicit: true`) may start a fill above the auto-download size or reset a backed-off leg. A tap that found no ref counts later too: when the ref lands (a DM catch-up), the retry tick starts that ask's leg; one only a sweep asked for waits for the next sweep.
+- A leg's failed tries live in `NodeAsk.tries` while its fill runs (the leg itself is `Running` then): drop that and a dead node is retried at the first backoff step forever, never reaching `node_unreachable`. A NEW offer (`node_offer::ingest_offer`) or a change of our own node (`ingest_own`) calls `blob_fill::note_node_changed`, which moves the author's generation (re-arming `Changed` legs) and clears its breaker.
+- The harness block `// e16-s6` drives the ladder end to end against a scripted TLS node (`S6Node`: evict, down, tamper, key swap, hold a window); a ref the author never posted is planted with `s6_plant`. `blob_stream::FillStream::url` may start the loopback, which blocks on the runtime: call it off a tokio worker (`node_stream_url` is an async frb fn and runs it in `spawn_blocking`). The fill marks each chunk present inside its sink right after the write (tests use 2-chunk windows, production 16, which hid a per-window delay).
+- `file_asks::advance` and `file_handler::handle_request_file` return boxed futures (`BoxedStep`): the swarm awaits them inline in its RequestFile and retry arms, and the S6 growth of `advance` overflowed the 2 MiB Windows debug worker stack in 19 harness tests (calls, servers, rosters) until they were boxed. Keep new work in them behind that box.
+- Every hide reaches the partial through `drop_blobs_after_hide` -> `blob_fill::forget_partials` (no store access there: it runs inside the hide). The wipe calls `blob_fill::stop_for_wipe`, which only SIGNALS (flags, `STOPPED`, revoke): it never waits on a fill, a node read, a lease or a lock, and no book lock (`blob_fill::with`, the `blob_stream` book) is held across an await, a network call or disk I/O (`a_wipe_returns_at_once_while_a_fill_is_mid_chunk`).
+- Rust says `node`/`own_node` ONCE, when a fill starts, then sends only progress. Dart keeps that state through the progress (`onFileProgress`, `_fillsFromNode`), because it is what offers Play during the download; clearing it like every other state left the video unplayable until the last byte. Stopping such a download marks the card declined, since the fill hears of the cancel only at its next window and its late progress would bring the bar back. A test of a fill sends the state AND progress.
+- Play hands the player the loopback URL only once the first and last chunks are here (`node_stream_url`, `READY_WAIT`); the loopback's waits (`FILL_HEAD_WAIT`, `FILL_CHUNK_WAIT`, 19 s, then a CUT, never a 503) come from the player measurements (Nov 23: AVPlayer, ExoPlayer, and fvp on macOS and Windows all hold 20 s and reconnect after a cut, mid-body and after a seek; only AVPlayer fails a 503 on its first request).
+- Under `cfg(test)` a device with no `blob_fill::set_client` gets no node leg, so harness nodes never reach a node.
+- A friend's node whose name resolves into a home network (S9 BUG B) is refused as `HbpError::Refused(hbp_client::HOME)`, never the generic "address", and reads `Outcome::HomeNetwork` -> `NodeLeg::Home { generation }` -> card state `node_home` ("...is on their home network, so you can't reach it from here", Try again). Nothing was dialled, so no breaker (`mark_down`) and no backoff retry: only a tap or a new offer (`note_node_changed` moves the generation) tries again; an ordinary card still goes to the peers. Read as Unreachable, it promised "will try again" forever and the owner kept reading "uses it".
+- A real download from a friend's node (completed, or refused for a home address) leaves a verdict (`blob_fill::tell_owner`), kept in RAM (`blob_place::keep_health`) and told to each of the owner's counted devices once it is on screen (`node_offer_wire::send_health`, a quiet direct that never parks or wakes a phone: when found, on arrival, on the five minute pass), only while we use that node at that very address, again on a change or after six hours per device. The note names the address by digest, so a moved node starts with no verdict, and carries its age, so an old one told late never replaces a newer find. Never a probe (R-SN-31). Because that stamp is spent once sent, the receiver must never drop a note that changes the answer: `node_offer::take_health` takes every change and paces only the `NodeLinkChanged` notices, the last of which always fires (`security_write_gates` §121 "Health bits"). A limiter on the notes themselves left "can't reach it" up for six hours after a download worked.
+
+## Storage node placement (0.16, track S7)
+
+Gates and tests: `security_write_gates.md` section 107 (the streaming strip it calls: section 108). Traps:
+- ONE uploader: only `blob_place` uploads to or aborts on our node (`s7_only_the_placer_uploads_or_aborts`), and only the device that sent the post (rows are device-scoped; a row with no device is dropped, never adopted).
+- Never a key from the placement row: every start reads key and nonce prefix through `bound_blob`; the row holds the index only, and the source checks it against the ref's id (`ResealSource`).
+- Over 34 MB a file goes ONLY through our node (Hollow Share is gone): a DM or Saved messages file whose route is not Node (`FriendPath::Refused(RefuseWhy)`) is NOT sent, at staging (one toast naming why; no route answer = every large file left out), at the send site (`file_over_limit` from the at-rest header, then the large branch only with a node of ours, `has_own_node`, else 0.14.4's refusal: MR-2) and at the last judge. Never add a fallback lane: a refusal is a `FileFailed`/toast. Our own large post is served to no peer, our siblings included (`file_unservable` = `too_large`, MR-4): they fill from the node.
+- The route lives ONLY in `blob_send::send_route` (and its friend half `friend_takes_node`, which `ref_targets` calls): never decide own upload or friend delivery anywhere else, in Rust or Dart. The node's limit is compared to the PADDED size and the quota and budgets to what the node RESERVES (`reservation`).
+- The large path never reads a file whole (source guard): one pass through one `at_rest::Reader` handle feeds the sealer, the hash and `at_rest::Writer`; its temp `files/.send_*.tmp` must stay an `in_flight_name` shape (loopback and Clear downloads skip it), so the node start's sweep removes one an earlier process left (`sweep_orphan_temps_at_boot`, only temps older than this process's first node start: a swarm restarted in-process keeps a live pass's temp). Every file is cleaned in that pass by its bytes (`strip_stream::large_clean`: a movie or a movie of sound streamed, a photo or raw through the send strip in memory up to 256 MiB and refused above it as `storage_node:too_big_to_clean` at staging and in the pass, a file the strip cannot clean refused): everything downstream (Writer length, blob size, file id) uses `out_len()`, never the source length (a GIF shrinks), and `finish()` runs after the pass (the Tee reads exactly the length, so nothing else sees a source that grew).
+- **Never read a stored file whole without a limit:** one a storage node carried can be gigabytes. Dart: `AtRest.read` refuses a file over 34 MB (`FileTooLargeToRead`, judged by a stat); a caller with its own bound passes `maxBytes`, `null` is only for a file the app wrote from memory, and a new caller joins the judged list in `whole_file_read_test`. Past the limit take `readRange`, `exportTo` or the loopback URL, or do without. Never put that URL on a command line (ffmpeg): any program can read it, and its token opens every stored file; the ffmpeg we ship has no http protocol anyway. So over the limit there is no local poster (the card's stands), no length before play, and no Ogg playback on Windows; a failed poster cut is not repeated in that run. Rust: a picture is read only through `image_gate::file_bytes` (128 MiB, the gate's own limit, judged before the read), and an archive export keeps a file over the send limit as a card (`read_file_for_archive`), since the zip sits in memory on both ends.
+- A Save that reads after a system sheet holds the file with `AtRest.keep` (holders counted, refreshed each minute), never a bare `AtRest.hold`: Rust knows one hold a file, so a second holder's release would drop the first's. `saveFromPhone` holds from the tap to its last exit.
+- Size a send's source with `large_send::source_len` (plaintext), never the file's length on disk: a source sealed at rest is larger.
+- A pass's disk reservation (`Pass.need`) is `disk_space::may_grow` of its copy once the copy exists, never `total - sent` (NTFS allocates the whole length at `set_len`, so free space already lacks it). Never read the store under the `passes()` lock: the event loop, the wipe and the quit guard take it.
+- A full disk reads in the at-rest writer's own words (`at_rest::write_error`/`is_disk_full`); every matcher of disk-full text (`blob_fill::disk_full`, Dart `friendly_error`) asks for those words as well as the OS's.
+- The send call answers "kept, not read" for a large file once its row stands (`SendRead` is dropped unanswered after `start_large_send`; an answer of `Ok` says "read" and the caller deletes the file), and `Err` when no row could be written, which no restart will tell of: never make it wait on the pass (the composer sends an album one file at a time).
+- The large copy keeps its temp name until `finish_large_send` has written its rows (`PassCopy::keep`); a `LargeSealed` dropped before that removes its copy, so never hold one past a refusal expecting the file to stay.
+- The large pass reports `NetworkEvent::LargePass` (start, once a second, done) for the keep-alive (`KeepAliveController.onLargePassEvent`) and for the card. Until the post is stored the chat shows only Dart's optimistic card, whose file id IS the message id: `FileTransferState.preparing` on that id draws "Preparing to send" (`PreparingSendLine`; one line for an album's mosaic; "Waiting to send" for one an earlier run left that has no pass yet) from the press until `FileFailed` or the stored card. The first node-only `FilePlacement` reloads the chat for sure (`_largeSendStored`). One that fails instead keeps its card (`FileTransferState.notSent`, only for `viaNode` sends): the same card as any file that was not sent ("One card" below), with Try again (`ChatNotifier.resendFile`: the same file, caption and album under a FRESH message id, never the old one, whose half-written rows Rust still clears; the old row ends only once the new send has one). Deleting such a card, or one still being prepared, ends the send in Rust (`storage_node_end_large_send`) and is local: never a deletion on the wire for a post nobody has; "false" from it means the post may be stored, so the ordinary delete follows. **Never infer "no post" from the chat's loaded page:** it holds the newest 200 rows and a send can be a day old; ask `storage_node_large_send_stored`, and claim nothing when it errors.
+- **A large send survives a kill (R-SN-36, `node/large_resume.rs`):** the row in `large_sends` IS the send. Never post one except through `large_send_post`, never start a pass without `large_send::begin` taken BEFORE the row is written or taken up, never report a failure except through `large_resume::fail` (it marks the row first; if the row cannot be written it stays silent, since a card offering Try again beside a pending row could send the file twice). A pass answers to whichever loop runs (`large_resume::node_started`, weak senders), so never capture a loop's channel in it. After a restart the scan (`tick`, 30 s and on the relay's floor) waits for the floor and the node's status, which no start knows yet: judging the route before that would fail every send. A new thing that ends a conversation or a friendship ends its rows too (`large_sends_end_with`). A source path is stored relative to the data root or a picker folder (`storage_node_pick_folders`, told by `main.dart` before anything reads a row): file numbers are compared only within one device number, since a reboot or remount renumbers both.
+- **A movie's preview comes after its row.** Dart hands a large movie to Rust uncut (a kill during the cut used to lose the send without a word) and cuts it in `FileTransferNotifier.onSendPrepared`, at the first `LargePass` of its pass, for a new send and one an earlier run left alike (`LargeSendFfi.previewDue`). Never cut one at a start, from `restoreSend` or from its card (`VideoMessageBubble` asks `mayCutForCard`: only after a pass's cut went through): only passes are counted, so a movie whose frame crashes the app would crash it at every start. `storage_node_large_send_preview` must always answer, with nothing when no frame came: the finished pass waits up to 15 s for it. The still rides the header's `thumb` as a small video's does (receivers take it for the kinds `mime_from_ext` calls video, so not for a `.mov`), and `PREVIEWED` in Rust and `_videoExtensions` in Dart are one list (a test reads both).
+- **A large send waits for silence, never for a refusal** (`blob_send::unanswered`: no relay session, or our node silent). Silent is `hbp_client::silent`: the last TWO status asks got no answer (5 s each in `large_send::refresh_target`, a proxy's 5xx included), whatever the age of the last status; `route_facts` drops the status of a node that is silent or turned us away, so never read `fresh_status_body` alone to judge a send. One missed ask, or one refusal (a proxy's 404 while the node behind it starts again), only means "ask again": staging asks once more and refuses at once, a pass asks up to twice. Anything the node does for us (`note_worked`) ends it. A DROPPED connection is not the relay case: the session stays held (`Suspended`, floor kept) until the next login, so the post is stored and queued and the card goes on to "On your storage node", which speaks of the copy, not of the friend; only an app that has not reached the relay since its start (or whose next login could not take the session up) waits. Judged before sealing, the pass ends and the scan takes the row up later; judged at the last judge, `large_send::hold` keeps the sealed pass (copy under its temp name, key and index in RAM) and hands the same one over when `large_resume::wake` rings (the relay's answer, the 30 s tick, a send ended, a preview). The same wait takes a database that cannot be read, a clock that is behind the send, and a device its owner removed: none of them says the send is over. Both take the counted try back. Never seal again for a wait, and never drop a held pass into a loop that is gone (`answered` looks for one). The card reads the row at each `LargePass done`: pending and not `running` = "Waiting to send".
+- The chat adds the cards of rows without a post in `ChatNotifier.loadHistory` (rows read BEFORE the posts, so a send that becomes a post in between is never missing); `settleInterruptedSends` (from `NodeNotifier.start`, before it listens) takes them up for the toast, the keep-alive and the picks. A send with neither row nor post was ended elsewhere (friend removed or blocked, by a sibling too): `LargePass done` says so, also when no pass ran (`large_resume::tell_ended`), and `loadHistory` settles every such send of its chat (`_endedSends`): the card goes, or gives way to the stored post when it stands among the rows read (above them it only goes, so the scroll-up still starts at the oldest post). It drops only a send Rust is known to have held (`keptSends`, taken BEFORE the rows are read), since a fresh one has no row for a moment. An album's later files are not Rust's yet while an earlier one is taken: deleting such a card calls the send off in Dart (`FileTransferNotifier.callOff`, only for a file `addFileMessage` queued, `FileTransferState.queued`, and `sendFile` has not taken yet, its length read included), or it would go out after its card is gone. A card without a post (`notSentIdsProvider`) is no row to page up from and no read marker (`markDmSeen` takes the newest post instead). A failed card stands where it failed (an album's file keeps its place).
+- Both `stop_for_wipe` only SIGNAL. In the large pass check STOPPED before anything names the files folder (`files_dir()` creates it).
+- Clear downloads keeps what our placement still needs (`NOT_COPYING`, built from the one `copying_ids!` query); a new disk-path helper there must keep the clause. The Storage Manager names what it kept from `storage_node_kept_files` (the same query, read after the clear). A node-only post's line reads the friend's answer from `blob_send::friend_answer_of` (declined = string 18 with no action: nothing can bring it to them; unanswered = waits for their accept, string 16). That answer comes only with a read, never with a `FilePlacement` event, so `OwnPlacementsNotifier.friendsAnswered` reads it again on every `storageNodeRevisionProvider` change and takes ONLY the answer (the stored row runs behind the events). Unanswered also covers "no offer at all", so the line asks `nodeOfferedToProvider` too: with Nobody, a left-out or unpicked friend it says our node isn't offered to them.
+- Calls THROTTLE uploads (`blob_pace`), never pause them; the cap reads call STATE only, and Dart's call-load report is fire-and-forget on samples the stats loops already take. While throttled ONE body runs per device (`body_turn`): a new upload path must call the observer's `before_body` before each body request and `between_bodies` after each body that lands, or two bodies split the bucket under the node's floor and both get cut. The line's speed is learned from every body the node took with no call slowing it (`free_since`), so a call can start inside the first large file. With nothing learned yet, the call's own estimate counts only when the call comes near it (`blob_pace::estimate`): WebRTC raises it little past what it sends, so a voice call reads about 300 kbit/s on any line, and taken as the uplink that held an upload at the floor for the whole call (S9 J8). The other way round, a guess or a speed measured on another network is corrected by the call itself: as trouble begins, what call and upload really got through becomes the line's speed (`Throttle::found`), won back by 0.5 % a clean sample. Without it the upload ramps back into the same trouble every few seconds.
+- Only a deletion for everyone deletes from our node (R-SN-32): a blob that lands after its post stopped binding is deleted again only when the row is hidden or the hide's tombstone is still queued (`placements::landed_blob_goes`, read by `finish_placed`). A new path that drops a placement row or unbinds a ref (prune, expiry, strip) deletes only `kind = 'place'` rows, never a tombstone, and writes no tombstone itself (`e16pr_*`). Read an abort's "no such upload" as "maybe committed": DELETE the blob before forgetting the tombstone. A decision about a landed blob and its outcome share one `placement_tx`.
+- The send writes the placement job BEFORE the DM row: an unbound post with no DM row yet is waited for (`unbound`), never dropped, until F13's 10-minute bound.
+- A dropped row of a node-only post shows string 9 with no action (no Try again: a dropped job never resumes); a placed row stays (its index dropped after 90 days) while its card does, for later deletions, and the health probe samples only placed rows.
+- Harness upload tests are Unix-only (a real in-process `hollow-blobd`, `node/blobd_fixture.rs`); claims need a phrase-rooted roster (`roster_book::recover`, as `s7_pair` does). The placer starts on `storage_nodes::tick` (30 s), so harness waits are long.
+
+## Storage node screens (0.16, track S8)
+
+Gates and tests: `security_write_gates.md` section 103 (connect, health reads), section 121 (the foreign offer alert). Traps:
+- People read "storage box" (then "box"), the code says storage node: names, keys and wire words keep `node`, no text a person sees does (`test/storage_box_words_test.dart`; Dec 25).
+- Every line of the node settings and the privacy rows follows the settings rule: ONE short line that carries the privacy cost, details in the row's `info:` (the "i"), a search entry where the words moved there.
+- A node key becomes ours ONLY through `NodeConnectDialog` -> `storage_node_probe` -> the compare step -> `storage_node_connect(endpoint, node_id, token)`, with the node id the probe returned and the dialog showed. Never pass an id from anywhere else (the health book, a typed value), never call connect without the compare step on screen, and never follow a changed key on its own: the key-changed status opens the same dialog, which shows both fingerprints. Rust refuses any other id (`node_connect::compared`) and no FFI sets a node directly (only removal; a source guard pins `spawn_connect` as the one setter), so a Dart slip fails closed, but the Dart tests (`storage_node_ui_test` "first trust") pin the UI half too. The setup token stays on the device: Rust sends only a proof of it.
+- **A bad reading of a node must be able to end.** `NodeHealth` is written by status asks AND by what the node does (`note_worked`: a 2xx write, a verified index or chunk); a friend's "not working" note older than that is dropped (`link_health_since`). Dart re-reads the lines on `storageNodeRevisionProvider`, which `FilePlacement` bumps when a placement's state or reason changes (never per percent) and every card state of a node try bumps, ours included (`_heardFromNode`): a new event that proves a node up or down bumps it too. The `node`/`own_node` card state follows `HbpClient::open`, so the reading must be written there, not at the first chunk. `holds: false` survives an upload on purpose (the node lost files), so a probe writes it only from an honest answer.
+- After a connect lands, `spawn_connect` calls `HbpClient::trust_again` (clears the changed mark, then reads a judged status), so Settings reads the node's own answer at once. `forget_key_changed` DROPS the health entry; never write a health entry with nothing seen (`note_health` stamps `at_ms` now, and `answers` defaults false): that read as "Not answering. Checked just now." right after a successful connect (S9 ISSUE A). Every failed `/status` logs its `HbpError::kind()` only (`status_failed`).
+- A claimed node asks for no token: after a restore from the phrase the person types the address, compares the fingerprint `hollow-blobd node-key` prints (`setup-token` refuses a claimed node) and presses "They match"; Rust shows the node this device's own statements once (R-SN-33). Never send a restored person to `release-owner`: the node keeps its files either way, but it is a trip to the node's computer for nothing.
+- **What a person reads when a box can't be reached or refuses is a line of `hbp_client::say`**: what happened and what to do, never the client's word (`connect`, `timeout`), an HTTP status or the box's code; those go to the log (`HbpError::kind`, `refused`). A 429 is three waits: `too_many_refused` (32 refusals from one address, an hour), `daily_writes`/`daily_bytes` (tomorrow), anything else such as `slow_down` or a proxy's own (a minute). `HbpError`'s and `StatusFault`'s Display and `storage_nodes::refused` map to them. A new line is under 160 characters and clear of `friendlyError`'s needles ("timeout", "too long", "not found", "relay"), or people read another sentence (`storage_box_words_test`). A connect whose box went silent after the compare says so; only a key fault reads "a different key".
+- The fingerprint is Rust's (`OwnNodeFfi.fingerprint`, `NodeProbeFfi.fingerprint`, `hbp_auth::node_fingerprint`), never re-spelled in Dart.
+- Views come only from `storage_node_provider.dart` (sync FFI reads, null on failure); a failed read of our own node is `ownNodeReadFailedProvider`, which Settings shows as a retry row, never as "No node connected" with Connect; events and actions bump `storageNodeRevisionProvider` and every view re-reads. The settings page re-reads every 30 s while open (a `Timer`, never a ticker).
+- **The space figures are the last status's, and a write brings none.** After an upload landed, `blob_place::read_figures_after` reads our box's status again, once for all that land within `FIGURES_WAIT` (6 s: the box repeats one status for 5 s, so a read sooner shows the number from before), and tells the app with `NodeLinkChanged` naming our own master id: an open page shows the new number, a page opened later has it. Our other device learns it when its own page opens. No wire message carries it.
+- A device that does not lead never looks at our node by itself, so its status is "Checking..." until
+  something asks: the settings page does (the Test connection call), once as it opens whatever is known
+  (`_look`: the space figures can be from before another device's upload), and while the health is
+  `checking` with the 30 s refresh and when a node arrives (`_lookIfUnseen`). Never drive it from
+  `build`: a throttled test answers at once and changes nothing, so it would loop.
+- A try at a friend's node moves their profile line with no event of its own: the `FileAvailability` states
+  of a node leg bump `storageNodeRevisionProvider` (`_heardFromFriendNode`).
+- "Can this device reach a friend's node" is what the last real download left in `hbp_client`'s health book; `NodeLinkFfi.their_node_home` adds why (`hbp_client::resolves_home`, the RAM note of this device's last lookup of a name: any address no friend may dial). Settings warns under Address when our own node's address is a home network literal or this device last resolved its name to one (`OwnNodeHealthFfi.home_network`, `kNodeHomeWarning`), only while friends may use the node (mode not `none`); it never blocks (split-horizon DNS, own devices on the LAN). Never add a probe of a friend's node for the UI (R-SN-31: no background contact, no IP exposure).
+- A friend's offer is a `DmTimelineMark` (`NodeOfferView`) placed by `dmTimelineMarksProvider` beside the call lines, drawn by `dmTimelineMarkRow` as a `HollowNoteRow` (Hollow mark, the name Hollow, no profile). A new kind of timeline note implements `DmTimelineMark` and joins that switch; never a floating card or a fake message row. A blocked person's offer is not shown and never notifies.
+- Grants: under "All friends" the list is who is LEFT OUT (`NodeSharingView.leftOut`), so "Stop offering" for one friend never turns the choice into "Picked friends" and later friends still get offers. Each choice keeps its own list (S9 BUG F): every `setGrants` call sends BOTH lists (`picks:` and `leftOut:` are required), and Rust signs both (`OwnBody::Grants { picks, left_out: Some(..) }`, `node_offer::grants_body`; `grants()` returns `GrantLists`). A switch that sent only the new mode's list wiped the left-out friends, who then got the node after a switch back. A statement with `left_out: None` predates this: its one list `picks` belongs to its mode (`GrantLists::of`), and its signed bytes are unchanged.
+- Offer (S9 FINDING C, Dec 4 decision): a friend our choice keeps out (left out under All friends, not picked under Picked friends; never under Nobody, below) gets a "Your node / Not offered to X." row with Offer in their profile (panel and phone sheet), and a DM file refused as `not_offered` gets Offer on its toast (`HollowToast.show(actionLabel:, onAction:)`) only then. Both read ONE rule, `nodeOfferableProvider` (own node, accepted unblocked friend, no live offer, `nodeCanOfferTo`), and act through `NodeActions.offerTo`, which keeps both lists. The file itself is not sent; the toast after Offer says to send it again once they accept. Under Nobody there is NO Offer anywhere (Vitalik, Dec 11: one Offer would bring back every kept pick); `nodeForNobodyProvider` (the same conditions, mode `none`) gives the refusal's toast "Open settings" instead (`openNodeSettingFrom`), and a friend's profile shows nothing about our node (Vitalik, Dec 21: the choice is not about that friend). The toast outlives its chat and the choice it was shown under: its actions keep the app's container, navigator and overlay, never the chat's `ref` or `context`, and `offerTo` checks `nodeCanOfferTo` again at the press and answers false when it changed nothing (then no "You offered" toast).
+- Opening Settings ON one setting: `openSettings(target:)` / `openMobileSettingsPage(target:)` with a `SettingsTarget`, and the setting wrapped in `SettingsTargetRow` (`settings/settings_target.dart`). It holds the row in view while late rows above it (App lock) land, until the first press or scroll; a one-time `ensureVisible` lands on the wrong place. Test `settings_target_test`.
+- An unanswered offer notifies ONCE (Rust `defaults_due` marks the offer it notified about, `node_offer_asked:{owner}`); only a new offer statement notifies again. The note and the profile row (Not now / Use it, the note's own calls) stay until answered, so an offer whose note scrolled out of the loaded chat is still answerable.
+- Every node action button shows `loading:` while its call runs and the row's other actions wait (no double send).
+- Phone screenshots must draw the phone form: `debugTouchFormOverride` (message_text_parser) drives `isTouchForm`, which `TargetPlatformVariant` alone cannot reach.
+- The node link sits FIRST in the DM profile panel and in the phone profile sheet's `aboveAbout` slot, so a long About never buries it; its problem state is the `NodeLinkWarningDot` on the profile button (desktop, panel closed) or the phone header avatar, plus `kNodeLinkProblemLabel` on that control's label.
 
 ## File transfer mechanics
 
@@ -102,7 +216,7 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
   its way".
 - The sender side needs the `FileCompleted` emit too: a new `FileHeader`/`StoredFile`
   field misses the sender's UI unless the send path emits it. `feedback_sender_file_completed`.
-- Nothing sends a file over 34 MB (Hollow Share REMOVED Nov 2026, until Storage Nodes): a
+- Nothing sends a file over 34 MB (Hollow Share REMOVED Nov 2026; 0.16's own-node large send comes with S7): a
   notice at every Dart send site (`admitStagedAttachments` covers picker, drop and paste; the
   three voice sites), `FileTransferNotifier.sendFile` throws the same sentence for any path
   that skips them, and Rust `handle_send_file` refuses before reading. Every header arm
@@ -110,17 +224,14 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
   header of its own never declares past it, and a holder answers a pull of a bigger held file as unavailable (HOL-SEC-270); an old client's
   `share_ref` is ignored at parse. Device linking is not a file send. Wiki
   `security_write_gates` §84.
-- Node-pinned DM files (0.16 sends them over 34 MB with a v4 `blob_pin` and maybe a `blob` ref):
-  0.15 lands the card only for the author's own stored pinned post naming the file
-  (`node_placeholder::lands`) and marks it `files.node_pinned` (W2's column, NEVER 0.16's
-  `node_only`). Only an unasked header lands card-only past the send limit; an explicit pull is
-  held to the send limit like any file (HOL-SEC-270), so the card ends at the update wording. The
-  ref is kept unread in `files.held_blob_ref` for 0.16 and dies with its post. Dart shows "Update
-  Hollow to download this file" only when the ask walk found no holder (`FileAttachment.nodePinned`).
-  Wiki `security_write_gates` §94.
+- 0.15's node-pinned cards (W2): 0.16 lands an over-limit DM header only by a ref of its size
+  (S5), never by a pin alone. The refs 0.15 kept in `files.held_blob_ref` are judged ONCE at node
+  start (`blob_ref::ingest_held_refs`, the live sync rules, after the resolver warms) and erased;
+  bind, node-only mark and erasure are one transaction (`bind_held_blob_ref`);
+  0.15's `node_pinned` mark grants nothing. Wiki `security_write_gates` §94.
 - **A file of ours the node did not send** (metadata that cannot be removed, a broken photo,
   slow mode, mute, media-only, no permission, unreadable, no room for our own copy) has NO row
-  anywhere and nobody heard of it. `unsentFilesProvider` (`unsent_files_provider.dart`) is its only record: one
+  anywhere and nobody heard of it. For a file up to the send limit `unsentFilesProvider` (`unsent_files_provider.dart`) is its only record: one
   setting `unsent_files` (max 100, dropped from every database copy by `scrub_device_secrets`,
   since it names local paths), written by `FileTransferNotifier._notSent` from the call's `Err`
   or the `FileFailed` event, whichever comes first. A card deleted while its photo converts, or
@@ -136,17 +247,37 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
   so players may read it while backups, the storage cap and the cache clear skip it; stored
   relative to the data root, which a phone's update moves. The reasons are
   matched on Rust's exact words (guard `test/unsent_file_test.dart`): a reworded or new refusal
-  in `file_handler.rs` updates `file_card_status.dart`.
+  in `file_handler.rs` or `large_send.rs` updates `file_card_status.dart`.
+- **One card for every file that was not sent, two stores behind it.** A large send through our own
+  node is never in that list and never copied to `files/unsent/` (nor is any other file over the
+  send limit): Rust's `large_sends` row brings its card back after a restart, and
+  `FileTransferNotifier` follows it (`FileTransferState.notSent`, for `viaNode` sends only).
+  `sendFile` puts a send in exactly ONE of the two (`large`). Two questions, never one store asked
+  alone: whether a ROW has a post is `hasNoPost` (wiki `providers_chat`), which knows both kinds
+  and an ordinary file on its way by the card itself; whether an ID may be used by a read marker,
+  a menu or the chat list is `notSentIdsProvider`, which holds both kinds, and large sends on
+  their way and files waiting for their turn too, so it is wider than "was not sent", which is
+  `unsentFileOf` (the red line). `UnsentFilesLine` draws both, `notSentCaption`/`notSentLine` word
+  both (the toast too), `canSendAgain` answers for both, `UnsentFilesNotifier.sendAgain` sends
+  both (a large one through `ChatNotifier.resendFile`) and `ChatNotifier.deleteMessage` deletes
+  both. No such card is a read marker, a DM's last word or the row `loadOlder` reads from, and
+  each is woven in by time at every read. A large send is forgotten (`forgetSend`) or restored
+  (`restoreSend`) BEFORE `loadHistory` moves the read marker. Its row's picks and the sealed
+  copies in `files/unsent/` have a sweep each at launch, and neither folder is the
+  other's (`PickedCopies.sweep` / `UnsentCopies.sweep`).
 - FFI `send_file` answers whether the node is done with the file (`send_file_after_read`, the
-  waiter rides `SendFilePayload.read`; a dropped command or 15 s = `false`; refused = `Err`). A caller
+  waiter rides `SendFilePayload.read`; a dropped command, a large send or 15 s = `false`; refused = `Err`). A caller
   deletes a temp it sent ONLY on `true` (the three composers' voice recording, the vault
-  video's poster): a queued send that lost that race failed silently (#181).
+  video's poster): a queued send that lost that race failed silently (#181) A large
+  send through our node (0.16) answers `false` at once and reads its source until
+  `LargePass { done: true }`; the upload, its retries and its resume after a restart read the
+  at-rest copy the pass wrote (`files.disk_path`), never the source.
 - Vault-only is decided ONCE (`finish_send_file`, passed to `send_channel_file`); the
   sender keeps EVERY file it sends whole, vaulted or not (0.15.3): a plain file under its card
   as anywhere, a vaulted VIDEO as `files/{content id}.{ext}`, noted on its poster's row
   (`files.kept_video`, set only by our own send). Whatever takes a card's bytes takes the video
-  too (clear, prune, retention, the cap, the counts): a new path that lists or erases
-  `disk_path` handles `kept_video` as well. The video is kept as the exact bytes that were encrypted, never the picked
+  too (clear, prune, retention, the counts); the media budget takes neither (our own posts). A new path
+  that lists or erases `disk_path` handles `kept_video` as well. The video is kept as the exact bytes that were encrypted, never the picked
   file (its metadata is stripped first). An upload too few members are here for (the
   `fallback_info` whole copies nobody who was away can find, or `lands_whole`) fails, so a plain
   card stays unlinked and is asked of its sender whole. A row that cannot be written refuses the
@@ -157,8 +288,8 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
 - Sender stream temps (`.stream_send_*.tmp`) are deleted after WS-relay sends unless
   `pending_webrtc_sends` owns them; a boot-time sweep mops orphans. A send Dart never reports
   ended loses its temp after 10 min (a shard a member asked for) or 1 h (`drop_outlived_sends`).
-  The storage limit neither counts nor removes a transfer temp (`file_transfer::is_transfer_temp`):
-  what others ask of us must never push our own files out.
+  The media budget neither counts nor removes a transfer temp:
+  what others ask of us must never push our files out.
   `feedback_stream_send_temp_cleanup`.
 - A new send that answers a PEER'S ask passes a share before it writes: whole files
   `WaitingFileAsks::judge` (past it the ask waits here, since nobody asks us twice), shards
@@ -169,7 +300,8 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
 - A held file header (`PendingFileStream`) carries `stopped` and `reasks`: every place that
   registers one again keeps them from the header it replaces, else "Stop waiting" ends with
   the next header and a file that never gets through is sent for ever. Only a person's ask
-  (`note_asked_by_hand`) clears them.
+  (`note_asked_by_hand`) clears them. Whatever ends a wait goes through `note_stopped`, which
+  also withdraws the tap, else a late header refills a file the media budget took.
 - A header with no bytes behind it (0.15.3, `node/push_repair.rs`): bytes that came first and
   were evicted (`EarlyStreams`, 16 per sender; their stream ids are remembered), or a header
   from before our own session came back, pushed or asked for, whose bytes our outage took
@@ -196,8 +328,36 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
   file that is whole and readable on disk (`whole_on_disk`: length and key checked) it sends
   nothing either and answers with `FileCompleted`, since a sweep can run before Dart heard it. The node
   hears a data channel only through `webrtcTransferProgress`, every 512 KB or 2 s.
-- Storage Manager: caps ENFORCED via `enforce_storage_caps` on `FileCompleted`.
-  `project_storage_manager`.
+- That repair and the storage epic (0.16): a file its storage node fills here is neither
+  repaired, kept waiting for a push nor called "cut" (`blob_fill::fills`, `file_asks::node_brings`);
+  a repair is an ordinary ask, so the node goes first by the pull's size rule. A kept ask carries
+  its tap (`PendingFileStream.tapped`): untapped, a push that merely stays silent is asked for only
+  while its channel is on screen (one known lost, or whose sender or our session is new, always),
+  and an evicted file is repaired for a tap alone (`reask_refused`). A node-only card and one
+  whose sender still prepares it never register a header with a key, so nothing waits for them. A
+  file the node brought ends the header held for it (`note_landed_elsewhere`), else each keeps one
+  of the 8 repair places for 150 s.
+- Storage Manager: `enforce_storage_caps` on `FileCompleted` enforces the emotes and GIFs cap
+  only; server media has the media budget (below). `project_storage_manager`.
+- **Media budget (0.16, track S10, `node/media_budget.rs`, wiki `security_write_gates` §106):** the
+  ONLY evictor of server media (files/, vault_cache/; audio_cache trimmed by age and size).
+  Traps: stamp a view only at DISPLAY entry points (`read_at_rest_image`, `at_rest_media_url`,
+  `export_at_rest`, `export_at_rest_converted`, `convert_image_format`, cached `vault_download_file`, each at-rest server
+  request), never in `node/at_rest.rs` (sends and peer requests read too). Mark the row
+  (compare-and-set) THEN remove via `at_rest::remove_if_uid` with the uid read before the mark,
+  never `fs::remove_file`. The exempt set (streams, asks, sends) is built ON the
+  event loop, the pass runs in `spawn_blocking`. Own posts are judged by identity (`own_ids`: the
+  stored roster's devices, removed ones too), never `is_mine` alone (sibling posts land with
+  `is_mine = 0`). Count `disk_bytes`, never `size_bytes`. An evicted row refills only through a
+  TAP (`FileReceipt.tapped`) or a stream that tap let in (`tap_admitted`); a new pull path that
+  is not a tap must stay non-tapped, and a new header arm must call `evicted_refill_refused`. Only
+  bytes that are there count (`candidates`, shared with the usage line: never a second count). A
+  `vault_cache/` name is a content key only when `is_content_id`; only `files/{fid}.{ext}` and
+  `vault_cache/{content_id}.{ext}` named by THAT row's own `content_id` are counted (`removable_path`), so an old Keep & Seed copy or an
+  old Share download a sender named stays until cleared (decision 4, Dec 4). A pass step that fails skips its file and still reports the rest; bytes that stay
+  put the row back. Never flush the view book on a display call's or the at-rest server's thread.
+  Clear vault cache takes only spare reconstructions (no row names them, not in use). A harness test shares one files folder across
+  nodes: write a holder's copy back by hand after a pass.
 - `get_missing_file_ids()` checks DISK, not just the DB: files can exist without
   `completed_at`.
 - A vaulted file (a content id, not a picture) is never asked of a person with a FileRequest: a press
@@ -212,7 +372,7 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
   (catch-up off, ring expired or evicted, the MLS epoch moved, a push-fetched later post) gets
   it from channel sync, which hands the creator's manifest over with each card it serves
   (0.15.3, `vault_ops::attach_handed_manifests`, never for a restricted channel, inside the
-  page budget). The receiver keeps it only as a CANDIDATE of the card it came with
+  page budget, never for a deleted post except to our own devices). The receiver keeps it only as a CANDIDATE of the card it came with
   (`vault_heard_manifests`, one per giving member, 4 per card), judged against the card WE
   STORED (`handed_manifest_refused`), with the card's name and type; it writes NOTHING to
   `files`, and `press_vault_card` names LINKED content only. ONE press on such a card (that
@@ -231,6 +391,14 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
   manifest: a contradicted copy is set aside and the asked answer staged beside it
   (`vault/.staged/`); `settle_proven` then replaces copies that are not the content's shards.
   Never delete stored data on a peer's unverified word (round-4 pins finding). Wiki `rust_vault`.
+- A deleted channel post's file leaves only for other devices of the identity that holds it
+  (sr-t0): whole (`FileRequest` arm, `gone`, after the access gate), as shards
+  (held: `shard_serve_refused`; made again: `own_copy_for`) and as the manifest (`attach_handed_manifests`). A new
+  way a channel file, a shard or its key leaves asks `file_handler::withheld_from` (or
+  `only_deleted_posts`) too, and so does a send that is repeated later (`WebrtcSend` carries
+  `asked_file` or `shard_of` for that). Our own other devices are the LAST holders asked, outside
+  the four asks of a connection, and their "gone" never ends a card. Wiki
+  `security_write_gates` §60.
 - A vault download asks ONE holder per shard at a time (a shard whose bytes stream counts as
   asked until the stream lands or is refused: `settle_streams` after EVERY shard completion on
   both lanes, before any repull); a holder silent for `SHARD_SILENT_AFTER` (8 s), answering
@@ -241,12 +409,19 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
   The person's next press asks everyone again. Never fan out a shard ask: two answers for one
   slot race the one-copy rule.
 - A vault upload asks `channel_uses_subgroup` twice: when it starts and in
-  `handle_vault_upload_prepared`, because the encode runs off the loop. Refused there, nothing
+  `handle_vault_upload_prepared`, because the encode runs off the loop; there it also asks whether
+  the post was deleted and whether the relay refuses the server. Refused there, nothing
   leaves and the local shards go. FFI `vault_upload_file` answers only once the upload left this
   device or failed (`VaultUploadFilePayload.ended`, 60 s), so a video, whose post names the
   upload, is refused BEFORE its post and its card says it wasn't sent.
-- Every Save goes through `saveAttachment` (channels, phones, archives, the media viewer; only
-  the desktop DM pane keeps its own). A vaulted video's row holds just its preview picture, and
+- Every Save goes through `saveAttachment` (the desktop DM pane too since 0.16). A step that takes over
+  a second says so (`sayingWhenSlow`): a toast for a few seconds, never for the whole write since it
+  sits over the composer, and a spinner in place of the file card's Save (`savingFileProvider`). The media viewer's
+  Save in a DM goes through `saveFromViewer`, which wraps it and says
+  "still downloading" while a storage node fills the video (`saveAttachment` answers false). A
+  Save on a file with no bytes here (node-only, or removed by the media budget) asks for the file
+  as a tap and opens nothing. A photo over 34 MB is stored in its own format, so its Save keeps
+  its own ending. A vaulted video's row holds just its preview picture, and
   each surface with a Save of its own saved that picture as if it were the video (0.15.2):
   `saveAttachment` fetches the video behind `videoThumb` first, and never falls back to the
   picture. A new surface calls it, with `serverId:` where this device has no row for the file
@@ -258,8 +433,9 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
   document whose Save never finished is deleted (on a failure, when its answer finds a new
   process, at the next start through the persisted grant). iOS (`SaveSheet.swift`): the sheet
   needs a real file, so a decrypted stage sits in the app's temp folder while it is open and a
-  launch sweeps what a kill left. Size limit: none of its own, so the 34 MB send limit is what
-  bounds a saved file.
+  launch sweeps what a kill left. Size limit: none of its own. A file a peer sends is bounded
+  by the 34 MB send limit, but a DM file from a storage node (0.16) can be far larger, and the
+  iOS stage needs that much free space again.
 - On an iPhone a picture or a video goes to Photos through the same channel (`photosAccess`,
   then `photos`: `PHAssetCreationRequest` by file URL, add-only access, no read of the library);
   Vitalik Dec 18: ONE Save, pictures and videos to Photos, every other file to Files, no "Save to
@@ -297,7 +473,7 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
   where the loopback plays would go out decrypted, rr4 F4), and the picker's copy is deleted.
   Readers go through the ring: Rust `load_archive`/`verify_archive` via `at_rest::read_all` (a
   computer's own plain archive passes through), the trim dialog's waveform via `decode_peaks` on
-  `at_rest::open_reader` (one chunk in memory; an hour of WAV whole got the app killed, rr4 F6),
+  `at_rest::Reader::open` (at most three chunks in memory; an hour of WAV whole got the app killed, rr4 F6),
   and every ringtone player via `setRingtoneSource`/`playRingtoneFile` (`call_ringtone.dart`: the
   loopback URL, since iOS's audioplayers takes no bytes, else `AtRest.read`, never past the cap;
   `kept/ringtone` is the one kept `at_rest_server` content folder, a kept archive is never served).
@@ -346,7 +522,15 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
   backups. `forget`/`keep` only touch paths inside those folders (a desktop pick is the person's
   own file); a test on a computer never treats its own temp folder as iOS's (`debugIosTemp`).
   Android's photo picker (`MediaPick.kt`) counts copied bytes against the send limit
-  (`copyAtMost`; a provider's SIZE can be missing or wrong), asks for at most the album's room,
+  (`copyAtMost`; a provider's SIZE can be missing or wrong), which in a DM our storage node
+  carries is that node's file limit (`dmPickMaxBytesProvider`: our node set, the friend offered it
+  and not declined, or Saved messages; else 34 MB; Rust still routes the staged file). A pick over
+  the limit comes back with a size and NO path and is never routed to the node. The picker's plain
+  copy behind a large send stays marked (`PickedCopies.noteLargeSend`, by message id) and goes once
+  the post is stored and the chat shows the stored copy (the send's first node-only
+  `FilePlacement`), never at `LargePass` done: the bubble still points at the pick then. When that
+  send fails (`largeSendFailed`) the copy is held like a staged pick, for Try again: until its card is
+  deleted or its chat closes (`chatOpened`/`chatClosed`, the phone route), at once if it is closed already. Android's picker also asks for at most the album's room,
   and answers a failed copy as `failed` for the composer to name. A new pick site uses
   `PickedCopies.pickFiles` and forgets or keeps the copy. R-AR-18.
 - Import pickers (Dec 19, y1-imports): every Hollow file a person imports (backup, archive,
@@ -395,20 +579,39 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
 - A photo or video leaves WITHOUT its location (C-FILES-03): every read of a file being
   sent goes through `media_strip::read_for_send` (`handle_send_file` for EVERY file the image
   path does not convert, `converts_as_image`; `vault_upload_file`); the image conversion's
-  fallback arms strip the container too. The strip is chosen by the file's BYTES
+  fallback arms strip the container too. A DM or Saved messages file over 34 MB that our
+  storage node takes (the large send pass, `node/strip_stream.rs`) is judged by its bytes the
+  same way (`kind_of`): a movie goes through the streaming walker (`large_clean` then
+  `ZeroingReader` over ONE open handle, then `rewalk_clean` of the finished temp), whose edits
+  must EQUAL `media_strip::strip_video` (a test-build parity hook checks it on every strip
+  test, so a change to the movie strip lands in BOTH or the strip tests fail); a movie of sound
+  streams the same way at any size through the sound walker, whose edits must EQUAL
+  `strip_sound` (its own parity hook, so the sound strip also changes in BOTH); a photo or
+  raw goes through `strip_for_send` itself in memory up to `WHOLE_MAX` (256 MiB,
+  refused above with its OWN code `storage_node:too_big_to_clean`, at staging too: the route
+  reads the staged file, `staged_route`); wiki `security_write_gates` §108. The strip is chosen by the file's BYTES
   (`content_of`), never its name (HOL-SEC-283): `.heics`, `.jfif`, `.mpo`, `.qt`, no
   extension or a wrong one all clean. A signature alone claims NOTHING: each format also
   checks its header (a text starting "MMORPG", "GIF89a" or "8BPS" stays a text, swept with
   every signature in front of the repo's text files); a failed check falls back to the
   by-name answer. An ISO movie is SOUND when every track is `soun`/`text` (damaged: the
-  handler boxes left, else a sound brand, else `SOUND_EXTS`): it keeps its tags and loses
-  only `©xyz`, `loci` and the `mdta` capture keys (`strip_sound`). A sound walk that FAILS
+  handler boxes left, else a sound brand, else `SOUND_EXTS`): it keeps its iTunes tags,
+  `ilst` `©day` (a song's year) included, and loses (`strip_sound`) `©xyz`, `loci`, the
+  `mdta` capture keys (location, make, model, and every date: `creation_time`, `date`, any
+  `...creationdate`), the date boxes in user data (`SOUND_DATES`: `©day`, `date`, 3GPP
+  `yrrc`), an XMP `uuid`, a top-level `prft` and its `mvhd`/`tkhd`/`mdhd` times (0.16).
+  TRAPS: `udta` `©day` and `ilst` `©day` are two boxes, one a recording date, one a year (KEPT, decided:
+  though an Apple app writing a QuickTime creation date into an M4A puts the whole time there; its
+  common creation date lands in `udta` `date`, which goes);
+  a song a converter tagged the QuickTime, 3GPP or key-list way (ffmpeg `-f mov`, `-f 3gp`,
+  `use_metadata_tags`) loses its year with the date; NEVER free every `uuid` in sound as
+  the video walk does (PIFF keeps the licence data in one). A sound walk that FAILS
   REFUSES (a key list or `meta` that parses to no handler too): the byte scan
   `names_a_place` (`©xyz`/`loci` headers, any location key) is a second guard, never what
   lets a file through; a `moov` past the end makes a CUT movie (`known_box`, as `mdat` did;
   the walk refuses it) and a sound name over unclaimed bytes refuses (not `.aac`); the only cut
-  read as whole is a last `mdat` past the end AFTER a walked `moov`, sent untouched only when
-  the walk found no `©xyz`/`loci`/key list; top-level user data is walked too (HOL-SEC-287). A GIF is never cut
+  read as whole is a last `mdat` past the end AFTER a walked `moov`, sent (its dates still
+  removed) only when the walk found no `©xyz`/`loci`/key list; top-level user data is walked too (HOL-SEC-287). A GIF is never cut
   (a broken block or junk past `;` refuses), a JPEG keeps an ALLOWLIST of blocks
   (`keeps_jpeg_segment`: SOFn, DHT, DAC, DQT, DRI, SOS, DNL, JFIF/AVI1 APP0, ICC APP2,
   Adobe APP14): tables and headers exactly as long as their fields say (`jpeg_segment_fits`,
@@ -516,6 +719,15 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
   other profile field (`hollow-profile2`, 0.12); ceilings
   (512; 1200x480 **2.5:1**, the SERVER banner stays 3:1; frames square ≤512) never
   upscale; render `imageBytes` > rail > still. `project_profile_media_asset_rail`.
+- Profile background (#187): value `1:<still>[:<animation>]` under its OWN signature, both blobs on the
+  rail, fetched when a card opens ONLY through `request_profile_background` (`node/background_asks.rs`), never
+  `request_assets`: whoever is asked (the owner, or people who share a server) learns that this card is being
+  opened, so never call it for a list, a chat or a blocked person. NULL in the store = never heard of, which
+  our own announce passes over in silence; `""` = removed. The field carries the stamp of the edit that
+  CHOSE the value (`at`), and the later choice wins on every row, or a device that missed a Remove brings the
+  picture back. Dart reads it through `profileBackgroundProvider`
+  alone. Wiki `emotes`,
+  `ui_profile_card`, `security_write_gates` §118.
 - Lossy WebP = `node/webp_anim.rs` (`method` 4 everywhere; stills via `encode_still`,
   NEVER the anim encoder). Decide animation from BYTES via `is_animated_image`; a
   `GIF8`/extension branch silently FLATTENS APNG. `project_animated_avatar_encoding`.
@@ -550,6 +762,9 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
 - A thumbnail from a peer (file-card blur, video poster, link-card thumb) reaches Dart
   ONLY via `image_convert::peer_thumb_for_display` (pure-Rust decode + our own re-encode,
   or dropped); never change the stored bytes, they sit inside the author's signature.
+  A stored picture over 8 MiB takes its check slot BEFORE it is read (`image_gate::file_for_ffi`): with none free,
+  a thread of ours waits holding no bytes and Dart asks again. The read has a deadline of its own, so a dead disk
+  never keeps a slot; one judged this run is read at once.
   Since 0.13 every peer image that renders without a tap passes `node/image_gate.rs` (a pure-Rust full decode) before Skia sees it (AR-28 closed; a check the process died in is tried once more, two deaths hold the bytes a day, a third refuses them for good: `image_gate::step`); HEIC and AVIF are never drawn as images, they go as plain file cards (convert on send = follow-up). HOL-SEC-151.
 - Every place lib/ hands bytes to Skia (`Image.memory`, `MemoryImage`, `Image.network`,
   `FadeInImage.memory*`, `instantiateImageCodec*`, `decodeImageFromList`, `ImmutableBuffer.from*`,

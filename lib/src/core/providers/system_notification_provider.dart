@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:hollow/src/core/providers/voice_channel_provider.dart';
 import 'package:hollow/src/core/age_gate.dart';
 import 'package:hollow/src/core/message_preview.dart';
 import 'package:hollow/src/core/providers/app_lock_provider.dart';
@@ -29,11 +30,16 @@ class NotificationMessage {
   final String text;
   final DateTime timestamp;
 
+  /// It landed further up in its conversation than the screen shows, so having that
+  /// conversation open does not mean it was seen.
+  final bool outOfSight;
+
   const NotificationMessage({
     required this.senderPeerId,
     required this.senderName,
     required this.text,
     required this.timestamp,
+    this.outOfSight = false,
   });
 }
 
@@ -174,6 +180,11 @@ class OsNotificationSink {
   Future<void> hidden() => isMobile
       ? push.showHiddenNotification()
       : DesktopNotificationService.instance.showHidden();
+
+  /// The same for a move to another voice room: only that it changed.
+  Future<void> hiddenMove() => isMobile
+      ? push.showHiddenMoveNotification()
+      : DesktopNotificationService.instance.showHiddenMove();
 }
 
 final osNotificationSinkProvider = Provider<OsNotificationSink>(
@@ -259,6 +270,7 @@ class SystemNotificationNotifier extends Notifier<List<NotificationCard>> {
     required String text,
     required String? replyToMid,
     String? messageId,
+    bool outOfSight = false,
   }) async {
     final notifSettings = ref.read(notificationSettingsProvider.notifier);
     if (!notifSettings.isDmEnabled(fromPeerId)) {
@@ -304,6 +316,7 @@ class SystemNotificationNotifier extends Notifier<List<NotificationCard>> {
           senderName: senderName,
           text: text,
           timestamp: DateTime.now(),
+          outOfSight: outOfSight,
         ),
       );
       return;
@@ -448,6 +461,45 @@ class SystemNotificationNotifier extends Notifier<List<NotificationCard>> {
         ),
       );
     }
+  }
+
+  /// [by] moved this person to a voice room while Hollow was not in front (#109). No
+  /// notification level applies: it is about them, and their microphone may be open there.
+  Future<void> notifyMoved({
+    required String serverId,
+    required String channelId,
+    required String by,
+  }) async {
+    const text = 'moved you to this voice room';
+    final sink = ref.read(osNotificationSinkProvider);
+    if (!_contentAllowed(mobile: sink.isMobile)) {
+      await sink.hiddenMove();
+      return;
+    }
+    final mover = displayNameFor(ref.read(profileProvider), by);
+    final serverName =
+        ref.read(serverListProvider.notifier).nameOf(serverId) ?? 'Server';
+    final room = ref.read(voiceChannelProvider).currentChannelName ??
+        _channelName(serverId, channelId);
+    if (sink.isMobile) {
+      await sink.mobileChannel(
+        serverId: serverId,
+        channelId: channelId,
+        serverName: serverName,
+        channelName: room,
+        senderName: mover,
+        messageId: '',
+        text: text,
+      );
+      return;
+    }
+    await sink.desktopChannel(
+      serverId: serverId,
+      channelId: channelId,
+      title: '$serverName • #$room',
+      body: '$mover $text',
+      avatarBytes: await _avatarFor(by),
+    );
   }
 
   /// Dismiss a specific card by source key.

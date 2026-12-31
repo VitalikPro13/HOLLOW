@@ -83,7 +83,17 @@ ordering lives in the nodes):
   refilling in every node, so a node takes exactly one bucket however slowly the machine runs
   it (a debug node consuming slower than 20 frames a second otherwise never drops at all);
   release it before anything that must find a full bucket. `TestNode::rate_dropped_from(dev)`
-  counts what the limiter dropped (`None` when the loop did not answer). Helpers:
+  counts what the limiter dropped (`None` when the loop did not answer). A broadcast past the
+  bucket WAITS (`frame_hold`), so a channel burst drops nothing below about 1,100 frames:
+  `frame_hold::hold_at_most(n)` lets one person have only `n` waiting until its guard drops (0 =
+  the bucket drops as it did). `flush_frames` says every frame was TAKEN, not that a waiting one was
+  handled. The burst tests live in `node/bulk_drop_tests.rs`, a child of the harness. One that
+  counts asks, or needs posts to come live and not by a page, first waits with `bulk_rounds_over`:
+  the last leaf in the MLS group is NOT the end of a join. A channel taken from the top still
+  asks its holders (`DebugSnapshotReply::channel_fills`; an answer lost to a suspend is asked for
+  again on the return, and its page overtakes the waiting posts), and the join's second server
+  sync goes out seconds later (`digest_busy`). Rows a page brings emit no `ChannelMessageReceived`:
+  look for them in the store. Helpers:
   `send_dms`/`expect_dms`/`drain_and_settle` empty the 256-slot event channels while a
   burst runs (a full one stalls the node), `settle_round_trip` settles one ask and its answer
   both ways. Tests `a_friend_back_past_grace_*`, `kept_dm_copies_*`, `a_burst_past_the_bucket_*`,
@@ -146,6 +156,19 @@ The GAP between the two layers is where multi-device bugs hide, so both exist on
   mid-assert by a parallel test's `clear_all` (a real intermittent failure, 2026-07-02). ANY new test
   touching the global resolver must hold `resolver::test_lock()`. The guard is held across the whole
   async test (intentional; `#[allow(clippy::await_holding_lock)]`).
+- **Power cuts (0.16):** `let _watching = storage::power_cut::watch();` BEFORE the first node, then
+  `power_cut(&relay, node, tag)` takes the node off the relay and boots it on only the bytes its
+  database files held at their last sync (a wrapper around SQLite's own file layer notes them).
+  `restart_node` keeps everything a killed process wrote. Call `node.store().wal_checkpoint()` first
+  so the cut takes only what came after it. A deleted journal counts as gone from the next sync of
+  any file on; without that a journal deleted long ago comes back and SQLite rolls the database back to it.
+  It takes what was synced and nothing else: no write torn half-way, none landed out of order.
+- **Counting commits (0.16):** `store_pool::meter::for_path(&node.db_path).commits` counts the write
+  transactions a node's event loop committed; `commits_on_this_thread()` does it for
+  a plain unit test. A write transaction that changed no row counts too. For a busy database,
+  `power_cut::hold_the_write_lock(path, pass, ms)`; every connection waits 4 s for the lock.
+  `power_cut::syncs_on_loops()`, `stall_syncs` and `fail_syncs` count, hold and fail the syncs themselves; a
+  failed one leaves its pages unwritten though the system calls them written, as Linux does.
 - Tests set `HOLLOW_DATA_DIR` to a throwaway tempdir so no stray global-data-dir path touches the
   developer's real `~/.hollow` DB.
 

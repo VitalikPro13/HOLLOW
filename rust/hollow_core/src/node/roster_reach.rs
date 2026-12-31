@@ -268,10 +268,30 @@ pub(crate) fn stamp(store: &MessageStore, master: &str, device: &str) {
     let _ = store.stamp_roster_confirmed(master, device, super::roster_book::now_ms());
 }
 
-/// A DM `device` sent at `sent_ms` showed us `master`'s roster and we hold all of it.
-/// A DM sent before one that showed a difference confirms nothing.
-fn stamp_from_dm(store: &MessageStore, master: &str, device: &str, sent_ms: i64) {
-    let _ = store.stamp_roster_confirmed_by_dm(master, device, super::roster_book::now_ms(), sent_ms);
+/// What a DM confirmed. Either only lets a later DM skip an ask or carry less, so one
+/// lost with the process costs an ask or some bytes, and it may land after the loop moved
+/// on: each is judged by when its DM was sent or read, never by when it lands. A DM that
+/// VOIDS a confirmation ([`unconfirm`]) is written before the loop goes on.
+#[derive(Debug)]
+pub(crate) enum Confirmed {
+    /// A DM `device` sent at `sent_ms` showed `master`'s roster and we hold all of it.
+    /// One sent before a DM that showed a difference confirms nothing.
+    Roster { master: String, device: String, at_ms: i64, sent_ms: i64 },
+    /// `contact`'s `device` holds our own roster as `digest`.
+    Carry { contact: String, device: String, digest: String, at_ms: i64 },
+}
+
+impl Confirmed {
+    fn roster(master: &str, device: &str, sent_ms: i64) -> Self {
+        Self::Roster { master: master.into(), device: device.into(), at_ms: super::roster_book::now_ms(), sent_ms }
+    }
+
+    pub(crate) fn write(&self, store: &MessageStore) -> Result<(), String> {
+        match self {
+            Self::Roster { master, device, at_ms, sent_ms } => store.stamp_roster_confirmed_by_dm(master, device, *at_ms, *sent_ms),
+            Self::Carry { contact, device, digest, at_ms } => store.set_carry_confirm(contact, device, digest, *at_ms),
+        }
+    }
 }
 
 /// A DM `device` of `master` sent at `sent_ms` showed a roster we do not hold: until
@@ -324,7 +344,7 @@ pub(crate) fn may_answer(
 /// we had not read before, signed as sent at `sent_ms`, carried `rd`. `own` is about the identity the sender belongs
 /// to, `peer` about ours (on an echo from our own sibling, about the friend
 /// `convo_peer`). A match on `own` confirms the sender's own slot; a mismatch either
-/// way asks the sender for its view.
+/// way asks the sender for its view. What it confirmed goes to `confirm`, off the loop.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn on_dm(
     ws_cmd_tx: &WsCmdTx,
@@ -337,6 +357,7 @@ pub(crate) fn on_dm(
     sent_ms: i64,
     rd: Option<&RosterDigests>,
     audience: &dyn Fn(&str) -> Audience,
+    confirm: &dyn Fn(Confirmed),
 ) {
     let Some(rd) = rd else { return };
     // A device no roster counts speaks for no identity, not even its own id.
@@ -346,7 +367,7 @@ pub(crate) fn on_dm(
     let (own_subject, peer_subject) = if is_own_device { (local_master, convo_peer) } else { (convo_peer, local_master) };
     let now = super::roster_book::now_ms();
     match judge(held_digest(store, own_subject).as_deref(), rd.own.as_deref()) {
-        Seen::Same if !is_own_device => stamp_from_dm(store, own_subject, sender, sent_ms),
+        Seen::Same if !is_own_device => confirm(Confirmed::roster(own_subject, sender, sent_ms)),
         Seen::Differs => {
             if !is_own_device {
                 unconfirm(store, own_subject, sender, sent_ms);
@@ -362,11 +383,11 @@ pub(crate) fn on_dm(
     // holds one we lack holds the next DM to the friend like a friend device would (B3 (a)).
     let held_peer = held_digest(store, peer_subject);
     match judge(held_peer.as_deref(), rd.peer.as_deref()) {
-        Seen::Same if is_own_device => stamp_from_dm(store, peer_subject, sender, sent_ms),
+        Seen::Same if is_own_device => confirm(Confirmed::roster(peer_subject, sender, sent_ms)),
         // The contact holds our roster as we do now: our DMs to it carry nothing older.
         Seen::Same => {
             if let Some(digest) = held_peer {
-                let _ = store.set_carry_confirm(own_subject, sender, &digest, now);
+                confirm(Confirmed::Carry { contact: own_subject.into(), device: sender.into(), digest, at_ms: now });
             }
         }
         Seen::Differs => {
@@ -476,7 +497,9 @@ pub(crate) fn fetch_on_dm(
     }
     let now = super::roster_book::now_ms();
     match judge(held_digest(store, convo).as_deref(), rd.own.as_deref()) {
-        Seen::Same => stamp_from_dm(store, convo, sender, sent_ms),
+        Seen::Same => {
+            let _ = Confirmed::roster(convo, sender, sent_ms).write(store);
+        }
         Seen::Differs => {
             unconfirm(store, convo, sender, sent_ms);
             let _ = store.add_roster_ask_due(convo, sender, now, ASKS_DUE_CAP);
@@ -965,6 +988,15 @@ pub(crate) fn clear_for_test() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`super::on_dm`] with what it confirms written at once.
+    #[allow(clippy::too_many_arguments)]
+    fn on_dm(
+        tx: &WsCmdTx, store: &MessageStore, me: &str, me_dev: &str, sender: &str, own: bool, convo: &str, sent_ms: i64,
+        rd: Option<&RosterDigests>, audience: &dyn Fn(&str) -> Audience,
+    ) {
+        super::on_dm(tx, store, me, me_dev, sender, own, convo, sent_ms, rd, audience, &|c| c.write(store).unwrap());
+    }
 
     const DAY: i64 = 24 * 60 * 60 * 1000;
 

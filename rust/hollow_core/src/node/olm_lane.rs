@@ -19,6 +19,9 @@ pub(crate) enum NoSession {
     Queue,
     /// Lose it: a live signal that means nothing once late.
     Drop,
+    /// As `Drop`, for a note its device may miss without harm (`NodeHealth`): it leaves
+    /// quiet, so a device that went away since we saw it is not woken for it.
+    DropQuiet,
     /// Park it without encrypting it now: an Olm frame held back because the save of
     /// the session that encrypted it did not land. A live signal is lost instead.
     Park,
@@ -620,7 +623,7 @@ impl<'a> OlmLane<'a> {
         // A reach into a pinned room may find the device away; a live-only carry parked
         // there would be dropped unread when it comes back, and its deposit would wake a
         // phone for nothing.
-        let quiet = no_session == NoSession::Reach
+        let quiet = matches!(no_session, NoSession::Reach | NoSession::DropQuiet)
             && serde_json::from_str::<MessageEnvelope>(json).is_ok_and(|env| env.live_only());
         if self.olm.has_session(device)
             && let Some(room) = room
@@ -635,12 +638,13 @@ impl<'a> OlmLane<'a> {
         }
         // A parked carry keeps its pinned room for its drain (a device the relay hides
         // from us has no other route).
-        if no_session != NoSession::Drop
+        let drops = matches!(no_session, NoSession::Drop | NoSession::DropQuiet);
+        if !drops
             && let Some(pin) = &pinned
         {
             pin_parked(device, json, pin, quiet);
         }
-        if no_session == NoSession::Drop {
+        if drops {
             return Vec::new();
         }
         self.park(device, json);
@@ -807,6 +811,14 @@ mod tests {
         assert_eq!(quiet_of(&lane.deliver("bob", Some("srv"), &live, NoSession::Reach, None)), vec![true], "the ask");
         assert_eq!(quiet_of(&lane.deliver("bob", Some("srv"), &durable, NoSession::Reach, None)), vec![false], "the notice");
         assert_eq!(quiet_of(&lane.deliver("bob", Some("srv"), &live, NoSession::Queue, None)), vec![false], "an ordinary carry");
+        // e16-catchup: a storage node health note never wakes a phone that just went away.
+        let health = carried_json(&HavenMessage::NodeHealth {
+            note: Box::new(crate::node::node_offer::NodeHealthNote { addr: "ad".repeat(32), side: "owner".into(), ok: true, age_ms: 0 }),
+        })
+        .unwrap();
+        assert_eq!(quiet_of(&lane.deliver("bob", Some("dm"), &health, NoSession::DropQuiet, None)), vec![true], "a health note");
+        assert!(lane.deliver("carol", Some("dm"), &health, NoSession::DropQuiet, None).is_empty(), "no session: lost, no key request");
+        assert!(!lane.pending_messages.contains_key("carol"), "and not parked");
     }
 
     const REFUSED: &str = "0123456789abcdef0123456789abcdef01234567";

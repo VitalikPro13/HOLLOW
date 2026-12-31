@@ -572,6 +572,16 @@ Future<bool> nudgeLiveDmFetch({required String senderPeerId}) => RustLib
     .api
     .crateApiNetworkNudgeLiveDmFetch(senderPeerId: senderPeerId);
 
+/// Whether the live node handed the app a new DM of `peer_id` in the last `within_ms`: its
+/// banner is then the app's to post, and a push wake posts none.
+bool dmLandedLiveWithin({
+  required String peerId,
+  required PlatformInt64 withinMs,
+}) => RustLib.instance.api.crateApiNetworkDmLandedLiveWithin(
+  peerId: peerId,
+  withinMs: withinMs,
+);
+
 /// Channel-wake sibling of [`nudge_live_dm_fetch`]: ask the LIVE full node to
 /// (re)join the server room for a channel push so the relay replays its buffered
 /// ciphertext. Returns Ok(false) when no node runs.
@@ -723,7 +733,8 @@ Future<void> requestOlderChannelHistory({
 /// be passed as the matching `avatar_bytes` / `banner_bytes`. A still-only pick must
 /// pass `Some("")` so a previous animation is dropped.
 /// `name_color` is `""` (the hashed colour) or a version 1 field, `1:` and one to
-/// three lowercase `rrggbb` stops (`node::name_color`).
+/// three lowercase `rrggbb` stops (`node::name_color`). `background` is `""` or the value
+/// [`process_and_store_background`] answered.
 Future<void> updateProfile({
   required String displayName,
   required String status,
@@ -738,6 +749,7 @@ Future<void> updateProfile({
   String? bannerAnim,
   String? supportCreds,
   String? nameColor,
+  String? background,
 }) => RustLib.instance.api.crateApiNetworkUpdateProfile(
   displayName: displayName,
   status: status,
@@ -752,6 +764,7 @@ Future<void> updateProfile({
   bannerAnim: bannerAnim,
   supportCreds: supportCreds,
   nameColor: nameColor,
+  background: background,
 );
 
 /// Process a raw image into a person's avatar (512x512 WebP — see
@@ -793,6 +806,35 @@ Future<ProcessedProfileMedia> processAndStoreBannerAnim({
   required List<int> rawBytes,
 }) => RustLib.instance.api.crateApiNetworkProcessAndStoreBannerAnim(
   rawBytes: rawBytes,
+);
+
+/// Process a picked image into a profile BACKGROUND (16:10) and cache its blobs. Answers
+/// the value to name in `update_profile(background: ...)`.
+Future<String> processAndStoreBackground({required List<int> rawBytes}) =>
+    RustLib.instance.api.crateApiNetworkProcessAndStoreBackground(
+      rawBytes: rawBytes,
+    );
+
+/// The pictures of a stored background value, each past the image check and within what
+/// we author ourselves; `None` while the still is not held or was refused.
+///
+/// Reads only what this device holds; [`request_profile_background`] asks for the rest.
+Future<BackgroundArt?> getProfileBackground({required String value}) =>
+    RustLib.instance.api.crateApiNetworkGetProfileBackground(value: value);
+
+/// Pull what this device lacks of `peer_id`'s background, for a card on screen: from our
+/// other devices, the owner, online friends, then others in `server_ids`, one at a time.
+/// Fire-and-forget; pictures arrive as `EmoteAssetsReceived`, the still first, and asking
+/// again while it waits costs nothing.
+///
+/// PRIVACY: whoever is asked learns that this device is opening that card, so call it
+/// only for a picture about to be drawn, never for a list or a blocked person.
+Future<void> requestProfileBackground({
+  required String peerId,
+  required List<String> serverIds,
+}) => RustLib.instance.api.crateApiNetworkRequestProfileBackground(
+  peerId: peerId,
+  serverIds: serverIds,
 );
 
 /// Import a `.hollowpack` bought from the artist shop: verify it whole, put its
@@ -896,10 +938,12 @@ Future<void> requestFileFromPeer({
   required String fileId,
   required String peerId,
   required List<int> chunks,
+  required bool explicit,
 }) => RustLib.instance.api.crateApiNetworkRequestFileFromPeer(
   fileId: fileId,
   peerId: peerId,
   chunks: chunks,
+  explicit: explicit,
 );
 
 /// Stop waiting for a file: drop the queued ask and its explicit-pull receipt.
@@ -1052,6 +1096,24 @@ Future<void> voiceChannelLeave({
   serverId: serverId,
   channelId: channelId,
 );
+
+/// Ask `device`, seated in `from`, to go to the voice room `to` (#109). Nothing answers: the
+/// move shows as that device's ordinary leave and join, or not at all.
+Future<void> voiceMoveMember({
+  required String serverId,
+  required String from,
+  required String to,
+  required String device,
+}) => RustLib.instance.api.crateApiNetworkVoiceMoveMember(
+  serverId: serverId,
+  from: from,
+  to: to,
+  device: device,
+);
+
+/// The person went back on a move by `mover`: its moves are refused here for 10 minutes.
+Future<void> voiceRefuseMover({required String mover}) =>
+    RustLib.instance.api.crateApiNetworkVoiceRefuseMover(mover: mover);
 
 /// Send a voice channel signaling message (SDP/ICE) to a specific peer (Phase 5C).
 Future<void> voiceChannelSendSignal({
@@ -1229,6 +1291,27 @@ Future<void> peekClosed({
 
 abstract class EventSink {
   Future<bool> push({required NetworkEvent event});
+}
+
+/// The pictures behind a `UserProfile.background` value.
+class BackgroundArt {
+  final Uint8List still;
+
+  /// Present once held; the still shows until then.
+  final Uint8List? animation;
+
+  const BackgroundArt({required this.still, this.animation});
+
+  @override
+  int get hashCode => still.hashCode ^ animation.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is BackgroundArt &&
+          runtimeType == other.runtimeType &&
+          still == other.still &&
+          animation == other.animation;
 }
 
 /// A local human label for a device (Step 8 Devices panel).
@@ -2269,6 +2352,15 @@ sealed class NetworkEvent with _$NetworkEvent {
     required String peerId,
     required bool isSelf,
   }) = NetworkEvent_VoiceChannelLeft;
+
+  /// `by` (a master) moves this device from the room it sits in to `to` (#109). The node
+  /// judged it: the app makes the one switch, unasked, and says who did it.
+  const factory NetworkEvent.voiceMoveAsked({
+    required String serverId,
+    required String from,
+    required String to,
+    required String by,
+  }) = NetworkEvent_VoiceMoveAsked;
   const factory NetworkEvent.voiceChannelSignal({
     required String serverId,
     required String channelId,
@@ -2482,6 +2574,28 @@ sealed class NetworkEvent with _$NetworkEvent {
     required int retryMs,
   }) = NetworkEvent_ChannelOlderPage;
 
+  /// A friend offered its storage node; show the offer (notification and chat card).
+  const factory NetworkEvent.nodeOfferReceived({required String owner}) =
+      NetworkEvent_NodeOfferReceived;
+
+  /// The storage node link with `peer` changed: re-read `node_link_status`.
+  const factory NetworkEvent.nodeLinkChanged({required String peer}) =
+      NetworkEvent_NodeLinkChanged;
+
+  /// Our storage node was changed on another of our devices.
+  const factory NetworkEvent.ownNodeChanged({required String byDevice}) =
+      NetworkEvent_OwnNodeChanged;
+
+  /// `friend` answered a storage node offer we never made. The friend's word only, at
+  /// most once per friend a day: the alert says the friend reported it.
+  const factory NetworkEvent.nodeForeignOffer({required String friend}) =
+      NetworkEvent_NodeForeignOffer;
+
+  /// The media budget took these files' bytes: reload their cards (removed from this
+  /// device, a tap fetches them again) and drop their decoded images.
+  const factory NetworkEvent.mediaEvicted({required List<String> fileIds}) =
+      NetworkEvent_MediaEvicted;
+
   /// The author deleted (`deleted_at` set) or edited (`new_text` and `edited_at` set) a
   /// row shown from a peek, verified as a change to a kept row would be. For the peek
   /// caches only, never the saved list.
@@ -2506,6 +2620,27 @@ sealed class NetworkEvent with _$NetworkEvent {
     required PeekEndFfi end,
     required int retryMs,
   }) = NetworkEvent_ChannelPinnedPage;
+
+  /// One of this device's own files moved on its way to our storage node. `state`:
+  /// queued, uploading, waiting, placed, failed or dropped; `why` names the reason.
+  const factory NetworkEvent.filePlacement({
+    required String fileId,
+    required String state,
+    String? why,
+    required BigInt sent,
+    required BigInt total,
+    required bool nodeOnly,
+  }) = NetworkEvent_FilePlacement;
+
+  /// A large send's one pass runs (`done` false; progress at most once a second) or
+  /// ended. Quitting meanwhile loses the send.
+  const factory NetworkEvent.largePass({
+    required String messageId,
+    required String name,
+    required BigInt sent,
+    required BigInt total,
+    required bool done,
+  }) = NetworkEvent_LargePass;
 }
 
 /// A piece of imported shop art and who made it.

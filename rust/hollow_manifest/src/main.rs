@@ -1613,6 +1613,31 @@ mod tests {
             let full = with(&|v| v["subject"][0]["name"] = format!("hollow-9.8.7{suffix}").into());
             assert!(feeds::check_provenance(&full).is_ok(), "{suffix}");
         }
+        // The storage box program keeps its own version beside the release's files.
+        let boxes = |names: &[&str]| {
+            with(&|v| {
+                for n in names {
+                    v["subject"].as_array_mut().unwrap().push(serde_json::json!({"name": n, "digest": {"sha256": d}}));
+                }
+            })
+        };
+        let (x86, arm) = ("hollow-blobd-0.1.0-linux-x86_64.tar.gz", "hollow-blobd-0.1.0-linux-aarch64.tar.gz");
+        let named = feeds::check_provenance(&boxes(&[x86, arm])).unwrap();
+        assert_eq!(named.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["hollow-9.8.7.dmg", x86, arm]);
+        for (what, names) in [
+            ("one machine alone", &[x86][..]),
+            ("two versions", &[x86, "hollow-blobd-0.1.1-linux-aarch64.tar.gz"]),
+            ("a third file", &[x86, arm, "hollow-blobd-0.1.1-linux-x86_64.tar.gz"]),
+            ("a file named twice", &[x86, x86]),
+            ("another machine", &[x86, arm, "hollow-blobd-0.1.0-linux-riscv64.tar.gz"]),
+            ("a path as the version", &[x86, arm, "hollow-blobd-../0.1.0-linux-x86_64.tar.gz"]),
+            ("a loose version", &["hollow-blobd-0.1-linux-x86_64.tar.gz", "hollow-blobd-0.1-linux-aarch64.tar.gz"]),
+        ] {
+            assert!(feeds::check_provenance(&boxes(names)).is_err(), "{what}");
+        }
+        let mut alone = boxes(&[x86, arm]);
+        alone["subject"].as_array_mut().unwrap().remove(0);
+        assert!(feeds::check_provenance(&alone).is_err(), "a release that names only the storage box");
         let dir = scratch("prov-shape");
         let refused = sign_provenance(&dir, Some(with(&|v| v["_type"] = "x".into())), &[]);
         let stamp = sign_provenance(&dir, None, &["--stamp"]);

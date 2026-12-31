@@ -95,7 +95,10 @@ class RecordingNotifier extends Notifier<RecordingState> {
     ShareCapture.ownShares.addListener(onShareTrack);
     ref.onDispose(() => ShareCapture.ownShares.removeListener(onShareTrack));
     ref.listen<CallState>(callProvider, (_, _) => _checkStage());
-    ref.listen<VoiceChannelState>(voiceChannelProvider, (_, _) => _checkStage());
+    ref.listen<VoiceChannelState>(voiceChannelProvider, (was, now) {
+      _checkStage();
+      _tellNewcomers(was, now);
+    });
     ref.listen<String?>(dmStageOpenedProvider, (_, _) => _checkStage());
     return const RecordingState();
   }
@@ -103,7 +106,7 @@ class RecordingNotifier extends Notifier<RecordingState> {
   /// Start a local recording. If a DM call or voice channel is currently
   /// active, also broadcasts a `recording_start` signal to all participants.
   Future<void> startRecording() async {
-    if (state.isMyRecording) return;
+    if (state.isMyRecording || ref.read(voiceChannelProvider).isSilent) return;
     final started = Completer<void>();
     _starting = started.future;
     try {
@@ -229,11 +232,32 @@ class RecordingNotifier extends Notifier<RecordingState> {
             dmStageUp(call, ref.read(dmStageOpenedProvider));
       case RecordingScope.voiceChannel:
         final vc = ref.read(voiceChannelProvider);
+        // The AFK room opens no microphone, the recorder's own included (#109).
         return vc.isInVoiceChannel &&
+            !vc.isSilent &&
             vc.currentServerId == _vcServer &&
             vc.currentChannelId == _vcChannel;
       case RecordingScope.none:
         return true;
+    }
+  }
+
+  /// The start was announced to who sat there then. Someone who comes later, or is moved
+  /// in (#109), is told too; who knows already ignores it.
+  void _tellNewcomers(VoiceChannelState? was, VoiceChannelState now) {
+    final server = _vcServer, channel = _vcChannel;
+    if (was == null ||
+        server == null ||
+        channel == null ||
+        !state.isMyRecording ||
+        _starting != null ||
+        _stopping != null ||
+        state.scope != RecordingScope.voiceChannel) {
+      return;
+    }
+    final before = was.getParticipants(server, channel);
+    if (now.getParticipants(server, channel).any((p) => !before.contains(p))) {
+      _broadcastRecordingState(true);
     }
   }
 

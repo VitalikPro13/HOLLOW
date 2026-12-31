@@ -31,8 +31,13 @@ enum OsCallKind { dm, room, meeting }
 @immutable
 class OsSession {
   /// `dm:<callId>`, `vc:<server>/<channel>` or `meet:<confId>`; a media
-  /// rebuild keeps it, so the OS call outlives the rebuild.
+  /// rebuild keeps it, so the OS call outlives the rebuild. One room after
+  /// another is one OS call all the same (`OsCallService`).
   final String key;
+
+  /// On the way from one room to the next (#109): keeps a call up, begins none.
+  bool get betweenRooms => key == _betweenRooms;
+  static const _betweenRooms = 'vc:';
   final OsCallKind kind;
 
   /// Connected: a DM answered, a room or meeting at once.
@@ -172,7 +177,18 @@ OsSession? deriveOsSession({
   }
   final serverId = voice.currentServerId;
   final channelId = voice.currentChannelId;
-  if (serverId == null || channelId == null) return null;
+  if (serverId == null || channelId == null) {
+    if (!voice.changingRoom) return null;
+    return OsSession(
+      key: OsSession._betweenRooms,
+      kind: OsCallKind.room,
+      live: true,
+      muted: voice.showsMuted,
+      speaker: loud,
+      video: false,
+      outgoing: true,
+    );
+  }
   final video = voice.isCameraOn ||
       voice.isScreenSharing ||
       voice.peerCameraOn.values.any((on) => on) ||
@@ -184,7 +200,7 @@ OsSession? deriveOsSession({
       key: 'meet:${meeting ? confId : serverId.substring(5)}',
       kind: OsCallKind.meeting,
       live: true,
-      muted: voice.isMuted,
+      muted: voice.showsMuted,
       speaker: loud,
       video: video,
       outgoing: true,
@@ -194,7 +210,7 @@ OsSession? deriveOsSession({
     key: 'vc:$serverId/$channelId',
     kind: OsCallKind.room,
     live: true,
-    muted: voice.isMuted,
+    muted: voice.showsMuted,
     speaker: loud,
     video: video,
     outgoing: true,

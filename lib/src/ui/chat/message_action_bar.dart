@@ -653,9 +653,9 @@ class _MessageHoverWrapperState extends ConsumerState<MessageHoverWrapper> {
           label: 'Message proof',
           onTap: widget.onInfo,
         ),
-      // A file that was not sent has no post for the id to name.
+      // A file without a post has nothing for the id to name.
       if (messageId != null &&
-          !ref.read(unsentFilesProvider).containsKey(messageId))
+          !ref.read(notSentIdsProvider).contains(messageId))
         HollowMenuItem(
           icon: LucideIcons.fingerprint,
           label: 'Copy message ID',

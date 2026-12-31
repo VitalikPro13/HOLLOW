@@ -6,12 +6,14 @@ import 'package:hollow/src/core/providers/sibling_call_provider.dart';
 import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/providers/blocked_users_provider.dart';
 import 'package:hollow/src/core/providers/call_provider.dart';
+import 'package:hollow/src/core/providers/camera_blur_provider.dart';
 import 'package:hollow/src/core/providers/conference_provider.dart'
     show inActiveConferenceCallOf;
 import 'package:hollow/src/core/providers/dm_navigation.dart';
 import 'package:hollow/src/core/providers/identity_provider.dart';
 import 'package:hollow/src/core/providers/shell_tab.dart' show ProviderRead;
 import 'package:hollow/src/core/providers/voice_channel_provider.dart';
+import 'package:hollow/src/ui/components/hollow_button.dart';
 import 'package:hollow/src/ui/components/hollow_dialog.dart';
 import 'package:hollow/src/ui/components/hollow_toast.dart';
 import 'package:hollow/src/ui/dialogs/no_turn_dialog.dart';
@@ -42,20 +44,85 @@ bool get callCanShareScreen =>
 
 bool get _isPhone => Platform.isAndroid || Platform.isIOS;
 
-/// Turns your camera on or off in the DM call ([dm]) or the voice room. A
-/// camera that stays off (none, or another app holds it) says so rather than
-/// leaving a button that did nothing.
+/// Where the question below is open: a second press must not stack another. The
+/// navigator, not a flag: one torn down with the question open never answers.
+NavigatorState? _askingWithoutBlur;
+
+/// Asked when blur kept the camera off. True ONLY for a press on "Use without
+/// blur": Escape, a click outside, Android's back and the close button leave the
+/// camera off like "Keep camera off" does.
+Future<bool> _askWithoutBlur(BuildContext context, {required bool dm}) async {
+  if (_askingWithoutBlur?.mounted ?? false) return false;
+  _askingWithoutBlur = Navigator.of(context, rootNavigator: true);
+  try {
+    return await showHollowDialog<bool>(
+          context: context,
+          builder: (context) => HollowDialog(
+            title: "Blur isn't working",
+            showClose: true,
+            width: 420,
+            content: HollowDialogText(
+                'Your camera stayed off. Without blur, '
+                "${dm ? 'the other person' : 'everyone here'} sees what's "
+                'behind you. This counts '
+                '${dm ? 'for this call only' : 'only until you leave'}.'),
+            actions: [
+              HollowButton.ghost(
+                onPressed: () => Navigator.of(context).pop(true),
+                child: const Text('Use without blur'),
+              ),
+              HollowButton.filled(
+                onPressed: () => Navigator.of(context).pop(false),
+                child: const Text('Keep camera off'),
+              ),
+            ],
+          ),
+        ) ==
+        true;
+  } finally {
+    _askingWithoutBlur = null;
+  }
+}
+
+/// Turns your camera on or off in the DM call ([dm]) or the voice room,
+/// whichever it is not when pressed. A camera that stays off (none, or another
+/// app holds it) says so rather than leaving a button that did nothing.
 Future<void> toggleCallCamera(BuildContext context, {required bool dm}) async {
   final container = ProviderScope.containerOf(context, listen: false);
   bool on() => dm
       ? container.read(callProvider).isVideoEnabled
       : container.read(voiceChannelProvider).isCameraOn;
+  // A phone locked or left while its camera starts: it goes on by itself.
+  bool coming() => dm
+      ? container.read(callProvider.notifier).cameraComing
+      : container.read(voiceChannelProvider.notifier).cameraComing;
+  Future<void> turn(bool on, {bool withoutBlur = false}) => dm
+      ? container
+          .read(callProvider.notifier)
+          .setVideo(on, withoutBlur: withoutBlur)
+      : container
+          .read(voiceChannelProvider.notifier)
+          .setCamera(on, withoutBlur: withoutBlur);
+  // Which call or room: an answer given late never reaches the next one.
+  Object? where() {
+    if (dm) return container.read(callProvider).callId;
+    final vc = container.read(voiceChannelProvider);
+    return vc.isInVoiceChannel
+        ? (vc.currentServerId, vc.currentChannelId)
+        : null;
+  }
+
   final wasOn = on();
+  final pressedIn = where();
   try {
-    if (dm) {
-      await container.read(callProvider.notifier).toggleVideo();
-    } else {
-      await container.read(voiceChannelProvider.notifier).toggleCamera();
+    final refused = await container
+        .read(cameraBlurNewsProvider.notifier)
+        .refusedDuring(() => turn(!wasOn));
+    if (refused && !wasOn && !on()) {
+      if (!context.mounted) return;
+      if (!await _askWithoutBlur(context, dm: dm)) return;
+      if (on() || pressedIn == null || where() != pressedIn) return;
+      await turn(true, withoutBlur: true);
     }
   } catch (e) {
     if (context.mounted) {
@@ -69,11 +136,14 @@ Future<void> toggleCallCamera(BuildContext context, {required bool dm}) async {
     }
     return;
   }
-  if (!wasOn && !on() && context.mounted) {
-    HollowToast.show(context, 'No camera found, or another app is using it',
-        type: HollowToastType.error);
+  if (!wasOn && !on() && !coming() && context.mounted) {
+    showNoCameraToast(context);
   }
 }
+
+void showNoCameraToast(BuildContext context) => HollowToast.show(
+    context, 'No camera found, or another app is using it',
+    type: HollowToastType.error);
 
 /// THE way to start a DM call, from any surface (the header, a person's menu,
 /// the Friends Manager): the TURN check, the leave-the-voice-room confirm

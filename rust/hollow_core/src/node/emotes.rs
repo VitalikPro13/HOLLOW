@@ -68,6 +68,13 @@ pub(crate) struct PendingAsk {
     pub(crate) last_asked_at: Since,
 }
 
+/// Everything outstanding on the rail: pulls by hash, and backgrounds by person.
+#[derive(Default)]
+pub(crate) struct AssetAsks {
+    pub(crate) rail: HashMap<String, PendingAsk>,
+    pub(crate) backgrounds: super::background_asks::BackgroundAsks,
+}
+
 /// Every holder we could still ask for this blob, best first and otherwise in
 /// ascending peer-id order so the walk is reproducible. Each entry carries the
 /// room the send has to go out through.
@@ -458,8 +465,10 @@ pub(crate) fn handle_request_emotes(
 /// sweep. An empty bundle is therefore a legitimate reply.
 pub(crate) fn handle_emote_request(
     ws_cmd_tx: &mpsc::UnboundedSender<super::ws_client::WsCommand>,
+    backgrounds: &mut super::background_asks::BackgroundAsks,
     peer_str: &str,
     hashes: Vec<String>,
+    local_master: &str,
     db_path: &str,
     db_passphrase: &str,
 ) {
@@ -479,6 +488,13 @@ pub(crate) fn handle_emote_request(
             missing.push(h);
             continue;
         }
+        let now = Instant::now();
+        let background = store.asset_blob_kind(&h).ok().flatten().as_deref()
+            == Some(AssetKind::BackgroundStill.db_kind());
+        if background && !backgrounds.may_serve(peer_str, local_master, now) {
+            missing.push(h);
+            continue;
+        }
         match store.load_emote_blob(&h) {
             Ok(Some(bytes)) => {
                 // Budget the reply: with GIF-sized blobs cached, 20 hashes could
@@ -489,6 +505,9 @@ pub(crate) fn handle_emote_request(
                     continue;
                 }
                 reply_bytes += bytes.len();
+                if background {
+                    backgrounds.note_served(peer_str, bytes.len(), now);
+                }
                 assets.push((h, bytes));
             }
             _ => missing.push(h),
@@ -515,23 +534,35 @@ pub(crate) fn handle_emote_request(
 ///
 /// A `missing` list rotates the ask onward, but only from a device this ask
 /// really did ask: otherwise any room member could make us fan requests around.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn handle_emote_assets(
-    ws_cmd_tx: &mpsc::UnboundedSender<super::ws_client::WsCommand>,
-    ws_room_peers: &HashMap<String, HashSet<String>>,
+pub(crate) fn handle_emote_assets(
+    ctx: super::background_asks::Ctx<'_>,
     event_tx: &mpsc::Sender<NetworkEvent>,
-    pending: &mut HashMap<String, PendingAsk>,
+    asks: &mut AssetAsks,
     peer_str: &str,
     bundle_json: String,
     missing: Vec<String>,
-    local_peer_str: &str,
-    db_path: &str,
-    db_passphrase: &str,
 ) {
+    take_emote_assets(ctx, event_tx, asks, peer_str, bundle_json, &missing);
+    // After the bytes: a reply may hold one picture and miss the other.
+    asks.backgrounds.on_missing(peer_str, missing.iter().take(MAX_REQUEST_HASHES));
+    asks.backgrounds.pump(ctx, Instant::now());
+}
+
+fn take_emote_assets(
+    ctx: super::background_asks::Ctx<'_>,
+    event_tx: &mpsc::Sender<NetworkEvent>,
+    asks: &mut AssetAsks,
+    peer_str: &str,
+    bundle_json: String,
+    missing: &[String],
+) {
+    let AssetAsks { rail: pending, backgrounds } = asks;
+    let super::background_asks::Ctx { ws_cmd_tx, ws_room_peers, local_master: local_peer_str, db_path, db_passphrase, .. } = ctx;
     let rotate: Vec<String> = missing
-        .into_iter()
+        .iter()
         .take(MAX_REQUEST_HASHES)
-        .filter(|h| pending.get(h).is_some_and(|a| a.asked.contains(peer_str)))
+        .filter(|h| pending.get(*h).is_some_and(|a| a.asked.contains(peer_str)))
+        .cloned()
         .collect();
     if !rotate.is_empty() {
         dispatch_asks(ws_cmd_tx, ws_room_peers, pending, &rotate, None, local_peer_str);
@@ -547,9 +578,11 @@ pub(crate) async fn handle_emote_assets(
     let mut refused: Vec<String> = Vec::new();
     for (hash, bytes) in assets {
         // Unsolicited hash — drop silently, and DON'T touch the pending table.
-        let Some(kind) = pending.get(&hash).map(|a| a.kind) else {
+        let kind = pending.get(&hash).map(|a| a.kind);
+        let background_cap = backgrounds.recv_cap(&hash);
+        if kind.is_none() && background_cap.is_none() {
             continue;
-        };
+        }
         // SECURITY (SHOP-2, same class): the byte cap says nothing about the
         // DECODED size, and every later reader of this blob decodes it. A blob
         // that DECLARES a canvas over the ceiling is refused before the cache. An
@@ -560,7 +593,16 @@ pub(crate) async fn handle_emote_assets(
                 w <= crate::node::image_convert::MAX_DECODE_DIM
                     && h <= crate::node::image_convert::MAX_DECODE_DIM
             });
-        if bytes.is_empty() || bytes.len() > kind.recv_cap() || !is_webp(&bytes) || !canvas_ok {
+        let image = !bytes.is_empty() && is_webp(&bytes) && canvas_ok;
+        let fits = |cap: usize| image && bytes.len() <= cap;
+        if background_cap.is_some() {
+            backgrounds.on_bytes(peer_str, &hash);
+        }
+        let kept_as = match kind.filter(|k| fits(k.recv_cap())) {
+            Some(kind) => Some(kind.db_kind()),
+            None => background_cap.filter(|cap| fits(*cap)).map(|_| AssetKind::BackgroundStill.db_kind()),
+        };
+        let Some(kept_as) = kept_as else {
             // Bytes we refuse are a MISS, not the end of the hunt: deleting the
             // ask would let one holder answering with garbage end the search for
             // that hash for good. Only when the answer came from a device this
@@ -569,12 +611,12 @@ pub(crate) async fn handle_emote_assets(
                 refused.push(hash);
             }
             continue;
-        }
+        };
         // The ask is answered here: these bytes match their hash, so every holder
         // would send the same ones and the image check below decides for all of them.
         pending.remove(&hash);
         let animated = webp_is_animated(&bytes);
-        to_check.push((hash, bytes, animated, kind.db_kind()));
+        to_check.push((hash, bytes, animated, kept_as));
     }
     // Rotation for the refusals, after the loop so one bundle costs one pass
     // over the candidates however many hashes it carried.

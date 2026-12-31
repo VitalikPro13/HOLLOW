@@ -150,8 +150,10 @@ pub(crate) fn element_op(payload: &P) -> bool {
         | P::SettleSign { .. }
         | P::FloorMark { .. }
         | P::JoinWithdrawn { .. }
-        // An owner device on 0.15.2 cannot read a mark, so the floor it writes never decides one.
-        | P::ChannelNsfwChanged { .. } => false,
+        // An owner device on 0.15.2 cannot read a mark (nor one on 0.15.3 an AFK room), so the
+        // floor it writes never decides one.
+        | P::ChannelNsfwChanged { .. }
+        | P::VoiceAfkChanged { .. } => false,
     }
 }
 
@@ -358,11 +360,16 @@ pub(crate) struct Judge<'a> {
 
 /// Whether a floor decides `payload` once it is dated at or below it: anything but the
 /// founding op, a checkpoint and a deletion, which have rules of their own, and an NSFW
-/// mark, which an owner device on 0.15.2 writes a floor over without having read it.
+/// mark or an AFK room, which an older owner device writes a floor over without having
+/// read it.
 pub(crate) fn below_floor_counts(payload: &P) -> bool {
     !matches!(
         payload,
-        P::ServerCreated { .. } | P::ServerCheckpoint { .. } | P::ServerDeleted { .. } | P::ChannelNsfwChanged { .. }
+        P::ServerCreated { .. }
+            | P::ServerCheckpoint { .. }
+            | P::ServerDeleted { .. }
+            | P::ChannelNsfwChanged { .. }
+            | P::VoiceAfkChanged { .. }
     )
 }
 
@@ -447,6 +454,9 @@ impl Judge<'_> {
             P::ChannelPostingLabelsChanged { channel_id, .. } => self.channel_field(channel_id, at, |c| &c.post_labels),
             P::ChannelNsfwChanged { channel_id, .. } => {
                 reg_at(s.settings.get(&super::limits::nsfw_key(channel_id)).map(|r| r.hlc())) || self.outside_channel(channel_id, at)
+            }
+            P::VoiceAfkChanged { channel_id, .. } => {
+                reg_at(s.settings.get(super::limits::AFK_VOICE_KEY).map(|r| r.hlc())) || self.outside_channel(channel_id, at)
             }
             P::ChannelPublicChanged { channel_id, .. } => self.channel_field(channel_id, at, |c| &c.public),
             P::ChannelVisibilityChanged { channel_id, visibility } => {

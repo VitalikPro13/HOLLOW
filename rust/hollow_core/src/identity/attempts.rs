@@ -18,6 +18,8 @@
 use std::path::Path;
 use std::sync::Mutex;
 
+use crate::storage::durable;
+
 pub(crate) const FILE: &str = "identity.attempts";
 
 /// Dart matches the leading marker and reads the seconds after it.
@@ -146,8 +148,11 @@ fn write(root: &Path, s: State) -> Result<(), String> {
     }
     let staged = root.join(format!("{FILE}.tmp"));
     let boot = s.boot_ms.map(|b| b.to_string()).unwrap_or_default();
+    // On disk before the try is answered, or pulling the plug would undo it.
     std::fs::write(&staged, format!("{} {} {boot}", s.failures, s.wall_ms))
+        .and_then(|_| durable::sync_file(&staged))
         .and_then(|_| std::fs::rename(&staged, root.join(FILE)))
+        .map(|_| durable::sync_name(&root.join(FILE), false))
         .map_err(|_| NOT_RECORDED.to_string())
 }
 
@@ -341,5 +346,15 @@ mod tests {
         let refused = charge(tmp.path(), at(10, 10)).err();
         fail_writes_for_test(false);
         assert_eq!(refused.as_deref(), Some(NOT_RECORDED));
+    }
+
+    /// A counted try is on disk before it is answered, or a pulled plug would undo it.
+    #[test]
+    fn a_counted_try_is_synced_before_it_is_answered() {
+        use crate::storage::durable::steps::{self, Step};
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        steps::take();
+        miss(tmp.path(), at(1, 1));
+        assert_eq!(steps::take(), [(Step::Bytes, format!("{FILE}.tmp")), (Step::Name, FILE.to_string())]);
     }
 }

@@ -26,6 +26,18 @@
 #                (Windows: windows/test/helper_pipe_test.cmd). Case sharemute (in data-channels): a
 #                share connection's received audio starts at volume 0. Case
 #                silence (same mode): silenceReceivers answers once the zero landed.
+#   camera-blur  #31: the background blur between the camera and everything else,
+#                in the same plugin over the same fakes and a stand-in for
+#                hollow_core's blur ABI (blur_abi_stub.c, found by the real
+#                runtime binding): with blur on nothing leaves unless the filter
+#                said so, whatever fails (TSan + ASan).
+#   camera-blur-real  the same filter through the REAL libwebrtc.so and
+#                hollow_core's REAL blur: HOLLOW_CORE_LIB=<libhollow_core.so>
+#                (Linux x64; Windows: windows/test/camera_filter_real_test.cmd).
+#   camera-filter-darwin  the darwin twin of camera-blur, in the REAL macOS plugin
+#                and WebRTC over a fake camera and a fake filter library, at the
+#                debug and the release optimizer level (ASan). WEBRTC_FW, CLASSES_DIR
+#                and HOLLOW_CORE_LIB as in common/darwin/test/run_camera_filter_test.sh.
 #   share-pick   #185: which processes a Windows WINDOW share captures
 #                (share_audio_pick.cc of screen_audio_capturer.exe): the top
 #                process of each family only, never Hollow or anything above
@@ -166,7 +178,7 @@ libwebrtc="${LIBWEBRTC_INCLUDE:-$plugin/third_party/libwebrtc/include}"
 out="${OUT_DIR:-$(mktemp -d)}"
 cxx="${CXX:-clang++}"
 
-all_modes="race lifetime events order renderer firstframe winrenderer runner vector string ice-servers data-channels share-audio share-pick share-target-linux voice-swap voice-glue voice-glue-darwin voice-swap-darwin voice-abi voice-abi-real voice-real-darwin input-gate input-gate-darwin rec-audio-darwin rec-call-tap-darwin adm-rate-darwin adm-device-darwin gum-source-darwin share-windows-darwin broadcast-parser-darwin broadcast-math-darwin broadcast-socket-darwin broadcast-log-darwin log-sink-severity-darwin event-race-darwin audio-guard-ios-sim"
+all_modes="race lifetime events order renderer firstframe winrenderer runner vector string ice-servers data-channels share-audio camera-blur camera-blur-real camera-filter-darwin share-pick share-target-linux voice-swap voice-glue voice-glue-darwin voice-swap-darwin voice-abi voice-abi-real voice-real-darwin input-gate input-gate-darwin rec-audio-darwin rec-call-tap-darwin adm-rate-darwin adm-device-darwin gum-source-darwin share-windows-darwin broadcast-parser-darwin broadcast-math-darwin broadcast-socket-darwin broadcast-log-darwin log-sink-severity-darwin event-race-darwin audio-guard-ios-sim"
 if [ "$#" -gt 0 ]; then
   modes="$*"
 else
@@ -244,8 +256,20 @@ ice_servers() {
     "$dir/ice_servers_test"
 }
 
+# One case of data_channels, with its locals. CORE_DIRS = where libhollow_core.so is.
+data_channel_case() {
+  # The path goes in last: macOS strips DYLD_* from its own tools' environment.
+  if ! TSAN_OPTIONS="halt_on_error=1" ASAN_OPTIONS="halt_on_error=1:detect_leaks=0" \
+       "${run[@]}" env LD_LIBRARY_PATH="${CORE_DIRS:-}" DYLD_LIBRARY_PATH="${CORE_DIRS:-}" \
+       "$dir/data_channels_$san" "$1" 2>"$dir/err"; then
+    echo "  FAIL $san $1"
+    grep -m3 'FAIL:\|FATAL:\|SUMMARY\|ERROR:\|WARNING: Thread' "$dir/err" || true
+    return 1
+  fi
+}
+
 data_channels() {
-  local dir san src name rc=0 pid
+  local dir san src name core rc=0 pid
   local -a pids run=(env)
   # ThreadSanitizer dies on the wide address randomization of newer kernels.
   [ "$(uname -s)" = Linux ] && run=(setarch "$(uname -m)" -R)
@@ -271,12 +295,11 @@ data_channels() {
     "$cxx" "-fsanitize=$san" "$dir/$san"/*.o -lpthread -ldl \
       -o "$dir/data_channels_$san" || return 1
     for name in ${DATA_CHANNEL_CASES:-churn handler first refused leftover cap disposed streams track logsink sharemute silence}; do
-      if ! TSAN_OPTIONS="halt_on_error=1" ASAN_OPTIONS="halt_on_error=1:detect_leaks=0" \
-           "${run[@]}" "$dir/data_channels_$san" "$name" 2>"$dir/err"; then
-        rc=1
-        echo "  FAIL $san $name"
-        grep -m3 'FAIL:\|FATAL:\|SUMMARY\|ERROR:\|WARNING: Thread' "$dir/err" || true
-      fi
+      data_channel_case "$name" || rc=1
+    done
+    # The case that needs a hollow_core without the filter, once per way.
+    for core in ${MISSING_CORE_DIRS:-}; do
+      CORE_DIRS="$core" data_channel_case blurmissing || rc=1
     done
   done
   return $rc
@@ -310,6 +333,53 @@ share_audio() {
     "$tmp/helper_pipe_grace" "$tmp/helper" || rc=1
   rm -rf "$tmp"
   return $rc
+}
+
+camera_blur() {
+  local tmp rc=0 variant flags
+  tmp="$(mktemp -d)"
+  for variant in bound abi2 noreset; do
+    mkdir "$tmp/$variant"
+    case "$variant" in
+      bound) flags="" ;;
+      abi2) flags="-DSTUB_ABI=2" ;;
+      noreset) flags="-DSTUB_NO_RESET" ;;
+    esac
+    # shellcheck disable=SC2086
+    "${CC:-clang}" -shared -fPIC -O1 $flags "$here/blur_abi_stub.c" \
+      -o "$tmp/$variant/libhollow_core.so" -lpthread || return 1
+  done
+  mkdir "$tmp/none"
+  # A subshell: data_channels leaves its RETURN trap behind.
+  (
+    export DATA_CHANNEL_CASES="${DATA_CHANNEL_CASES:-blurabsent bluron bluranswers blurswitch blurhang blurclose blurpause blurshape}"
+    export CORE_DIRS="$tmp/bound" MISSING_CORE_DIRS="$tmp/none $tmp/abi2 $tmp/noreset"
+    data_channels
+  ) || rc=1
+  rm -rf "$tmp"
+  return $rc
+}
+
+camera_blur_real() {
+  if [ "$(uname -sm)" != "Linux x86_64" ]; then echo "SKIP: not Linux x64"; return 77; fi
+  if [ -z "${HOLLOW_CORE_LIB:-}" ]; then echo "SKIP: HOLLOW_CORE_LIB not set"; return 77; fi
+  local dir lib="$plugin/third_party/libwebrtc/lib"
+  dir="$(mktemp -d)"
+  trap 'rm -rf "$dir"' RETURN
+  "$cxx" -std=c++17 -g -O1 -Wall -include cstdint -DRTC_DESKTOP_DEVICE \
+    -I"$common/include" -I"$libwebrtc" "$here/camera_filter_real_test.cc" \
+    "$common/src/flutter_camera_filter.cc" "$common/src/hollow_blur_binding.cc" \
+    "$lib/libwebrtc.so" -o "$dir/camera_blur_real" -lpthread -ldl || return 1
+  ln -s "$HOLLOW_CORE_LIB" "$dir/libhollow_core.so"
+  LD_LIBRARY_PATH="$dir:$lib" "$dir/camera_blur_real"
+}
+
+camera_filter_darwin() {
+  if [ "$(uname -s)" != Darwin ]; then echo "SKIP: not macOS"; return 77; fi
+  local fw
+  fw="$(webrtc_fw)"
+  if [ -z "$fw" ]; then echo "SKIP: no WebRTC framework (build the macOS app once, or set WEBRTC_FW)"; return 77; fi
+  WEBRTC_FW="$fw" bash "$plugin/common/darwin/test/run_camera_filter_test.sh"
 }
 
 share_pick() {
@@ -745,6 +815,18 @@ for mode in $modes; do
       ;;
     share-audio)
       judge share_audio
+      continue
+      ;;
+    camera-blur)
+      judge camera_blur
+      continue
+      ;;
+    camera-blur-real)
+      judge camera_blur_real
+      continue
+      ;;
+    camera-filter-darwin)
+      judge camera_filter_darwin
       continue
       ;;
     share-pick)

@@ -801,5 +801,10 @@ class _SpoilerTextState extends State<_SpoilerText> {
   }
 }
 
+/// Lets a screenshot test on a computer draw the phone form.
+@visibleForTesting
+bool? debugTouchFormOverride;
+
 /// A phone or tablet: bigger message text, touch-sized targets.
-bool get isTouchForm => Platform.isAndroid || Platform.isIOS;
+bool get isTouchForm =>
+    debugTouchFormOverride ?? (Platform.isAndroid || Platform.isIOS);

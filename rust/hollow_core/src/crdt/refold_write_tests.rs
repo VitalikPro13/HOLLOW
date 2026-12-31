@@ -1200,3 +1200,53 @@ fn nsfwch_a_refold_keeps_the_honest_mark_on_top() {
     let written = &w.owner.base.as_ref().expect("the re-fold checkpoint").state;
     assert!(written.is_channel_nsfw(&general), "the checkpoint a joiner installs shows a channel its staff marked");
 }
+
+/// The AFK voice room a stolen device named goes back to the staff's own by itself, and to
+/// none where there was none (#109).
+#[test]
+fn afkroom_a_refold_puts_the_staffs_room_back() {
+    let afk = |c: &str, minutes| P::VoiceAfkChanged { channel_id: c.into(), minutes };
+    let made = |c: &str| P::ChannelAdded { channel_id: c.into(), name: c.into(), category: None, channel_type: "voice".into() };
+    for before in [Some(("v1".to_string(), 15)), None] {
+        let mut w = World::new();
+        w.write(true, made("v1"));
+        w.write(true, made("v2"));
+        if let Some((c, m)) = &before {
+            w.write(true, afk(c, *m));
+        }
+        w.cp_r = checkpoint(&mut w.owner);
+        w.phone.ingest_remote(&log_of(&w.owner));
+        w.laptop.ingest_remote(&log_of(&w.owner));
+        w.write(false, afk("v2", 5));
+        assert_eq!(w.owner.afk_voice(), Some(("v2".to_string(), 5)), "precondition: the thief's word stands");
+        let restore = Some(w.r_hex());
+        w.steal(restore, &laptop_counted());
+        let entries = w.refold();
+        assert_eq!(w.owner.afk_voice(), before, "the thief's AFK room stands");
+        let key = ElementKey::Setting(crate::crdt::limits::AFK_VOICE_KEY.to_string());
+        assert!(!entries[0].review.iter().any(|i| i.key == key.to_key()), "a word its author may write again waits for no review");
+    }
+}
+
+/// The staff's AFK room went with the stolen device's deletion: putting its name back is a
+/// write nobody could make now, so it waits for the review that may bring the room back.
+#[test]
+fn afkroom_a_refold_does_not_name_a_room_that_is_gone() {
+    let afk = |c: &str, minutes| P::VoiceAfkChanged { channel_id: c.into(), minutes };
+    let made = |c: &str| P::ChannelAdded { channel_id: c.into(), name: c.into(), category: None, channel_type: "voice".into() };
+    let mut w = World::new();
+    w.write(true, made("v1"));
+    w.write(true, made("v2"));
+    w.write(true, afk("v1", 15));
+    w.cp_r = checkpoint(&mut w.owner);
+    w.phone.ingest_remote(&log_of(&w.owner));
+    w.laptop.ingest_remote(&log_of(&w.owner));
+    w.write(false, afk("v2", 5));
+    w.write(false, P::ChannelRemoved { channel_id: "v1".into() });
+    let restore = Some(w.r_hex());
+    w.steal(restore, &laptop_counted());
+    let entries = w.refold();
+    let waits = |key: ElementKey| entries[0].review.iter().any(|i| i.key == key.to_key());
+    assert!(waits(ElementKey::ChannelExist("v1".into())), "precondition: the deletion waits for a review");
+    assert!(waits(ElementKey::Setting(crate::crdt::limits::AFK_VOICE_KEY.to_string())), "a gone room was named again");
+}

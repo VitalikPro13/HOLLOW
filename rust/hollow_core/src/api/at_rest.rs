@@ -72,17 +72,13 @@ pub(crate) const IMAGE_NOT_YET: &str = "Hollow is still checking this image";
 /// native codecs paint it with no tap. Errs with [`IMAGE_REFUSED`] otherwise.
 #[frb]
 pub fn read_at_rest_image(path: String) -> Result<Vec<u8>, String> {
-    image_shown(at_rest::read_all(std::path::Path::new(&path))?)
-}
-
-/// `bytes` once the image check passed them, else the error Dart shows or waits on.
-#[frb(ignore)]
-pub(crate) fn image_shown(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
-    use crate::node::image_gate::{judge_for_ffi, Verdict};
-    match judge_for_ffi(&bytes) {
-        Verdict::Pass => Ok(bytes),
-        Verdict::Refused => Err(IMAGE_REFUSED.to_string()),
-        Verdict::NotYet => Err(IMAGE_NOT_YET.to_string()),
+    let p = std::path::Path::new(&path);
+    let shown = crate::node::image_gate::file_for_ffi(p)?;
+    crate::node::media_budget::note_view(p);
+    match shown {
+        crate::node::image_gate::Shown::Yes(bytes) => Ok(bytes),
+        crate::node::image_gate::Shown::Refused => Err(IMAGE_REFUSED.to_string()),
+        crate::node::image_gate::Shown::NotYet => Err(IMAGE_NOT_YET.to_string()),
     }
 }
 
@@ -128,6 +124,7 @@ pub fn seal_into_at_rest(src_path: String, dest_path: String) -> Result<u64, Str
 
 #[frb]
 pub fn export_at_rest(src_path: String, dest_path: String) -> Result<u64, String> {
+    crate::node::media_budget::note_view(std::path::Path::new(&src_path));
     at_rest::export_to(
         std::path::Path::new(&src_path),
         std::path::Path::new(&dest_path),
@@ -144,7 +141,9 @@ pub fn export_at_rest_converted(
     dest_path: String,
     target_format: String,
 ) -> Result<u64, String> {
-    let data = at_rest::read_all(std::path::Path::new(&src_path))?;
+    let src = std::path::Path::new(&src_path);
+    let data = crate::node::image_gate::file_bytes(src)?.ok_or(crate::node::image_gate::SAVE_UNSAFE)?;
+    crate::node::media_budget::note_view(src);
     let converted = crate::node::image_gate::save_as(&data, &target_format)?;
     drop(data);
     write_plain(std::path::Path::new(&dest_path), &converted)
@@ -191,10 +190,88 @@ pub fn at_rest_plaintext_len(path: String) -> Result<u64, String> {
     at_rest::plaintext_len(std::path::Path::new(&path))
 }
 
+/// A media player or viewer holds `path` (`held = false` lets it go), so the media
+/// budget leaves it alone. Refresh every minute while held; a hold lapses three minutes
+/// after its last refresh.
+#[frb]
+pub fn hold_media(path: String, held: bool) {
+    crate::node::media_budget::hold(std::path::Path::new(&path), held);
+}
+
 #[frb]
 pub fn at_rest_media_url(path: String) -> Result<String, String> {
     let p = under_data_root(&path)?;
+    crate::node::media_budget::note_view(&p);
     at_rest_server::media_url(&p)
+}
+
+/// What [`node_stream_url`] fails with; Dart matches these.
+#[frb(ignore)]
+pub(crate) const NODE_STREAM_NOT_A_NODE: &str = "not from a node";
+#[frb(ignore)]
+pub(crate) const NODE_STREAM_NOT_YET: &str = "not yet";
+#[frb(ignore)]
+pub(crate) const NODE_STREAM_COMPLETE: &str = "complete";
+
+/// A loopback URL that plays a node-backed DM video while its chunks arrive (storage nodes,
+/// S6). Play is a tap, so this starts (or joins) an EXPLICIT fill, which then runs to
+/// completion while the app is open. The URL comes back only once the first and last chunks
+/// are here (a player's first reads), within `READY_WAIT`; else [`NODE_STREAM_NOT_YET`].
+/// [`NODE_STREAM_COMPLETE`] = play the at-rest file; [`NODE_STREAM_NOT_A_NODE`] = no node holds
+/// this file for us. Async: the wait must not hold one of frb's few pool threads.
+#[frb]
+pub async fn node_stream_url(file_id: String, peer_id: String) -> Result<String, String> {
+    use crate::node::{blob_fill, blob_stream};
+    let blocking_join = |_| NODE_STREAM_NOT_YET.to_string();
+    let stream = match tokio::task::spawn_blocking(move || prepare_node_stream(file_id, peer_id))
+        .await
+        .map_err(blocking_join)??
+    {
+        Prepared::Url(url) => return Ok(url),
+        Prepared::Wait(s) => s,
+    };
+    let waited = tokio::time::timeout(blob_fill::READY_WAIT + std::time::Duration::from_secs(1), stream.wait_ready(blob_fill::READY_WAIT))
+        .await
+        .unwrap_or(blob_stream::Wait::Timeout);
+    match waited {
+        blob_stream::Wait::Ready => tokio::task::spawn_blocking(move || stream.url()).await.map_err(blocking_join)?,
+        blob_stream::Wait::Timeout => Err(NODE_STREAM_NOT_YET.to_string()),
+        blob_stream::Wait::Gone => Err(NODE_STREAM_NOT_A_NODE.to_string()),
+    }
+}
+
+enum Prepared {
+    Url(String),
+    Wait(std::sync::Arc<crate::node::blob_stream::FillStream>),
+}
+
+/// The store, the node command and the loopback start block, so they run off the async
+/// executor (the loopback's start and the command send use the node runtime's `block_on`).
+fn prepare_node_stream(file_id: String, peer_id: String) -> Result<Prepared, String> {
+    use crate::node::{blob_fill, blob_stream};
+    let device = crate::api::network::get_local_device_peer_id().ok_or(NODE_STREAM_NOT_A_NODE)?;
+    let stream = match blob_stream::find(&device, &file_id) {
+        Some(s) if s.state() == blob_stream::State::Complete => return s.url().map(Prepared::Url),
+        Some(s) => s,
+        None => {
+            let master = crate::api::network::get_local_peer_id().ok_or("Node is not running")?;
+            let shape = {
+                let store = crate::api::storage::get_store();
+                let guard = store.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
+                let ms = guard.as_ref().ok_or("Message store is not open")?;
+                blob_fill::play_shape(ms, &master, &file_id)
+            };
+            let (ext, size, partial) = match shape {
+                Ok(v) => v,
+                Err(blob_fill::NoPlan::DoneAlready) => return Err(NODE_STREAM_COMPLETE.to_string()),
+                Err(_) => return Err(NODE_STREAM_NOT_A_NODE.to_string()),
+            };
+            blob_fill::want_stream(&device, &file_id, &ext, size, &partial).ok_or(NODE_STREAM_NOT_YET)?
+        }
+    };
+    stream.touch();
+    crate::api::network::request_file_from_peer(file_id, peer_id, Vec::new(), true)?;
+    Ok(Prepared::Wait(stream))
 }
 
 #[frb]
@@ -205,6 +282,24 @@ pub fn at_rest_status() -> AtRestStatus {
 
 #[cfg(test)]
 mod tests {
+    /// Dart's node stream errors match these texts.
+    #[test]
+    fn the_node_stream_texts_are_what_dart_matches() {
+        assert_eq!(super::NODE_STREAM_NOT_A_NODE, "not from a node");
+        assert_eq!(super::NODE_STREAM_NOT_YET, "not yet");
+        assert_eq!(super::NODE_STREAM_COMPLETE, "complete");
+    }
+
+    /// Play's wait for the first chunks runs on frb's async executor, never one of the few
+    /// threads every normal FFI call shares (a few taps would stall the whole app).
+    #[test]
+    fn node_stream_url_holds_no_frb_pool_thread() {
+        let generated = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/frb_generated.rs")).expect("frb_generated.rs");
+        let body = generated.split("fn wire__crate__api__at_rest__node_stream_url_impl").nth(1).expect("the wire fn");
+        let body = &body[..body.find("\nfn ").unwrap_or(body.len())];
+        assert!(body.contains("wrap_async"), "node_stream_url must be an async frb fn");
+    }
+
     /// Dart's `kImageNotYet` matches this text to retry instead of refusing.
     #[test]
     fn the_not_yet_text_is_what_dart_matches() {
@@ -212,6 +307,44 @@ mod tests {
     }
 
     use super::*;
+
+    /// A picture past the gate's size is refused by its length: a chat opens pictures with
+    /// no tap, and a storage node carries files of gigabytes under any name.
+    #[test]
+    fn a_picture_over_the_gates_size_is_never_read() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let path = tmp.path().join("big.png");
+        let max = crate::node::image_check::Budget::PEER.max_bytes as u64;
+        let f = std::fs::File::create(&path).unwrap();
+        f.set_len(max + 1).unwrap();
+        assert_eq!(crate::node::image_gate::file_bytes(&path).unwrap(), None);
+        f.set_len(max).unwrap();
+        assert_eq!(crate::node::image_gate::file_bytes(&path).unwrap().map(|b| b.len() as u64), Some(max));
+        f.set_len(max + 1).unwrap();
+        let name = path.to_string_lossy().to_string();
+        assert_eq!(read_at_rest_image(name.clone()).unwrap_err(), IMAGE_REFUSED);
+        let unsafe_err = crate::node::image_gate::SAVE_UNSAFE;
+        let out = tmp.path().join("out.png");
+        assert_eq!(
+            export_at_rest_converted(name.clone(), out.to_string_lossy().to_string(), "png".into()).unwrap_err(),
+            unsafe_err
+        );
+        assert!(!out.exists());
+        assert_eq!(crate::api::network::convert_image_format(name, "png".into()).unwrap_err(), unsafe_err);
+        // Each of the three answers the same after a full read, so the door is pinned too.
+        for (file, func, door) in [
+            ("at_rest.rs", "read_at_rest_image", "image_gate::file_for_ffi("),
+            ("at_rest.rs", "export_at_rest_converted", "image_gate::file_bytes("),
+            ("network.rs", "convert_image_format", "image_gate::file_bytes("),
+        ] {
+            let src = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/api").join(file))
+                .expect("read source")
+                .replace("\r\n", "\n");
+            let start = src.find(&format!("pub fn {func}(")).expect("the function");
+            let body = &src[start..start + src[start..].find("\n}").expect("its end")];
+            assert!(body.contains(door) && !body.contains("read_all("), "{func} reads a picture of any size");
+        }
+    }
 
     /// A phone's Photos save takes only our own re-encode, written by Rust into the
     /// stage; bytes the image gate refuses leave no file at all.

@@ -63,12 +63,90 @@ audio such a connection receives starts at volume 0.
   `OrientationAwareScreenCapturer`'s delayed resize does nothing once the
   capture is stopping: waiting on that ended thread would freeze the app.
 
+## Ours: camera modes (all ports)
+
+- Darwin: `selectFormatForDevice:...targetFps:` (two copies, `FlutterRTCMediaStream.m` and
+  `CameraUtils.m`, keep them alike) prefers, among the formats of the nearest size, one that reaches
+  the asked rate; `_lastTargetFps` keeps the ASKED rate, so a flip to a faster lens gets it.
+- Android: `HighSpeedCamera2Capturer` asks `isSupported` for the camera it is about to open and runs a
+  normal `Camera2Session` where there is no high-speed size (a flip to such a front camera failed).
+  A reused camera source grows to a bigger ask (`growCapture`), never shrinks.
+- Windows and Linux: `GetUserVideo` returns no track when `StartCapture()` fails, so Dart sees "no
+  camera" and can try another mode, instead of a track that never sends a frame.
+
+## Ours: the camera's blur gate, darwin and Android (#31)
+
+- Every camera (never a screen share) runs its pictures through a `CameraFilter`
+  (`common/darwin/Classes/CameraFilter.m`, `android/.../video/CameraFilter.java`, twins) before the
+  processors and the source, so the self view, every sender and the recorder get the same picture.
+  With blur on a picture leaves only as `hollow_blur_process`'s answer 1. The functions are found at
+  run time (`dlsym`; JNI through `BlurBridge`, whose name and natives `blur_ffi.rs` spells out).
+- Its lock is held while a picture is handed on and never while the filter works: an answer to
+  `cameraBlurSet` waits for a picture on its way out, never for the filter.
+- The same on all five platforms: once a picture has been inside the filter for over a second, a switch
+  to on and a switch from on to off answer `blur_unavailable` and blur stays on; off when it is off is
+  always granted. Only a real Dart `false` is off (an `NSNumber` 0 equals `@NO`: use `CameraBlurWished`).
+  Without the `backgroundBlur` key every camera still has its gate, but no filter, and nothing loads
+  hollow_core for it (Android: `BlurBridge` loads it when first named).
+- NEVER put a wait, or a lock another thread holds for long, into the filter. Android's `CameraCapturer`
+  keeps its `stateLock` for the whole filter call, and closing the camera, a second `getUserMedia` that
+  grows the capture and coming back to the app take that lock on the platform thread.
+- It is found by its camera: darwin `FlutterWebRTCPlugin.cameras` (track id to adapter; `localTracks`
+  forgets the adapter in `mediaStreamGetTracks`), Android `GetUserMediaImpl.cameraFilter`, which goes
+  through the primary entry, so a second track on a running camera reaches the same one.
+- A processor's nil or null is a dropped picture on both (upstream hands nil to the source and
+  crashes on null).
+- Darwin: a flip holds the camera until the new lens runs and its picture queue has drained; late
+  pictures of a camera that can blur are thrown away (`alwaysDiscardsLateVideoFrames`; WebRTC keeps
+  them). Android: the source, track and gate now exist before `startCapture` for every camera, and
+  `onCapturerStarted` asks for a fresh mask. After a WebRTC bump check that `CameraCapturer` still
+  calls it on the camera thread before the first picture of a flip, a resume and a new format.
+- Tests: `linux/test/run_native_tests.sh camera-filter-darwin` (the real plugin, no camera, ASan, also
+  at the release optimizer level), `CameraFilterTest`, `CameraBlurWiringTest`. CI runs them all.
+
+## Ours: the camera's blur gate, Windows and Linux (#31)
+
+- `FlutterCameraFilter` (`common/cpp/src/flutter_camera_filter.cc`) is an `RTCVideoProcessor` on the
+  camera's source, put there before the source has a track. With blur on a picture leaves only as
+  `hollow_blur_process`'s answer 1. `hollow_blur_binding.cc` finds the functions at run time, like
+  `hollow_voice_binding.cc`.
+- "Nothing clear after ON was answered" is true at the gate. `Process` has let go of its lock before
+  libwebrtc hands the picture to the self view, the senders and the recorder, so a picture taken before
+  the press can still be on that way when ON is answered (the darwin and Android gates wait for the
+  hand-over), and on every platform an encoder may still hold one. No text may promise more.
+- NEVER put a wait, or a lock another thread holds for long, into the filter: closing a camera waits for
+  the picture inside, on libwebrtc's worker thread, which carries every running call, not the window alone.
+- The filter is found by the camera's track id (`camera_filters_`), never through the track object, and
+  screen shares never pass the code that makes one.
+- The gate never comes off a source: a sender keeps the source past our entry, and a source without its
+  gate would send the room. `Retire` closes it for good, frees the filter once no picture is inside, and
+  leaves the small object in memory. Every camera has one, also without the `backgroundBlur` key.
+- `track.enabled = false` with blur on (Linux keeps the camera open): the filter rests and black pictures
+  go out, because libwebrtc blackens a disabled track only when a picture comes.
+- eLinux (`elinux/CMakeLists.txt`, not shipped) does not build: it lists none of our added `common/cpp`
+  files, this gate among them.
+- Tests: `linux/test/run_native_tests.sh camera-blur` (any host, CI) and `camera-blur-real` (Linux x64),
+  `windows/test/camera_filter_real_test.cmd`.
+
 ## Ours: silence that has landed (all ports)
 
 `silenceReceivers {peerConnectionId, mids}` (Dart `Helper.silenceReceivers`) sets whole audio sections to
 volume 0 and answers once the engine holds it, an error when a mid is missing. `setVolume` answers while
 its set is still queued. It reaches a section that has not fired `onTrack`. Hollow silences a new section
 with it before the peer's sender id is named (`remote_audio_guard.dart` in the app).
+
+## Ours: numbers in `ideal` (Apple)
+
+`getConstrainInt` takes `{ideal: 1280}` as a number. Upstream read text only, so on iPhone and Mac every
+size and rate Dart asked for was ignored, in every release up to 0.15.3
+(`camera_filter_test.m`, `theChosenSizeReachesTheCamera`).
+
+`trackDispose` of a camera answers once the capture has stopped, after 2 s at the latest. Upstream
+answered at once, and a camera opened again right then froze an iPhone's app for 5 to 10 s
+(`aCameraIsClosedOnlyOnceItStopped`).
+
+`getUserVideo` no longer sets the frame rate itself, `RTCCameraVideoCapturer` does it after the format.
+Upstream's own setting came before it and ended the app when 60 was asked of a device still at 30.
 
 ## Upstream changes taken with a change
 

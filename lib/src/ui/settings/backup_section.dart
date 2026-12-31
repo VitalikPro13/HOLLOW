@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/hollow_data_dir.dart';
+import 'package:hollow/src/core/providers/storage_provider.dart';
 import 'package:hollow/src/core/services/at_rest.dart';
 import 'package:hollow/src/rust/api/storage.dart' as storage_api;
 import 'package:hollow/src/theme/hollow_spacing.dart';
@@ -54,17 +55,16 @@ class _BackupFileRowState extends State<BackupFileRow> {
     if (result == null || !mounted) return;
 
     setState(() => _exporting = true);
+    final keptOut = _keptFilesStayOut(container, options);
     try {
       final size = await storage_api.exportBackup(
         outputPath: result,
-        includeVault: options.includeVault,
+        includeVault: options.includeVault && !keptOut,
         includeFiles: options.includeFiles,
         passphrase: options.passphrase,
       );
       if (!mounted) return;
-      final mb = (size.toDouble() / (1024 * 1024)).toStringAsFixed(1);
-      HollowToast.show(context, 'Backup exported ($mb MB)',
-          type: HollowToastType.success);
+      _showExported(size, keptOut || _keptFilesStayOut(container, options));
     } catch (e) {
       if (!mounted) return;
       HollowToast.show(
@@ -77,6 +77,26 @@ class _BackupFileRowState extends State<BackupFileRow> {
     }
   }
 
+  /// Whether the files the person asked for stay out for their size. Asked
+  /// again after the export: the size may have come in only then.
+  static bool _keptFilesStayOut(
+          ProviderContainer container, _BackupOptions options) =>
+      options.includeVault &&
+      keptFilesPast(container.read(storageBreakdownProvider).valueOrNull,
+              kBackupVaultLimitMb) !=
+          null;
+
+  void _showExported(BigInt bytes, bool keptOut) {
+    final mb = (bytes.toDouble() / (1024 * 1024)).toStringAsFixed(1);
+    HollowToast.show(
+        context,
+        keptOut
+            ? 'Backup exported without the files you keep for your servers '
+                '($mb MB)'
+            : 'Backup exported ($mb MB)',
+        type: HollowToastType.success);
+  }
+
   /// Rust writes to a path it owns, so the backup is staged in the data root
   /// and handed to the phone's save sheet from there, a piece at a time.
   /// Nothing is written or opened while the app lock covers the app.
@@ -85,10 +105,11 @@ class _BackupFileRowState extends State<BackupFileRow> {
     if (await coveredByLock(container) || !mounted) return;
     setState(() => _exporting = true);
     final tmpPath = '$hollowDataDir/hollow-backup-export.hollow';
+    final keptOut = _keptFilesStayOut(container, options);
     try {
       final written = await storage_api.exportBackup(
         outputPath: tmpPath,
-        includeVault: options.includeVault,
+        includeVault: options.includeVault && !keptOut,
         includeFiles: options.includeFiles,
         passphrase: options.passphrase,
       );
@@ -96,9 +117,7 @@ class _BackupFileRowState extends State<BackupFileRow> {
           await saveFileFromPhone(container, 'hollow-backup.hollow', tmpPath);
       await _removeStaged(tmpPath);
       if (!mounted || savePath == null) return;
-      final mb = (written.toDouble() / (1024 * 1024)).toStringAsFixed(1);
-      HollowToast.show(context, 'Backup exported ($mb MB)',
-          type: HollowToastType.success);
+      _showExported(written, keptOut || _keptFilesStayOut(container, options));
     } catch (e) {
       await _removeStaged(tmpPath);
       if (!mounted) return;
@@ -143,14 +162,14 @@ class _BackupOptions {
   const _BackupOptions(this.passphrase, this.includeFiles, this.includeVault);
 }
 
-class _ExportBackupDialog extends StatefulWidget {
+class _ExportBackupDialog extends ConsumerStatefulWidget {
   const _ExportBackupDialog();
 
   @override
-  State<_ExportBackupDialog> createState() => _ExportBackupDialogState();
+  ConsumerState<_ExportBackupDialog> createState() => _ExportBackupDialogState();
 }
 
-class _ExportBackupDialogState extends State<_ExportBackupDialog> {
+class _ExportBackupDialogState extends ConsumerState<_ExportBackupDialog> {
   final _passphrase = TextEditingController();
   final _repeat = TextEditingController();
   bool _includeFiles = false;
@@ -190,6 +209,10 @@ class _ExportBackupDialogState extends State<_ExportBackupDialog> {
 
   @override
   Widget build(BuildContext context) {
+    final kept = _includeVault
+        ? keptFilesPast(ref.watch(storageBreakdownProvider).valueOrNull,
+            kBackupVaultLimitMb)
+        : null;
     return HollowDialog(
       title: 'Export a backup',
       width: 420,
@@ -231,6 +254,11 @@ class _ExportBackupDialogState extends State<_ExportBackupDialog> {
           ),
           SettingsSwitchRow(
             title: 'Include files you keep for your servers',
+            subtitle: kept == null
+                ? null
+                : 'They take ${formatBytes(kept)}. A backup holds up to '
+                    '$kBackupVaultLimitMb MB of them, so this one leaves them '
+                    'out.',
             value: _includeVault,
             onChanged: (v) => setState(() => _includeVault = v),
           ),

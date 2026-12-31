@@ -61,10 +61,12 @@ import 'package:vm_service/vm_service_io.dart' as vm;
 import 'package:hollow/src/ui/shop/hollowpack_import.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
+import 'probe_app_quit.dart';
 import 'probe_audio_ops.dart';
 import 'probe_dump.dart';
 import 'probe_env.dart';
 import 'probe_session_ops.dart';
+import 'probe_setenv.dart';
 import 'probe_targets.dart';
 
 /// Executes probe steps. A step is a JSON object, so the same runner serves a
@@ -112,6 +114,7 @@ import 'probe_targets.dart';
 /// | `overlay_look` | `value` (`set`, `clear`), `images`, `effects` | our own look from fixture files |
 /// | `overlay_person` | `value` (`add`, `remove`), `master` | a person on our overlay |
 /// | `share_frames` | `advancing_ms` | frames decoded per watched room share; with a window, fails unless each moved |
+/// | `call_video` | `ms`, `grab` | the DM call's pictures: size, rate, the blur filter's reading; `grab` = a PNG of the received one |
 /// | `log` | `message` | a note in the results |
 /// | `quit` | | ends a live session |
 ///
@@ -423,6 +426,7 @@ class ProbeRunner {
         'look',
         'video_state',
         'share_frames',
+        'call_video',
         'display',
         'audio_state',
         'window_state',
@@ -1088,6 +1092,11 @@ class ProbeRunner {
         if (c == null) throw _ProbeFailure('audio_device needs the provider container');
         return _audioOps.audioDevice(c, step);
 
+      case 'call_video':
+        final seen = container;
+        if (seen == null) throw _ProbeFailure('call_video needs the provider container');
+        return _audioOps.callVideo(seen, step);
+
       case 'call_volume':
         final cv = container;
         if (cv == null) throw _ProbeFailure('call_volume needs the provider container');
@@ -1176,6 +1185,12 @@ class ProbeRunner {
 
       case 'log':
         return '${step['message'] ?? ''}';
+
+      case 'setenv':
+        return probeSetEnv(step);
+
+      case 'app_quit':
+        return probeAppQuit();
 
       case 'quit':
         _session.dispose();

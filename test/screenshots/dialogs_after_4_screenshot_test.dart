@@ -512,6 +512,7 @@ storage_api.UserProfile _profile(String peer, String name) =>
       bannerAnim: '',
       supportCreds: '',
       nameColor: '',
+      background: '',
     );
 
 List<Override> _base() => [

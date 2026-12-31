@@ -56,6 +56,10 @@ import 'package:hollow/src/ui/chat/blocked_conversation_notice.dart';
 import 'package:hollow/src/core/providers/post_mentions_provider.dart';
 import 'package:hollow/src/core/providers/profile_provider.dart';
 import 'package:hollow/src/core/providers/saved_messages_provider.dart';
+import 'package:hollow/src/core/providers/storage_node_provider.dart';
+import 'package:hollow/src/ui/storage_node/node_link_status.dart';
+import 'package:hollow/src/ui/storage_node/node_offer_card.dart';
+import 'package:hollow/src/ui/storage_node/storage_node_copy.dart';
 import 'package:hollow/src/core/providers/server_provider.dart';
 import 'package:hollow/src/core/providers/typing_provider.dart';
 import 'package:hollow/src/core/providers/unread_marker_provider.dart';
@@ -272,6 +276,7 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
   }
 
   void _initDmOpen() {
+    PickedCopies.chatOpened(widget.peerId!);
     // Clear the stacked push lines so the next message starts a fresh stack.
     clearNotificationLines(widget.peerId!);
     // Takes the group summary with it when this was the last one; a bare
@@ -412,6 +417,7 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
   @override
   void dispose() {
     unawaited(forgetPickedCopies(_staged));
+    if (widget.isDm) unawaited(PickedCopies.chatClosed(widget.peerId!));
     _pager?.dispose();
     _dmPager?.dispose();
     _chats?.paneClosed(widget.serverId!, widget.channelId!, reader: _reader);
@@ -527,7 +533,7 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
       final latestId = msgs != null && msgs.isNotEmpty ? msgs.last.messageId : null;
       ref
           .read(unreadProvider.notifier)
-          .markDmSeen(widget.peerId!, latestId, late: late);
+          .markDmSeen(widget.peerId!, latestId, late: late, inFront: true);
     } else {
       final latestId = ref
           .read(channelChatProvider.notifier)
@@ -1212,6 +1218,9 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
         _jumpToBottom();
       },
       send: (item, messageId, text, albumId) async {
+        if (item.viaNode && item.picked) {
+          await PickedCopies.noteLargeSend(messageId, item.path);
+        }
         final read = await ref.read(fileTransferProvider.notifier).sendFile(
                 peerId: widget.isDm ? widget.peerId : null,
                 serverId: widget.isDm ? null : widget.serverId,
@@ -1224,6 +1233,7 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
                 // a dedicated flag (auto-download gate exemption, issue #41).
                 isVoice: item.name == _kVoiceMessageName,
                 album: albumId,
+                viaNode: item.viaNode,
                 name: item.name,
                 isImage: item.isImage,
               );
@@ -1286,6 +1296,16 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
       current: _staged,
       incoming: incoming,
       mediaOnly: _channelMediaOnly,
+      dmPeerId: widget.isDm ? widget.peerId : null,
+      friendName: widget.isDm && widget.peerId != null
+          ? displayNameFor(ref.read(profileProvider), widget.peerId!)
+          : '',
+      offerNode: widget.isDm && widget.peerId != null
+          ? offerNodeFrom(ref, widget.peerId!)
+          : null,
+      openNodeSetting: widget.isDm && widget.peerId != null
+          ? openNodeSettingFrom(ref, widget.peerId!, phone: true)
+          : null,
     );
     final staged = mounted ? appendStaged(_staged, accepted) : _staged;
     unawaited(forgetPickedCopies(incoming, kept: staged));
@@ -1307,7 +1327,12 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
       }
       return const [];
     }
-    final picked = await pickPhotosAndVideos(maxItems: room);
+    final picked = await pickPhotosAndVideos(
+        maxItems: room,
+        maxBytes: widget.isDm
+            ? ref.read(dmPickMaxBytesProvider(
+                ref.read(deviceLinkProvider).identityOf(widget.peerId!)))
+            : kMaxFileSendBytes);
     if (picked == null) return const [];
     if (picked.failed.isNotEmpty) onFailed?.call(picked.failed.length);
     return picked.picks;
@@ -1500,9 +1525,6 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
     _focusNode.requestFocus();
   }
 
-  Future<void> _saveFile(FileAttachment attachment) =>
-      saveAttachment(context, ref, attachment);
-
   void _detectUrl() {
     if (!mounted) return;
     // Previews off: never touch the pasted URL at all (issue #45).
@@ -1642,6 +1664,8 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
               // Pinned above the message list so the warning survives
               // scrollback and restarts, and self-hiding when clear.
               if (widget.isDm) SecurityAlertBanner(peerId: widget.peerId!),
+              if (widget.isDm)
+                NodeForeignOfferNotice(peerId: widget.peerId!, touch: true),
               if (widget.isDm)
                 IdentityDestroyedBanner(peerId: widget.peerId!),
               // The call you are in, from any chat: tap it to open the call.
@@ -1949,7 +1973,7 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
           final msg = _channelMessageById(messageId);
           if (msg != null) await _toggleChannelReaction(msg, emoji);
         },
-        onSaveAs: _saveFile,
+        onSaveAs: (a) => saveFromViewer(context, ref, a),
       );
 
   ChatMessage? _dmMessageById(String messageId) {
@@ -2443,7 +2467,7 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
       conversationStart: () {
         final savedId = ref.watch(savedMessagesPeerIdProvider);
         return dmConversationStart(
-          calls: ref.watch(dmCallRecordsProvider(_callPeer)),
+          calls: ref.watch(dmTimelineMarksProvider(_callPeer)),
           isSavedMessages: savedId != null &&
               ref.watch(deviceLinkProvider).identityOf(widget.peerId!) ==
                   savedId,
@@ -2508,7 +2532,7 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
     final prev = index > 0 ? messages[index - 1] : null;
     final profiles = ref.watch(profileProvider);
     final calls = callRecordsAround(
-      records: ref.watch(dmCallRecordsProvider(_callPeer)),
+      records: ref.watch(dmTimelineMarksProvider(_callPeer)),
       previous: prev?.timestamp,
       current: msg.timestamp,
       isNewest: index == messages.length - 1,
@@ -3051,10 +3075,10 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
 
   // Action-sheet callback factories; null hides the affordance.
 
-  /// Whether [messageId] is a file of ours that was not sent: with no post
-  /// anywhere, it can only be sent again or deleted.
+  /// Whether [messageId] is a file of ours that has no post, not sent or on its way:
+  /// nobody else knows its id, so it can only be sent again or deleted.
   bool _notSent(String? messageId) =>
-      ref.read(unsentFilesProvider).containsKey(messageId);
+      ref.read(notSentIdsProvider).contains(messageId);
 
   VoidCallback? _replyActionFor(String? messageId, String senderName,
       String text) =>
@@ -3652,11 +3676,16 @@ class _MobileChatHeader extends ConsumerWidget {
     final leading = isSaved
         ? const SavedMessagesAvatar(size: 32)
         : isDm
-            ? PresenceAvatar(
+            // The avatar opens the profile sheet: it wears the node link's dot.
+            ? NodeLinkWarningDot(
                 peerId: peerId!,
-                size: 32,
-                online: !blocked && identityIsOnline(ref, peerId!),
-                ring: hollow.surface,
+                inset: -HollowSpacing.xxs,
+                child: PresenceAvatar(
+                  peerId: peerId!,
+                  size: 32,
+                  online: !blocked && identityIsOnline(ref, peerId!),
+                  ring: hollow.surface,
+                ),
               )
             : Icon(
                 // A meeting's chat has no channel list to read.
@@ -3672,7 +3701,12 @@ class _MobileChatHeader extends ConsumerWidget {
       onTap: isDm && !isSaved
           ? () => showMobileProfileSheet(context, peerId: peerId!)
           : null,
-      semanticLabel: isDm && !isSaved ? 'Profile of $title' : null,
+      semanticLabel: isDm && !isSaved
+          ? ref.watch(nodeLinkProblemProvider(
+                  ref.watch(deviceLinkProvider).identityOf(peerId!)))
+              ? 'Profile of $title, $kNodeLinkProblemLabel'
+              : 'Profile of $title'
+          : null,
       borderRadius: BorderRadius.circular(hollow.radiusMd),
       child: ConstrainedBox(
         constraints: const BoxConstraints(minHeight: 44),

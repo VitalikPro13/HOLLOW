@@ -27,6 +27,7 @@ extension SettingsCategoryMeta on SettingsCategory {
         SettingsCategory.shortcuts => 'Shortcuts',
         SettingsCategory.network => 'Network',
         SettingsCategory.storage => 'Files & storage',
+        SettingsCategory.storageNode => 'Storage box',
         SettingsCategory.about => 'About',
         SettingsCategory.help => 'Get help',
       };
@@ -44,6 +45,7 @@ extension SettingsCategoryMeta on SettingsCategory {
         SettingsCategory.shortcuts => LucideIcons.keyboard,
         SettingsCategory.network => LucideIcons.globe,
         SettingsCategory.storage => LucideIcons.hardDrive,
+        SettingsCategory.storageNode => LucideIcons.server,
         SettingsCategory.about => LucideIcons.info,
         SettingsCategory.help => LucideIcons.lifeBuoy,
       };
@@ -63,7 +65,8 @@ extension SettingsCategoryMeta on SettingsCategory {
         SettingsCategory.shortcuts =>
           SettingsGroup.app,
         SettingsCategory.network ||
-        SettingsCategory.storage =>
+        SettingsCategory.storage ||
+        SettingsCategory.storageNode =>
           SettingsGroup.connection,
         SettingsCategory.about || SettingsCategory.help => null,
       };
@@ -103,35 +106,50 @@ class SettingsSearchEntry {
   /// A row the F-Droid build may lack (#56).
   final OnlineRow? onlineRow;
 
+  /// A row no phone shows: only a computer is asked how long it sat idle (#109).
+  final bool computerOnly;
+
   const SettingsSearchEntry(this.label, this.category, [this.keywords = ''])
       : nsfwRow = null,
         phoneOnly = false,
         onlineRow = null,
-        fixedThemeOnly = false;
+        fixedThemeOnly = false,
+        computerOnly = false;
 
   const SettingsSearchEntry.nsfw(NsfwRow row, this.label, this.category, [this.keywords = ''])
       : nsfwRow = row,
         phoneOnly = false,
         onlineRow = null,
-        fixedThemeOnly = false;
+        fixedThemeOnly = false,
+        computerOnly = false;
 
   const SettingsSearchEntry.phone(this.label, this.category, [this.keywords = ''])
       : nsfwRow = null,
         phoneOnly = true,
         onlineRow = null,
-        fixedThemeOnly = false;
+        fixedThemeOnly = false,
+        computerOnly = false;
+
+  const SettingsSearchEntry.computer(this.label, this.category, [this.keywords = ''])
+      : nsfwRow = null,
+        phoneOnly = false,
+        onlineRow = null,
+        fixedThemeOnly = false,
+        computerOnly = true;
 
   const SettingsSearchEntry.fixedTheme(this.label, this.category, [this.keywords = ''])
       : nsfwRow = null,
         phoneOnly = false,
         onlineRow = null,
-        fixedThemeOnly = true;
+        fixedThemeOnly = true,
+        computerOnly = false;
 
   const SettingsSearchEntry.online(OnlineRow row, this.label, this.category, [this.keywords = ''])
       : nsfwRow = null,
         phoneOnly = false,
         onlineRow = row,
-        fixedThemeOnly = false;
+        fixedThemeOnly = false,
+        computerOnly = false;
 
   bool matches(String query) {
     final q = query.toLowerCase();
@@ -206,11 +224,16 @@ const List<SettingsSearchEntry> kSettingsSearchIndex = [
   SettingsSearchEntry('Voice processing', SettingsCategory.audio, 'customize preset natural broadcast eq high-pass de-esser compressor limiter'),
   SettingsSearchEntry('Speaker', SettingsCategory.audio, 'output headphones'),
   SettingsSearchEntry('Camera', SettingsCategory.audio, 'webcam video'),
+  SettingsSearchEntry('Camera resolution', SettingsCategory.audio, 'webcam video quality hd 480p 720p 1080p sharp size'),
+  SettingsSearchEntry('Camera frame rate', SettingsCategory.audio, 'webcam video quality fps 30 60 smooth'),
+  SettingsSearchEntry('Blur background', SettingsCategory.audio, 'webcam video camera blurred room privacy virtual hide'),
+  SettingsSearchEntry('Check your camera', SettingsCategory.audio, 'webcam video test preview see myself picture'),
   SettingsSearchEntry.phone('Start calls on the speaker', SettingsCategory.audio, 'speakerphone loudspeaker earpiece hands-free call video headset'),
   SettingsSearchEntry('Call quality', SettingsCategory.audio, 'bitrate music hi-fi stereo'),
   SettingsSearchEntry('Send my voice', SettingsCategory.audio, 'push to talk ptt voice activity'),
   SettingsSearchEntry('Push-to-talk key', SettingsCategory.audio, 'ptt hotkey keybind'),
   SettingsSearchEntry('Ask before switching voice rooms', SettingsCategory.audio, 'switch voice room prompt confirm leave meeting'),
+  SettingsSearchEntry.computer("Move me to the AFK room when I'm away", SettingsCategory.audio, 'afk idle inactive voice room move'),
   SettingsSearchEntry('Ringtone', SettingsCategory.audio, 'call sound'),
   SettingsSearchEntry('Sound effects', SettingsCategory.audio, 'sounds volume'),
   SettingsSearchEntry('Let others show me on their stream overlay', SettingsCategory.streamOverlay, 'stream overlay obs privacy streamer delete'),
@@ -235,10 +258,16 @@ const List<SettingsSearchEntry> kSettingsSearchIndex = [
   SettingsSearchEntry('Social preview proxy', SettingsCategory.network, 'x twitter tiktok embed proxy ip address'),
   SettingsSearchEntry('Storage used', SettingsCategory.storage, 'space disk clean clear'),
   SettingsSearchEntry('Download automatically', SettingsCategory.storage, 'auto download files off'),
+  SettingsSearchEntry('Server media limit', SettingsCategory.storage, 'space cache photos videos files remove keep downloads budget'),
   SettingsSearchEntry('Image quality', SettingsCategory.storage, 'webp compression lossless'),
   SettingsSearchEntry('Data folder', SettingsCategory.storage, 'location path'),
   SettingsSearchEntry('Recordings', SettingsCategory.storage, 'record screen call video folder'),
   SettingsSearchEntry('Profiles', SettingsCategory.storage, 'switch identity folder'),
+  SettingsSearchEntry('Connect a storage box', SettingsCategory.storageNode, 'storage node hollow-blobd blobd server backup offline files self-hosted setup token fingerprint'),
+  SettingsSearchEntry('Box fingerprint', SettingsCategory.storageNode, 'storage box node key hollow-blobd compare'),
+  SettingsSearchEntry('Test connection', SettingsCategory.storageNode, 'storage box node working answering check status address home network space limit'),
+  SettingsSearchEntry('Who may use my storage box', SettingsCategory.security, 'storage node friends share offer picked left out address big files'),
+  SettingsSearchEntry('Storage box offers from friends', SettingsCategory.security, 'storage node accept decline never ask ip address host'),
   SettingsSearchEntry('Updates', SettingsCategory.about, 'version update install check'),
   SettingsSearchEntry("What's new", SettingsCategory.about, 'changelog release notes'),
   SettingsSearchEntry('Earlier versions', SettingsCategory.about, 'downgrade older build rollback'),

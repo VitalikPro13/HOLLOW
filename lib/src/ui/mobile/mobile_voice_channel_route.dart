@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:hollow/src/ui/call/seat_banner.dart';
 import 'package:hollow/src/core/providers/link_down_provider.dart';
 import 'package:hollow/src/core/providers/channel_provider.dart';
 import 'package:hollow/src/core/providers/connection_status_provider.dart';
@@ -85,6 +86,9 @@ class _MobileVoiceChannelRouteState
       if (mounted) setState(() => _slow = true);
     });
     _armJoinDeadline(_joinTimeout);
+    if (widget.join == null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _catchUp());
+    }
     widget.join?.then((_) {
       // A join that returned without entering (no TURN, a call) toasts why.
       if (mounted && !_joined) _armJoinDeadline(_joinGrace);
@@ -135,6 +139,44 @@ class _MobileVoiceChannelRouteState
       s.currentServerId == widget.serverId &&
       s.currentChannelId == widget.channelId;
 
+  /// Someone else, or the app itself, is taking us to another room (#109): this screen
+  /// waits for it and gives way to that room's, where the notice stands.
+  String? _following;
+
+  /// The screen a move opens on a locked phone is built only once the phone wakes: by then
+  /// another move may have taken us on, unheard here.
+  void _catchUp() {
+    if (!mounted || _joined || _following != null) return;
+    final seat = ref.read(voiceChannelProvider);
+    final to = seat.currentServerId == widget.serverId
+        ? seat.currentChannelId
+        : ref.read(voiceChannelProvider.notifier).movingTo;
+    if (to == null || to == widget.channelId) return;
+    _following = to;
+    _armJoinDeadline(_joinGrace);
+    _onSeat(null, seat);
+  }
+
+  void _onSeat(VoiceChannelState? prev, VoiceChannelState next) {
+    if (!mounted) return;
+    if (prev != null && _isHere(prev) && !_isHere(next)) {
+      final to = ref.read(voiceChannelProvider.notifier).movingTo;
+      if (to == null) return _close();
+      _following = to;
+      _joinDeadline?.cancel();
+      _joinDeadline = Timer(_joinGrace, _close);
+    }
+    if (_following != null && next.isInVoiceChannel && !_isHere(next)) {
+      final nav = Navigator.of(context);
+      _following = null;
+      _close();
+      unawaited(openMobileVoiceRoom(nav,
+          serverId: next.currentServerId!,
+          channelId: next.currentChannelId!,
+          channelName: next.currentChannelName ?? ''));
+    }
+  }
+
   /// Leaves the stack wherever this route sits in it, so a fullscreen share
   /// above is not the one that goes.
   void _close() {
@@ -152,9 +194,7 @@ class _MobileVoiceChannelRouteState
     final hollow = HollowTheme.of(context);
 
     // Leaving this room, or switching to another, closes it.
-    ref.listen<VoiceChannelState>(voiceChannelProvider, (prev, next) {
-      if (prev != null && _isHere(prev) && !_isHere(next) && mounted) _close();
-    });
+    ref.listen<VoiceChannelState>(voiceChannelProvider, _onSeat);
     ref.listen<OverallConnection>(overallConnectionProvider, (prev, next) {
       if (!_joined && prev != null && _isOffline(prev) && !_isOffline(next)) {
         _armJoinDeadline(_joinTimeout);
@@ -235,6 +275,13 @@ class _MobileVoiceChannelRouteState
               ),
               // Surfaces maintenance and outages while you are in a call.
               const SystemStatusBanner(),
+              SeatBanner(
+                serverId: widget.serverId,
+                channelId: widget.channelId,
+                touch: true,
+                padding: const EdgeInsets.fromLTRB(HollowSpacing.lg,
+                    HollowSpacing.sm, HollowSpacing.lg, HollowSpacing.sm),
+              ),
               Expanded(child: body),
               MobileCallControlRow(controls: _controls(vc, conference)),
             ],
@@ -334,13 +381,16 @@ class _MobileVoiceChannelRouteState
 
   List<MobileCallControl> _controls(VoiceChannelState vc, bool conference) {
     final notifier = ref.read(voiceChannelProvider.notifier);
+    // Nothing to open in the AFK room (#109).
+    final silent = vc.isSilent;
     return [
       muteControl(
-          muted: vc.isMuted, onTap: unlessOsHeld(ref.read, notifier.toggleMute)),
+          muted: vc.showsMuted,
+          onTap: unlessOsHeld(ref.read, silent ? null : notifier.toggleMute)),
       deafenControl(
-          deafened: vc.isDeafened,
-          onTap: unlessOsHeld(ref.read, notifier.toggleDeafen)),
-      if (isPhoneCallPlatform)
+          deafened: vc.showsDeafened,
+          onTap: unlessOsHeld(ref.read, silent ? null : notifier.toggleDeafen)),
+      if (isPhoneCallPlatform && !silent)
         speakerControl(
           context,
           ref,
@@ -350,9 +400,9 @@ class _MobileVoiceChannelRouteState
         ),
       cameraControl(
         on: vc.isCameraOn,
-        onTap: () => toggleCallCamera(context, dm: false),
+        onTap: silent ? null : () => toggleCallCamera(context, dm: false),
       ),
-      if (isPhoneCallPlatform || callCanShareScreen)
+      if (!silent && (isPhoneCallPlatform || callCanShareScreen))
         shareControl(
           sharing: vc.isScreenSharing,
           onTap: () => toggleMobileShare(context, ref, dm: false),

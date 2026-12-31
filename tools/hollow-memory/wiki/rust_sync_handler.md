@@ -491,7 +491,7 @@ Enforcement: send-side in `message_ops::handle_send_channel_message` + `file_han
 
 CrdtPayload: `ChannelSlowModeChanged { channel_id, seconds }` (u32, 0 = off) / `ChannelMediaOnlyChanged { channel_id, media_only }` — stored as `ChannelInfo.slow_mode` / `ChannelInfo.media_only`.
 
-`handle_set_channel_nsfw()` (#137) is the same wrapper for `ChannelNsfwChanged { channel_id, nsfw }`, but returns its future boxed in its own frame (the event loop has no stack left for one more in a Windows debug build) and folds into a settings register, wiki `security_write_gates` §111.
+`handle_set_channel_nsfw()` (#137) is the same wrapper for `ChannelNsfwChanged { channel_id, nsfw }`, but returns its future boxed in its own frame (the event loop has no stack left for one more in a Windows debug build) and folds into a settings register, wiki `security_write_gates` §111. `handle_set_server_afk_voice()` (#109) is its twin for `VoiceAfkChanged`, §119.
 
 Slow mode: minimum seconds between posts per member; Moderator+ (and Owner) are EXEMPT (`ServerState::bypasses_slow_mode`). Message edits are never gated.
 
@@ -639,7 +639,7 @@ Flow:
 | `RolePermissionsChanged { role }` | `MANAGE_ROLES` + must outrank target role |
 | `MemberBanned` / `MemberMuted { peer_id }` | `KICK_MEMBERS` + must outrank target |
 | `MemberUnbanned` / `MemberUnmuted` | `KICK_MEMBERS` |
-| `ChannelVisibilityChanged`, `ChannelPostingChanged`, `ChannelPublicChanged`, `ChannelSlowModeChanged`, `ChannelMediaOnlyChanged`, `ChannelNsfwChanged` | `MANAGE_CHANNELS` |
+| `ChannelVisibilityChanged`, `ChannelPostingChanged`, `ChannelPublicChanged`, `ChannelSlowModeChanged`, `ChannelMediaOnlyChanged`, `ChannelNsfwChanged`, `VoiceAfkChanged` | `MANAGE_CHANNELS` |
 | `LabelCreated`, `LabelDeleted`, `LabelUpdated` | `MANAGE_ROLES` |
 | `LabelAssigned { peer_id }`, `LabelUnassigned { peer_id }` | Self or `MANAGE_ROLES` |
 | `EmojiAdded` (+ name/hash validation) / `EmojiRemoved` | `MANAGE_EMOTES` |

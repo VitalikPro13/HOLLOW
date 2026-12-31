@@ -138,6 +138,7 @@ fn our_copy_serves_only_who_may_read_a_post_of_it() {
     // A post deleted, or past the server's retention.
     conn.execute_batch("INSERT INTO channel_messages (server_id, channel_id, sender_id, text, is_mine, timestamp, message_id, hidden_at) VALUES ('srv', 'srv-general', 'x', '', 1, 1, 'm-doc', 5)").unwrap();
     assert_eq!(k.asked_by(&states, &bob), OwnCopy::Refused("no post of it this member may read"), "a deleted post's file was served");
+    assert_eq!(k.asked_by(&states, &us), here, "our own other device was refused a deleted post's file");
     conn.execute_batch("DELETE FROM channel_messages").unwrap();
     conn.execute_batch("UPDATE files SET expired_at = 1").unwrap();
     assert_eq!(k.asked_by(&states, &bob), OwnCopy::Refused("no post of it this member may read"));
@@ -367,7 +368,7 @@ fn a_kept_video_goes_wherever_its_card_goes() {
     store.null_disk_path_for_context("channel", "srv:srv-general").unwrap();
     assert_eq!(store.kept_video_names().unwrap().len(), 0);
 
-    // The storage limit took the file: the note goes too.
+    // The file went outside the app: the note goes too.
     let (_, path) = video("m-two", true);
     store.reset_stale_file_paths().unwrap();
     assert!(kept("m-two").is_some(), "a video still here was forgotten");
@@ -532,7 +533,7 @@ fn an_identity_has_one_share_of_our_shard_sends() {
     let (us, bob, bob_two, carol) = ("share-us", "share-bob", "share-bob-2", "share-carol");
     super::super::resolver::update(bob_two, bob);
     let send = |to: &str, bytes: u64, rank: RelayRank, kind: StreamKind| WebrtcSend {
-        target: to.into(), kind, path: std::path::PathBuf::from("x"), total_size: bytes, rank, since: std::time::Instant::now(), asked_file: None,
+        target: to.into(), kind, path: std::path::PathBuf::from("x"), total_size: bytes, rank, since: std::time::Instant::now(), asked_file: None, shard_of: None,
     };
     let shard = || StreamKind::Shard { shard_index: 1 };
     let ask = |asker: &str| ShardWanted { asker: asker.into(), sid: "srv".into(), cid: "c".repeat(64), si: 9 };
@@ -577,7 +578,7 @@ fn a_send_with_no_reported_end_does_not_stand_for_ever() {
         std::fs::write(&path, b"x").unwrap();
         sends.insert(id.into(), WebrtcSend {
             target: "bob".into(), kind: StreamKind::Shard { shard_index: 0 }, path: path.clone(), total_size: 1, rank,
-            since: std::time::Instant::now() - std::time::Duration::from_secs(mins * 60), asked_file: None,
+            since: std::time::Instant::now() - std::time::Duration::from_secs(mins * 60), asked_file: None, shard_of: None,
         });
         path
     };
@@ -647,4 +648,237 @@ fn stop_ends_the_download_of_the_cards_content() {
         assert!(!take_shard_ask(&mut asks, cid, 0, "bob-dev") && quiet_pulls(&mut asks, &pending).is_empty(), "{card}: its asks go on");
     }
     drop(tmp);
+}
+
+// sr-t0
+/// The held-piece gate by the posts we hold of a file: refused only when every one in this
+/// server is deleted, and never to our own devices.
+#[test]
+fn a_held_piece_leaves_while_one_post_of_it_stands() {
+    let _g = super::super::resolver::test_lock();
+    let (bob, carol) = (keys(2).1, keys(3).1);
+    let (states, us) = server_with(&[&bob, &carol], 0);
+    let (_tmp, db, pass) = temp_db();
+    let store = crate::storage::MessageStore::open(&db, &pass).unwrap();
+    let cs = ContentStore::open(&db, &pass, &_tmp.path().join("vault")).unwrap();
+    let cid = "c".repeat(64);
+    let asked_by = |asker: &str| shard_serve_refused(&states, &cs, &store, asker, &us, "srv", &cid);
+    let gone = Some("every post of it is deleted");
+    let conn = store.conn_for_test();
+    let post = |mid: &str, hidden: bool| {
+        conn.execute(
+            "INSERT INTO channel_messages (server_id, channel_id, sender_id, text, is_mine, timestamp, message_id, hidden_at) VALUES ('srv', 'srv-general', 'x', '', 0, 1, ?1, ?2)",
+            rusqlite::params![mid, hidden.then_some(5)],
+        )
+        .unwrap();
+    };
+    assert_eq!(asked_by(&carol), None, "no card of it here: as before");
+
+    // A linked card and a video's poster alike.
+    let video = crate::node::VideoThumbRef { cid: cid.clone(), ext: "mp4".into(), name: "v.mp4".into(), size: 40, dur_ms: 1 };
+    card_in(&store, "linked", "m-linked", &bob, false, None);
+    store.link_file_content("linked", &cid).unwrap();
+    assert_eq!(asked_by(&carol), None, "a post that has not come yet is not a deleted one");
+    post("m-linked", true);
+    assert_eq!(asked_by(&carol), gone);
+    assert_eq!(asked_by(&us), None, "our own other device");
+    card_in(&store, "poster", "m-poster", &bob, true, Some(&video));
+    post("m-poster", false);
+    assert_eq!(asked_by(&carol), None, "one post of it stands");
+    conn.execute_batch("UPDATE channel_messages SET hidden_at = 5").unwrap();
+    assert_eq!(asked_by(&carol), gone);
+
+    // A card outside this server speaks for no post of it.
+    for (context_type, context_id) in [("dm", bob.as_str()), ("channel", "other:other-general")] {
+        conn.execute("UPDATE files SET context_type = ?1, context_id = ?2, message_id = 'm-live' WHERE file_id = 'poster'", [context_type, context_id]).unwrap();
+        assert_eq!(asked_by(&carol), gone, "a {context_type} card opened a deleted post's file");
+    }
+    // Only cards elsewhere: none here, as before.
+    conn.execute_batch("DELETE FROM files WHERE file_id = 'linked'").unwrap();
+    assert_eq!(asked_by(&carol), None);
+    // Cards that cannot be read open nothing.
+    conn.execute_batch("ALTER TABLE files RENAME TO files_away").unwrap();
+    assert_eq!(asked_by(&carol), gone);
+}
+
+/// A channel post `mid` in srv-general, deleted or not.
+fn sr0_post(store: &crate::storage::MessageStore, mid: &str, hidden: bool) {
+    store
+        .conn_for_test()
+        .execute(
+            "INSERT INTO channel_messages (server_id, channel_id, sender_id, text, is_mine, timestamp, message_id, hidden_at) VALUES ('srv', 'srv-general', 'x', '', 0, 1, ?1, ?2)",
+            rusqlite::params![mid, hidden.then_some(5)],
+        )
+        .unwrap();
+}
+
+/// A manifest that came before its card links nothing: the post it names is judged all the
+/// same, and a live post of the content still opens the piece.
+#[test]
+fn sr0_the_post_a_held_manifest_names_is_judged_without_a_link() {
+    let _g = super::super::resolver::test_lock();
+    let (bob, carol) = (keys(2).1, keys(3).1);
+    let (states, us) = server_with(&[&bob, &carol], 1 << 29);
+    let (tmp, db, pass) = temp_db();
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", tmp.path()); }
+    let store = crate::storage::MessageStore::open(&db, &pass).unwrap();
+    let cs = ContentStore::open(&db, &pass, &tmp.path().join("vault")).unwrap();
+    let elsewhere = temp_db();
+    let (m, _) = erasure_file(&crate::storage::MessageStore::open(&elsewhere.1, &elsewhere.2).unwrap(), &bob, "m-late", &vec![7u8; 5000]);
+    ingest_vault_manifest(&states, &us, &bob, "srv", "srv-general", &serde_json::to_string(&m).unwrap(), &db, &pass);
+    assert!(cs.load_manifest(&m.content_id).unwrap().is_some(), "SETUP the manifest is held");
+    let asked_by = |asker: &str| shard_serve_refused(&states, &cs, &store, asker, &us, "srv", &m.content_id);
+    assert_eq!(asked_by(&carol), None, "a post that has not come yet is not a deleted one");
+    let fid = real_card(&store, &bob, "m-late", &vec![7u8; 5000]);
+    assert_eq!(store.get_content_id_for_file(&fid).unwrap(), None, "SETUP the card is not linked");
+    // Another member's deleted card that claims the content.
+    let claim = crate::node::VideoThumbRef { cid: m.content_id.clone(), ext: "mp4".into(), name: "v.mp4".into(), size: 40, dur_ms: 1 };
+    card_in(&store, "claim", "m-claim", &carol, true, Some(&claim));
+    sr0_post(&store, "m-claim", true);
+    assert_eq!(asked_by(&carol), None, "the post the manifest names stands");
+    store.conn_for_test().execute_batch("DELETE FROM files WHERE file_id = 'claim'").unwrap();
+    sr0_post(&store, "m-late", true);
+    assert_eq!(asked_by(&carol), Some("every post of it is deleted"));
+    assert_eq!(asked_by(&us), None, "our own other device");
+    card_in(&store, "again", "m-again", &bob, false, None);
+    store.link_file_content("again", &m.content_id).unwrap();
+    sr0_post(&store, "m-again", false);
+    assert_eq!(asked_by(&carol), None, "another post of it stands");
+}
+
+/// Who joined after the post holds its card and a candidate, which links nothing: its post is
+/// judged too, also once the sweep has taken the key out of the candidate.
+#[test]
+fn sr0_the_post_of_a_candidates_card_is_judged_before_and_after_the_sweep() {
+    let _g = super::super::resolver::test_lock();
+    let (bob, carol) = (keys(2).1, keys(3).1);
+    let (states, us) = server_with(&[&bob, &carol], 1 << 29);
+    let (tmp, db, pass) = temp_db();
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", tmp.path()); }
+    let store = crate::storage::MessageStore::open(&db, &pass).unwrap();
+    let cs = ContentStore::open(&db, &pass, &tmp.path().join("vault")).unwrap();
+    let (m, _) = erasure_file(&store, &bob, "m-old", &vec![7u8; 5000]);
+    let fid = store.get_files_for_message("m-old").unwrap().remove(0).file_id;
+    sr0_post(&store, "m-old", false);
+    hear_handed_manifests(&store, "srv", "srv-general", &carol, &[(fid.clone(), "m-old".into(), serde_json::to_string(&m).unwrap())], &db, &pass);
+    let asked_by = |asker: &str| shard_serve_refused(&states, &cs, &store, asker, &us, "srv", &m.content_id);
+    assert_eq!(cs.cards_heard_for(&m.content_id).unwrap(), std::slice::from_ref(&fid), "SETUP the candidate is heard");
+    assert_eq!(asked_by(&carol), None);
+    // Another author's deleted card that claims the content never closes a live one.
+    let claim = crate::node::VideoThumbRef { cid: m.content_id.clone(), ext: "mp4".into(), name: "v.mp4".into(), size: 40, dur_ms: 1 };
+    card_in(&store, "claim", "m-claim", &carol, true, Some(&claim));
+    sr0_post(&store, "m-claim", true);
+    assert_eq!(asked_by(&carol), None, "the candidate's own post stands");
+    store.conn_for_test().execute_batch("UPDATE channel_messages SET hidden_at = 5").unwrap();
+    assert_eq!(asked_by(&carol), Some("every post of it is deleted"));
+    store.conn_for_test().execute_batch("DELETE FROM files WHERE file_id = 'claim'").unwrap();
+    assert_eq!(asked_by(&carol), Some("every post of it is deleted"));
+    assert_eq!(sweep_heard_manifests(&cs, &states, 1), 1);
+    assert_eq!(asked_by(&carol), Some("every post of it is deleted"), "the sweep opened the piece again");
+}
+
+/// A blocked member and a server the relay refuses get no held piece either.
+#[test]
+fn sr0_no_held_piece_for_a_blocked_member_or_a_refused_server() {
+    let _g = super::super::resolver::test_lock();
+    let (bob, carol) = (keys(2).1, keys(3).1);
+    let (states, us) = server_with(&[&bob, &carol], 0);
+    let (tmp, db, pass) = temp_db();
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", tmp.path()); }
+    let store = crate::storage::MessageStore::open(&db, &pass).unwrap();
+    let cs = ContentStore::open(&db, &pass, &tmp.path().join("vault")).unwrap();
+    let cid = "c".repeat(64);
+    let asked_by = |asker: &str| shard_serve_refused(&states, &cs, &store, asker, &us, "srv", &cid);
+    let again = |asker: &str| shard_repeat_refused(&states, asker, &us, "srv", &cid, &db, &pass);
+    assert_eq!((asked_by(&bob), again(&bob)), (None, false));
+    crate::node::blocklist::block(&bob);
+    let (blocked, repeat) = (asked_by(&bob), again(&bob));
+    let other = asked_by(&carol);
+    crate::node::blocklist::clear_for_test();
+    assert_eq!((blocked, repeat, other), (Some("blocked"), true, None));
+    tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(super::super::relay_denial::with_denials(async {
+        super::super::relay_denial::current().deny("srv", std::time::Instant::now());
+        for asker in [&bob, &us] {
+            assert_eq!(asked_by(asker), Some("the relay does not carry its server"));
+            assert!(again(asker));
+        }
+    }));
+}
+
+/// A shard already on its way is judged as an ask is before it goes again: by the posts we
+/// made of the file, one in a channel the asker reads being enough, and by their deletion.
+#[test]
+fn sr0_a_shard_is_judged_again_before_it_is_repeated() {
+    let _g = super::super::resolver::test_lock();
+    let (bob, stranger) = (keys(2).1, keys(4).1);
+    let (mut states, us) = server_with(&[&bob], 0);
+    let k = kept_pdf(&us, &vec![7u8; 5000]);
+    let (db, pass) = (k.tmp.path().join("vault.db").to_string_lossy().into_owned(), "ab".repeat(32));
+    let again = |states: &HashMap<String, ServerState>, asker: &str| {
+        shard_repeat_refused(states, asker, &us, "srv", &k.manifest.content_id, &db, &pass)
+    };
+    assert!(!again(&states, &bob));
+    assert!(again(&states, &stranger), "someone who is no member");
+
+    // Its channel closed since; a second post of ours in one Bob reads opens it.
+    let state = states.get_mut("srv").unwrap();
+    let open = state.channels["srv-general"].clone();
+    state.channels.insert("srv-open".into(), open);
+    state.channels.get_mut("srv-general").unwrap().visibility = crate::crdt::server_state::ChannelVisibility::AdminPlus;
+    assert!(again(&states, &bob), "a channel Bob no longer reads");
+    k.store
+        .insert_file_metadata("second", "a.pdf", "pdf", "application/pdf", 5000, 0, false, None, None, Some("m-second"), "channel", "srv:srv-open", &us, true, 1, None, None, None)
+        .unwrap();
+    k.store.link_file_content("second", &k.manifest.content_id).unwrap();
+    assert!(!again(&states, &bob), "a post of ours Bob reads");
+
+    sr0_post(&k.store, "m-doc", true);
+    sr0_post(&k.store, "m-second", true);
+    assert!(again(&states, &bob), "a deleted post's shard went again");
+    assert!(!again(&states, &us), "our own other device");
+    let folder = k.tmp.path().to_string_lossy().into_owned();
+    assert!(shard_repeat_refused(&states, &us, &us, "srv", &k.manifest.content_id, &folder, &pass), "posts that cannot be read");
+}
+
+/// A creator's manifest kept beside another's survives a writer working at the same time: a
+/// candidate lost there is never sent again, and a held piece is judged without it.
+#[test]
+fn sr0_a_candidate_is_kept_while_another_writer_works() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    const CARDS: usize = 150;
+    let _g = super::super::resolver::test_lock();
+    let (bob, carol) = (keys(2).1, keys(3).1);
+    let (states, us) = server_with(&[&bob, &carol], 0);
+    let (tmp, db, pass) = temp_db();
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", tmp.path()); }
+    let store = crate::storage::MessageStore::open(&db, &pass).unwrap();
+    let cs = ContentStore::open(&db, &pass, &tmp.path().join("vault")).unwrap();
+    let base = erasure_file(&store, &bob, "m-base", &[1u8; 100]).0;
+    let ours: Vec<VaultManifest> = (0..CARDS)
+        .map(|i| {
+            let mid = format!("m-{i}");
+            real_card(&store, &bob, &mid, &[2u8; 40]);
+            let m = VaultManifest { content_id: format!("{i:064x}"), message_id: mid, ..base.clone() };
+            cs.save_manifest("srv", "srv-general", &VaultManifest { creator_peer_id: carol.clone(), message_id: "m-carol".into(), ..m.clone() }).unwrap();
+            m
+        })
+        .collect();
+    let done = std::sync::Arc::new(AtomicBool::new(false));
+    let writer = std::thread::spawn({
+        let (done, db, pass) = (done.clone(), db.clone(), pass.clone());
+        move || {
+            let store = crate::storage::MessageStore::open(&db, &pass).unwrap();
+            while !done.load(Ordering::SeqCst) {
+                let _ = store.conn_for_test().execute("UPDATE files SET chunk_count = chunk_count + 1 WHERE message_id = 'm-base'", []);
+                std::thread::sleep(std::time::Duration::from_micros(200));
+            }
+        }
+    });
+    for m in &ours {
+        ingest_vault_manifest(&states, &us, &bob, "srv", "srv-general", &serde_json::to_string(m).unwrap(), &db, &pass);
+    }
+    done.store(true, Ordering::SeqCst);
+    writer.join().unwrap();
+    let kept = ours.iter().filter(|m| !cs.cards_heard_for(&m.content_id).unwrap().is_empty()).count();
+    assert_eq!(kept, CARDS, "candidates kept");
 }

@@ -1,9 +1,9 @@
 # Storage nodes: volunteer and self-hosted storage for servers and people
 
-**Status:** PLANNED. Design drafted 2026-09-17 (Vitalik + Fable session) from three research passes (Cloudflare docs, self-hosted storage, the vault and fetch code as it stands). Nothing built. Vitalik's decisions on the open points folded in the same day (section 15). Extended 2026-11-18 after issue #136: nodes are THE answer to server availability and also hold server message history (section 17, which overrides earlier sections where they differ).
+**Status:** phase 1 (the personal node, self-hosted only) is BUILT and ships in 0.16, planned for 2027-01-01. The other phases are planned, in the order of section 13. People read "storage box" in the app and the documents since 2026-12-25; this plan and the code keep "node". Design drafted 2026-09-17 (Vitalik + Fable session) from three research passes (Cloudflare docs, self-hosted storage, the vault and fetch code as it stood then). Vitalik's decisions on the open points folded in the same day (section 15). Extended 2026-11-18 after issue #136: nodes are THE answer to server availability and also hold server message history (section 17, which overrides earlier sections where they differ).
 **Owner:** Vitalik (architect).
 **Companion memory:** `project_r2_decision` (Hollow never hosts; the 2026-09-06 bring-your-own-bucket decision this supersedes in shape but not in principle), `project_federation_decision` (hosting is not trusting), `project_relay_availability_cache` (what the relay rings hold, and the parked per-server storage idea), `project_file_card_honest_states` (the card states a node joins), `project_autodownload_gate`, `project_at_rest_file_encryption_plan`, `feedback_share_backed_files`.
-**Plan checklist:** HOLLOW_PLAN.md, the "Volunteer full-file storage pool" item (this document is its design; rewrite the bullet when phase 1 starts).
+**Plan checklist:** HOLLOW_PLAN.md, the "Volunteer full-file storage pool" item (this document is its design).
 **Related plan:** `reports/planned/relay-and-sync/MULTI_RELAY_CLIENT_PLAN.md` (a self-hosted relay and its storage node are configured side by side; nothing here depends on multi-relay).
 
 ---
@@ -31,7 +31,7 @@ Decision summary:
 - **Blobs are chunked ciphertext** with a stable id, so any node can serve any range and any client can verify it. This is a new at-rest-independent format; the FileHeader gains a `blob` reference.
 - **Reads need no signature.** Knowing a 256-bit blob id is the capability. **Writes need a pass**, which every member's client gets automatically from the owner or an admin.
 - **Budgets live in the Worker, not in Cloudflare:** Cloudflare has no spend cap for R2 and budget alerts only send email. The Worker plus the free Workers plan's hard daily request limit are what make zero billing true.
-- **Whole blobs, no erasure coding** on nodes (range reads and simple repair). The vault stays for servers without nodes. **Nodes replace Share** up to each node's size limit, set by its operator (500 MB by default, never below 34 MB, no upper bound; decision 32).
+- **Whole blobs, no erasure coding** on nodes (range reads and simple repair). The vault stays for servers without nodes. **Nodes carry DM and Saved files past 34 MB**, up to each node's size limit, set by its operator (500 MB by default, never below 34 MB, no upper bound; decision 32).
 - **Allowed by default, asked once per conversation:** before the first fetch from a node in a DM or server, a dialog explains what the node's provider sees and offers to keep nodes off for that conversation.
 
 ---
@@ -45,7 +45,7 @@ Facts from the code on 2026-09-17 that this design depends on.
 - **DMs:** the sender's disk, the recipient's devices, our own siblings (`node/file_asks.rs:112-133`). No vault. An offline recipient gets a small image inlined into the header and buffered by the relay (`file_handler.rs:1381`), or a metadata-only header for anything else, pulled later from the sender.
 - **Servers under 6 members:** full streaming to online members (`file_handler.rs:1875`). No vault.
 - **Servers of 6+ members:** Dart starts a vault upload for every file (`file_transfer_provider.dart:231,310`); Rust Reed-Solomon codes it (`vault/adaptive.rs:20-29`, 3+2 at 6 to 8 members up to 20+10) and places shards by XOR distance weighted by pledges (`vault/placement.rs:20-51`). Non-image files on 6+ member servers are vault-only: the sender keeps no full copy (`file_handler.rs:1609`).
-- **Files over 34 MB:** a hidden Hollow Share, chunked P2P, STUN-only (`node/share_handler.rs`).
+- **Files over 34 MB:** refused since 0.14.4 (Hollow Share removed Nov 27 2026, HOL-SEC-270).
 - **The relay rings** hold headers and small inline DM images only, in RAM, with a 512 MB global budget (`relay-uws/src/state.h`).
 
 ### 1.2 What the vault cannot do
@@ -68,7 +68,7 @@ CRDT server settings are never secret: every setting change also goes out as a p
 
 ### 1.5 Limits in force
 
-34 MiB direct send (`node/file_transfer.rs:6`), server `max_file_size_mb` default 34 enforced at the sender and both receivers (`file_handler.rs:303,2900`, `swarm.rs:8264`), relay payload 64 MiB, local caches: downloads 5120 MB, vault cache 1024 MB, assets 512 MB, evicted oldest first (`vault/pipeline.rs:307`).
+34 MiB direct send (`node/file_transfer.rs:6`), server `max_file_size_mb` default 34 enforced at the sender and both receivers (`file_handler.rs:303,2900`, `swarm.rs:8264`), relay payload 64 MiB. Local caches: server media up to the per-device media budget (section 20; 25 GB on computers, 10 GB on phones), assets 512 MB. Since 0.16 nothing evicts DMs, Saved messages or our own posts.
 
 ---
 
@@ -122,11 +122,12 @@ Unconfirmed (verify during phase 2): the rate limiting binding on the Free plan,
 A blob is one file's ciphertext in fixed chunks, so any byte range can be fetched and decrypted without the rest.
 
 - **Blob key:** a fresh random 32-byte key per file, generated by the sender. It rides the FileHeader inside MLS or Olm, exactly as `aes_key` does today.
-- **Chunks:** plaintext split into 1 MiB chunks; each sealed with AES-256-GCM under the blob key with a nonce derived from the chunk index (`nonce = file_nonce_prefix(8) || index_be(4)`), the last chunk flagged in the associated data so truncation fails. Ciphertext chunk = 1 MiB + 16-byte tag, so chunk `i` starts at byte `i * (1 MiB + 16)`.
-- **Blob id:** SHA-256 over the concatenation of the per-chunk ciphertext SHA-256 values (a flat hash list, like the Share manifest). Hex, 64 characters. Because the key is random per file, two uploads of the same plaintext have unrelated ids: the id identifies ciphertext, never content.
-- **Index object:** the list of chunk hashes, stored on the node as `<blob id>.idx` (32 bytes per chunk: 2,048 chunks for a 2 GB video is 64 KB). A reader fetches the index once, checks it hashes to the blob id, then verifies each chunk it reads.
+- **Padding:** the sender zero-pads the plaintext to its Padme length (`node/blob.rs::padded_len`: `E = floor(log2 L)`, `S = floor(log2 E) + 1`, the low `E - S` bits rounded up; at most 12% more bytes), so a node learns a size class, never the exact size. Readers accept exactly two stored lengths for a pinned size, the Padme length or the exact size, and refuse any non-zero pad byte (Vitalik, Nov 21).
+- **Chunks:** the stored plaintext split into 1 MiB chunks (a 0-byte file is one empty chunk); each sealed with AES-256-GCM under the blob key with a nonce derived from the chunk index (`nonce = file_nonce_prefix(8) || index_be(4)`) and associated data `"hollow-blob1" || index_be(4) || last(1) || true_size_be(8)`, so truncation, reordering and a lie about the size fail at the first chunk read. Ciphertext chunk = 1 MiB + 16-byte tag, so chunk `i` starts at byte `i * (1 MiB + 16)`. At most 2^20 chunks (1 TiB).
+- **Index object:** `commit || SHA-256(ct_0) || ... || SHA-256(ct_{n-1})`, stored on the node as `<blob id>.idx` (32 bytes per chunk plus 32: 2,048 chunks for a 2 GB video is 64 KB). `commit = SHA-256("hollow-blob-commit1" || key || nonce prefix || stored_len_be(8))`: AES-GCM alone lets one ciphertext open under two chosen keys, and the key rides outside the signature, so without it one signed post could show two devices two files. A reader fetches the index once, checks it hashes to the blob id and was committed to its key, then verifies each chunk against the index before decrypting it.
+- **Blob id:** SHA-256 over the whole index object. Hex, 64 characters. Because the key is random per file, two uploads of the same plaintext have unrelated ids: the id identifies ciphertext, never content. Vectors: `rust/hollow_core/tests/blob_vectors.json` (built by an independent Python implementation, shared with blobd).
 
-Why chunks of 1 MiB: a seek costs at most one extra chunk, a Worker range read stays small, and the index stays tiny. The Share format (256 KiB chunks, its own manifest and per-share key) stays separate: nodes replace Share below the size limit, and Share keeps serving what is larger (decision 6).
+Why chunks of 1 MiB: a seek costs at most one extra chunk, a Worker range read stays small, and the index stays tiny.
 
 ### 4.2 On the wire
 
@@ -162,6 +163,7 @@ blob          = blob_pin(salt, id, size) = SHA-256("hollow-blob-pin1" || salt(16
 - **Selection:** v4 iff a pin or a non-empty map is present, else v3 iff album, else v2; v2/v3 bytes unchanged. A pin requires a non-empty mid and a committed file id.
 - **Device proofs:** a v4 post or edit proves under `hollow-msg-dev2` / `hollow-edit-dev2` over the extras digest without `lp`; v2/v3 keep dev1, and no proof crosses between them.
 - **Header-built rows:** `FileHeaderPayload` carries `blob_pin` and `msg_ext` too, since the captionless and offline image paths build and verify the message row from the header.
+- **Phase 1 rules, one file per post (S1 design review F1, F7, N2, N3):** the signature binds the file id (which names one plaintext through its SHA-256) and the pin (which names one blob, which the commitment ties to one plaintext), and nothing else makes the two agree. So: a BlobRef binds only if `BlobRef.size` equals the committed file size; the sender builds the file id from `SealedBlob::plain_sha256` (the same read that sealed it), never from a second read; a blob completes only through the file id's hash (`content_refused`, fed by `BlobOpener::read_all`'s hash); a mismatch strips the BlobRef everywhere, deletes the partial at-rest file and never re-serves the post with that BlobRef; a client holding a BlobRef keeps member-served bytes only if `BlobOpener::reseal_matches` passes; range playback stays provisional until the background full read verifies, which starts at first play. The index is fetched only for a bound BlobRef, under the receiver's own download limit, reading at most `Geometry::index_len() + 1` bytes. A `BlobError::fault()` of `Ref` strips the BlobRef with no fall-over, no node health mark and no repair; `Source` tries the next source. `scope` comes from the carrier (DM or sibling = personal) and a node id resolves only through the accepted-offer registry, never to a URL the BlobRef carries; `BlobRef.key` deserializes straight into a zeroizing type.
 - **Phase 1 rules (from the W1 review, not built in 0.15):** the row that binds a BlobRef is the one whose mid is the file's committed mid and whose author is the id's author, never any row naming the file id; a malformed, unknown or unbound BlobRef is STRIPPED, never refusing the header or item that carries it; no `BlobRef` on any Relay-lane type (`PublicChannelMessage`, `PublicChannelSyncResponse`; make it unwritable by type, with a `c24_*` wiretap test) and none on `PublicFileHeader` (guests stay on member-served bytes); `header_size_refused` must let a node-only large file's card land; reads recompute the pin at every serve, `set_file_blob` is one conditional statement, `blob_json` dies with a hidden, expired or cleared file.
 
 ### 4.3 Local storage
@@ -172,7 +174,7 @@ Decrypted chunks are written through `at_rest::Writer` as the download progresse
 
 ## 5. HBP, the Hollow Blob Protocol
 
-HTTPS only. JSON errors. Every response carries `Cache-Control: private, no-store` except blob and index bodies, which are immutable (`Cache-Control: public, max-age=31536000, immutable`: a CDN caching ciphertext by id leaks nothing new).
+HTTPS only. JSON errors. Every response carries `Cache-Control: private, no-store`, blob and index bodies included: a cache in front of the node would go on serving a blob that was erased.
 
 | Method | Path | Auth | What |
 |---|---|---|---|
@@ -263,7 +265,6 @@ For a file with a `blob` reference:
 2. **Storage nodes**, unless nodes are off for this conversation (section 11): parallel `HEAD` to the hinted nodes and the top two by rendezvous order, then `GET` from the first that answers, falling over per chunk.
 3. **Online peers** through `file_asks.rs`, unchanged.
 4. **The vault**, for files that were vault-uploaded (old files, or servers without enough nodes).
-5. **Share swarm**, for share-backed files.
 
 Nodes come before peers when enabled because they are the fast, always-on path and cost no member's upload bandwidth. The auto-download gate applies unchanged: a node is just a faster holder.
 
@@ -276,7 +277,7 @@ Nodes come before peers when enabled because they are the fast, always-on path a
 
 ### 6.5 File policy
 
-- **Size limit for node-backed files** (revised 2026-11-18, decision 32): each node's operator sets it, 500 MB by default, never below 34 MB, with no upper bound ("no limit" allowed). Placement only uses nodes whose limit fits the file. A file that fits no node is still offered as a Hollow Share, as today. Personal nodes work the same, set by their owner.
+- **Size limit for node-backed files** (revised 2026-11-18, decision 32): each node's operator sets it, 500 MB by default, never below 34 MB, with no upper bound ("no limit" allowed). Placement only uses nodes whose limit fits the file. A file that fits no node is not sent. Personal nodes work the same, set by their owner.
 - **File types:** all kinds by default (images, video, audio, PDFs, archives, anything). Owners and admins can block categories (video, audio, archives, executables, documents) or extensions in the Storage page; blocked files are never placed on nodes and fall back to peers. Enforced by the uploading client, since a node only ever sees ciphertext: the same trust level as every other posting rule a modified client could ignore.
 - Both settings are CRDT server settings (not secret).
 
@@ -312,11 +313,11 @@ A volunteer stops donating from the Storage page:
 
 ### 7.1 Quota and eviction (both backends)
 
-- **Accounting:** a single authority per node (the Durable Object on Cloudflare, SQLite on blobd) holds `blobs(id, size, uploaded_at, uploader, last_read_day)` and `reservations(upload, bytes, expires_at)`.
-- **Reserve before write:** a write reserves its full size first. If `used + reserved + size > quota`, the node evicts oldest first until it fits, then reserves; if it still cannot fit (the blob is larger than the quota), 413.
+- **Accounting:** a single authority per node (the Durable Object on Cloudflare, SQLite on blobd) holds `blobs(id, size, uploaded_at, uploader, last_read_day)` and `reservations(upload, bytes, expires_at)`. blobd keeps their sums as running totals, changed with the rows in one transaction, so an upload costs the same on a node of a million files.
+- **Reserve before write:** a write reserves its full size first. If `used + reserved + size > quota`, the node evicts oldest first until it fits, then reserves; if it still cannot fit (the blob is larger than the quota), 413. blobd evicts at most 64 blobs at a time and answers waiting requests in between.
 - **Eviction order:** oldest `uploaded_at` first (what Vitalik asked for: new media replaces old). `last_read_day` is recorded at most once per day per blob and breaks ties, so a video watched today outlives an unwatched one uploaded the same day. On Cloudflare the day-bucket write is skipped when the Durable Object's write budget is under 20 percent.
 - **Multipart:** the declared total is reserved at start; a Durable Object alarm aborts uploads idle for 6 hours and releases their reservation (abort is free on R2).
-- **Reconciliation:** once a week the node lists its storage (R2 `list` pages, capped at 20 pages a run) and repairs the index.
+- **Reconciliation:** once a week the node lists its storage (R2 `list` pages, capped at 20 pages a run) and repairs the index, the running totals included.
 
 ### 7.2 Cloudflare billing guards (the zero-bill guarantee)
 
@@ -420,7 +421,8 @@ The same protocol with `scope = personal`. One node per identity (a Cloudflare n
 
 - **Outgoing media:** when a personal node is configured, every file you send is also placed there (on the Hollow-operated paid backend, DM files only, decision 34). For DMs this is the difference: the header reaches an offline friend through the relay, and they fetch the file from your node when they come online, with no need for you to be online. The inline-image and metadata-only offline paths (`file_handler.rs:1381`) become the fallback.
 - **Multi-device history:** a newly linked device fetches old attachments from your node instead of waiting for a sibling to be online.
-- **Large files:** a blob-backed send goes past the 34 MB direct limit up to the personal node's size limit (500 MB by default, set by its owner, never below 34 MB, no upper bound; section 6.5). Above it the large-file dialog offers a Hollow Share, as today.
+- **After losing every device (Vitalik, Dec 22):** a device restored from the recovery phrase holds no blob refs, so its own large posts could not be opened though the node still held them. The friend a post went to hands its ref back with the conversation, to the author's counted devices only (R-SN-27); the author's app takes it as a claim that only the bytes prove, and only from its own node (R-SN-34). A device of ours that lacks a ref asks for it in its next DM sync (R-SN-35). The restored device does not know the node yet, so the person connects it in Settings as before: the address, the fingerprint compare, no setup token and no `release-owner`. The node learns this device from the phrase statements shown to it on that press (R-SN-33). Choosing which friends may use the node is not restored.
+- **Large files:** a blob-backed send goes past the 34 MB direct limit up to the personal node's size limit (500 MB by default, set by its owner, never below 34 MB, no upper bound; section 6.5). A file that fits no node is not sent.
 - **Channels:** personal nodes also serve your channel posts, as an extra holder alongside the server pool; readers learn it from the `nodes` hint. Never on the paid backend (decision 34).
 - **Privacy:** friends who fetch from your node reveal their IP to your node's provider, the same trade as a server node, under the same per-conversation choice.
 
@@ -433,8 +435,8 @@ What each party learns:
 | Party | Learns | Does not learn |
 |---|---|---|
 | Hollow, the relay | Nothing new: the `blob` field rides inside MLS or Olm, and clients reach nodes directly. | Endpoints, blob ids, sizes, whether a server uses nodes at all. |
-| The node operator (a member) | Blob ids, sizes, upload and fetch times, fetching IPs, pass device keys (pseudonymous) and the scope hash. | Content, keys, names, which server, which messages. |
-| The operator's provider (Cloudflare, a VPS host) | The operator's billing identity, blob sizes and ids, fetching IPs and times. | Content, keys, anything about the server. |
+| The node operator (a member) | Blob ids, padded sizes (a Padme size class, at most 12% over the real size), chunk counts, upload and fetch times, fetching IPs, pass device keys (pseudonymous) and the scope hash. | Content, keys, exact sizes, names, which server, which messages. |
+| The operator's provider (Cloudflare, a VPS host) | The operator's billing identity, padded blob sizes and ids, fetching IPs and times. | Content, keys, exact sizes, anything about the server. |
 | Other members | The node registry: endpoints and operators' member ids. | Nothing about other members' reads. |
 
 Consequences and rules:
@@ -454,7 +456,8 @@ Consequences and rules:
 | Outsider with no pass | Spend a Cloudflare node's daily requests (downloads fail until midnight UTC); read a blob whose id leaked (ciphertext) | Write, delete, bill, decrypt | Free-plan ceiling, fail closed; ids never leave encrypted headers; replicas on other nodes |
 | Member with a valid pass | Fill a node with junk and evict old media, up to 1 GiB a day per node; spend writes for the day | Delete others' blobs, bill, read anything they could not already | Per-pass limits, revocation, extra copies, readers repair |
 | Removed member | The above until revocation lands or the pass expires (30 days) | Get a new pass | Admin devices push revocations on removal |
-| Malicious operator | Delete or withhold everything on their node, accept uploads and discard them, log IPs and times, serve wrong bytes | Read content, forge a valid chunk | Pool health checks every 30 minutes and the loud dashboard flag at lowest priority (6.7), owner removal, extra copies if the owner sets them, per-chunk verification, readers repair, the per-conversation choice |
+| Malicious operator | Delete or withhold everything on their node, accept uploads and discard them, log IPs and times, serve wrong bytes, link a blob to a post by its size class and upload time | Read content, forge a valid chunk | Pool health checks every 30 minutes and the loud dashboard flag at lowest priority (6.7), owner removal, extra copies if the owner sets them, per-chunk verification, readers repair, the per-conversation choice |
+| Malicious author | Pin a blob that holds another file than the one the post's file id names, so node readers and peer readers would see two files | Make the pinned blob open to two files (the key commitment), make it complete as the file id's file | Completion only through the file id's hash, member bytes kept only if they re-seal to the pin, the BlobRef stripped everywhere on a mismatch (4.2). Residual: a range read shows the node's bytes before the full read completes; playback is provisional until it does, and the full read starts at first play |
 | Operator's provider | See identity of the operator, fetch metadata; suspend the account | Read content | Self-hosted alternative, extra copies, peers and vault in the ladder |
 | Relay operator | Nothing new | See node traffic | Clients go direct |
 | Network censor | Block workers.dev or throttle Cloudflare | Block peers and the vault path | Ladder falls back; self-hosted nodes on other networks |
@@ -462,6 +465,13 @@ Consequences and rules:
 ---
 
 ## 13. Phasing
+
+**Order (Vitalik, 2026-12-22 to 12-26; it replaces the order of the table):**
+
+1. **Phase 1, in 0.16.** The personal box for direct messages and Saved messages, with offers to friends. Only the self-hosted `hollow-blobd`; no Cloudflare or Hollow-operated backend. Channel posts are not placed on a box yet, and the container image, the compose profile and the NAS guide move to the next step. The media budget (section 20) ships with it.
+2. **Server boxes, planned for 0.17.** Files first (phase 2, starting with one box per server), then the server's messages (phase 2b). Staff removal of other people's posts, planned for 0.17 too, comes before the part that erases on boxes (decision 19).
+3. **Personal backup** (phase 1b), after the first version of server boxes. That version holds personal data only: identity, profile, friends, direct messages, settings and the list of servers, without server messages, photos or files. The paid service follows it.
+4. **Later:** the Cloudflare backend (phase 3). DM history on the node (phase 1c) and phase 4 have no place in the order yet.
 
 | Phase | Scope | Ships alone |
 |---|---|---|
@@ -496,7 +506,7 @@ Mobile parity within each phase (`feedback_mobile_parity_always`), except setup 
 3. **Cloudflare quota:** 9.5 GB default; "are you sure" between 9.5 and 10 GB; a cost estimate above 10 GB (7.2).
 4. **Adding a node:** any member, no approval, like a boost; a public dashboard keeps it honest, with pool health checks against deleting or black-hole nodes (6.1, 6.7).
 5. **Signing:** extended. v4 binds the blob through a digest of all optional fields, ending per-field versions (4.2).
-6. **Share:** nodes replace it up to a size limit; bigger files still use Share (6.5). The limit itself was revised by decision 32.
+6. **Share:** (Share was removed in 0.14.4.) Nodes carry files up to a size limit; a file that fits no node is not sent (6.5). The limit itself was revised by decision 32.
 7. **File types:** all kinds, with owner and admin block lists (6.5).
 8. **The token** stays on the volunteer's device for updates and retreat, revocable; the pool never sees it. Retreat hands files to accepting nodes (6.6, 8.2).
 
@@ -546,9 +556,10 @@ Issue #136 asked for a self-hosted box that holds and serves a whole server's da
 14. **Server nodes hold message history**, not only file bytes (this reverses the section 3 non-goal for server scope). History is sealed under a history key (17.3), so a node still sees only ciphertext.
 15. **A node is never an MLS member and never admits anyone.** A join still waits for a member to come online (join lock answer, MLS Welcome) exactly as today. What the node fixes is everything after admission: a member admitted while the others are away, or one coming back, catches up from the node with nobody else online.
 16. **One node, several servers.** The operator links a node to their identity and gives each server its own allocation, plus their own rules for how it is used (accepted kinds, size limits, per-member fairness). This replaces the single scope per node in sections 5 and 8.
-17. **The operator's name is opt-in.** Without it the dashboard still shows every node's numbers (capacity, used, health, bandwidth, uptime) with no name and no peer id. A contributor leaderboard exists only inside the server, for its members, and lists only operators who opted in. The display hides the operator; the registry write itself still has to come from a member, so "anonymous" means hidden from other members' view, not hidden from their clients. See 17.6 item 2.
+17. *(Replaced 2026-12-25, with decision 22: the name of a box's owner is always shown, because a member who allows a box says yes to that person. Apps use friends' boxes at once and anyone else's only after that yes, with a switch to allow every box in a server. This also replaces the question per conversation of section 11 for servers.)* **The operator's name is opt-in.** Without it the dashboard still shows every node's numbers (capacity, used, health, bandwidth, uptime) with no name and no peer id. A contributor leaderboard exists only inside the server, for its members, and lists only operators who opted in. The display hides the operator; the registry write itself still has to come from a member, so "anonymous" means hidden from other members' view, not hidden from their clients. See 17.6 item 2.
 18. **Live bandwidth panel** on the dashboard, like the relay's. When the node runs on the same box as a relay, it reads the relay's counters instead of measuring twice.
 19. **Deleted content stays on the node by default and belongs to the box owner.** A deletion (by the author, or a moderator removing a banned member's media) marks the rows and files as deleted on the node, as members mark them; it does not erase them. The dashboard's usage bar shows deleted content as its own segment, so everyone sees what it takes. Only the node's operator decides to purge deleted content, because it is their storage. In the node's rules they may delegate that right to server roles (Owner, Admins, Moderators), the same way relay operators set their rules. A purge removes the bytes from that node only; members' local copies are untouched.
+    **Changed 2026-12-25 for staff removals:** when staff removes someone else's post, its file is erased on every node as well as on every member's device, and the operator has no say in it. The text stays in the Archive as evidence, next to a signed record of who removed it and why. If the post is put back later, the file stays gone. A node that was off hears of the removal from the first member's app that uses it. What an author deletes keeps the rule above: the node keeps the bytes and serves them to nobody, they go first when it needs space, and the operator may purge them. Personal nodes differ since phase 1: a post its author deletes for everyone is deleted from their own node too.
 
 ### 17.2 What members keep today (read from the code 2026-11-18, channels; not yet proven by a test)
 
@@ -578,7 +589,7 @@ Issue #136 asked for a self-hosted box that holds and serves a whole server's da
 29. **No compression and no compaction.** Encrypted data does not compress, text is tiny next to media, and media is already compressed, so it would buy almost nothing. Storage is managed by deletion purges, eviction and per-server allocations instead.
 30. **Fair uploads.** Uploads are fair-queued per member (per pass, not only per IP, since members can share a home router), so one member's flood cannot starve the others. Text is never capped; files fall under the fair share and the operator's quota.
 31. **Seeding.** When a node is added, its operator's client uploads the history it already holds, so the node starts with the server's past.
-32. **File size limit belongs to the node's operator:** 500 MB by default, never below the 34 MB direct-send limit, and no upper bound, so a big self-hosted box may allow files of many gigabytes or no limit at all. It replaces the 100 to 500 MB server setting of decision 6. A file that fits no node's limit still goes over Share.
+32. **File size limit belongs to the node's operator:** 500 MB by default, never below the 34 MB direct-send limit, and no upper bound, so a big self-hosted box may allow files of many gigabytes or no limit at all. It replaces the 100 to 500 MB server setting of decision 6. A file that fits no node's limit is not sent (Share was removed in 0.14.4).
 
 ### 17.5 Also settled (Vitalik, 2026-11-18)
 
@@ -643,8 +654,8 @@ There is no `identity` class: the master key comes from the phrase at restore (1
 ### 18.5 Who may write: a pseudonymous writer set
 
 A node never sees a roster, a master id, a device id or a `DestroyIdentity`.
-- **Account key:** an Ed25519 key from the seed (HKDF-SHA256 over all 64 bytes, salt `hollow-backup`, info `hollow-backup-account1`), used for nothing else. It roots the scope on the node: on blobd, the personal scope's authority; on the paid backend, the storage account a blind-signed credential creates.
-- **Writer keys:** each device makes a random backup writer key (not its device key). The account key signs it into the node's writer set when the phrase is typed on that device or on a sibling during the same phrase entry. The account key also removes writer keys; a Recovery (always typed with the phrase) replaces the writer set with the devices it keeps. A device removed without the phrase keeps its writer key until the next phrase entry; whatever it writes is refused at restore (18.6 item 2).
+- **Account key:** an Ed25519 key from the seed (HKDF-SHA256 over all 64 bytes, salt `hollow-backup`, info `hollow-backup-account1`), used for nothing else. On the paid backend it roots the scope: the storage account a blind-signed credential creates. On blobd it is not used (amended 2026-11-21, decision D2): a blobd scope has one authority, the owner's roster, which the node holds from its owner's devices (S3 design). There the writers are the devices that roster counts, signing with their device keys, a removal revokes a writer at once, and the phrase takes the node back through the recovery key the node pinned at setup.
+- **Writer keys (paid backend only; on blobd the roster's counted devices write):** each device makes a random backup writer key (not its device key). The account key signs it into the node's writer set when the phrase is typed on that device or on a sibling during the same phrase entry. The account key also removes writer keys; a Recovery (always typed with the phrase) replaces the writer set with the devices it keeps. A device removed without the phrase keeps its writer key until the next phrase entry; whatever it writes is refused at restore (18.6 item 2).
 - **WHO wrote is judged by the restoring client**, not the node.
 - Test: the plaintext of every request the client sends to a paid-mode node contains no master id, device id, recovery public key or wrap public key.
 
@@ -704,7 +715,8 @@ Status: design, revised after a hostile review (2026-11-19; the first draft had 
 
 ### 19.3 Keys and grants
 
-- **Store admin key:** an Ed25519 key scoped to DM stores, registered on the node by the account key (section 18.5) during a phrase entry. Owner devices hold it and pass it to siblings in Carried; it signs grants, revocations and new epochs, so none of them needs the phrase. When the owner's roster removes a device, the remaining devices rotate the admin key on the node (the old one signs its successor, the removed device left out); the account key overrides at the next phrase entry, which is also how a lost admin key is recovered.
+- **On blobd (amended 2026-11-21, decision D2):** grants, revocations and new epochs are signed by a device the node's roster counts, through the same authority as every other write; there is no store admin key. The admin key below exists only on a backend that must not see rosters.
+- **Store admin key (paid backend only):** an Ed25519 key scoped to DM stores, registered on the node by the account key (section 18.5) during a phrase entry. Owner devices hold it and pass it to siblings in Carried; it signs grants, revocations and new epochs, so none of them needs the phrase. When the owner's roster removes a device, the remaining devices rotate the admin key on the node (the old one signs its successor, the removed device left out); the account key overrides at the next phrase entry, which is also how a lost admin key is recovered.
 - **A grant per friend and epoch:** a random grant key pair that is neither person's Hollow identity. The admin key registers its public half with its scope (one conversation tag), caps (stored bytes, requests a day, download and upload bytes a month), and two switches: messages from the friend allowed, and file uploads from the friend (off by default). The private half and `K_c` go to the friend in a Carried `DmStoreGrant`; the friend's own devices share it through their sibling sync. The node learns that a scope has grants, never who holds them.
 - **Uploads by a friend** count against the owner's quota within the grant's caps and stay scoped to the grant: revoking it freezes or removes only its items (economics report, "Backup-side enforcement").
 - **Epochs record their devices.** Each epoch lists the devices of both sides it was handed to. A new epoch (new `K_c`, new tag, new grant key) starts on unfriending, blocking, removing the friend from the node's list, and any device removal on either side (`DeviceRemoved`, a Recovery). A writer whose roster no longer counts a device of the current epoch stops writing in that epoch at once and uses the relay for that conversation until the owner's devices start the next one; the friend keeps what it already fetched, as with any copy it received.
@@ -745,3 +757,31 @@ Harness with an in-process `hollow-blobd`: A grants B; A sends while B is offlin
 
 - The padding buckets for DM Carried frames (19.4), measured against relay cost.
 - Default caps per grant.
+
+---
+
+## 20. Media budget on each device (track S10; Vitalik, 2026-11-22)
+
+A device keeps the server media it has, up to a limit its owner sets. Text history is not part of this: the "Message history" window (HISTORY_SYNC_PLAN section 4) stays its own setting, default All.
+
+### 20.1 Decisions
+
+39. **Limit per device, default by kind.** 25 GB on computers, 10 GB on phones, choices 2, 5, 10, 25, 50, 100 GB and No limit (Settings > Files & storage > Downloads, "Server media limit"). Never synced to siblings; a linked or restored copy starts at its own default. An older "Keep downloads up to" value below the default is kept, rounded up to the nearest choice; the old vault cache cap is gone.
+40. **What counts.** Completed files in server channels that someone else posted, by their bytes on disk, plus vault reconstructions no message points at. Never DMs, Saved messages or our own posts from any of our devices (a device our roster ever named counts as ours, removed ones included), never old Keep & Seed copies or old Share downloads (only `files/{id}.{ext}` and `vault_cache/{content id}.{ext}` names count; decision 4, Dec 4), or files saved to a folder outside Hollow's data, never emotes, stickers, GIFs or profile media (they keep their own cap).
+41. **What goes first.** The files this person has not opened for the longest time: a stamp is taken when the app shows, plays or saves a file, never when a peer asks for it; a file never opened counts from when it landed. A file opened in the last 10 minutes, held by a player or viewer, or being streamed, sent, downloaded or seeded is never taken. A pass brings use down to 90% of the limit, at most 64 files and 4 GiB at a time, off the event loop.
+42. **Bytes only.** The message and its card stay. The card says "Removed from this device to save space", and only a tap downloads it again, through the ordinary file ask (peers today; the server's node pool once phase 2 places channel files). No sweep, push or guest view brings an evicted file back. The row keeps its blob ref, so phase 2 needs nothing from S10.
+43. **One evictor.** The budget pass is the only thing that removes server media; the old mtime caps over files/ and vault_cache/ are deleted. Clear downloads and the per-conversation clears stay as they are and reset the evicted mark.
+44. **Storage Manager.** Two lines under the usage bar: what server media uses against the limit, and what DMs and our own posts use (never removed automatically).
+
+### 20.2 Interactions
+
+- The history window and server retention delete rows below their bound; the budget removes only bytes of rows that stay, and a row pruned mid-pass is skipped.
+- `retention_files` expiry beats eviction on the card.
+- Node-backed DM files (phase 1) are DMs and are never counted.
+- A holder that evicted a file answers `file_unavail gone` (behind the usual entitlement gate) and the asker moves to the next holder. The author never evicts their own post.
+
+### 20.3 Residuals
+
+- DMs and own posts never shrink by themselves; per-conversation Clear is the tool. The budget does not watch free disk space.
+- A file every member but its author evicted depends on the author being online until phase 2 nodes hold channel files.
+- Orphan bytes no row points at (an unlink a crash missed) and old Keep & Seed copies or Share downloads (any name but `{id}.{ext}`) are not counted; Storage Manager Clean up or Clear removes them.

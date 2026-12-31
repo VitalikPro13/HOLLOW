@@ -6,6 +6,8 @@ import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:hollow/src/core/services/voice_service.dart';
 import 'package:hollow/src/rust/frb_generated.dart';
 
+import 'helpers/fake_frame_cryptor.dart';
+
 /// The 1:1 twin of vc_mic_swap_serial_test: two interleaved mic re-captures
 /// (a quick noise suppression off/on) must leave the call one mic sender,
 /// never two the peer hears at once (#176).
@@ -169,7 +171,8 @@ void main() {
   });
 
   test('a quick off then on leaves the call exactly one mic sender', () async {
-    final svc = VoiceService(localPeerId: 'me', iceServers: const {});
+    final svc = VoiceService(localPeerId: 'me', iceServers: const {})
+      ..debugCryptorFactory = FakeFrameCryptorFactory();
     final pc = _FakePc();
     svc.debugAdoptPeerConnection(pc,
         localStream: _FakeStream(_FakeTrack('mic-0')));
@@ -187,7 +190,8 @@ void main() {
 
   test('a speaking poll slower than its beat never runs twice at once',
       () async {
-    final svc = VoiceService(localPeerId: 'me', iceServers: const {});
+    final svc = VoiceService(localPeerId: 'me', iceServers: const {})
+      ..debugCryptorFactory = FakeFrameCryptorFactory();
     final pc = _FakePc()..statsGate = Completer<void>();
     svc.debugAdoptPeerConnection(pc);
 
@@ -206,7 +210,8 @@ void main() {
 
   test('a re-capture whose call is replaced during the capture lets the new mic go',
       () async {
-    final svc = VoiceService(localPeerId: 'me', iceServers: const {});
+    final svc = VoiceService(localPeerId: 'me', iceServers: const {})
+      ..debugCryptorFactory = FakeFrameCryptorFactory();
     svc.debugAdoptPeerConnection(_FakePc(),
         localStream: _FakeStream(_FakeTrack('mic-0')));
     gumGate = Completer<void>();

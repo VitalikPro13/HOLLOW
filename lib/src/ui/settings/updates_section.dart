@@ -14,6 +14,7 @@ import 'package:hollow/src/ui/components/hollow_badge.dart';
 import 'package:hollow/src/ui/components/hollow_button.dart';
 import 'package:hollow/src/ui/components/hollow_toast.dart';
 import 'package:hollow/src/ui/dialogs/changelog_dialog.dart';
+import 'package:hollow/src/ui/dialogs/storage_node_exit_guard.dart';
 import 'package:hollow/src/ui/settings/settings_kit.dart';
 
 /// Phones update through their stores; only desktop runs the updater.
@@ -48,6 +49,9 @@ class _UpdatesTabState extends ConsumerState<UpdatesTab> {
   }
 
   Future<void> _install() async {
+    // A file still on its way to our storage node asks first (A-S7-8).
+    if (!await confirmExitWhileStorageBusy(context, restart: true)) return;
+    if (!mounted) return;
     setState(() => _installing = true);
     try {
       await ref.read(updaterProvider.notifier).installAndRestart();

@@ -100,7 +100,7 @@ static RECV_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// How long a stream sits idle before another peer may open its id afresh (the
 /// next holder after one that stalled). Until then the id is its opener's alone.
-const STREAM_TAKEOVER_IDLE: std::time::Duration = std::time::Duration::from_secs(10);
+pub(crate) const STREAM_TAKEOVER_IDLE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// State for an in-progress WS stream transfer (receiver side).
 pub struct WsTransferState {
@@ -591,7 +591,8 @@ pub(crate) async fn ws_stream_send(
 }
 
 /// Send bytes held in memory from `us` to a peer: staged to disk and streamed as
-/// `ws_stream_send` streams a file, under the same caps and credit.
+/// `ws_stream_send` streams a file, under the same caps and credit. The task tells whether
+/// every byte left; `None` when the stream never started.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn ws_stream_send_bytes(
     ws_cmd_tx: &mpsc::UnboundedSender<WsCommand>,
@@ -602,22 +603,22 @@ pub(crate) async fn ws_stream_send_bytes(
     id: &str,
     data: &[u8],
     rank: RelayRank,
-) {
+) -> Option<tokio::task::JoinHandle<bool>> {
     let total_size = data.len() as u64;
     let mut start = match start_relay_stream(us, target_peer, id, rank, total_size) {
         Ok(start) => start,
         Err(why) => {
             hollow_log!("[HOLLOW-WS-STREAM] {id} to {target_peer} not started ({why:?})");
-            return;
+            return None;
         }
     };
     let staged = relay_stage_path(id, start.place.seq);
     start.place.staged = Some(staged.clone());
     if let Err(e) = tokio::fs::write(&staged, data).await {
         hollow_log!("[HOLLOW-WS-STREAM] Could not stage the relay send of {id}: {e}");
-        return;
+        return None;
     }
-    spawn_relay_stream(ws_cmd_tx, start, room_code, target_peer, kind, id, total_size);
+    Some(spawn_relay_stream(ws_cmd_tx, start, room_code, target_peer, kind, id, total_size))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -629,15 +630,16 @@ fn spawn_relay_stream(
     kind: &StreamKind,
     id: &str,
     total_size: u64,
-) {
+) -> tokio::task::JoinHandle<bool> {
     let (tx, room, target, kind, id) = (ws_cmd_tx.clone(), room_code.to_string(), target_peer.to_string(), kind.clone(), id.to_string());
     tokio::spawn(async move {
         let RelayStart { place, credit, written, mut ended } = start;
-        let Some(source) = place.staged.clone() else { return };
+        let Some(source) = place.staged.clone() else { return false };
         let stream = RelaySend { us: &place.us, seq: place.seq, credit: &credit, written: &written };
-        send_relay_chunks(&tx, stream, &mut ended, &room, &target, &kind, &id, &source, total_size).await;
+        let sent = send_relay_chunks(&tx, stream, &mut ended, &room, &target, &kind, &id, &source, total_size).await;
         drop(place);
-    });
+        sent
+    })
 }
 
 struct RelaySend<'a> {
@@ -678,6 +680,7 @@ async fn relay_credit(
     }
 }
 
+/// True once every byte was handed to the socket's queue.
 #[allow(clippy::too_many_arguments)]
 async fn send_relay_chunks(
     ws_cmd_tx: &mpsc::UnboundedSender<WsCommand>,
@@ -689,14 +692,14 @@ async fn send_relay_chunks(
     id: &str,
     source_path: &std::path::Path,
     total_size: u64,
-) {
+) -> bool {
     use tokio::io::AsyncReadExt;
 
     let mut file = match tokio::fs::File::open(source_path).await {
         Ok(f) => tokio::io::BufReader::new(f),
         Err(e) => {
             hollow_log!("[HOLLOW-WS-STREAM] Failed to open source {}: {e}", crate::log::redact_file(source_path));
-            return;
+            return false;
         }
     };
     // First chunk: [type:1][id:64][size:8][extra...][data]
@@ -730,12 +733,12 @@ async fn send_relay_chunks(
         }
         if !wait_while_paused(stream.us, stream.seq, chunk_count, ended).await {
             hollow_log!("[HOLLOW-WS-STREAM] {id} to {target_peer} ended at {bytes_sent}/{total_size}");
-            return;
+            return false;
         }
         let cap = WS_CHUNK_SIZE.saturating_sub(header.len()).min(total_size.saturating_sub(bytes_sent) as usize);
         let Some(permit) = relay_credit(&stream, header.len() + cap, ended, RELAY_STREAM_STALL, RELAY_STALL_CHECK).await else {
             hollow_log!("[HOLLOW-WS-STREAM] {id} to {target_peer} ended or stalled at {bytes_sent}/{total_size}; dropped");
-            return;
+            return false;
         };
         let mut chunk = Vec::with_capacity(header.len() + cap);
         chunk.extend_from_slice(&header);
@@ -744,7 +747,7 @@ async fn send_relay_chunks(
             Ok(n) => n,
             Err(e) => {
                 hollow_log!("[HOLLOW-WS-STREAM] Read error at offset {bytes_sent}: {e}");
-                return;
+                return false;
             }
         };
         if n == 0 && !first {
@@ -759,13 +762,14 @@ async fn send_relay_chunks(
         };
         if !send_while_placed(ws_cmd_tx, stream.us, stream.seq, chunk) {
             hollow_log!("[HOLLOW-WS-STREAM] {id} to {target_peer} ended at {bytes_sent}/{total_size}");
-            return;
+            return false;
         }
         bytes_sent += n as u64;
         chunk_count += 1;
     }
 
     hollow_log!("[HOLLOW-WS-STREAM] Sent {id} ({total_size} bytes) to {target_peer} in {chunk_count} chunks");
+    bytes_sent >= total_size
 }
 
 /// Hands a chunk of relay stream `seq` of `us` to the socket only while the stream

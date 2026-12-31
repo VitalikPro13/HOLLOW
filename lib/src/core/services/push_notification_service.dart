@@ -857,48 +857,40 @@ Future<bool> _initRustForBackground() async {
 }
 
 /// Android nudge path: the live full node was asked to rejoin the DM room, so
-/// wait for the decrypted row to land in SQLCipher. The message store global
-/// is process-wide, so this reads the same DB the live node writes. True when
-/// a friend message from [masterId] arrived, newly or already within the last
-/// minute, where the main isolate has already posted the notification.
-Future<bool> _waitForLiveDmArrival(String masterId) async {
-  try {
-    await storage_api.openMessageStore();
-  } catch (_) {}
-
-  int baselineId = 0;
-  try {
-    final recent = await storage_api.loadMessages(peerId: masterId, limit: 3);
-    if (recent.isNotEmpty) {
-      baselineId = recent
-          .map((m) => m.id.toInt())
-          .reduce((a, b) => a > b ? a : b);
-      // Already-arrived: the live socket survived and delivered before this
-      // handler ran.
-      final nowMs = DateTime.now().millisecondsSinceEpoch;
-      if (recent.any(
-          (m) => !m.isMine && nowMs - m.timestamp.toInt() < 60 * 1000)) {
-        return true;
-      }
-    }
-  } catch (e) {
-    await _pushLog('Baseline DB read failed: $e');
-  }
-
-  // Poll for a NEW friend row. 10s stays well inside the FCM background
-  // window and covers a WS reconnect plus relay replay round trip.
-  final deadline = DateTime.now().add(const Duration(seconds: 10));
-  while (DateTime.now().isBefore(deadline)) {
-    await Future.delayed(const Duration(milliseconds: 500));
+/// wait for it to hand the app a new DM from [masterId], newly or already
+/// within the last minute: the event the main isolate posts its banner for.
+///
+/// Never judged by the rows in the store: catch-up lands rows with no banner,
+/// and a row's own time is its sender's (a large file's DM carries the time
+/// its upload began).
+Future<bool> _waitForLiveDmArrival(
+  String masterId, {
+  Duration wait = const Duration(seconds: 10),
+  Duration poll = const Duration(milliseconds: 500),
+}) async {
+  // 10s stays well inside the FCM background window and covers a WS reconnect
+  // plus relay replay round trip.
+  final deadline = DateTime.now().add(wait);
+  var failed = false;
+  while (true) {
     try {
-      final msgs = await storage_api.loadMessages(peerId: masterId, limit: 5);
-      if (msgs.any((m) => !m.isMine && m.id.toInt() > baselineId)) {
+      if (network_api.dmLandedLiveWithin(
+          peerId: masterId, withinMs: 60 * 1000)) {
         return true;
       }
-    } catch (_) {}
+    } catch (e) {
+      if (!failed) await _pushLog('Live arrival read failed: $e');
+      failed = true;
+    }
+    if (!DateTime.now().isBefore(deadline)) return false;
+    await Future.delayed(poll);
   }
-  return false;
 }
+
+@visibleForTesting
+Future<bool> waitForLiveDmArrivalForTest(String masterId,
+        {required Duration wait, required Duration poll}) =>
+    _waitForLiveDmArrival(masterId, wait: wait, poll: poll);
 
 /// Channel-wake sibling of [_waitForLiveDmArrival]. Watches the channel from
 /// the push payload: the replay may span several channels, but the triggering
@@ -1326,9 +1318,16 @@ const int _channelGroupSummaryId = 0x40000002;
 // never replace a real message card.
 const int _testNotifId = 0x40000003;
 
+// The hidden banner of a voice move, beside the one for messages (id 0).
+const int _hiddenMoveId = 0x40000004;
+
 /// The banner App Lock allows (C-35), posted in place of every content banner
 /// while it is on: one card for everything, no name, no text, no avatar.
 Future<void> showHiddenNotification() => _showGenericNotification();
+
+/// The same banner for a move to another voice room (#109).
+Future<void> showHiddenMoveNotification() =>
+    _showGenericNotification(id: _hiddenMoveId, body: kHiddenMoveBody);
 
 /// App Lock is on (a PIN or password guards the identity), so no banner names
 /// a sender or quotes a message, and no preview text is kept on disk. Asked of
@@ -1341,14 +1340,15 @@ Future<bool> _bannersHidden() async {
   }
 }
 
-Future<void> _showGenericNotification() async {
+Future<void> _showGenericNotification(
+    {int id = 0, String body = kHiddenNotificationBody}) async {
   if (!await _identityPresent()) return;
   final plugin = FlutterLocalNotificationsPlugin();
   await _initNotificationPlugin(plugin);
   await plugin.show(
-    0,
+    id,
     kHiddenNotificationTitle,
-    kHiddenNotificationBody,
+    body,
     const NotificationDetails(
       android: AndroidNotificationDetails(
         'hollow_messages',
