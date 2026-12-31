@@ -17,7 +17,7 @@
 # powers it off again if it started it. RELAY_TEST_HOST overrides. dart = analyze
 # here, flutter test on the Linux VM like CI's runner (Linux-only paths such as the
 # D-Bus notifier run only there). voice = the hollow_voice and hollow_blur tests and
-# clippy here (their own workspaces). rust = the full nextest suite on the Windows PC
+# clippy and the hollow_blobd tests here (their own workspaces). rust = the full nextest suite on the Windows PC
 # via scripts/pc_sync.sh (one at a time there).
 set -uo pipefail
 
@@ -119,7 +119,7 @@ supply_zizmor() {
 # fresh temp dir on the Linux host, runs the suites there, removes it.
 relay_suites() {
     [ "$quick" = 1 ] || git submodule update --init --recursive relay-uws >/dev/null || return 1
-    local suites=$1 host=$2 dir="/tmp/hollow-ci-local-$$" paths=(relay-uws scripts legal push-sidecar rust/hollow_core/src lib flatpak '*.md')
+    local suites=$1 host=$2 dir="/tmp/hollow-ci-local-$$" paths=(relay-uws scripts legal push-sidecar rust/hollow_core/src rust/hollow_blobd lib flatpak LICENSE '*.md')
     {
         # A submodule's own path is a directory tar would copy whole; its files come from the second list.
         git ls-files -z --cached --others --exclude-standard -- "${paths[@]}" |
@@ -159,6 +159,7 @@ dart_test_vm() {
 clippy_lib() { (cd rust/hollow_core && cargo clippy --lib); }
 voice_test() { (cd rust/hollow_voice && cargo test --locked --release); }
 voice_clippy() { (cd rust/hollow_voice && cargo clippy --locked --all-targets -- -D warnings); }
+blobd_test() { (cd rust/hollow_blobd && cargo test --locked); }
 blur_test() { (cd rust/hollow_blur && cargo test --locked); }
 blur_clippy() { (cd rust/hollow_blur && cargo clippy --locked --all-targets -- -D warnings); }
 
@@ -202,6 +203,7 @@ for job in "${jobs[@]}"; do
         step voice-clippy voice_clippy
         step blur-test blur_test
         step blur-clippy blur_clippy
+        step blobd-test blobd_test
         ;;
     rust) step rust-nextest-pc rust_pc ;;
     esac
