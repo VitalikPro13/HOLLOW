@@ -114,8 +114,9 @@ sign_one() { # <feed> <file>
   scp -q "$file" "$ssh_target:$remote_dir/$feed.json"
   for pk in $pubkeys; do
     if "$tool" feed-verify --url "$base_url/$feed.json" --feed "$feed" --pubkey "$pk"; then
-      [ "$feed" = relay ] && record_relay "$file"
-      return
+      if [ "$feed" = relay ]; then record_relay "$file"; fi
+      # A bare return hands on the last test's status, and set -e then skips the next feed.
+      return 0
     fi
   done
   echo "[$feed] the LIVE pair does not verify (a CDN copy can lag up to 10 minutes; recheck with feed-verify --url before touching anything)" >&2
