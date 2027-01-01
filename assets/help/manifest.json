@@ -370,7 +370,7 @@
               "text": "Since there's no central server, your files have to live somewhere distributed. Hollow handles this in two ways, and you mostly don't have to think about it."
             },
             {
-              "text": "All Direct Messages and servers with fewer than 6 members use the Full Replication mode (full file copies). Servers that have 6+ members use Erasure Coding mode that splits data into pieces (shards) and spreads across members, so the file survives even if some of those members go offline. You don't need all the pieces back to rebuild a file, just enough of them. The sender's device normally keeps the whole file as well."
+              "text": "All Direct Messages and servers with fewer than 6 members use the Full Replication mode (full file copies). Servers that have 6+ members use Erasure Coding mode that splits data into pieces (shards) and spreads across members, so the file survives even if some of those members go offline. You don't need all the pieces back to rebuild a file, just enough of them. The sender's device normally keeps the whole file as well. Each device keeps files other people post in servers only up to a limit, and removes the ones you haven't opened for longest. You can change it under Server media limit in Settings, Files & storage."
             },
             {
               "text": "The practical upshot: your shared files are spread across the people in a space rather than sitting on a company hard drive. You can see your storage situation in the Storage Dashboard of each server if you're curious about what's being kept."

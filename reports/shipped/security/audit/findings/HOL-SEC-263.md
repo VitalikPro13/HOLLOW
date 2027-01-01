@@ -40,7 +40,7 @@ checkpoint past the 16 MiB cap, with the consequences described in HOL-SEC-260.
   passes. A removal names a live one. Removed ones are remembered up to the newest 100 by
   each cadence checkpoint, with a count floor that decides late adds only (HOL-SEC-260).
 - **Labels.** At most 100 live labels and 200 label ids remembered, live or deleted
-  (`MAX_LABELS`, `MAX_LABEL_SLOTS`, a lifetime budget until 0.16); a label id has the
+  (`MAX_LABELS`, `MAX_LABEL_SLOTS`, a lifetime budget until a later release); a label id has the
   channel id characters and at most 16 bytes (the app writes 12), a name 1 to 100 characters with no control character, a color at most
   16 bytes. A delete names a live label.
 - **Assignments.** An assignment needs a live label and a current member (the live-label
@@ -68,11 +68,11 @@ missing label (HOL-SEC-275); 0.14.0 to 0.14.3 keep it.
 
 ## Residuals
 
-- The label slot cap and the 20 remembered labels per member are lifetime until 0.16
-  compacts removed ones: a server that reaches 200 label ids refuses fresh ones until then.
+- The label slot cap and the 20 remembered labels per member are lifetime budgets until a
+  later release compacts removed ones: a server that reaches 200 label ids refuses fresh ones until then.
   A member whose 20 are used up can be given only labels it already remembers, so staff
   who themselves churn 8 fresh labels through one member lose the way to give it a new
-  access label until 0.16 (a channel grant still opens one channel to it).
+  access label until then (a channel grant still opens one channel to it).
 - Product change: labels no longer survive a leave and rejoin, as roles never did; on
   0.14.x replicas they still do.
 - Near a cap, a late older op can push a newer one out at its point, as with HOL-SEC-258.

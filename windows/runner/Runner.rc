@@ -93,7 +93,7 @@ BEGIN
             VALUE "FileDescription", "hollow" "\0"
             VALUE "FileVersion", VERSION_AS_STRING "\0"
             VALUE "InternalName", "hollow" "\0"
-            VALUE "LegalCopyright", "Copyright (C) 2026 com.anonlisten. All rights reserved." "\0"
+            VALUE "LegalCopyright", "Copyright (C) 2027 com.anonlisten. All rights reserved." "\0"
             VALUE "OriginalFilename", "hollow.exe" "\0"
             VALUE "ProductName", "hollow" "\0"
             VALUE "ProductVersion", VERSION_AS_STRING "\0"

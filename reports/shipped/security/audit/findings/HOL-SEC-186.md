@@ -27,7 +27,7 @@ judged a different value than the client side would. Present in every released r
 `client_json::parse` refuses any client JSON text holding a raw NUL (JSON never has one).
 The same fuzzing track moved the binary opcode parsers into `binary_frame.h` (proven
 byte-identical by an exhaustive comparison) and put nine relay parsers under libFuzzer with
-ASan and UBSan, nightly on the Mac mini.
+ASan and UBSan, daily on the Mac mini.
 
 ## Residual risk
 

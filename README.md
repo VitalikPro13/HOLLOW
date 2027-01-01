@@ -59,10 +59,10 @@ If you find a vulnerability, please report it privately as described in [SECURIT
 
 | Platform | Links |
 |----------|------|
-| Windows (10+) | [.exe](https://anonlisten.com/hollow/releases/hollow-0.15.3-win64-setup.exe) / [.zip](https://anonlisten.com/hollow/releases/hollow-0.15.3-win64.zip) |
-| macOS (12+) | [.dmg](https://anonlisten.com/hollow/releases/hollow-0.15.3.dmg) |
-| Linux | [Flatpak](https://anonlisten.com/hollow/releases/hollow-0.15.3-linux-x86_64.flatpak) / [.tar.gz](https://anonlisten.com/hollow/releases/hollow-0.15.3-linux.tar.gz) |
-| Android (9+) | [.apk](https://anonlisten.com/hollow/releases/hollow-0.15.3-android.apk) |
+| Windows (10+) | [.exe](https://anonlisten.com/hollow/releases/hollow-0.16.0-win64-setup.exe) / [.zip](https://anonlisten.com/hollow/releases/hollow-0.16.0-win64.zip) |
+| macOS (12+) | [.dmg](https://anonlisten.com/hollow/releases/hollow-0.16.0.dmg) |
+| Linux | [Flatpak](https://anonlisten.com/hollow/releases/hollow-0.16.0-linux-x86_64.flatpak) / [.tar.gz](https://anonlisten.com/hollow/releases/hollow-0.16.0-linux.tar.gz) |
+| Android (9+) | [.apk](https://anonlisten.com/hollow/releases/hollow-0.16.0-android.apk) |
 | iOS (15+) | [App Store](https://apps.apple.com/app/id6777748033) |
 
 What changed in each version is on the [releases page](https://github.com/VitalikPro13/HOLLOW/releases).
@@ -81,7 +81,7 @@ sudo bash relay-uws/install.sh
 
 When it finishes, point the app at your relay in Settings, under Network. Later, `sudo hollow-relay-setup` shows the relay's status and offers updates and settings. [relay-uws/SELF_HOSTING.md](relay-uws/SELF_HOSTING.md) is the full guide, including Docker, setting it up by hand and taking over a relay you already run. If you run one already, its [operator changelog](relay-uws/SELF_HOSTING.md#operator-changelog) lists what changed.
 
-The same guide covers [storage boxes](relay-uws/SELF_HOSTING.md#a-storage-box), which work with any relay, ours included.
+To run your own storage box, download `hollow-blobd` for Linux (Intel, AMD or ARM) and follow the [storage box guide](relay-uws/SELF_HOSTING.md#a-storage-box). It works with any relay on 0.16 or newer, ours included.
 
 The relay is written in C++ on uWebSockets. It handles TLS 1.3 itself, with no reverse proxy, and fits about 572,000 concurrent connections on an $8/month VPS ([BENCHMARK.md](relay-uws/BENCHMARK.md)).
 
@@ -91,7 +91,7 @@ The relay is written in C++ on uWebSockets. It handles TLS 1.3 itself, with no r
 - [Privacy Policy](legal/PRIVACY_POLICY.md): what data exists, where, and what we can access (nothing)
 - [Terms of Use](legal/TERMS_OF_USE.md): plain-language terms
 - [Relay Documentation](relay-uws/README.md): relay architecture, benchmarks, deployment
-- [Internal Security Review](reports/shipped/security/INTERNAL_SECURITY_REVIEW.pdf): advisories for released versions, as of 0.15.3, revised Dec 25, 2026 (PDF). What the reviews caught before a release is in the [review records](reports/shipped/security/reviews/README.md)
+- [Internal Security Review](reports/shipped/security/INTERNAL_SECURITY_REVIEW.pdf): advisories for released versions, as of 0.16.0, revised Jan 1, 2027 (PDF). What the reviews caught before a release is in the [review records](reports/shipped/security/reviews/README.md)
 - [Legality Research](legal/legality.md): age verification, illegal-content/CSAM liability, encryption regulations, legal precedents (US/UK/EU)
 - [Transparency Report](legal/transparency_report.md): legal requests received and data disclosure
 
@@ -131,7 +131,7 @@ Hollow is Flutter (Dart) for the interface and Rust for networking, cryptography
 
 ## License
 
-Copyright (C) 2025-2026 Vitalii Rovinskyi <vitaliy2007rova@gmail.com>
+Copyright (C) 2025-2027 Vitalii Rovinskyi <vitaliy2007rova@gmail.com>
 
 The Hollow client and core library, including the sounds and logo files, are licensed under version 3 of the [GNU Affero General Public License](LICENSE) and no later version (`AGPL-3.0-only`). The relay server ([relay-uws/](relay-uws/)) is licensed under the [MIT License](relay-uws/LICENSE).
 

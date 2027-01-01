@@ -1,29 +1,87 @@
-v0.16 - Storage Box
+v0.16 - Storage Box, Camera Blur & AFK Rooms
 
-0.15.1 and later work with 0.16. The relay no longer lets in 0.15.0 and older, so apps that old need an update to connect. Someone still on 0.15.1 to 0.15.3 gets everything as before, except files over 34 MB, where the card asks them to update. Phones on Android 7 to 8.1 can't run anything newer than 0.15.0, so they can no longer connect to the official relay. Self-hosters, update your relay too, so people on it can send files through a storage box.
+0.15.1 and later work with 0.16. The relay no longer lets in 0.15.0 and older, so apps that old need an update to connect. Someone still on 0.15.1 to 0.15.3 gets everything as before, except files over 34 MB, where the card asks them to update. Phones on Android 7 to 8.1 can't run anything newer than 0.15.0, so they can no longer connect to the official relay. This release also fixes a flaw that let a member freeze other members' apps with a single post, so please update soon. Self-hosters, update your relay too, so people on it can send files through a storage box.
 
 STORAGE BOX
 
-- You can now run your own storage box, a program on a server or NAS of yours that keeps encrypted copies of the files you send in direct messages, so your other devices and friends can download them while you're offline
+- You can now run your own storage box, a program on your server or NAS that keeps encrypted copies of the files you send in direct messages
+- Your other devices and friends can download those files while you're offline
 - Direct messages and Saved messages now take files larger than 34 MB when your storage box has room for them (500 MB each unless you set another limit)
 - Friends can use your box if you let them, and each of them decides whether to accept
 - A large file finishes sending after you close or restart Hollow, and on Android it also goes on in the background
 - A large video plays while it's still downloading from a storage box
+- The program for a storage box is a ready download for 64-bit Linux
+
+SECURITY
+
+- A member can no longer freeze other members' apps with a specially made post
+- After you remove a stolen device, posts and changes it had held back no longer count
+- A stolen device can no longer convince a member's app that its loss was already dealt with
+- On Windows, a friend who calls and hangs up right away can no longer crash Hollow
+- On Windows, pressing play on a broken sound file no longer closes Hollow
+- When you delete a channel post, other members' apps no longer hand its file to anyone who asks
+- A removed device now always loses the key to a server's room, even if staff closed Hollow at that moment
+- A direct call now turns your camera off when it can't add its second layer of encryption, instead of sending it without that layer
+- Your microphone now goes silent when it can't get its second layer of encryption, and you show as muted if that doesn't fix itself
+- Muting yourself while you switch microphones now mutes the old and the new one
+- Turning your camera off in a direct call now always turns it off, even when you press twice
+- M4A, M4B and 3GA recordings no longer carry the time they were made
+
+CAMERA & CALLS
+
+- You can blur the room behind you on camera, on computers and phones (#31)
+- You can choose your camera's resolution (480p, 720p or 1080p) and frame rate (30 or 60) in Settings, Audio & video, also during a call
+- Check your camera in Settings shows you your own picture before a call
+- Computers now send your camera at up to 1080p and phones at 720p, starting smaller so a slow connection isn't flooded
+- Your camera is sent at 720p at most when two or three people see it or the call runs over the relay
+- When four or more people see it, it stays about as big as before
+- When your device can't keep up with the camera, the picture gets smaller for the rest of the call instead of stuttering
+- iPhone and Mac now open the camera in the size you choose
+- On phones, your own picture in a call now has the shape of your camera
+- On phones, your camera now turns off while the phone is locked or you're in another app, and comes back on when you return to Hollow
+
+VOICE ROOMS
+
+- Moderators can move members between voice rooms by dragging them or from their menu (#109)
+- A server can name an AFK room that members go to by themselves after 5 to 60 minutes away (#109)
+- Switching voice rooms keeps you muted or deafened instead of unmuting you (#109)
+- Someone who joins a voice room that is being recorded is now told about the recording (#109)
+
+PROFILES
+
+- You can put a background picture, still or animated, behind your profile card and showcase (#187)
+- Game cards on a showcase show their details again, but if you edited your showcase in 0.13 to 0.15.3, you have to pick those games once more
 
 MESSAGES
 
 - A direct message that arrives late now shows a badge and a notification when its place in the chat is out of view
 - Coming back to more than 200 new direct messages from one person no longer leaves the newest ones missing until you reconnect
-- When someone sends many posts to a channel at once, they now all appear in order within seconds instead of some going missing
+- When someone sends many posts to a channel at once, they now all arrive within seconds instead of some going missing
+- A power cut no longer costs you the last messages you sent or received, and a file it cut short downloads again
 
 FILES
 
-- Each device now keeps up to 25 GB of files other people post in your servers, 10 GB on a phone, and removes the ones you haven't opened for longest, which you can change under Server media limit in Settings, Files & storage
+- Each device now keeps up to 25 GB of files other people post in your servers (10 GB on a phone) and removes the ones you haven't opened for longest
+- You can change that under Server media limit in Settings, Files & storage
 - Backups and linked devices now include the file pieces you keep for your servers, up to 512 MB in a backup and 256 MB in a link
+- Hollow no longer asks everyone again for a file nobody has each time you open the channel (#223)
 
-SECURITY
+SERVERS
 
-- Fixed several security issues in servers, direct messages and sound recordings
+- After you restore with your recovery phrase, your servers no longer get stuck when you had lost more than one device
+- If you own a server, a device you link weeks after removing another one now gets into its encrypted channels
+
+PHONES
+
+- Fixed ntfy and other wake-up services on Android sometimes never waking Hollow after you picked them (#56)
+- If you already use one, open Settings, Notifications and tap it once more
+- The Android app no longer carries a closed-source video library it never used, and compiles its database encryption from source (#56)
+- The iPhone app no longer carries that library either
+
+LEGAL
+
+- The Privacy Policy now covers storage boxes, how often the app contacts our website and what a UnifiedPush server can see
+- Sounds and logo files are now under AGPL-3.0 like the code, and the Hollow name and logo stay a trademark
 
 SELF-HOSTING
 

@@ -1,7 +1,7 @@
 # HOL-SEC-331: A 1:1 call kept sending the camera when its SFrame layer could not be set up
 
 ```
-ID:          HOL-SEC-331                 Status: Fixed in the release after 0.15.3
+ID:          HOL-SEC-331                 Status: Fixed in 0.16.0
 Severity:    Low                         (Impact L: the camera lost one of its two layers of
                                           encryption and kept the other, which ends at the
                                           person called; Exploitability L: the native SFrame
@@ -16,8 +16,8 @@ Traces to:   R-ME-13
 Attacker:    none known: a local failure, not something a peer or the relay triggers
 Found:       2026-12-25 (work on the camera quality setting, and its review)
 Affected:    0.14.0 to 0.15.3, every platform
-Fix commit:  not merged yet
-Disclosure:  published with the release that carries the fix
+Fix commit:  23e49c77 (0.16.0)
+Disclosure:  published with 0.16.0
 ```
 
 ## Description

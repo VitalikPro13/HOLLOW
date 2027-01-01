@@ -87,8 +87,8 @@ under the cap, and the owner was not told.
   dropped). An unpin or removal is never decided by a count floor, so an admin's churn can
   only suppress a late cosmetic add. A removed channel takes its pin floor with it.
 - **No access compaction in 0.15.** Channel, label, assignment and grant tombstones are
-  never dropped in this release; the slot caps above are lifetime budgets until 0.16
-  compacts under the element floor, gated on the 0.16 relay floor.
+  never dropped in this release; the slot caps above are lifetime budgets until a later
+  release compacts under the element floor.
 - **Owner notice.** When a checkpoint does not fit, the owner's device emits
   `NetworkEvent::CheckpointTooLarge` at most once a day per server
   (`join_verdict::owner_notice_due`, a RAM map bounded at 256).
@@ -130,7 +130,7 @@ cadence checkpoint drops the stamps of the oldest removed pins, emotes and stick
 the count floor still decides their adds, so a replay of such an old add folds back on a
 0.14.x replica: an old pin, emote or sticker can reappear there until it updates, while
 0.15 replicas refuse it. It reaches pins, emotes and stickers only, never access: no
-channel, label, assignment or grant tombstone is dropped before 0.16.
+channel, label, assignment or grant tombstone is dropped yet.
 
 For session A's families: a 0.14.x replica keeps more lock grants (nine change keys, four
 per key, no key cap), so a staff device past the cap can still open a change key there; it
@@ -179,14 +179,14 @@ bounds again. A 0.14 entry listed with up to 256 items keeps them until answered
     every member.
 - Member records have no count bound in 0.15 (the span cap is the answerer's, `FOLD_PACE`):
   what the budget leaves (3.48 MiB) holds about 3,570 departed identities at a typical 1 KB
-  (7 days of full default pace) or 540 at the worst single span (6.8 KB); 0.16 evicts
-  departed members.
+  (7 days of full default pace) or 540 at the worst single span (6.8 KB); evicting
+  departed members is left to a later release.
 - An element op that reaches a replica more than 90 days late is decided by the floor and
   lost, an access-tightening one (a restriction, a revocation, an unassignment) included.
   On that point 0.15 is looser than a 0.14.x replica, which still folds it. Accepted by
   Vitalik.
-- The slot caps are lifetime until 0.16: a server that reaches 1,000 channel ids or 2,048
-  grant registers refuses fresh ones of that table until 0.16 compacts removed ones.
+- The slot caps are lifetime budgets: a server that reaches 1,000 channel ids or 2,048 grant
+  registers refuses fresh ones of that table until a later release compacts removed ones.
 - A grant cannot be revoked for an id that has no member record; a legacy register for such
   an id stays until its channel is removed.
 - Near a cap, a late older op can push a newer one out at its point, as with HOL-SEC-258.

@@ -61,7 +61,7 @@ owner checkpoint past the 16 MiB cap, with the consequences described in HOL-SEC
   from returning. Judged at the op's point in the fold.
 
 **264b.** Vitalik's decision: no lifetime member cap in 0.15; bound each record, pace
-brand-new identities, and leave the eviction of departed members to 0.16.
+brand-new identities, and leave the eviction of departed members to a later release.
 - **Per record.** At most 32 spans per identity (`MAX_SPANS_PER_IDENTITY`), and per span the
   event rules of HOL-SEC-265; an admission name at most 64 bytes (HOL-SEC-261).
 - **The pace.** At most `fresh_member_pace` brand-new identities (no record at the
@@ -84,7 +84,7 @@ brand-new identities, and leave the eviction of departed members to 0.16.
   split (the harness gate `sec264_a_014_admission_over_the_pace_forks_no_group` failed so;
   it passes with the rules at the answer).
   So the fold leaves the span cap, the backdating clause and the pace dormant
-  (`limits::FOLD_PACE` = false) until the 0.16 relay floor keeps 0.14.x clients out, and the
+  (`limits::FOLD_PACE` = false) until a later release turns them on, and the
   member answering a join judges them on the same list (`admission_refusal_answering`, on
   a probe admission at the clock it would author).
 - **The span cap at the answer.** Past 32 spans a member whose role is below moderator
@@ -139,20 +139,20 @@ brand-new identities, and leave the eviction of departed members to 0.16.
 ## Residuals
 
 - In 0.15 the pace and the span cap are judged only by the member answering: a modified
-  client, or a 0.14.x one, can admit puppets past them. The fold takes them over with the
-  0.16 relay floor.
+  client, or a 0.14.x one, can admit puppets past them. The fold takes them over in a
+  later release.
 - Records have no count bound in 0.15: a campaign at the full pace still grows the state,
-  only slower; the owner can lower the pace, and 0.16 evicts departed members.
+  only slower; the owner can lower the pace, and a later release evicts departed members.
 - One member or invite holder can fill the day's pace every day and keep honest newcomers
   waiting; the owner's notice says to raise the limit, reset the invite link or remove the
   admitter.
 - Two members answering at the window's edge, neither yet holding the other's admission,
   both admit, and every replica keeps both: the day overshoots the pace by the race, and no
-  joiner is stranded. The fold takes the pace over with the 0.16 relay floor.
+  joiner is stranded. The fold takes the pace over in a later release.
 - A parked join whose members never read its ring copy waits up to 6 hours after a member
   comes online, since the joiner's live asks wait.
 - The backdating room is the time since the owner's last cadence checkpoint minus 72 hours.
-- Lifted pre-ban registers stay until 0.16 compacts them, so one moderator's ban and unban
+- Lifted pre-ban registers stay until a later release compacts them, so one moderator's ban and unban
   churn grows them.
 - A rejoiner past the span cap whose live ask meets no staff online waits for a staff
   member's next ring catch-up.

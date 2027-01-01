@@ -1,7 +1,7 @@
 # HOL-SEC-334: In a 1:1 call the camera could stay on after a press on Camera that had to wait
 
 ```
-ID:          HOL-SEC-334                 Status: Fixed in the release after 0.15.3
+ID:          HOL-SEC-334                 Status: Fixed in 0.16.0
 Severity:    Low                         (Impact M: the other person in the call may see
                                           someone who pressed "off"; Exploitability L: it
                                           takes two quick presses, or one as the call ends,
@@ -14,8 +14,8 @@ Traces to:   R-ME-29
 Attacker:    none: a race on the person's own device
 Found:       2026-12-25 (hostile review of the camera blur, #31)
 Affected:    0.8.0 to 0.15.3, 1:1 calls, every platform
-Fix commit:  not merged yet
-Disclosure:  published with the release that carries the fix
+Fix commit:  bd0d236d (0.16.0)
+Disclosure:  published with 0.16.0
 ```
 
 ## Description

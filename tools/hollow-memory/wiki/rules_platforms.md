@@ -73,7 +73,10 @@ release pipeline is the `release` skill.
   method-channel handlers catch everything (a C++ throw through the embedder's C callback ends the
   process), and `RunSyncInMTA` rethrows a work item's failure on the caller, because the throw
   skipped `SetEvent` and left the platform thread waiting forever (a frozen window when Media
-  Foundation fails). `local_auth_windows` awaits Windows Hello outside any try in a
+  Foundation fails). A sound loads on a detached thread that SHARES its player, `Dispose` ends the
+  engine's callbacks first (never with `m_lock` held), and every HRESULT before `SetMediaSource`
+  is checked (HOL-SEC-348/349); prove a change by hand on Windows with
+  `integration_test/windows_audio_dispose_test.dart`. `local_auth_windows` awaits Windows Hello outside any try in a
   `fire_and_forget` coroutine (a WinRT failure = terminate), so App Lock calls it on phones only;
   a desktop biometric feature must fork it first. Both guarded by
   `test/windows_audio_plugin_guard_test.dart`.

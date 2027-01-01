@@ -16,7 +16,7 @@ publish_to: 'none' # Remove this line if you wish to publish to pub.dev
 # https://developer.apple.com/library/archive/documentation/General/Reference/InfoPlistKeyReference/Articles/CoreFoundationKeys.html
 # In Windows, build-name is used as the major, minor, and patch parts
 # of the product and file versions while build-number is used as the build suffix.
-version: 0.15.3+74
+version: 0.16.0+75
 
 environment:
   sdk: ^3.10.4
@@ -145,6 +145,8 @@ dependency_overrides:
   # Fork of 4.3.0 whose method-channel handlers catch every C++ exception and
   # whose MTA hop rethrows instead of waiting forever: upstream (4.4.1 too)
   # ends the process or freezes the window when Media Foundation fails.
+  # A player also outlives a source still loading: disposing it then ended the
+  # process.
   # test/windows_audio_plugin_guard_test.dart.
   audioplayers_windows:
     path: packages/audioplayers_windows

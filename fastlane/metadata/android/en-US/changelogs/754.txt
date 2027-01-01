@@ -1,0 +1,7 @@
+- Send files over 34 MB in direct messages through a storage box you or a friend runs
+- Blur the room behind you on camera and choose your camera's size and frame rate
+- Your camera turns off while the phone is locked
+- Voice rooms can have an AFK room, and moderators can move members
+- Put a background picture behind your profile
+- Fixed ntfy and other wake-up services sometimes never waking Hollow
+- Fixed security flaws, one of which let a member freeze other members' apps

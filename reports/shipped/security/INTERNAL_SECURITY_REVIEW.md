@@ -1,14 +1,14 @@
 # Hollow Internal Security Review
 
 **Internal security review**\
-**Hollow version: 0.15.3**\
-**Date: October 30, 2026; revised November 15 (0.14), November 25 (0.14.3), December 5 (0.14.4), December 10 (0.15.0), December 12 (advisories only), December 13 (0.15.1), December 17 (0.15.2) and December 25, 2026 (0.15.3)**\
-**Scope: the 0.15.3 release, tag `v0.15.3-beta`**\
-**Review period: 2026-09-26 to 2026-12-25**\
+**Hollow version: 0.16.0**\
+**Date: October 30, 2026; revised November 15 (0.14), November 25 (0.14.3), December 5 (0.14.4), December 10 (0.15.0), December 12 (advisories only), December 13 (0.15.1), December 17 (0.15.2), December 25, 2026 (0.15.3) and January 1, 2027 (0.16.0)**\
+**Scope: the 0.16.0 release, tag `v0.16.0-beta`**\
+**Review period: 2026-09-26 to 2027-01-01**\
 **Author: Vitalii Rovinskyi**\
 *This report was generated with the assistance of Claude (AI), and the review it describes was carried out with Claude agents directed by the author. Every decision on what Hollow must allow, every severity and every conclusion is the author's. This is not an audit by an independent firm.*
 
-*Revision note: this edition was revised for 0.15.3 on December 25, 2026. It describes Hollow at the 0.15.3 release. The 20 advisories fixed in 0.15.3, the five fixed in 0.15.2, the three fixed in 0.15.1, the 37 published with 0.15.0, the 16 fixed in 0.14.4 and the 39 fixed in 0.14.1 to 0.14.3 sit in their sections, and every total counts them. Since December 12, 2026 this report lists advisories only, the flaws that reached a version someone could install. What the reviews caught before a release is kept in per-release review records (`reports/shipped/security/reviews/`), and the 26 such flaws that were given HOL-SEC numbers keep them there (section 3.10). The findings table lists every number from 001 to 337. A number whose fix has not shipped is marked reserved until the release that carries it; at this edition 331 to 334 are. The 0.15.2 edition of December 17, 2026 stays in the repository's history (commit c36de301), and so do the 0.15.1 edition of December 13, 2026 (commit 2055c320), the 0.15.0 edition of December 10, 2026, revised on December 12 to list advisories only (commit a525eab2), the 0.14.4 edition of December 5, 2026 (commit 87111789) and the 0.14.3 edition of November 25, 2026 (commit 76455bc9). The 0.14 edition of November 15, 2026 stays with the 0.14.0 release, and the 0.13 edition of October 30, 2026 with 0.13.0.*
+*Revision note: this edition was revised for 0.16.0 on January 1, 2027. It describes Hollow at the 0.16.0 release. The 21 advisories fixed in 0.16.0, the 20 fixed in 0.15.3, the five fixed in 0.15.2, the three fixed in 0.15.1, the 37 published with 0.15.0, the 16 fixed in 0.14.4 and the 39 fixed in 0.14.1 to 0.14.3 sit in their sections, and every total counts them. Since December 12, 2026 this report lists advisories only, the flaws that reached a version someone could install. What the reviews caught before a release is kept in per-release review records (`reports/shipped/security/reviews/`), and the 26 such flaws that were given HOL-SEC numbers keep them there (section 3.10). The findings table lists every number from 001 to 349. A number whose fix has not shipped is marked reserved until the release that carries it; at this edition none is. The 0.15.3 edition of December 25, 2026 stays in the repository's history (commit c52ae8f9), and so do the 0.15.2 edition of December 17, 2026 (commit c36de301), the 0.15.1 edition of December 13, 2026 (commit 2055c320), the 0.15.0 edition of December 10, 2026, revised on December 12 to list advisories only (commit a525eab2), the 0.14.4 edition of December 5, 2026 (commit 87111789) and the 0.14.3 edition of November 25, 2026 (commit 76455bc9). The 0.14 edition of November 15, 2026 stays with the 0.14.0 release, and the 0.13 edition of October 30, 2026 with 0.13.0.*
 
 ---
 
@@ -21,22 +21,23 @@ Hollow is a distributed, end-to-end encrypted chat and voice application: Rust c
 (`relay-uws`) that members or Hollow run. This review covered the Rust core, the relay and
 its host, the parts of the Flutter app that make security decisions or handle untrusted
 input, the push path, the release and update signing, the macOS app bundle and the
-self-hosted relay's setup wizard. It ran from 2026-09-26 to 2026-12-25, across the
+self-hosted relay's setup wizard, and since 0.16 the storage box program. It ran from
+2026-09-26 to 2027-01-01, across the
 releases 0.12.0 (2026-10-05), 0.12.1 (2026-10-16), 0.12.2 (2026-10-20), the 0.13 wave
 (2026-10-22 to 2026-10-24, released as 0.13.0 on 2026-10-30), the 0.14 work
 (2026-10-31 to 2026-11-15) and the patch releases 0.14.1 (2026-11-19), 0.14.2
 (2026-11-21), 0.14.3 (2026-11-24) and 0.14.4 (2026-12-05), and the 0.15 work (2026-11-20 to
 2026-12-10), released as 0.15.0 on 2026-12-10, 0.15.1 (2026-12-11 to 2026-12-13),
-released on 2026-12-13, 0.15.2 (2026-12-14 to 2026-12-17) and 0.15.3 (2026-12-18 to
-2026-12-25).
+released on 2026-12-13, 0.15.2 (2026-12-14 to 2026-12-17), 0.15.3 (2026-12-18 to
+2026-12-25) and the 0.16 work (2026-11-21 to 2027-01-01), released as 0.16.0 on
+2027-01-01.
 
 ### Headline numbers
 
-This edition reports 303 advisories, numbered between HOL-SEC-001 and HOL-SEC-337. Each
+This edition reports 319 advisories, numbered between HOL-SEC-001 and HOL-SEC-349. Each
 one was in a version of Hollow that people could install, or in the official relay while
-it ran the flawed code. The numbers 166 to 169 were never used, 331 to 334
-are reserved, and 26 numbers went to flaws the reviews caught before a release (see
-section 3.10).
+it ran the flawed code. The numbers 166 to 169 were never used, and 26
+numbers went to flaws the reviews caught before a release (see section 3.10).
 Every advisory reported here is fixed. What a fix did not remove is recorded as a residual
 in the finding and, where it is a decision, in the accepted-risk register (section 6).
 
@@ -48,11 +49,11 @@ so the tables below leave them out, and the review records in
 | Severity | Advisories |
 |---|---|
 | Critical | 8 |
-| High | 35 |
-| Medium | 118 |
-| Low | 138 |
+| High | 36 |
+| Medium | 125 |
+| Low | 146 |
 | Info | 4 |
-| Total | 303 |
+| Total | 319 |
 
 Every advisory also has a class, so that the totals do not read as if every bug were a
 break of confidentiality:
@@ -67,11 +68,11 @@ break of confidentiality:
 | Severity | C | A | P | S | Total |
 |---|---|---|---|---|---|
 | Critical | 7 | 1 | 0 | 0 | 8 |
-| High | 29 | 6 | 0 | 0 | 35 |
-| Medium | 62 | 41 | 14 | 1 | 118 |
-| Low | 77 | 42 | 18 | 1 | 138 |
+| High | 29 | 7 | 0 | 0 | 36 |
+| Medium | 64 | 46 | 14 | 1 | 125 |
+| Low | 84 | 43 | 18 | 1 | 146 |
 | Info | 2 | 0 | 2 | 0 | 4 |
-| Total | 177 | 90 | 34 | 2 | 303 |
+| Total | 186 | 97 | 34 | 2 | 319 |
 
 Where the fixes shipped:
 
@@ -89,8 +90,8 @@ Where the fixes shipped:
 | 0.15.1 | 3 | 0 | 0 | 0 | 3 | 0 |
 | 0.15.2 | 5 | 0 | 0 | 3 | 2 | 0 |
 | 0.15.3 | 20 | 0 | 2 | 10 | 8 | 0 |
-| 0.16.0 (with relay 0.16.0) | 5 | 0 | 0 | 0 | 5 | 0 |
-| Total | 303 | 8 | 35 | 118 | 138 | 4 |
+| 0.16.0 (with relay 0.16.0) | 21 | 0 | 1 | 7 | 13 | 0 |
+| Total | 319 | 8 | 36 | 125 | 146 | 4 |
 
 ### Verdict
 
@@ -209,16 +210,40 @@ a decoder before the person tapped it (HOL-SEC-330). A member who sent a vault m
 could block another member's file (HOL-SEC-328). On Windows and Linux a connected peer could
 crash the app through the WebRTC library (HOL-SEC-329).
 
-The storage work brought five advisories to 0.16.0, all Low. A lost device still on 0.12.0
-was turned away by the relay before it could hear the destroy order waiting for it
-(HOL-SEC-298). An M4A, M4B or 3GA recording still carried the time it was made
-(HOL-SEC-299). When a member removes a device, the server's join lock has to move, and an app
-that was closed in between forgot to do it (HOL-SEC-335). Two devices that removed each other
-kept the lock moving without end, until it could not move for a kick or a ban either
-(HOL-SEC-336). Posts dropped in a rush of messages were not always asked for again
-(HOL-SEC-337).
+0.16.0 adds 21 advisories: one High, seven Medium and thirteen Low. Eleven are class C, nine
+class A and one class P. The High one is about availability. The app decoded a device id before it
+looked at its length, so one post by any member who may post could stop the app of everybody
+who received it (HOL-SEC-344).
 
-We believe Hollow 0.15.3 keeps the promises in `audit/claims.md` as far as
+Seven are about what happens after an owner loses a device. Three of them need no attacker:
+after a second lost device (HOL-SEC-338, 339), or a month after an ordinary change of phones
+(HOL-SEC-342), members and the owner's own devices could wait for a decision that never came.
+Somebody with a stolen master key could cause the same with devices that never existed
+(HOL-SEC-340). The other three are about what a stolen or lost device could still do. It could
+decide its own loss (HOL-SEC-345), let people in with an invite key it knew (HOL-SEC-346), and
+go on posting after its owner had removed it as retired (HOL-SEC-347).
+
+The work on calls brought four, all Low. A camera or a microphone was sent with one of its two
+layers of encryption when the inner one could not be set up (HOL-SEC-331, 332), a mute during a
+change of microphones missed one of them (HOL-SEC-333), and a second press on Camera could turn
+it on again (HOL-SEC-334). Pieces of vault files could still leave for a server the relay
+refuses (HOL-SEC-341), also Low.
+
+The storage work brought six, all Low. A lost device still on 0.12.0 was turned away by the
+relay before it could hear the destroy order waiting for it (HOL-SEC-298). An M4A, M4B or
+3GA recording still carried the time it was made (HOL-SEC-299). When a member removes a
+device, the server's join lock has to move, and an app that was closed in between forgot to
+do it (HOL-SEC-335). Two devices that removed each other kept the lock moving without end,
+until it could not move for a kick or a ban either (HOL-SEC-336). Posts dropped in a rush of
+messages were not always asked for again (HOL-SEC-337). And a message left before the note
+about its key was safely on the disk, so a power cut at the wrong moment let a device use a
+message key twice (HOL-SEC-343).
+
+The last two are in the Windows sound plugin. A friend's call that ended at the first ring could
+crash the app (HOL-SEC-348), and so did pressing play on a broken sound file somebody had sent
+(HOL-SEC-349, Low).
+
+We believe Hollow 0.16.0 keeps the promises in `audit/claims.md` as far as
 tests can show, with the residuals listed per finding and in section 6. This belief rests
 on an internal review, and the limits below are real.
 
@@ -230,7 +255,7 @@ on an internal review, and the limits below are real.
 - **No formal model.** None of the protocols (frame sealing, the roster and recovery
   phrase, the join lock, the MLS authority rules) has a Tamarin or ProVerif model.
 - **Fuzzing is partial.** The relay's network-facing parsers run under libFuzzer with
-  ASan and UBSan nightly in ten targets (about 1.36 billion executions in the first run of
+  ASan and UBSan daily in ten targets (about 1.36 billion executions in the first run of
   the first nine, no memory-safety report). The Rust wire parsers (sealed frames,
   envelopes, CRDT batches, rosters, archives and file names among them) have run under 23
   cargo-fuzz targets since 0.14, with about 30 million executions in their first run. The
@@ -244,12 +269,26 @@ on an internal review, and the limits below are real.
 
 ### What changed since the 0.15.3 edition
 
-- **Five new advisories from the storage work**, all Low and fixed in 0.16.0. The work on the
+- **Twenty-one new advisories**, HOL-SEC-298, 299 and 331 to 349: one High, seven Medium and
+  thirteen Low, all fixed in 0.16.0. They sit in sections 4 and 5, and the totals
+  above count them.
+- **After a lost device.** A test that failed now and then on fast computers led to
+  HOL-SEC-338. Work on its repair and three hostile reviews of the fix found HOL-SEC-339, 340,
+  342 and 345 to 347.
+- **Calls.** The camera quality setting and its review found HOL-SEC-331 and 332, the fix for
+  332 found HOL-SEC-333, and a hostile review of the background blur found HOL-SEC-334.
+- **Files and ids.** The review of a change to the files of deleted posts found HOL-SEC-341.
+  HOL-SEC-344 came from reading the code.
+- **Sounds on Windows.** The media regression gate before the release crashed once, which led to
+  HOL-SEC-348. The review of its fix found HOL-SEC-349.
+- **The storage work** found six, all Low. The work on the
   relay's client floor found HOL-SEC-298. A run of the 0.16 work on several devices and the
   review that followed found HOL-SEC-299, which also closes a residual of HOL-SEC-283. Reading
   the join lock found HOL-SEC-335 and 336. A check with 225 posts in one go found HOL-SEC-337.
-- **Requirements from the storage work.** R-CH-33, R-E2-13, R-RS-29 and R-SN-01 to R-SN-36 are
-  new, and R-RS-06, R-RS-24 and R-AR-11 were tightened.
+  A test phone that lost its power found HOL-SEC-343, which completes the fix of AR-30.
+- **Requirements.** R-AR-23, R-CH-33, R-ME-28, R-ME-29 and R-ME-31 hold rules these fixes added, and
+  R-AR-11, R-AR-20, R-CR-13, R-CR-14, R-E2-03, R-ME-13, R-RS-06 and R-RS-24 were tightened. R-E2-13,
+  R-RS-29 and R-SN-01 to R-SN-36 are new with the storage boxes.
 - **Storage boxes.** 0.16 is the first release in which a program other than the relay keeps
   people's data. A storage box holds encrypted files for the person who runs it. Sections 10b
   and 10c of `audit/requirements.md` hold its rules.
@@ -394,13 +433,29 @@ on an internal review, and the limits below are real.
 
 ### Published advisories
 
-These 303 findings were in a version of Hollow that people could install, or in the official relay while it ran the flawed code. Each one is an advisory, because anyone on an affected version was exposed until they updated. A flaw in the official relay counts as an advisory even when no released client used the feature it sits in, because the relay ran the flawed code. They are listed newest first, by the release that fixed them. The "Affected releases" column gives the released versions that had the flaw, as in the finding's file and its section 5 entry.
+These 319 findings were in a version of Hollow that people could install, or in the official relay while it ran the flawed code. Each one is an advisory, because anyone on an affected version was exposed until they updated. A flaw in the official relay counts as an advisory even when no released client used the feature it sits in, because the relay ran the flawed code. They are listed newest first, by the release that fixed them. The "Affected releases" column gives the released versions that had the flaw, as in the finding's file and its section 5 entry.
 
 | ID | Title | Severity | Affected releases | Fixed in |
 |-------------|--------------------------------|--------|----------------------|--------|
+| HOL-SEC-349 | On Windows, playing a broken sound file somebody sent closed the app | Low | Windows, 0.12.0 to 0.15.3 | 0.16.0 |
+| HOL-SEC-348 | On Windows a call that ended at the first ring could crash the app | Medium | Windows, 0.3.1 to 0.15.3; before 0.9.4 only with a ringtone of one's own | 0.16.0 |
+| HOL-SEC-347 | A stolen device removed as retired could go on posting and acting as its owner | Medium | 0.14.0 to 0.15.3 | 0.16.0 |
+| HOL-SEC-346 | After a second loss, an invite link the lost device knew kept admitting people | Medium | 0.14.4 to 0.15.3 | 0.16.0 |
+| HOL-SEC-345 | A stolen device could settle its own loss | Low | 0.14.3 to 0.15.3 | 0.16.0 |
+| HOL-SEC-344 | One message with an overlong device id could stop the app of everyone who received it | High | 0.12.0 to 0.15.3; through channel posts since 0.14.0 | 0.16.0 |
+| HOL-SEC-343 | After a power cut, a device could encrypt two messages with the same key | Low | Windows, macOS, Linux and Android, 0.3.1 to 0.15.3; on iPhone at most the newest save was lost | 0.16.0 |
+| HOL-SEC-342 | A month after an owner retired a device, their servers got no more checkpoints | Medium | 0.14.3 to 0.15.3 | 0.16.0 |
+| HOL-SEC-341 | Pieces of vault files could still leave for a server the relay refuses | Low | 0.14.0 to 0.15.3 | 0.16.0 |
+| HOL-SEC-340 | With an owner's master key, made-up devices could keep a server waiting without end | Medium | 0.14.3 to 0.15.3 | 0.16.0 |
+| HOL-SEC-339 | Settling a second lost device reopened the first | Medium | 0.14.3 to 0.15.3 | 0.16.0 |
+| HOL-SEC-338 | A restore by recovery phrase could leave a second lost device undecided | Medium | 0.14.3 to 0.15.3 | 0.16.0 |
 | HOL-SEC-337 | Posts dropped in a rush of messages were not always asked for again | Low | 0.12.1 to 0.15.3; earlier releases never asked again | 0.16.0 |
 | HOL-SEC-336 | Two devices that removed each other could keep a server's join lock moving without end | Low | 0.14.0 to 0.15.3 | 0.16.0 |
 | HOL-SEC-335 | After a restart, a removed device could keep the key to a server's room | Low | 0.14.0 to 0.15.3 | 0.16.0 |
+| HOL-SEC-334 | In a 1:1 call the camera could stay on after a press on Camera that had to wait | Low | 1:1 calls, 0.8.0 to 0.15.3 | 0.16.0 |
+| HOL-SEC-333 | A mute during a microphone switch did not reach every microphone | Low | 0.8.0 to 0.15.3 | 0.16.0 |
+| HOL-SEC-332 | The microphone kept sending when its SFrame layer could not be set up | Low | 1:1 calls 0.3.1 to 0.15.3; voice rooms and meetings 0.9.0 to 0.15.3 | 0.16.0 |
+| HOL-SEC-331 | A 1:1 call kept sending the camera when its SFrame layer could not be set up | Low | 0.14.0 to 0.15.3 | 0.16.0 |
 | HOL-SEC-299 | A sound recording left with the time it was made | Low | 0.15.0 to 0.15.3 | 0.16.0 |
 | HOL-SEC-298 | The relay turned away a lost device on 0.12.0 before telling it to destroy itself | Low | the official relay and relay builds 0.15.0 to 0.15.3 | 0.16.0 |
 | HOL-SEC-330 | Opening an imported archive could decode a video from someone else before a tap | Low | Windows and Linux 0.12.0 to 0.15.2; macOS and iPhone 0.14.1 to 0.15.2 | 0.15.3 |
@@ -838,6 +893,8 @@ group authentication is mistaken for authority over the object a message names.
   track, the full suites, the regression gate, and calls, voice rooms and screen shares
   between real builds on Windows, Linux, Android and iPhone, with 0.15.2 on the other side
   as well.
+- **0.16.0** (2026-11-21 to 2027-01-01): a hostile review and one fix round for every track,
+  three reviews of the work on lost devices, and the full suites.
 
 ### 3.4 Severity
 
@@ -923,7 +980,7 @@ same branch the Windows fleet's media and three-person voice scenarios passed.
 
 The relay's network-facing parsers (auth frames, binary opcode frames, client JSON, ring
 control, join-lock links, rosters, kill orders, the restart snapshot, crypto inputs) run
-under libFuzzer with ASan and UBSan in nine targets, nightly and privately on the Mac mini
+under libFuzzer with ASan and UBSan in nine targets, daily and privately on the Mac mini
 so a crash input is never published before its fix is deployed. Every seed and saved
 crash input is replayed by the relay test script, plain and sanitized. The Rust image
 check has a cargo-fuzz target, which found HOL-SEC-173. 0.14 added a tenth relay target,
@@ -935,7 +992,7 @@ corpora into live nodes.
 ### 3.10 Finding numbers
 
 Findings are numbered as they are filed, and section 4 lists every number from 001 to the
-highest one released, 310, in order. HOL-SEC-166 to HOL-SEC-169 were never
+highest one released, 347, in order. HOL-SEC-166 to HOL-SEC-169 were never
 used. They fell in a range set aside during the review of the resumable relay sessions on
 2026-10-07, which filed HOL-SEC-164, 165 and 170 to 172. That review also drafted 173 and
 174 as duplicates of 164 and 165 and withdrew them before any finding file existed, so no
@@ -955,8 +1012,8 @@ The findings of 0.14.4 took HOL-SEC-233 to 239 and 270 to 278. Those of 0.15.0 t
 289, and 0.15.0 also ships 310 and every number reserved at 0.14.4 (209, 210, 240 to 243,
 245 to 247, 250 to 266 and 300). Those of 0.15.1 took 290 to 292, those of
 0.15.2 took 293 to 297 and those of 0.15.3 took 311 to 330 and
-those of 0.16.0 took 298, 299 and 335 to 337, all flaws in released code. At this edition 331
-to 334 are reserved. A number taken by a finding
+those of 0.16.0 took 298, 299 and 331 to 347, all flaws in released code. At this
+edition no number is reserved. A number taken by a finding
 whose fix has not shipped is listed as reserved, with no detail. Its finding is added to
 this report, and its file published, with the release that fixes it.
 
@@ -988,7 +1045,7 @@ this folder is written so that outside reviewers can start from it.
 
 ## 4. Findings table
 
-The table lists every number from HOL-SEC-001 to HOL-SEC-337 in order. Status is Fixed for
+The table lists every number from HOL-SEC-001 to HOL-SEC-349 in order. Status is Fixed for
 every finding reported here; a number whose fix has not shipped reads Reserved and carries
 no detail, and numbers never handed out read Not used (section 3.10). The 26 numbers given to flaws caught before a
 release read Not an advisory and name their review record. "Fixed in" names the first release that carries the
@@ -1327,10 +1384,25 @@ the client release.
 | HOL-SEC-328 | A member's vault manifest, sent first, could block another member's file | Low | A | Fixed | 0.15.3 (54b52853) |
 | HOL-SEC-329 | On Windows and Linux a connected peer could crash the app through the WebRTC library | Medium | A | Fixed | 0.15.3 (b1d33161, 444b90d6) |
 | HOL-SEC-330 | Opening an imported archive could decode a video from someone else before a tap | Low | C | Fixed | 0.15.3 (82c9056d) |
-| HOL-SEC-331 to 334 | Reserved | | | | |
+| HOL-SEC-331 | A 1:1 call kept sending the camera when its SFrame layer could not be set up | Low | C | Fixed | 0.16.0 (23e49c77) |
+| HOL-SEC-332 | The microphone kept sending when its SFrame layer could not be set up | Low | C | Fixed | 0.16.0 (23e49c77) |
+| HOL-SEC-333 | A mute during a microphone switch did not reach every microphone | Low | C | Fixed | 0.16.0 (23e49c77) |
+| HOL-SEC-334 | In a 1:1 call the camera could stay on after a press on Camera that had to wait | Low | C | Fixed | 0.16.0 (bd0d236d) |
 | HOL-SEC-335 | After a restart, a removed device could keep the key to a server's room | Low | C | Fixed | 0.16.0 (b01dcc7f) |
 | HOL-SEC-336 | Two devices that removed each other could keep a server's join lock moving without end | Low | A | Fixed | 0.16.0 (b01dcc7f) |
 | HOL-SEC-337 | Posts dropped in a rush of messages were not always asked for again | Low | A | Fixed | 0.16.0 (40cdfbe0, 85124786, bac2dd1e) |
+| HOL-SEC-338 | A restore by recovery phrase could leave a second lost device undecided | Medium | A | Fixed | 0.16.0 (5a52339e) |
+| HOL-SEC-339 | Settling a second lost device reopened the first | Medium | A | Fixed | 0.16.0 (5a52339e) |
+| HOL-SEC-340 | With an owner's master key, made-up devices could keep a server waiting without end | Medium | A | Fixed | 0.16.0 (5a52339e) |
+| HOL-SEC-341 | Pieces of vault files could still leave for a server the relay refuses | Low | C | Fixed | 0.16.0 (691643b3) |
+| HOL-SEC-342 | A month after an owner retired a device, their servers got no more checkpoints | Medium | A | Fixed | 0.16.0 (5a52339e) |
+| HOL-SEC-343 | After a power cut, a device could encrypt two messages with the same key | Low | C | Fixed | 0.16.0 (87a8d33e) |
+| HOL-SEC-344 | One message with an overlong device id could stop the app of everyone who received it | High | A | Fixed | 0.16.0 (e351830f) |
+| HOL-SEC-345 | A stolen device could settle its own loss | Low | C | Fixed | 0.16.0 (5a52339e) |
+| HOL-SEC-346 | After a second loss, an invite link the lost device knew kept admitting people | Medium | C | Fixed | 0.16.0 (5a52339e) |
+| HOL-SEC-347 | A stolen device removed as retired could go on posting and acting as its owner | Medium | C | Fixed | 0.16.0 (5a52339e) |
+| HOL-SEC-348 | On Windows a call that ended at the first ring could crash the app | Medium | A | Fixed | 0.16.0 (bdb61dda) |
+| HOL-SEC-349 | On Windows, playing a broken sound file somebody sent closed the app | Low | A | Fixed | 0.16.0 (bdb61dda) |
 
 ## 5. Findings
 
@@ -4332,7 +4404,7 @@ One section per finding, condensed from its file in `reports/shipped/security/au
 
 **Fix.** Every bound the fold puts on a server is declared in `crdt/limits.rs`. A server holds at most 500 live channels and remembers at most 1,000 channel ids, live or removed. Names and categories are 1 to 100 characters with no control character, a label list holds at most 16 ids, and a removal must name a live channel. Pins stop at 1,000 a server. A grant must name a live channel and a recorded member, grant registers stop at 2,048, and a channel's removal lifts its grants. The owner's cadence checkpoint sets a floor 90 days behind its clock, and an element op dated below it is decided by the base. For pins, emotes and stickers, a count floor decides only late adds. The join lock keeps grants only for its two newest door-holding links, in an owner pool and a shared pool of 256 keys, and the sets a checkpoint carries are capped: 256 endorsed refs, 1,024 post windows, 128 answered re-fold entries and 1,024 answer keys. Each rule is judged at the op's point in the fold, so every replica refuses the same op. When a checkpoint does not fit, the owner is told once a day. The whole state at every cap measures 12.3 MiB.
 
-**Residual.** Removed channel ids and grant registers count against their caps until 0.16 compacts them. An element op more than 90 days late is lost, an access-tightening one included, where a 0.14.x replica still folds it. A 0.14.x replica keeps what 0.15 refuses, and can bring back an old compacted pin, emote or sticker, never an access element. Past the grant key cap a staff device holds no change key of its own. Member records have no count bound before 0.16. A legacy server judges the caps in arrival order until its first owner checkpoint (AR-10).
+**Residual.** Removed channel ids and grant registers count against their caps until a later release compacts them. An element op more than 90 days late is lost, an access-tightening one included, where a 0.14.x replica still folds it. A 0.14.x replica keeps what 0.15 refuses, and can bring back an old compacted pin, emote or sticker, never an access element. Past the grant key cap a staff device holds no change key of its own. Member records have no count bound yet. A legacy server judges the caps in arrival order until its first owner checkpoint (AR-10).
 
 **Test.** `crdt::channel_cap_tests::channels_are_capped_in_the_fold`, `a_removal_frees_a_live_place_and_a_fresh_id_needs_a_slot`, `channel_names_categories_and_label_lists_are_bounded`; `crdt::floor_tests::a_cadence_floor_decides_late_element_ops_only`, `pins_are_capped_per_server`, `a_grant_needs_a_live_channel_a_recorded_member_and_room`, `a_removed_channel_lifts_its_grants_and_decides_older_ones`; `crdt::lock_state::tests::a_grant_flood_keeps_the_lock_within_its_bounds`; `crdt::limits_tests::the_whole_state_at_every_cap_fits_the_budget`; harness `a260_grants_past_the_key_cap_never_churn`.
 
@@ -4374,7 +4446,7 @@ One section per finding, condensed from its file in `reports/shipped/security/au
 
 **Fix.** A server stores at most 50 emotes and 50 stickers, and a removal must name a live one. It holds at most 100 live labels and 200 label ids in all, with bounded ids, names and colors, and a delete must name a live label. An assignment needs a live label and a current member, and a member holds at most 16 live labels and remembers at most 20, of which its own toggles may fill only 12, so staff can still give it an access label. A leave clears the member's labels.
 
-**Residual.** The 200 label ids and the 20 remembered labels per member are lifetime budgets until 0.16 compacts removed ones. Labels no longer survive a leave and rejoin on 0.15, while 0.14.x replicas keep them.
+**Residual.** The 200 label ids and the 20 remembered labels per member are lifetime budgets until a later release compacts removed ones. Labels no longer survive a leave and rejoin on 0.15, while 0.14.x replicas keep them.
 
 **Test.** `crdt::channel_cap_tests::emotes_past_50_are_refused_in_the_fold_and_a_readd_passes`, `stickers_past_50_are_refused_in_the_fold`, `emote_sticker_and_label_removals_name_live_elements`, `labels_are_capped_and_their_fields_bounded`, `a_members_own_toggles_leave_staff_room_for_an_access_label`, `a_leave_clears_the_members_labels_and_a_rejoin_has_none`, `two_replicas_agree_on_emotes_and_labels_in_different_orders`.
 
@@ -4388,7 +4460,7 @@ One section per finding, condensed from its file in `reports/shipped/security/au
 
 **Fix.** An unban needs a ban in force. A ban of an identity with no record is a pre-ban, and each staff author holds at most 64 of them in force, all staff together 2,048; the owner has no limit. A record keeps at most 32 spans. A member answering a join admits at most 500 brand-new identities a day for the server, a pace the owner can set from 1 to 5,000; rejoins and sibling devices are not charged. In 0.15 only the answering member judges the pace and the span cap, because the same rule in the fold would split the MLS group beside 0.14.x answerers. A joiner over the pace hears nothing and asks again after a growing wait, from 15 minutes up to 6 hours, and the owner is told once a day that joins wait. Past the span cap only a moderator, admin or owner admits.
 
-**Residual.** Until the 0.16 relay floor, a modified or 0.14.x client can admit past the pace and the span cap, and records have no count bound. One member or invite holder can fill each day's pace and keep honest newcomers waiting. A moderator's 65th pre-ban in force holds only on 0.14.x replicas.
+**Residual.** Until a later release, a modified or 0.14.x client can admit past the pace and the span cap, and records have no count bound. One member or invite holder can fill each day's pace and keep honest newcomers waiting. A moderator's 65th pre-ban in force holds only on 0.14.x replicas.
 
 **Test.** `crdt::channel_cap_tests::an_unban_names_a_ban`, `prebans_are_a_share_per_staff_author_and_the_owner_always_prebans`; `crdt::pace_tests::fresh_identities_per_window_are_charged_and_the_window_frees`, `one_identity_keeps_at_most_32_spans`, `past_the_span_cap_only_staff_admit`; `node::sync_handler::sec264_wait_tests::the_wait_doubles_from_15_minutes_to_6_hours_with_full_jitter`; harness `sec264_a_014_admission_over_the_pace_forks_no_group`, `sec264_only_the_owner_hears_that_joins_wait_once_a_day`, `rev260_a_waiting_joiner_is_admitted_when_the_window_frees`.
 
@@ -5280,6 +5352,62 @@ One section per finding, condensed from its file in `reports/shipped/security/au
 
 **Test.** `archive_video_card_test` (`an_archived_video_claimed_as_mine_waits_for_a_tap`), with a mutation of the rule.
 
+### HOL-SEC-331: A 1:1 call kept sending the camera when its SFrame layer could not be set up
+
+**Severity:** Low (Impact L, Exploitability L). **Class:** C. **Fixed in:** 0.16.0 (23e49c77). **Affected:** 0.14.0 to 0.15.3.
+
+**Impact.** The camera in a call between two people went out with one of its two layers of encryption. The other layer still ended at the person called, so nobody new could watch. No peer and no relay could cause it.
+
+**Description.** Since 0.14.0 a 1:1 call seals the camera twice, with SFrame inside and DTLS-SRTP outside. When the app could not build the SFrame part, it wrote a line to the log and sent the camera anyway, and the screen showed it as on. The same could happen after an ICE restart, when the camera was switched during that repair, and in the moment between adding a camera and sealing it. A voice room had one such gap, when an old connection to somebody closed late and took the seal off the new one. From reading the code, the other app most likely dropped such a picture.
+
+**Fix.** A camera is sealed or it is off. One function per service puts it on a connection and seals it first, and the app holds back its offers until that is done. Without a key no camera is sent. An ICE restart leaves the camera's SFrame part alone.
+
+**Residual.** Someone on 0.15.3 or older keeps the old behaviour for the camera they send.
+
+**Test.** `camera_mode_call_test` (groups "a camera that cannot be sealed is off, never out in clear", "after an ICE restart", "a camera that is on its way to its cryptor"), `camera_mode_room_test` ("a leg that closes slowly takes no seal off the next one"), `sframe_camera_gossip_test`.
+
+### HOL-SEC-332: The microphone kept sending when its SFrame layer could not be set up
+
+**Severity:** Low (Impact L, Exploitability L). **Class:** C. **Fixed in:** 0.16.0 (23e49c77). **Affected:** 1:1 calls 0.3.1 to 0.15.3; voice rooms and meetings 0.9.0 to 0.15.3.
+
+**Impact.** A voice could go out with one of its two layers of encryption, and nothing on the screen said so. The other layer still ended at the person called or the member of the room, so nobody new could listen. No peer and no relay is known to be able to cause it.
+
+**Description.** This is HOL-SEC-331 for the microphone. A failed SFrame part was only logged, when a connection was set up, after a microphone switch, when a closed section was sent again and in a call after an ICE restart. That restart also took a working SFrame part off the running microphone and built a new one, and the voice went out without it in between. In a voice room the microphone was sent before the room's key had arrived. SFrame did not work in room voices before 0.9.0 (issue #27), so those are outside this finding.
+
+**Fix.** A microphone carries sound only under SFrame. Its SFrame part is made before there is a key, and WebRTC drops every frame until the key is there. If the part cannot be built, the microphone comes off that connection, the app tries again, and then shows the person as muted.
+
+**Residual.** Someone on 0.15.3 or older keeps the old behaviour for the voice they send. In a room without a key they no longer hear a newer version.
+
+**Test.** `mic_seal_call_test`, `mic_seal_room_test`, `mic_seal_provider_test` ("given up on, we read as muted on both ends"), `sframe_camera_gossip_test` ("every microphone sender goes through the one door that seals it").
+
+### HOL-SEC-333: A mute during a microphone switch did not reach every microphone
+
+**Severity:** Low (Impact M, Exploitability L). **Class:** C. **Fixed in:** 0.16.0 (23e49c77). **Affected:** 0.8.0 to 0.15.3.
+
+**Impact.** People already in the call or the room could hear somebody whose screen said muted. Nobody else could, and nobody could cause it from outside.
+
+**Description.** Picking another microphone replaces the audio track, and for a short time the app holds two. A mute, or letting go of push-to-talk, switched off only the one that counted as current. In a 1:1 call the new microphone stayed on after the swap, until the next mute or unmute. In a voice room the old one stayed on for every member the switch had not reached yet.
+
+**Fix.** In a call the mute is applied again when the new microphone takes over. In a room a mute also covers the microphone that is being replaced and one that WebRTC refuses to remove.
+
+**Residual.** Someone on 0.15.3 or older keeps the old behaviour for their own microphone.
+
+**Test.** `mic_seal_call_test` ("a mute that lands during a switch holds for the new one"), `mic_seal_room_test` ("a mute during a microphone switch holds on the legs it has not come to yet").
+
+### HOL-SEC-334: In a 1:1 call the camera could stay on after a press on Camera that had to wait
+
+**Severity:** Low (Impact M, Exploitability L). **Class:** C. **Fixed in:** 0.16.0 (bd0d236d). **Affected:** 1:1 calls, 0.8.0 to 0.15.3.
+
+**Impact.** The other person in a 1:1 call could see somebody who had pressed "off". It took two quick presses, or one while the call was ending, in which case the camera only stayed on without sending.
+
+**Description.** Turning a camera off takes a few steps, and the button says "on" until they are done. A second press in that time waited, found the camera off and turned it on. The app did not tell the other side again. A press on "on" while a call was closing opened the camera after the app had collected everything it was going to stop, so the camera and its light stayed on until the next call. Voice rooms and meetings decide what a press means when it is made and had neither problem.
+
+**Fix.** A press carries what it asks for, "on" or "off". The app tells the other person about every real change. Once a call starts to close, Camera does nothing.
+
+**Residual.** Someone on 0.15.3 or older keeps the old behaviour for their own camera. Pressing twice while the camera is still turning on leaves it on, and the button says so.
+
+**Test.** `camera_mode_provider_test` (groups "their last press counts, whatever holds the camera meanwhile" and "pressed while the call is ending").
+
 ### HOL-SEC-335: After a restart, a removed device could keep the key to a server's room
 
 **Severity:** Low (Impact M, Exploitability L). **Class:** C. **Fixed in:** 0.16.0 (b01dcc7f). **Affected:** 0.14.0 to 0.15.3. Earlier releases moved no lock when a device was removed (HOL-SEC-188).
@@ -5322,14 +5450,184 @@ One section per finding, condensed from its file in `reports/shipped/security/au
 
 **Test.** Harness `bulk_burst_all_comes_live_and_nobody_asks_for_it`, `bulk_drop_of_a_second_member_is_asked_for_again`, `bulk_drop_just_after_another_member_came_online_is_asked_for_again`, `bulk_drops_of_two_members_at_once_are_asked_for_again`, `bulk_drop_of_a_sender_that_left_comes_from_another_member`.
 
+### HOL-SEC-338: A restore by recovery phrase could leave a second lost device undecided
+
+**Severity:** Medium (Impact M, Exploitability none needed). **Class:** A. **Fixed in:** 0.16.0 (5a52339e). **Affected:** 0.14.3 to 0.15.3. Earlier releases leave the device out too, but nothing waits for it.
+
+**Impact.** After an owner restored with the recovery phrase, a server could stay in its recovery state for good. The owner wrote no more checkpoints for it, and their new device stayed outside its encryption group. Nothing was exposed.
+
+**Description.** After a loss the owner's app writes a checkpoint that names the lost devices and decides which of their changes count. We call it a settling. On a freshly restored device the names came from the changes the app had stored, and not from those it had refused at first and kept in memory. A second lost device that had only changed a role or handed out the join lock was left out. Members kept waiting for it, and so did the owner's own device.
+
+**Fix.** The names come from every change the app holds. Where an older version left a device out, one of the owner's devices writes a further settling that names it, at most three times per server and recovery.
+
+**Residual.** The repair needs the owner on 0.16.0 and one member online. A device the owner had already removed is named only after a week, and only if the owner's checkpoint decides everything it did.
+
+**Test.** `a_restore_drops_a_device_known_only_by_an_op_held_unstored`; harness `pr_f5_the_settling_drops_a_lost_device_known_only_by_an_op_held_unstored`, `pr_f5_made_up_devices_never_push_a_lost_device_out_of_the_settling`, `pr_f5_a_server_stuck_by_a_shipped_restore_heals_when_the_owners_app_starts`, with a mutation of each rule.
+
+### HOL-SEC-339: Settling a second lost device reopened the first
+
+**Severity:** Medium (Impact M, Exploitability none needed). **Class:** A. **Fixed in:** 0.16.0 (5a52339e). **Affected:** 0.14.3 to 0.15.3.
+
+**Impact.** An owner who lost two devices at different times got the same result as in HOL-SEC-338. Members went back to the recovery state for the first device, and the owner's devices wrote no more checkpoints.
+
+**Description.** Every app read only the newest settling. The second one named the second device alone, so the first counted as undecided again, and nobody was going to decide it a second time. A device that was let back in and lost again could not be told from one lost once.
+
+**Fix.** Apps follow the settlings back along the line of checkpoints. A settling decides one loss, so a device lost again is open until that loss is settled.
+
+**Residual.** A member on 0.15.3 or older reads the newest settling alone until they update.
+
+**Test.** `a_later_settling_keeps_the_earlier_ones_devices_decided`, `a_settling_on_an_older_point_leaves_the_earlier_ones_device_open`, `a_device_lost_again_owes_its_settling`, `a_device_lost_again_after_a_later_settling_opens_a_hold`.
+
+### HOL-SEC-340: With an owner's master key, made-up devices could keep a server waiting without end
+
+**Severity:** Medium (Impact M, Exploitability M). **Class:** A. **Fixed in:** 0.16.0 (5a52339e). **Affected:** 0.14.3 to 0.15.3.
+
+**Impact.** Whoever had stolen a usable device of an owner could keep the owner's servers without new checkpoints, keep the owner's new devices out of their encryption groups, and put members into the recovery state. Removing the device did not end it. No message could be read this way.
+
+**Description.** A stolen device keeps the owner's master key, and that key can sign changes in the name of any number of made-up devices. Such a change never takes effect. The owner's app still waited for a settling of every device that had signed one, so a single change was enough, and the thief could send the next one after each settling. A member's app that folded its saved changes again at a start treated them as if they had taken effect, and opened the recovery state for a device that never existed.
+
+**Fix.** The owner's app waits only for a device the owner can really have lost. A restart counts only what had taken effect before the app stopped.
+
+**Residual.** While a recovery is not settled, a made-up device cannot be told from a lost one, so the number of settlings is limited. On a server without a checkpoint by a 0.14 or later app, the first one can still put a member into the recovery state for such a device.
+
+**Test.** `one_op_of_a_made_up_device_never_stops_the_owners_checkpoints`, `a_made_up_device_owes_nothing_and_a_lost_one_does`, `a_restart_opens_no_hold_for_a_device_that_never_folded`, `a_restart_opens_no_hold_for_the_writer_of_a_mark`.
+
+### HOL-SEC-341: Pieces of vault files could still leave for a server the relay refuses
+
+**Severity:** Low (Impact L, Exploitability M). **Class:** C. **Fixed in:** 0.16.0 (691643b3). **Affected:** 0.14.0 to 0.15.3.
+
+**Impact.** A relay could go on carrying encrypted file pieces of a server its operator had refused. The pieces went to members of that server, and the relay could not read them.
+
+**Description.** Since 0.14.0 a member's app sends nothing for a server the relay refuses. It checks that where a message is encrypted for the relay, by the server the message names. A piece of a vault file is a plain stream and names none. When two members also shared a direct chat or another server, the stream could leave through that room. An upload did this with an ordinary app. A piece a member was holding left only when a modified app asked for it.
+
+**Fix.** Pieces are judged where the server is still known, at the upload, when somebody asks for one, and again before the relay carries the rest of a broken stream. The same gate now turns away a member the holder has blocked.
+
+**Residual.** A member on 0.15.3 or older still sends pieces this way. A stream already running when the refusal arrives runs to its end.
+
+**Test.** Harness `sr0_an_upload_to_a_refused_server_sends_no_piece`, `sr0_a_send_whose_channel_died_is_judged_again`; unit `sr0_no_held_piece_for_a_blocked_member_or_a_refused_server`.
+
+### HOL-SEC-342: A month after an owner retired a device, their servers got no more checkpoints
+
+**Severity:** Medium (Impact M, Exploitability none needed). **Class:** A. **Fixed in:** 0.16.0 (5a52339e). **Affected:** 0.14.3 to 0.15.3.
+
+**Impact.** An owner who had replaced a phone could stop writing checkpoints a month later. A device linked after that stayed outside the server's encryption group, and a member back from a long absence could stay in the recovery state. Nothing was exposed.
+
+**Description.** Removing a device as retired leaves a record in each server that says what the device did there still counts. The record leaves the log after about two checkpoints, and the owner's own copy goes 30 days later, while older changes of the device stay. If the phone had founded the server, its founding entry stays for good. The app then saw changes of a device that no longer counts and nothing that decided about them, took it for a lost device and waited for a settling nobody owed.
+
+**Fix.** The owner's app remembers which devices it retired or settled, and its checkpoints say so. That word names every device it rests on and ends when one of them no longer counts.
+
+**Residual.** Where nothing remembers the device, the owner's app writes a further settling within about a week of the update, which can end open invite links once. If the device that retired another is retired itself, the first can be open again until such a settling is written.
+
+**Test.** Harness `retire_a_month_ago_stops_neither_checkpoints_nor_a_new_devices_leaf`; unit `an_owner_who_retired_the_founding_phone_still_checkpoints_a_month_later`, `a_retire_without_a_post_window_owes_no_settling_a_month_later`, `a_member_back_after_the_retire_aged_out_holds_nothing`.
+
+### HOL-SEC-343: After a power cut, a device could encrypt two messages with the same key
+
+**Severity:** Low (Impact L, Exploitability L). **Class:** C. **Fixed in:** 0.16.0 (87a8d33e). **Affected:** Windows, macOS, Linux and Android, 0.3.1 to 0.15.3. On iPhone at most the newest save was lost.
+
+**Impact.** Whoever kept both encrypted messages, the relay for example, could tell how far their beginnings are the same. No key and no other text came out. It needs a power cut or a system crash right after a message was sent. The messages of the last minutes were lost as well.
+
+**Description.** Since 0.12.1 a direct message leaves only after the app has saved which key it used (AR-30). The database ran in a mode in which a finished save may still sit in the operating system's memory. A killed app lost nothing, a power cut took everything since the database last wrote its log back. The app then started from an older note and used the next keys a second time. Server messages carry a random part, so there only delivery suffered.
+
+**Fix.** A save counts as done once the system reports it is on the disk, on macOS past the drive's own cache for the encryption state. Everything that belongs to a message is one save, and a received file is on the disk before it counts as complete.
+
+**Residual.** On iPhone the report may come from the drive's cache, so a cut at that very moment can take the newest save. A message somebody sent us is shown a few milliseconds before it is on the disk, and the next catch-up brings back one that a cut takes there.
+
+**Test.** `power_cut::tests::a_commit_is_on_disk_before_it_returns`, `nothing_commits_without_a_sync`, `crypto::store` `a_save_told_stored_is_on_disk`, harness `e16pw_nothing_leaves_before_the_disk_has_answered`, `e16pw_a_dm_is_on_disk_before_it_is_read`, `e16pw_a_post_is_on_disk_before_it_is_read`, with a mutation of each rule.
+
+### HOL-SEC-344: One message with an overlong device id could stop the app of everyone who received it
+
+**Severity:** High (Impact M to H, Exploitability H). **Class:** A. **Fixed in:** 0.16.0 (e351830f). **Affected:** 0.12.0 to 0.15.3; through channel posts since 0.14.0.
+
+**Impact.** Any member who may post could, with a modified app, stop the app of every member who was online. It sent and received nothing for minutes, or until it was restarted if the id was long enough, and the next post could do it again. Nothing was read, changed or forged.
+
+**Description.** A device id is a public key in base58, and decoding it takes time that grows with the square of its length. The app decoded an id before it looked at the length. In an optimised build on a Mac mini 200,000 characters took about 10 seconds, so a million take several minutes, and the app handles nothing else meanwhile. Since 0.14.0 every channel post names the device that wrote it, so one post reached everybody. The relay keeps posts of up to 256 KB for members who are away, and one of that size cost each of them 10 to 20 seconds when they came back. Since 0.12.0 a report that a friend's identity was destroyed was open to the same trick from anyone with whom the app had an encrypted session. We measured the decoder and did not try it against a running app of a released version.
+
+**Fix.** The one function that decodes these ids refuses anything that is not 40 to 64 base58 characters before it decodes.
+
+**Residual.** Whoever stays on 0.15.3 or older stays open to it.
+
+**Test.** `an_overlong_peer_id_is_refused_without_decoding_it` (about 90 seconds on the old code), `every_minted_id_fits_the_shape_the_decoder_asks_for`.
+
+### HOL-SEC-345: A stolen device could settle its own loss
+
+**Severity:** Low (Impact M, Exploitability L). **Class:** C. **Fixed in:** 0.16.0 (5a52339e). **Affected:** 0.14.3 to 0.15.3.
+
+**Impact.** A member who was away could lose the server on a thief's word, and the owner's own devices could leave out honest work the stolen device had done before. It lasted until the owner's real settling arrived. It needs a usable device stolen from the owner, a modified app and the right moment.
+
+**Description.** A settling decides which changes of a lost device count. The app checked whether the newest one named the device and not who had signed it. A stolen device that was not removed yet could write one that named itself. Once another device of the owner had put its next checkpoint on top, members and the owner's devices took the loss as decided.
+
+**Fix.** A settling counts only if a device that still counts signed it and it does not name that device.
+
+**Residual.** A member on 0.15.3 or older keeps the old behaviour until they update.
+
+**Test.** `a_device_that_settles_itself_settles_nothing`, `a_settling_that_names_its_signer_decides_nobody`, `a_recovery_is_settled_only_by_a_device_that_counts`.
+
+### HOL-SEC-346: After a second loss, an invite link the lost device knew kept admitting people
+
+**Severity:** Medium (Impact M, Exploitability M). **Class:** C. **Fixed in:** 0.16.0 (5a52339e). **Affected:** 0.14.4 to 0.15.3. 0.14.3 has the wider flaw, HOL-SEC-235.
+
+**Impact.** Whoever held a second lost device of the owner could hand out the server's invite link, and members let those people in while the owner had not decided yet. They stayed members, visible in the list, until somebody kicked them.
+
+**Description.** Since HOL-SEC-235 a member's app admits nobody on a key from before the owner's loss. When a second device was lost while the first loss was open, the app kept the first moment, so a key set in between counted as fresh although the second device knew it. The same happened when a device was let back in and lost again during one recovery, and when the member's clock had been set back.
+
+**Fix.** The moment moves with every device of the owner that is lost, and never back.
+
+**Residual.** Members on 0.15.3 or older keep admitting on such a key until they update.
+
+**Test.** `a_hold_that_grows_by_a_device_makes_the_key_it_knew_wait`, `a_device_lost_again_inside_one_hold_moves_the_cut`, `a_clock_set_back_never_moves_the_cut_back`; harness `a_further_settling_waits_for_the_remover_of_another_lost_device`.
+
+### HOL-SEC-347: A stolen device removed as retired could go on posting and acting as its owner
+
+**Severity:** Medium (Impact H, Exploitability L). **Class:** C. **Fixed in:** 0.16.0 (5a52339e). **Affected:** 0.14.0 to 0.15.3. The part about the join key: 0.15.0 to 0.15.3.
+
+**Impact.** If an owner removed a stolen device as "I'm retiring this device", its posts could still be accepted, up to a date the thief had chosen. A server change it had signed earlier and held back still counted with the owner's rights. Removing it as "It was lost or stolen" had no such effect.
+
+**Description.** A checkpoint of the owner says until when posts of a retired device count and which of its late changes do. These entries name a signer but are not signed. A stolen device that still counted could write a checkpoint with entries about itself, and the next honest checkpoint copied them. It could also bring a line of checkpoints it had held back. From 0.15.0 a member it had let in could still be handed the join key while the owner's loss was being decided. It needs a modified app that prepares this before the removal.
+
+**Fix.** What a checkpoint says about the device that wrote it counts nowhere and is not carried on.
+
+**Residual.** An entry that another device of the owner copied before the update still counts, because nothing in it shows where it came from. A stolen device can still vouch for a checkpoint of a second device of the owner until it is removed.
+
+**Test.** `an_ordinary_removal_ends_what_the_phone_wrote_for_itself`, `a_stolen_phones_checkpoint_makes_none_it_held_back_eligible`, `an_honest_checkpoint_drops_what_a_device_says_of_itself`.
+
+### HOL-SEC-348: On Windows a call that ended at the first ring could crash the app
+
+**Severity:** Medium (Impact H, Exploitability L). **Class:** A. **Fixed in:** 0.16.0 (bdb61dda). **Affected:** 0.3.1 to 0.15.3 on Windows; before 0.9.4 only with a ringtone of one's own.
+
+**Impact.** A friend who called and hung up at the right moment could make the app work in freed memory, which at least closes it. They could repeat it until they were blocked. Accepting a call at once could do the same by accident.
+
+**Description.** The plugin that plays sounds on Windows loads each one on a thread of its own and gave that thread a plain pointer to the player. When the call was answered or ended while the ringtone still loaded, the app freed the player under the thread. It happened once in our regression gate. A stress test crashed the plugin of 0.15.3 within four seconds. We did not try it against a released app from another computer.
+
+**Fix.** The thread shares the player, a lock guards the address both sides write, and removing a player ends the media engine's callbacks first.
+
+**Residual.** Whoever stays on 0.15.3 or older on Windows stays open to it.
+
+**Test.** `integration_test/windows_audio_dispose_test.dart` on Windows (the old plugin crashes in it); `test/windows_audio_plugin_guard_test.dart`.
+
+### HOL-SEC-349: On Windows, playing a broken sound file somebody sent closed the app
+
+**Severity:** Low (Impact M, Exploitability M). **Class:** A. **Fixed in:** 0.16.0 (bdb61dda). **Affected:** 0.12.0 to 0.15.3 on Windows.
+
+**Impact.** Pressing play on a file that only looked like a sound closed the app. Anyone who could send the person a file could send one. Nothing that was saved was lost.
+
+**Description.** When Windows refuses to open a sound file, the app hands the player its bytes as a second try. The plugin did not check whether Windows could make a sound from them, and used the missing result.
+
+**Fix.** The plugin checks both steps and reports an error.
+
+**Residual.** Whoever stays on 0.15.3 or older on Windows stays open to it.
+
+**Test.** `integration_test/windows_audio_dispose_test.dart` on Windows (the old plugin crashes in it); `test/windows_audio_plugin_guard_test.dart`.
+
 ## 6. Accepted risks and open items
 
 ### 6.1 Accepted risks
 
 What Hollow knowingly does not defend against, with the reason and a review date, is kept
-in `audit/accepted_risks.md`. Its rows at the 0.15.2 release follow, then the entries closed since they were first
+in `audit/accepted_risks.md`. Its rows at the 0.16.0 release follow, then the entries closed since they were first
 accepted. Since 0.14.4, AR-41 is resolved, and the relay no longer leaves AR-38's window open to a removed device
-(HOL-SEC-210). 0.15.1 narrowed AR-22 with a new Android release key. The other rows are as at 0.14.
+(HOL-SEC-210). 0.15.1 narrowed AR-22 with a new Android release key. 0.16.0 widened AR-05 and AR-42 by the
+profile background, and AR-04 names what whoever runs a friend's storage box can see. The other
+rows are as at 0.14.
 
 #### AR-01
 
@@ -5357,13 +5655,13 @@ accepted. Since 0.14.4, AR-41 is resolved, and the relay no longer leaves AR-38'
 
 **Decision.** Accepted
 
-**Reason.** Listed in WP 23.2 and claims.md "What we do not promise".
+**Reason.** Listed in WP 23.2 and claims.md "What we do not promise". That list also says what the person who runs a friend's storage box can see since 0.16: the IP address of a device that downloads, roughly how large the file is and when.
 
 **Next review.** At each whitepaper revision.
 
 #### AR-05
 
-**Risk.** Any peer in a room we share can ask us for an asset by its hash (server emotes, stickers, GIFs, banners, avatar frames and animations, personal emotes), learn whether we hold it and receive its bytes (candidate H20).
+**Risk.** Any peer in a room we share can ask us for an asset by its hash (server emotes, stickers, GIFs, banners, profile backgrounds, avatar frames and animations, personal emotes), learn whether we hold it and receive its bytes (candidate H20). A profile background is fetched only when its card opens, so for one, holding it says that we opened that person's card at some time (R-ID-21).
 
 **Decision.** Accepted (2026-09-27)
 
@@ -5615,7 +5913,7 @@ accepted. Since 0.14.4, AR-41 is resolved, and the relay no longer leaves AR-38'
 
 #### AR-42
 
-**Risk.** Profile updates are signed by the master key alone (0.14 track C review, 2026-11-06). A profile's name, avatar, about, status and showcase, sent through `ProfileRelay` and served as cards to guests, carry only the master signature (`hollow-profile2`), so a stolen device that holds the master key can rename or re-avatar the identity everywhere until the person signs again; the roster and the device proof do not judge them.
+**Risk.** Profile updates are signed by the master key alone (0.14 track C review, 2026-11-06). A profile's name, avatar, about, status and showcase, sent through `ProfileRelay` and served as cards to guests, carry only the master signature (`hollow-profile2`), so a stolen device that holds the master key can rename or re-avatar the identity everywhere until the person signs again (a profile background it plants, #187, stays until the person makes a new choice of background, removal included, since the latest choice wins over later edits of the rest); the roster and the device proof do not judge them.
 
 **Decision.** Accepted for 0.14 (Vitalii 2026-11-06)
 
@@ -5676,14 +5974,14 @@ These risks were accepted at first and fixed since. They stay in the register fo
 - **AR-26.** Push wakes sent through Google (FCM) and Apple (APNs) carry the sender's device id, and for channel wakes the server id, channel id and mention flag, in the clear, so Google and Apple can see who messages a phone and which servers it belongs to; UnifiedPush already encrypts the same block (phase E+F relay_push C-RP-05). Closed (2026-10-18, 0.12.2).
 - **AR-28.** Images from peers still reach Flutter's image decoder (Skia and its libwebp) without a pure-Rust check first in two places: asset-rail blobs (emotes, stickers, avatar frames, banners), which are content-addressed and so cannot be re-encoded without changing their id, and image attachments that auto-download; an attacker who holds a decoder bug and can send us an image could reach it without a tap (phase E+F files C-FILES-04; thumbnails ARE re-encoded in Rust since 0.12). Closed in 0.13 (2026-10-22).
 - **AR-29.** A device removal reaches a contact only when that contact hears it: contacts who were offline at the time learn it on a later roster exchange, nothing makes a held roster expire, and nothing notices two contacts holding different rosters for one identity, so a relay that withholds the removal from a contact keeps the removed device receiving that contact's DMs (phase E+F identity C-IDENTITY-05, lead L-05; WhatsApp answers this with a 35-day device list expiry). Closed (2026-10-17, 0.12.2).
-- **AR-30.** An Olm session is saved after the message it encrypted has left, without waiting for the save, so a kill in that window restarts on an older copy of the sending chain and the next message reuses a message key; whoever holds both ciphertexts learns where their plaintexts agree (phase E+F olm C-OLM-09). Fixed in 0.12.1 (2026-10-08).
+- **AR-30.** An Olm session is saved after the message it encrypted has left, without waiting for the save, so a kill in that window restarts on an older copy of the sending chain and the next message reuses a message key; whoever holds both ciphertexts learns where their plaintexts agree (phase E+F olm C-OLM-09). Fixed in 0.12.1 (2026-10-08). Until 0.15.3 this held for a killed app and not for a power cut (HOL-SEC-343). Closed for both in 0.16.0, on iPhone up to what the drive's own cache holds.
 - **AR-32.** The relay host's own surface. Closed in 0.13 (2026-10-22).
 - **AR-34.** Identity residuals of the phase E+F pass. Fixed in 0.12.1 (2026-10-08).
 - **AR-39.** A device that cleared a channel's history answers sync asks below its floor with nothing, so while every online holder of a channel has cleared it, catch-up brings nothing, and once every holder has, the gap is permanent. Opened and closed in 0.14 (track t14-ar39).
 
 ### 6.2 Open items
 
-These are known and not fixed at the 0.15.2 release. None is a finding. Each is a hardening
+These are known and not fixed at the 0.16.0 release. None is a finding. Each is a hardening
 step, or a residual already stated in a finding or an accepted risk.
 
 - **Media.** Forwarding voice along a large channel's gossip tree ships off, so a voice
@@ -5729,10 +6027,10 @@ step, or a residual already stated in a finding or an accepted risk.
   device's posts dated before a server's first checkpoint (HOL-SEC-279), shows pins over
   the cap (HOL-SEC-258) and keeps the server state 0.15 refuses (HOL-SEC-260 to 266). A
   member whose owner runs 0.14.x stays restoring, and its leave never resolves
-  (HOL-SEC-286). Until the 0.16 relay floor, only the answering member judges the pace of
+  (HOL-SEC-286). Until a later release, only the answering member judges the pace of
   new identities and the cap on a member's spans, so a modified or 0.14.x client can admit
   past both; removed channel ids, grant registers and label ids count against lifetime
-  caps until 0.16 compacts them (HOL-SEC-260, 263, 264). A change to a channel post dated
+  caps until a later release compacts them (HOL-SEC-260, 263, 264). A change to a channel post dated
   more than 30 days back is never compared (HOL-SEC-245), and a sync page whose single
   millisecond outweighs the page budget still stalls (HOL-SEC-240). A reaction signature
   names no conversation, so a friend who is also a co-member can copy our channel reaction
@@ -5760,7 +6058,15 @@ step, or a residual already stated in a finding or an accepted risk.
 - **From 0.16.0.** A recording time an app writes into a sound file's iTunes year tag still
   leaves with it (HOL-SEC-299). Until one of its staff updates, a server can still forget a
   lock move (HOL-SEC-335) or repeat one (HOL-SEC-336). With the owner away for a very long
-  time, 256 lock moves still stop the lock (HOL-SEC-336).
+  time, 256 lock moves still stop the lock (HOL-SEC-336). A server that an older version left
+  waiting after a loss is repaired only once its owner updates, and one where the owner's
+  checkpoint does not decide everything a removed device did stays as it is (HOL-SEC-338). An
+  entry a stolen device wrote about itself, copied by another device of the owner before the
+  update, still counts (HOL-SEC-347). A post with an overlong device id still stops the apps of
+  people on 0.15.3 or older, which is the reason to update first (HOL-SEC-344). On Windows
+  a call that ends at the first ring, or a broken sound file, can still crash those versions
+  (HOL-SEC-348, 349). An iPhone that
+  loses power can still lose its newest save (HOL-SEC-343).
 - **Assurance.** An external audit, a formal model of at least one protocol, and property
   tests for the Dart link parsers.
 
@@ -5768,7 +6074,7 @@ step, or a residual already stated in a finding or an accepted risk.
 
 In the style of Trail of Bits' code-maturity evaluation. Ratings: Strong, Satisfactory,
 Moderate, Weak, Missing. They were set at the 0.14 tag, after the fixes, and they are the
-author's own judgement. Each category was judged again for this edition against what
+author's own judgement. Each category was judged again for the 0.14 edition against what
 changed since the 0.13 tag: the 0.14 commits, findings HOL-SEC-187 to 206 and the records
 in `audit/`. A rating moved only where there was evidence, and new findings in a category
 counted against raising it. One rating moved, and it moved down.
@@ -5782,7 +6088,9 @@ key requests), authentication and access controls (the recovery hold and access 
 the native media code (a freed texture and an ICE server array) and data handling (file
 size caps and the metadata strip), and they count the same way. They were not judged again
 for 0.15.2 either. Its two Medium flaws in our WebRTC plugin (HOL-SEC-294, 296) count
-against raising the rating for memory safety and low-level code.
+against raising the rating for memory safety and low-level code. Nor were they judged again
+for 0.15.3 or 0.16.0. The findings of 0.16.0 sit mostly in authentication and access controls
+(what counts after an owner loses a device) and in calls, and they count the same way.
 
 | Category | Rating |
 |----------------|--------|
@@ -5806,7 +6114,7 @@ sender-chosen stamps that panicked debug builds (HOL-SEC-145), and a negative si
 checks, and time comparisons go through a stamp ceiling (`frame_auth::stamp_ceiling`).
 0.14 found no arithmetic bug. Its 23 Rust fuzz targets are built with overflow checks on,
 and about 30 million executions through the parsers and the op fold hit no overflow. That
-covers the fuzzed paths only, run nightly on one machine and not in CI. The clippy lints
+covers the fuzzed paths only, run daily on one machine and not in CI. The clippy lints
 for arithmetic side effects and indexing are still off, so nothing enforces checked
 arithmetic across the code.
 
@@ -5921,7 +6229,7 @@ Gaps: the whitepaper check (appendix B) was made for 0.13 and not repeated again
 **Memory safety and low-level code: Moderate, kept.** The core is Rust; outside test code
 it has about 85 `unsafe` blocks (53 at the 0.13 tag), most of the new ones for the macOS
 keychain calls of HOL-SEC-187, the rest in FFI, OS keystore and file-locking code. The
-relay is C++, sanitized in CI and fuzzed nightly in ten targets (the denylist parser is
+relay is C++, sanitized in CI and fuzzed daily in ten targets (the denylist parser is
 new); sanitizer runs caught two use-after-free bugs before deploy. The Rust parsers are
 fuzzed since 0.14 and showed no memory error. Twice a single client could end the process
 of a released relay (HOL-SEC-028, HOL-SEC-128), and review caught a third way in
@@ -6555,7 +6863,7 @@ the full suites.
 | WebRTC plugin, Windows and Linux | The channel, stream and track maps across threads | HOL-SEC-296 | R-ME-18 |
 | Saving vaulted files | What opens and what is decrypted while the app is locked | HOL-SEC-297 | R-AR-17 |
 
-#### 0.15.3
+#### 0.15.3 (2026-12-18 to 2026-12-25)
 
 | Work | Examined | Found | Source |
 |---|---|---|---|
@@ -6570,7 +6878,10 @@ the full suites.
 | Archive viewer | Where an imported archive's files are unpacked and for how long, what reaches a decoder | HOL-SEC-327, 330 | R-AR-19 |
 | WebRTC library, Windows and Linux | What the library's callbacks change while the plugin reads it | HOL-SEC-329 | R-ME-18 |
 
-#### 0.16.0
+#### 0.16.0 (2026-11-21 to 2027-01-01)
+
+Each track went through a hostile code review and one fix round and its targeted tests. The work
+on lost devices had three reviews.
 
 | Work | Examined | Found | Source |
 |---|---|---|---|
@@ -6580,8 +6891,13 @@ the full suites.
 | Microphone in calls and rooms | Every path that puts our microphone on a connection, before the key too, and what follows a failed seal | HOL-SEC-332 | R-ME-28 |
 | Mute and push-to-talk while the microphone is switched | Which audio tracks a mute reaches during a switch, in a call and in a room | HOL-SEC-333 | R-ME-28 |
 | Background blur of the camera, and what a press on Camera does | Every way a clear picture could leave the camera while blur is on, on five platforms, and what a press means when it has to wait | HOL-SEC-334 | R-ME-27, R-ME-29 |
+| An owner's lost devices | Who decides what a lost, removed or made-up device did, for how long that holds, and which invite key admits meanwhile | HOL-SEC-338 to 340, 342, 345 to 347 | R-CR-13, R-CR-14 |
+| Files of deleted posts, vault pieces | Who still gets a file after its post is deleted, and what leaves for a refused server | HOL-SEC-341 | R-CH-09, R-AR-20, R-RS-13 |
+| Device ids from peers | What decoding an id costs before anything about it is checked | HOL-SEC-344 | R-AR-23 |
 | Join lock | Whether a move the lock owes survives a stop, and what keeps one open for ever | HOL-SEC-335, 336 | R-RS-06 |
 | Rush of channel posts | What a device drops past its rate, and whether anybody asks for it again | HOL-SEC-337 | R-CH-33 |
+| Saves and power cuts | What a finished save means on each platform, and what leaves on the strength of it | HOL-SEC-343 | R-E2-03 |
+| Sounds on Windows | Who still holds a player that goes away while its sound loads, and what bytes that are no sound do | HOL-SEC-348, 349 | R-ME-31 |
 | Storage boxes | Who may write to a box, what it learns, what a friend's box can do to the app | R-0.16.0-01 | R-SN-01 to R-SN-36, R-E2-13 |
 
 #### Exit criteria against the record
@@ -6594,7 +6910,7 @@ the full suites.
 | Every finding fixed and retested, or accepted | Finding headers read "Fixed" or "Fixed... retest at release"; HOL-SEC-015 and 017 read "Fixed" since the close-out (their rest closed by HOL-SEC-062 and 041, as CAND and PLAN record). Retest dates per finding are not filled in |
 | Every finding has a variant-analysis section | 51 of 168 finding files mention variants (grep). PLAN phase D (variant analysis as its own session) has no separate record |
 | `coverage.md` lists each work package | This file |
-| Tooling items 1-5 of PLAN 2.8 run in CI | 1 and 2: CI job "Supply Chain" runs cargo-deny 0.20.2, osv-scanner 2.5.1, gitleaks 8.30.1 over the whole history and zizmor 1.30.1 (`ci.yml:285-347`). 3: the harness runs in nextest. 4 (proptest state machines): no record, `proptest` is not a dependency. 5: relay fuzzing runs nightly on the Mac mini by decision, not in public CI (crash inputs stay private); the Rust envelope parsers are fuzzed since 0.14 (23 cargo-fuzz targets) |
+| Tooling items 1-5 of PLAN 2.8 run in CI | 1 and 2: CI job "Supply Chain" runs cargo-deny 0.20.2, osv-scanner 2.5.1, gitleaks 8.30.1 over the whole history and zizmor 1.30.1 (`ci.yml:285-347`). 3: the harness runs in nextest. 4 (proptest state machines): no record, `proptest` is not a dependency. 5: relay fuzzing runs daily on the Mac mini by decision, not in public CI (crash inputs stay private); the Rust envelope parsers are fuzzed since 0.14 (23 cargo-fuzz targets) |
 
 #### Not covered and known gaps
 
@@ -6660,7 +6976,11 @@ the full suites.
 | 2026-12-11 to 2026-12-13 | 0.15.1 | HOL-SEC-290 to 292; released 2026-12-13 |
 | 2026-12-13 | The 0.15.1 edition | the 0.15.1 findings added |
 | 2026-12-14 to 2026-12-17 | 0.15.2 | HOL-SEC-293 to 297; released 2026-12-17 |
-| 2026-12-17 | This edition | the 0.15.2 findings added |
+| 2026-12-17 | The 0.15.2 edition | the 0.15.2 findings added |
+| 2026-12-18 to 2026-12-25 | 0.15.3 | HOL-SEC-311 to 330; released 2026-12-25 |
+| 2026-12-25 | The 0.15.3 edition | the 0.15.3 findings added |
+| 2026-11-21 to 2027-01-01 | 0.16.0 | HOL-SEC-298, 299, 331 to 347; released 2027-01-01 |
+| 2027-01-01 | This edition | the 0.16.0 findings added |
 
 ### Appendix B: Whitepaper claims check
 

@@ -1,7 +1,7 @@
 # HOL-SEC-332: The microphone kept sending when its SFrame layer could not be set up
 
 ```
-ID:          HOL-SEC-332                 Status: Fixed in the release after 0.15.3
+ID:          HOL-SEC-332                 Status: Fixed in 0.16.0
 Severity:    Low                         (Impact L: the voice lost one of its two layers of
                                           encryption and kept the other, which ends at the
                                           person called or the member of the room;
@@ -19,8 +19,8 @@ Attacker:    none known: a local failure, not something a peer or the relay trig
 Found:       2026-12-25 (review of the fix for HOL-SEC-331, by reading the code)
 Affected:    1:1 calls 0.3.1 to 0.15.3, voice rooms and meetings 0.9.0 to 0.15.3, every
              platform
-Fix commit:  not merged yet
-Disclosure:  published with the release that carries the fix
+Fix commit:  23e49c77 (0.16.0)
+Disclosure:  published with 0.16.0
 ```
 
 ## Description

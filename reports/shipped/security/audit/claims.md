@@ -78,7 +78,7 @@ Columns:
 | ID | Claim | Against | Source | Status |
 |---|---|---|---|---|
 | C-29 | Nothing a peer sends can write a file outside Hollow's own folders or choose where it lands. | all peers | filename sanitisation | Fixed a third time on local main (HOL-SEC-129: link snapshots, backups and archives from someone else could write anywhere), retest at release; a fourth time 2026-10-06 (HOL-SEC-163: an iOS Save let a received file's name replace anything in the app's sandbox), local, ships with the next release |
-| C-30 | File contents are end-to-end encrypted in transit, and content files at rest are unreadable without the identity. | P-01, P-02, P-09 | WP 7, 23.1 | Believed |
+| C-30 | File contents are end-to-end encrypted in transit, and content files at rest are unreadable without the identity. | P-01, P-02, P-09, P-10 | WP 7, 23.1 | Believed; 0.16: a file on a storage box is encrypted before it leaves the sender, and the box holds no key to it (R-E2-13, R-SN-04) |
 | C-31 | An emote, sticker, avatar or banner shown for a hash is exactly the bytes of that hash, and assets nobody asked for are dropped. | P-01, all peers | asset rail | Believed |
 | C-32 | A support or Twitch credential on a profile was issued by the shop's pinned root for that identity and cannot be moved to anyone else. | all peers | WP 19, 20 | Believed |
 
@@ -115,6 +115,9 @@ adds):
 - Quick recovery after a copied MLS state: since 0.13 leaves refresh in turns, at
   most daily and less often in large servers, and a device that is rarely online or
   runs 0.12.x keeps its leaf longer, so a one-time copy reads until then (AR-25).
+- The person who runs a friend's storage box sees the IP address of a device that
+  downloads from it, roughly how large the file is and when. The app uses such a box
+  only after its user accepted the offer (0.16).
 - Apple and Google see when a phone is woken and how often (AR-26 residual).
 - A profile's name, picture and other fields are signed by the master key alone, so a
   stolen device can change them until the person signs them again (AR-42).

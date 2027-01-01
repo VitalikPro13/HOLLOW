@@ -29,7 +29,7 @@ signed" but "is the signer allowed".
 | P-07 | **Own sibling device, still linked.** | Everything the identity can do: it holds the master key (WP 3.6). | |
 | P-08 | **Own revoked device**, lost or stolen and usable. | Holds the master key and device key; can sign as the master, and while it is still a member it can vouch and remove like any device (design ID-1). | Admit a device, keep itself in, or destroy remotely once removed or once the phrase recovers (HOL-SEC-077); use its keys while password-locked and powered off (verify B). |
 | P-09 | **Physical holder of a device.** Thief, border search, forensic lab, coercer. | Copy the disk, run forensic tools, attempt PINs offline, compel the user to unlock. | Break the OS keystore or Secure Enclave. |
-| P-10 | **Hostile infrastructure other than the relay.** Update and download host, asset CDN, shop backend, TURN, a member running the media forwarder. | Serve any bytes; see IPs; forward media ciphertext. | Produce signatures with keys it lacks. |
+| P-10 | **Hostile infrastructure other than the relay.** Update and download host, asset CDN, shop backend, TURN, a member running the media forwarder, and since 0.16 a storage box and whoever runs it. | Serve any bytes; see IPs; forward media ciphertext. | Produce signatures with keys it lacks. |
 | P-11 | **Push providers.** Apple, Google, a UnifiedPush distributor. | See every wake-up payload, its timing, device tokens. | |
 | P-12 | **Third-party websites.** Link targets, Klipy, FFZ, IGDB, invite link host. | See requests made to them, serve hostile content (HTML, images, video). | |
 
@@ -92,6 +92,7 @@ flowchart LR
   PUSH["X-5 Push providers"]
   DIST["X-6 Update host, CDN, shop, flatpak repo"]
   WEB["X-7 Third-party web"]
+  BOX["X-9 Storage box: my own or a friend's (0.16)"]
   OS["X-8 Other local apps and the OS"]
 
   USER --- UI
@@ -104,6 +105,7 @@ flowchart LR
   RELAY -->|"wake"| PUSH --> NSE --> DB
   CORE -->|"HTTPS (TB-5)"| DIST
   CORE -->|"sender-side previews, proxies (TB-7)"| WEB
+  CORE <-->|"HTTPS, encrypted files (TB-2)"| BOX
   OS -->|"deep links, clipboard (TB-8)"| UI
   CORE <--> HELP
 ```
@@ -204,6 +206,7 @@ rows in `authz_matrix.md`.
 | F-84 | Link previews (fetched by the sender, rendered by readers) | TB-7, TB-2 | Readers never fetch; digest recomputed | |
 | F-85 | Klipy, FFZ, IGDB proxies (authoring) | TB-7 | Key server-side | |
 | F-86 | Hollow Share and vault shards | TB-2 | Encrypt-then-erasure-code | Derivation of share keys (HOL-SEC-002 variant search) |
+| F-87 | Files on a storage box, written by my devices and read by them and by friends I share it with (0.16) | TB-2 | Encrypted in chunks before upload, every write signed by a counted device, every chunk checked against the file's index | Who may write to the box, what can a stranger make it hold, what can a friend's box send my app? (`requirements.md` sections 10b and 10c) |
 
 ### 5.9 Local
 

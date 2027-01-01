@@ -11,8 +11,8 @@ free, open to everyone, and stays that way. People run their own for a network
 nobody else is on.
 
 To keep copies of your files on a computer of your own, see
-[A storage box](#a-storage-box). It works with any relay, the official one
-included.
+[A storage box](#a-storage-box). It works with any relay on 0.16 or newer,
+the official one included.
 
 ## What a relay is
 

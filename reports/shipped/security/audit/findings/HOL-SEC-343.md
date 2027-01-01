@@ -1,7 +1,7 @@
 # HOL-SEC-343: After a power cut, a device could encrypt two messages with the same key
 
 ```
-ID:          HOL-SEC-343                 Status: Fixed in the release after 0.15.3
+ID:          HOL-SEC-343                 Status: Fixed in 0.16.0
 Severity:    Low                         (Impact L: whoever has both encrypted messages can
                                           tell how far their beginnings are the same; no
                                           key and no other text comes out; Exploitability
@@ -17,8 +17,8 @@ Attacker:    whoever keeps the encrypted messages: the relay, or the other perso
 Found:       2026-12-26 (messages missing after an Android test device lost its power)
 Affected:    Windows, macOS, Linux and Android, 0.3.1 to 0.15.3. On iPhone at most the newest
              save could be lost. Before 0.12.1 a killed app was enough (AR-30)
-Fix commit:  not merged yet
-Disclosure:  published with the release that carries the fix
+Fix commit:  87a8d33e (0.16.0)
+Disclosure:  published with 0.16.0
 ```
 
 ## Description

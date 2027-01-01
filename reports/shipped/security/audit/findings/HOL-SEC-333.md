@@ -1,7 +1,7 @@
 # HOL-SEC-333: A mute during a microphone switch did not reach every microphone
 
 ```
-ID:          HOL-SEC-333                 Status: Fixed in the release after 0.15.3
+ID:          HOL-SEC-333                 Status: Fixed in 0.16.0
 Severity:    Low                         (Impact M: people who were already in the call or
                                           room heard someone who read as muted;
                                           Exploitability L: the mute has to land while the
@@ -15,8 +15,8 @@ Traces to:   R-ME-28
 Attacker:    none: a race on the person's own computer
 Found:       2026-12-25 (work on the fix for HOL-SEC-332, by reading the code)
 Affected:    0.8.0 to 0.15.3, 1:1 calls, voice rooms and meetings, every platform
-Fix commit:  not merged yet
-Disclosure:  published with the release that carries the fix
+Fix commit:  23e49c77 (0.16.0)
+Disclosure:  published with 0.16.0
 ```
 
 ## Description
