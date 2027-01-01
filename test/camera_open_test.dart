@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io' show Platform;
 
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -59,6 +60,17 @@ void main() {
     expect(await open(), isNotNull);
     expect(problems, isEmpty);
   });
+
+  test('Linux leaves a closed camera alone before it opens one again', () async {
+    cameraReopenGap = const Duration(milliseconds: 300);
+    addTearDown(() => cameraReopenGap = Duration.zero);
+    final first = (await open())!;
+    await closeCameraCapture(blur, first.stream);
+    final second = open();
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    expect(openCameras(), isEmpty, reason: 'opened under its capture thread');
+    expect(await second, isNotNull);
+  }, skip: Platform.isLinux ? false : 'only V4L2 needs the gap');
 
   test('a refusal for want of blur is final', () async {
     await blur.choose(true);

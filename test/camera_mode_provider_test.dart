@@ -724,14 +724,18 @@ void main() {
 
     /// Delivers every offer the call sent since the last time, with the far
     /// end's answers.
+    // The first may take CI's machine far longer than a beat, the rest follow it.
     Future<void> answerAll() async {
-      for (var i = 0; i < 40; i++) {
+      var last = 15;
+      for (var quiet = 0; quiet < last;) {
         final at = api.signals.indexWhere((s) => s.$1 == 'sdp_offer');
         if (at < 0) {
+          quiet++;
           await settle(20);
-          if (!api.signals.any((s) => s.$1 == 'sdp_offer')) return;
           continue;
         }
+        quiet = 0;
+        last = 5;
         final offer = api.signals.removeAt(at).$2;
         final answer =
             await farEnd.handleRenegotiationOffer(offer['sdp'] as String);
@@ -794,7 +798,7 @@ void main() {
       await c
           .read(cameraResolutionProvider.notifier)
           .choose(CameraResolution.p1080);
-      await until(reopened);
+      await until(() => reopened() && heard('sdp_offer').isNotEmpty);
       expect(cameraSteps().last, 'open 1920x1080@30 user');
       expect(heard('sdp_offer'), hasLength(1));
       await answerAll();
