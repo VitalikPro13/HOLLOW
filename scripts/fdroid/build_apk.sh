@@ -6,7 +6,9 @@
 #
 #   scripts/fdroid/build_apk.sh OUTDIR [abi ...]     default: armeabi-v7a arm64-v8a x86_64
 #
-# Builds the COMMIT the checkout stands on. HOLLOW_FDROID_DOCKER_ARGS goes to `docker run`.
+# Builds the COMMIT the checkout stands on, or the one of HOLLOW_FDROID_TAG, a tag the checkout
+# holds; recipe and image are this checkout's either way, as F-Droid's are not the tag's.
+# HOLLOW_FDROID_DOCKER_ARGS goes to `docker run`.
 set -euo pipefail
 
 die() { echo "build_apk: $*" >&2; exit 1; }
@@ -25,12 +27,12 @@ if [ "${1:-}" != --inside ]; then
   # One commit with a real .git directory: a worktree's is a pointer the container cannot follow.
   SRC="$(mktemp -d)"
   trap 'rm -rf "$SRC"' EXIT
-  git clone -q --depth 1 "file://$ROOT" "$SRC/hollow"
+  git clone -q --depth 1 ${HOLLOW_FDROID_TAG:+--branch "$HOLLOW_FDROID_TAG"} "file://$ROOT" "$SRC/hollow"
   for abi in "$@"; do
     # A fresh container per ABI: F-Droid builds each version code in a fresh machine.
     # shellcheck disable=SC2086 # several arguments on purpose
-    docker run --rm ${HOLLOW_FDROID_DOCKER_ARGS:-} -v "$SRC/hollow:/hollow:ro" -v "$OUT:/out" "$IMAGE" \
-      bash /hollow/scripts/fdroid/build_apk.sh --inside "$abi"
+    docker run --rm ${HOLLOW_FDROID_DOCKER_ARGS:-} -v "$SRC/hollow:/hollow:ro" -v "$ROOT/scripts/fdroid:/recipe:ro" -v "$OUT:/out" "$IMAGE" \
+      bash /recipe/build_apk.sh --inside "$abi"
   done
   (cd "$OUT" && sha256sum ./*.apk)
   exit 0
@@ -47,7 +49,7 @@ START=$SECONDS
 git config --system --add safe.directory '*'
 # What this ABI's build block says, one file per field, joined as fdroidserver joins them.
 STEPS="$(mktemp -d)"
-python3 - "/hollow/scripts/fdroid/$APPID.yml" "$ABI" "$FLUTTER" "$STEPS" <<'PY'
+python3 - "/recipe/$APPID.yml" "$ABI" "$FLUTTER" "$STEPS" <<'PY'
 import sys, yaml
 recipe, abi, flutter, out = sys.argv[1:]
 want = f'app-{abi}-release.apk'
@@ -66,7 +68,7 @@ for field, sep in (('sudo', '; '), ('prebuild', '; '), ('build', '; '), ('rm', '
 PY
 step() { cat "$STEPS/$1"; }
 # shellcheck source=scripts/fdroid/retry.sh
-. /hollow/scripts/fdroid/retry.sh
+. /recipe/retry.sh
 
 DEBIAN_FRONTEND=noninteractive retry bash -euxo pipefail -c "$(step sudo)"
 

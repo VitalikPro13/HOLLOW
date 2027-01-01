@@ -5,7 +5,9 @@
 #
 # Runs in the test repo (`scripts/ci_remote.sh public <worktree> <run> --fdroid`), or by hand
 # on the release commit in HOLLOW, where the equal builds are attested as well. A run name that
-# ends in -arm64 builds that ABI alone. It holds no secret and signs no APK: Vitalii does, on
+# ends in -arm64 builds that ABI alone. With `tag` it builds a release that is already out,
+# with the recipe of the commit it runs on: F-Droid keeps the recipe apart from the tag, so a
+# fixed recipe needs no new release. It holds no secret and signs no APK: Vitalii does, on
 # his own machine, what scripts/fdroid/fetch_release.ps1 took from a green run.
 name: F-Droid
 
@@ -13,6 +15,11 @@ on:
   push:
     branches: ['fdroid-run/**']
   workflow_dispatch:
+    inputs:
+      tag:
+        description: 'A release tag to build with the recipe of this commit; empty = this commit itself'
+        type: string
+        default: ''
 
 concurrency:
   group: fdroid-${{ github.ref }}
@@ -49,11 +56,13 @@ jobs:
       - name: Build
         env:
           ABI: ${{ matrix.abi }}
+          HOLLOW_FDROID_TAG: ${{ inputs.tag }}
           # F-Droid's machine has another CPU count than this one, so ours differ too. No memory
           # limit: a build dies in 10 GB, and theirs has 64.
           HOLLOW_FDROID_DOCKER_ARGS: ${{ matrix.side == 'b' && '--cpuset-cpus=0,1' || '' }}
           SIDE: ${{ matrix.side }}
         run: |
+          bash scripts/fdroid/source_commit.sh "$HOLLOW_FDROID_TAG"
           # F-Droid builds days after us. The clock goes back before the upload, which needs it.
           if [ "$SIDE" = c ]; then
             sudo timedatectl set-ntp false || true
@@ -88,12 +97,14 @@ jobs:
         env:
           ABI: ${{ matrix.abi }}
           REPO: ${{ github.server_url }}/${{ github.repository }}.git
+          TAG: ${{ inputs.tag }}
         # The moving tag on purpose: what F-Droid runs today, against our pinned image.
         run: |
+          COMMIT="$(bash scripts/fdroid/source_commit.sh "$TAG")"
           mkdir -p "$RUNNER_TEMP/apk"
           docker run --rm -v "$PWD:/hollow:ro" -v "$RUNNER_TEMP/apk:/out" \
             registry.gitlab.com/fdroid/fdroidserver:buildserver-trixie \
-            bash /hollow/scripts/fdroid/fdroidserver_build.sh "$REPO" "$GITHUB_SHA" "$ABI"
+            bash /hollow/scripts/fdroid/fdroidserver_build.sh "$REPO" "$COMMIT" "$ABI"
       - run: df -h / && free -m
         if: always()
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

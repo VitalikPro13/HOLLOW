@@ -3,6 +3,7 @@
 /// the recipe, the scripts it calls and the app's Gradle file together.
 library;
 
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -170,6 +171,77 @@ void main() {
     }
   });
 
+  test("F-Droid's scanner finds nothing the recipe does not name", () {
+    // scan_source in fdroidserver's scanner.py: one such file ends F-Droid's
+    // build, and CI sees it only when fdroid.yml runs.
+    final library = RegExp(r'\.(a|aar|class|dex|gz|tgz|zip|jar|wasm)$|\.so(\..+)*$');
+    const removed = {
+      'gradle-wrapper.jar',
+      'gradlew',
+      'gradlew.bat',
+      'gradle-daemon-jvm.properties',
+    };
+    bool isText(int b) =>
+        b >= 0x20 && b != 0x7f || (b >= 7 && b <= 10) || {12, 13, 27}.contains(b);
+    bool found(String path) {
+      final name = path.split('/').last;
+      if (removed.contains(name) || name.endsWith('.apk')) return false;
+      if (library.hasMatch(name)) return true;
+      final dot = name.lastIndexOf('.');
+      final ext = dot <= 0 ? '' : name.substring(dot);
+      if (!{'', '.bin', '.out', '.exe'}.contains(ext)) return false;
+      final file = File(path).openSync();
+      try {
+        return !file.readSync(1024).every(isText);
+      } finally {
+        file.closeSync();
+      }
+    }
+
+    final block = blocks.values.first;
+    List<String> paths(String field) => [
+      for (final m in RegExp(r'^      - (\S+)$', multiLine: true).allMatches(
+          _one(RegExp('\n    $field:\n((?:      - \\S+\n)+)'), block, field)))
+        m.group(1)!,
+    ];
+    final deleted = paths('rm'), ignored = paths('scanignore');
+    bool under(String path, List<String> dirs) =>
+        dirs.any((d) => path == d || path.startsWith('$d/'));
+    final tracked = Process.runSync('git', ['ls-files', '-z'],
+        stdoutEncoding: utf8).stdout as String;
+    final hits = [
+      for (final path in tracked.split('\x00'))
+        if (path.isNotEmpty &&
+            !under(path, deleted) &&
+            FileSystemEntity.typeSync(path, followLinks: false) ==
+                FileSystemEntityType.file &&
+            found(path))
+          path,
+    ];
+    expect(hits.where((p) => !under(p, ignored)), isEmpty,
+        reason: 'delete it in the recipe (rm) or name it (scanignore) and '
+            'explain it in MaintainerNotes');
+    // A path the scanner had no use for ends the build as well.
+    for (final dir in ignored) {
+      expect(hits.where((p) => under(p, [dir])), isNotEmpty, reason: dir);
+    }
+  });
+
+  test('a run on a tag takes its source from the tag, its recipe from here', () {
+    final flow = _read('.github/workflows/fdroid.yml');
+    expect(flow,
+        contains(r'COMMIT="$(bash scripts/fdroid/source_commit.sh "$TAG")"' '\n'));
+    expect(flow, contains(r'fdroidserver_build.sh "$REPO" "$COMMIT" "$ABI"' '\n'));
+    final build = _read('scripts/fdroid/build_apk.sh');
+    expect(build, contains(r'${HOLLOW_FDROID_TAG:+--branch "$HOLLOW_FDROID_TAG"}'));
+    expect(build, contains(r'-v "$ROOT/scripts/fdroid:/recipe:ro"'));
+    expect(build, isNot(contains('/hollow/scripts/')));
+    // fetch_release.ps1 reads which source each of the four builds names.
+    expect(build, contains(r'  echo "commit $(git -C "$APP" rev-parse HEAD)"' '\n'));
+    expect(_read('scripts/fdroid/fdroidserver_build.sh'),
+        contains(r'echo "commit $COMMIT" > "/out/fdroidserver-$ABI.txt"' '\n'));
+  });
+
   test('every path the recipe deletes is in the tree', () {
     // F-Droid's tool stops at one that is gone.
     for (final block in blocks.values) {
@@ -317,9 +389,17 @@ void main() {
     expect(
       flow,
       contains("\non:\n  push:\n    branches: ['fdroid-run/**']\n"
-          '  workflow_dispatch:\n\nconcurrency:\n'),
+          '  workflow_dispatch:\n    inputs:\n      tag:\n'),
       reason: 'no trigger a stranger can pull',
     );
+    // An input inside a script would be code; as a variable it is only text.
+    expect(
+      RegExp(r'^ *(\S+): \$\{\{ inputs\.tag \}\}$', multiLine: true)
+          .allMatches(flow)
+          .map((m) => m.group(1)),
+      ['HOLLOW_FDROID_TAG', 'TAG'],
+    );
+    expect(RegExp(r'inputs\.').allMatches(flow), hasLength(2));
     expect(_read('scripts/ci_remote.sh'), contains(r'branch=fdroid-run/$name'));
   });
 }

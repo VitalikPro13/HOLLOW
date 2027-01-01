@@ -327,6 +327,7 @@ Nothing between GitHub's machines and the signature is taken on trust: `fetch_re
 2. `gh workflow run fdroid.yml -R VitalikPro13/HOLLOW --ref main`, then `gh run list -R VitalikPro13/HOLLOW -w fdroid.yml -L 1` for the run id. About 40 minutes.
    - A job that died on a download: `gh run rerun <run> -R VitalikPro13/HOLLOW --failed`. The id stays the same.
    - A red Compare job is a real difference, never bad luck: read its report, do not run it again.
+   - The recipe was wrong and the tag is already out (0.16.0: the blur's weights were not in `scanignore`): fix the recipe on a later commit with the same version, run with `-f tag=v<version>-beta` from that commit, and give `fetch_release.ps1` the same `-Tag`. The tag's source is built with the fixed recipe, as F-Droid does it.
 3. In the checkout of that commit: `pwsh scripts/fdroid/fetch_release.ps1 <run> installer/Output/fdroid`. The folder must be new or empty. It downloads about 1 GB, leaves the three unsigned APKs and prints three commands. The files on GitHub live 7 days.
 4. Vitalik runs the three commands in his own terminal. Each shows the hash, package, version, code and ABI before it asks for the password, and leaves `hollow-<version>-fdroid-<abi>-android.apk`.
 5. Draft GitHub release `v<version>-beta`: add the three signed APKs beside the other assets, names unchanged. F-Droid's recipe spells out this address. The day `-beta` leaves our tags, `binary:` has to lose it too, here and in fdroiddata.

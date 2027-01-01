@@ -11,6 +11,9 @@
     package, version, code and ABI are this commit's. android_sign_release.ps1 then takes no
     other file than the one with the hash printed here.
 
+    With -Tag the run built a release that is already out with a recipe fixed since. The run is
+    then still one on the commit checked out here, and all its builds name the tag's commit.
+
     Needs gh (logged in), the Android build-tools and a JDK. Nothing is signed.
 
 .PARAMETER Run
@@ -18,6 +21,10 @@
 
 .PARAMETER Out
     A folder that does not exist yet, or an empty one.
+
+.PARAMETER Tag
+    The release tag the run was given, as this checkout knows it. Without it the builds have to
+    be of the commit checked out here.
 
 .PARAMETER TestRepo
     A repository to rehearse with, such as VitalikPro13/hollow-testing. Commit and attestation
@@ -32,6 +39,7 @@
 param(
     [Parameter(Mandatory, Position = 0)][ValidatePattern('^[0-9]+$')][string]$Run,
     [Parameter(Mandatory, Position = 1)][string]$Out,
+    [ValidatePattern('^v[0-9]+\.[0-9]+\.[0-9]+(-beta)?$')][string]$Tag,
     [ValidatePattern('^[\w.-]+/[\w.-]+$')][string]$TestRepo,
     [string]$Repo
 )
@@ -67,6 +75,15 @@ if ($head.Code -ne 0 -or $dirty.Code -ne 0) { throw "no git checkout at $Repo" }
 if ($dirty.Lines.Count -gt 0) { throw "$Repo has uncommitted changes: $($dirty.Lines -join ', ')" }
 $commit = $head.Lines[0]
 $version = Read-CommittedVersion $Repo
+$source = $commit
+if ($Tag) {
+    $at = Invoke-AndroidTool $git @('-C', $Repo, 'rev-parse', '--verify', '--quiet', "refs/tags/$Tag^{commit}")
+    if ($at.Code -ne 0) { throw "this checkout has no tag $Tag" }
+    $source = $at.Lines[0]
+    # android_sign_release.ps1 holds the APK to the version of this checkout.
+    $tagged = Read-CommittedVersion $Repo $source
+    if ($tagged.Name -cne $version.Name -or $tagged.Build -ne $version.Build) { throw "$Tag is $($tagged.Name)+$($tagged.Build), this checkout is $($version.Name)+$($version.Build)" }
+}
 
 $info = Invoke-Gh @('api', "repos/$github/actions/runs/$Run") | ConvertFrom-Json
 if ($info.repository.full_name -ne $github -or $info.head_repository.full_name -ne $github) { throw "run $Run built the code of $($info.head_repository.full_name), not of $github" }
@@ -93,6 +110,10 @@ try {
         $files = @(foreach ($b in $builds) {
                 $apk = @(Get-ChildItem -LiteralPath (Join-Path $copies "apk-$abi-$b") -Recurse -Force -File -Filter '*.apk')
                 if ($apk.Count -ne 1) { throw "apk-$abi-$b holds $($apk.Count) APKs, not one" }
+                # What was built, where the run and the attestation only name the recipe's commit.
+                $says = @(Get-ChildItem -LiteralPath (Join-Path $copies "apk-$abi-$b") -Recurse -Force -File -Filter '*.txt' |
+                        Get-Content | Where-Object { $_ -cmatch '^commit [0-9a-f]+$' })
+                if (-not $rehearsal -and ($says.Count -ne 1 -or $says[0] -cne "commit $source")) { throw "apk-$abi-$b says [$($says -join '; ')], expected the source $source" }
                 $apk[0].FullName
             })
         $hashes = @($files | ForEach-Object { (Get-FileHash -LiteralPath $_ -Algorithm SHA256).Hash.ToLowerInvariant() })
@@ -116,5 +137,5 @@ if ($rehearsal) {
     Write-Host "REHEARSAL with $github. NOT FOR A RELEASE." -ForegroundColor Red
     exit 0
 }
-Write-Host "Run $Run, commit ${commit}: $($builds.Count) equal builds per ABI, attested. In your own terminal:" -ForegroundColor Green
+Write-Host "Run $Run, commit $commit, source $(if ($Tag) { "$Tag " })${source}: $($builds.Count) equal builds per ABI, attested. In your own terminal:" -ForegroundColor Green
 foreach ($g in $good) { Write-Host "pwsh scripts/android_sign_release.ps1 '$($g.Path)' -Sha256 $($g.Hash)" }

@@ -93,7 +93,7 @@ esac
             foreach ($s in $sides) {
                 New-Item -ItemType Directory -Force "$d/artifacts/apk-$abi-$s" | Out-Null
                 Copy-Item $good[$abi] "$d/artifacts/apk-$abi-$s/x.apk"
-                [System.IO.File]::WriteAllText("$d/artifacts/apk-$abi-$s/x.txt", 'built')
+                [System.IO.File]::WriteAllText("$d/artifacts/apk-$abi-$s/x.txt", "built`ncommit $commit`ncommit time 1`n")
             }
         }
         $j = @{ path = '.github/workflows/fdroid.yml'; status = 'completed'; conclusion = 'success'; head_sha = $commit
@@ -160,6 +160,36 @@ esac
     foreach ($what in $wrong.Keys) {
         Refused "four equal builds with the wrong $what are refused" (Fetch { All $d 'x86_64' $wrong[$what] }) "this commit's is"
     }
+
+    # --- a tag built with a recipe fixed since ---
+    Refused 'builds of another source than this commit are refused' (Fetch {
+            [System.IO.File]::WriteAllText("$d/artifacts/apk-x86_64-c/x.txt", "commit $('e' * 40)`n") }) 'expected the source'
+    Refused 'a build that does not name its source is refused' (Fetch {
+            [System.IO.File]::WriteAllText("$d/artifacts/apk-x86_64-c/x.txt", "commit time 1`n") }) 'expected the source'
+    $released = $commit
+    $null = Git @('tag', 'v9.8.7-beta')
+    [System.IO.File]::WriteAllText((Join-Path $co 'recipe.yml'), 'fixed')
+    $null = Git @('add', 'recipe.yml'); $null = Git @('commit', '-q', '-m', 'recipe')
+    $commit = @(Git @('rev-parse', 'HEAD'))[0]
+    function Of([string]$d, [string]$source) {
+        foreach ($abi in $digits.Keys) { foreach ($s in $sides) { [System.IO.File]::WriteAllText("$d/artifacts/apk-$abi-$s/x.txt", "commit $source`n") } }
+    }
+    $r = Fetch { Of $d $released } @('-Tag', 'v9.8.7-beta')
+    Check 'a run on this commit that built the tag passes, attested for this commit' ($r.Code -eq 0 -and
+        ($r.Left -join ' ') -ceq ($names -join ' ') -and $r.Text -match "source v9\.8\.7-beta $released" -and
+        @($r.Log | Where-Object { $_ -clike "attestation verify *--source-digest $commit *" }).Count -eq 3) "$($r.Text) [$($r.Left)]"
+    Refused 'builds of the tag are refused when no tag was named' (Fetch { Of $d $released }) 'expected the source'
+    Refused 'builds of this commit are refused when a tag was named' (Fetch {} @('-Tag', 'v9.8.7-beta')) 'expected the source'
+    Refused 'one build of this commit among those of the tag is refused' (Fetch {
+            Of $d $released; [System.IO.File]::WriteAllText("$d/artifacts/apk-x86_64-fdroidserver/x.txt", "commit $commit`n") } @('-Tag', 'v9.8.7-beta')) 'expected the source'
+    Refused 'a run on the tag itself is refused when this checkout is later' (Fetch { Of $d $released; $j.head_sha = $released } @('-Tag', 'v9.8.7-beta')) 'this checkout stands on'
+    Refused 'a tag this checkout does not know is refused' (Fetch { Of $d $released } @('-Tag', 'v9.8.5-beta')) 'has no tag'
+    [System.IO.File]::WriteAllText((Join-Path $co 'pubspec.yaml'), "name: hollow`nversion: 9.8.8+66`n")
+    $null = Git @('commit', '-q', '-a', '-m', 'bump')
+    $commit = @(Git @('rev-parse', 'HEAD'))[0]
+    Refused 'a tag of another version than this checkout is refused' (Fetch { Of $d $released } @('-Tag', 'v9.8.7-beta')) 'this checkout is 9\.8\.8'
+    $null = Git @('reset', '-q', '--hard', $released)
+    $commit = $released
 
     # --- a rehearsal never looks like a release ---
     $r = Fetch {

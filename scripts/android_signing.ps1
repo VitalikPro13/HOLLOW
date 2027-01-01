@@ -233,12 +233,12 @@ function Get-AndroidApkIdentity([string]$Apk) {
 $script:FdroidAbiDigit = [ordered]@{ 'armeabi-v7a' = 1; 'arm64-v8a' = 2; 'x86_64' = 4 }
 
 # pubspec.yaml's version as committed at HEAD: @{ Name; Build }.
-function Read-CommittedVersion([string]$Repo) {
-    $show = Invoke-AndroidTool (Get-GitExe) @('-C', $Repo, 'show', 'HEAD:pubspec.yaml')
+function Read-CommittedVersion([string]$Repo, [string]$Rev = 'HEAD') {
+    $show = Invoke-AndroidTool (Get-GitExe) @('-C', $Repo, 'show', "${Rev}:pubspec.yaml")
     foreach ($l in $show.Lines) {
         if ($show.Code -eq 0 -and $l -match '^version:\s*([0-9]+\.[0-9]+\.[0-9]+)\+([0-9]+)\s*$') { return @{ Name = $Matches[1]; Build = [int]$Matches[2] } }
     }
-    throw "no version X.Y.Z+N in HEAD:pubspec.yaml of $Repo"
+    throw "no version X.Y.Z+N in ${Rev}:pubspec.yaml of $Repo"
 }
 
 # The version code this commit's APK carries: the website's without an ABI, else F-Droid's.

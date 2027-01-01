@@ -29,10 +29,18 @@ cd "$H"
 mkdir -p metadata srclibs tmp unsigned logs build
 printf 'RepoType: git\nRepo: https://github.com/flutter/flutter.git\n' > srclibs/flutter.yml
 # The recipe as committed, for this commit: its version, no published APK to compare with.
-CODE="$(python3 - "$REPO" "$COMMIT" "$ABI" "/hollow/scripts/fdroid/$APPID.yml" "metadata/$APPID.yml" <<'PY'
+# The commit's own version: the checkout at /hollow may be a later one.
+V="$(mktemp -d)"
+git init -q "$V"
+git -C "$V" remote add origin "$REPO"
+git -C "$V" config remote.origin.promisor true
+git -C "$V" config remote.origin.partialclonefilter blob:none
+retry git -C "$V" fetch -q --depth 1 origin "$COMMIT"
+retry git -C "$V" checkout -q FETCH_HEAD -- pubspec.yaml
+CODE="$(python3 - "$REPO" "$COMMIT" "$ABI" "/hollow/scripts/fdroid/$APPID.yml" "metadata/$APPID.yml" "$V/pubspec.yaml" <<'PY'
 import re, sys, yaml
-repo, commit, abi, recipe, out = sys.argv[1:]
-name, code = re.search(r'^version: *([0-9.]+)\+([0-9]+)', open('/hollow/pubspec.yaml').read(), re.M).groups()
+repo, commit, abi, recipe, out, pubspec = sys.argv[1:]
+name, code = re.search(r'^version: *([0-9.]+)\+([0-9]+)', open(pubspec).read(), re.M).groups()
 app = yaml.safe_load(open(recipe))
 block, = [b for b in app['Builds'] if b['output'].endswith(f'/app-{abi}-release.apk')]
 del block['binary'], app['AllowedAPKSigningKeys']
@@ -52,8 +60,9 @@ as_vagrant() {
 # On the server the sources of the srclibs are there before the build starts.
 retry as_vagrant fdroid fetchsrclibs --verbose "$APPID:$CODE"
 as_vagrant fdroid build --verbose --test --refresh-scanner --scan-binary --on-server --no-tarball "$APPID:$CODE" || STATUS=$?
+echo "commit $COMMIT" > "/out/fdroidserver-$ABI.txt"
 echo "fdroid build: exit $STATUS after $((SECONDS - START)) s, peak memory $(($(cat /sys/fs/cgroup/memory.peak || echo 0) / 1048576)) MiB with file cache" \
-  | tee "/out/fdroidserver-$ABI.txt"
+  | tee -a "/out/fdroidserver-$ABI.txt"
 [ "$STATUS" = 0 ] || exit "$STATUS"
 cp "tmp/${APPID}_$CODE.apk" "/out/fdroidserver-$ABI-unsigned.apk"
 sha256sum "/out/fdroidserver-$ABI-unsigned.apk" | tee -a "/out/fdroidserver-$ABI.txt"
