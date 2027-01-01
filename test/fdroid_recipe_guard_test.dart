@@ -183,8 +183,28 @@ void main() {
     };
     bool isText(int b) =>
         b >= 0x20 && b != 0x7f || (b >= 7 && b <= 10) || {12, 13, 27}.contains(b);
+    const locks = {
+      'Cargo.toml': ['Cargo.lock'],
+      'pubspec.yaml': ['pubspec.lock'],
+      'package.json': [
+        'package-lock.json', 'yarn.lock', 'pnpm-lock.yaml', 'bun.lock', //
+      ],
+    };
+    bool locked(String path, List<String> names) {
+      for (var d = File(path).parent.path;; d = File(d).parent.path) {
+        if (names.any((n) => File('$d/$n').existsSync())) return true;
+        if (d == '.') return false;
+      }
+    }
+
     bool found(String path) {
       final name = path.split('/').last;
+      if (locks[name] case final names?) return !locked(path, names);
+      if (name.endsWith('.java')) {
+        return File(path)
+            .readAsStringSync(encoding: latin1)
+            .contains('DexClassLoader');
+      }
       if (removed.contains(name) || name.endsWith('.apk')) return false;
       if (library.hasMatch(name)) return true;
       final dot = name.lastIndexOf('.');
